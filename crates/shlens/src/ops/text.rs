@@ -137,7 +137,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             .outputs(vec![Target::Stdout])
         }
         "diff" | "cmp" => {
-            let a = cx.parse(&["-U", "-C", "--unified", "-x", "--exclude", "-I", "--label"]);
+            let a = cx.parse(&["-U", "-C", "-x", "--exclude", "-I", "--label"]);
             let what = list(a.operands.iter().map(|w| cx.show(w)).collect());
             let mut phrase = format!("compare {what}");
             if a.has(&["-r", "--recursive"]) {
@@ -382,8 +382,6 @@ fn search(cx: &Cx) -> Operation {
             "--context",
             "--after-context",
             "--before-context",
-            "--color",
-            "--colour",
             "--label",
             "--binary-files",
         ]
@@ -554,11 +552,40 @@ fn plural_str(n: &str, one: &str, many: &str) -> String {
 // ------------------------------------------------------------------ sed / awk
 
 fn sed(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-e", "-f", "-l", "--expression", "--file", "--line-length"]);
-    let in_place = a
-        .flags
-        .iter()
-        .any(|(f, _)| f == "-i" || f.starts_with("--in-place"));
+    // `-i[SUFFIX]` / `--in-place[=SUFFIX]` take an optional attached suffix (`-i.bak`), and
+    // BSD sed an empty word (`-i ''`): take them out before the generic parsing, which
+    // would read the suffix as clustered flags.
+    let mut words: Vec<Word> = Vec::new();
+    let mut in_place = false;
+    let mut it = cx.args.iter().peekable();
+    while let Some(w) = it.next() {
+        let t = w.text.as_str();
+        if t == "-i" || t == "--in-place" {
+            in_place = true;
+            if it.peek().is_some_and(|n| n.text.is_empty()) {
+                it.next();
+            }
+        } else if t.starts_with("--in-place=") || (t.starts_with("-i") && !t.starts_with("--")) {
+            in_place = true;
+        } else if t.len() > 2
+            && t.starts_with('-')
+            && !t.starts_with("--")
+            && t.ends_with('i')
+            && t[1..].chars().all(|c| "nEsrzu".contains(c) || c == 'i')
+        {
+            // `-ni`, `-Ei`
+            in_place = true;
+            let mut rest = w.clone();
+            rest.text = t.trim_end_matches('i').to_string();
+            words.push(rest);
+        } else {
+            words.push(w.clone());
+        }
+    }
+    let a = super::Args::parse(
+        &words,
+        &["-e", "-f", "-l", "--expression", "--file", "--line-length"],
+    );
     let quiet = a.has(&["-n", "--quiet", "--silent"]);
     let mut operands = a.operands.clone();
     let scripts: Vec<&Word> = a.values(&["-e", "--expression"]);

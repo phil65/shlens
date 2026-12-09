@@ -233,6 +233,132 @@ fn agent_commands() {
     ]));
 }
 
+/// Found in review (Gemini 4 Neon, 2026-12-09).
+#[test]
+fn review_cases() {
+    insta::assert_snapshot!(show(&[
+        "cat <<EOF && echo hi\nhello\nEOF",
+        "grep --include=\"$EXT\" TODO src",
+        "head -n\"$N\" file.txt",
+        "echo a | cat <<EOF > out.txt\nhello\nEOF",
+        "cd /tmp && bash <<EOF\nrm important.txt\nEOF",
+        "cd /tmp && python3 - <<EOF\nprint(1)\nEOF",
+        "grep <<EOF -i foo\nFOO\nEOF",
+        "sed -i '' 's/old/new/g' a.py",
+        "sed -i.new 's/old/new/g' a.py",
+        "sed -ni 's/a/b/p' f",
+        "find . | xargs -i cp {} backup/",
+        "grep --color foo file.txt",
+        "ls --color src",
+        "cp --backup a.txt b.txt",
+        "diff --unified a.txt b.txt",
+        "bash -ec 'rm -rf build'",
+        "bash -o errexit deploy.sh",
+        "echo hi > \"$(mktemp)\"",
+        "cat <<< \"$(git status)\"",
+        "cd src && a || b",
+        "cd - && ls",
+    ]));
+}
+
+#[test]
+fn review_cwd_cases() {
+    let read = |c: &str| shlens::parse_with(c, Some("/repo")).files();
+    assert_eq!(read("cd sub && cd - && cat f").read, ["/repo/f"]);
+    assert_eq!(read("cd a && cd b && cd - && cat f").read, ["/repo/a/f"]);
+    assert_eq!(
+        read("if [ -d a ]; then cd a && cat x; else cat y; fi").read,
+        ["/repo/a/x", "/repo/y"]
+    );
+    assert_eq!(
+        read("cat <<'EOF' > a.txt && cd sub\nhello\nEOF\nrm b.txt").deleted,
+        ["/repo/sub/b.txt"]
+    );
+}
+
+/// Every node's span slices the source (on char boundaries).
+#[test]
+fn spans_slice_on_char_boundaries() {
+    fn check(n: &shlens::Node, src: &str) {
+        use shlens::Node;
+        let span = match n {
+            Node::Command(c) => {
+                c.substitutions.iter().for_each(|s| check(s, src));
+                if let Some(i) = &c.inner {
+                    check(i, src);
+                }
+                c.span
+            }
+            Node::Seq { items, span } => {
+                items.iter().for_each(|i| check(i, src));
+                *span
+            }
+            Node::And { left, right, span } | Node::Or { left, right, span } => {
+                check(left, src);
+                check(right, src);
+                *span
+            }
+            Node::Pipeline { stages, span, .. } => {
+                stages.iter().for_each(|s| check(s, src));
+                *span
+            }
+            Node::Subshell { body, span }
+            | Node::Group { body, span, .. }
+            | Node::Background { body, span }
+            | Node::FunctionDef { body, span, .. } => {
+                check(body, src);
+                *span
+            }
+            Node::Loop {
+                body,
+                condition,
+                span,
+                ..
+            } => {
+                check(body, src);
+                if let Some(c) = condition {
+                    check(c, src);
+                }
+                *span
+            }
+            Node::If {
+                branches,
+                else_body,
+                span,
+            } => {
+                for b in branches {
+                    check(&b.condition, src);
+                    check(&b.body, src);
+                }
+                if let Some(e) = else_body {
+                    check(e, src);
+                }
+                *span
+            }
+            Node::Case { arms, span, .. } => {
+                arms.iter()
+                    .filter_map(|a| a.body.as_ref())
+                    .for_each(|b| check(b, src));
+                *span
+            }
+            Node::Opaque { span, .. } => *span,
+        };
+        assert!(
+            src.get(span.start..span.end).is_some(),
+            "bad span {span:?} in {src:?}"
+        );
+    }
+    for c in [
+        "cat <<ä && echo hi\nhello\nä",
+        "cat <<EOF && echo ä\nhello\nEOF",
+        "x=\"ä\" && cat <<'END' > \"ü.txt\" 2>&1 | tail -3\nü\nEND",
+        "bash -c \"echo ä > ö\" && sh -c 'ls ü'",
+        "echo \"ä $(date) ö\" | sed 's/ä/ae/'",
+    ] {
+        check(&shlens::parse(c).root, c);
+    }
+}
+
 #[test]
 fn files_view() {
     let f = shlens::parse(

@@ -1,0 +1,111 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"cat <<EOF && echo hi\\nhello\\nEOF\", \"grep --include=\\\"$EXT\\\" TODO src\",\n\"head -n\\\"$N\\\" file.txt\", \"echo a | cat <<EOF > out.txt\\nhello\\nEOF\",\n\"cd /tmp && bash <<EOF\\nrm important.txt\\nEOF\",\n\"cd /tmp && python3 - <<EOF\\nprint(1)\\nEOF\", \"grep <<EOF -i foo\\nFOO\\nEOF\",\n\"sed -i '' 's/old/new/g' a.py\", \"sed -i.new 's/old/new/g' a.py\",\n\"sed -ni 's/a/b/p' f\", \"find . | xargs -i cp {} backup/\",\n\"grep --color foo file.txt\", \"ls --color src\", \"cp --backup a.txt b.txt\",\n\"diff --unified a.txt b.txt\", \"bash -ec 'rm -rf build'\",\n\"bash -o errexit deploy.sh\", \"echo hi > \\\"$(mktemp)\\\"\",\n\"cat <<< \\\"$(git status)\\\"\", \"cd src && a || b\", \"cd - && ls\",])"
+---
+$ cat <<EOF && echo hi
+hello
+EOF
+① print 1 line of text
+② then print `hi`
+  summary: print text, print
+
+$ grep --include="$EXT" TODO src
+① search src for `TODO` (only `$EXT` files)
+  summary: search for `TODO`
+
+$ head -n"$N" file.txt
+① show the first $N lines of file.txt
+  summary: first $N lines
+
+$ echo a | cat <<EOF > out.txt
+hello
+EOF
+① print `a`
+  → write 1 line of text to out.txt
+  summary: print, write out.txt
+
+$ cd /tmp && bash <<EOF
+rm important.txt
+EOF
+in /tmp
+① run in a new shell:
+   ② delete important.txt
+  summary: run shell, delete important.txt
+
+$ cd /tmp && python3 - <<EOF
+print(1)
+EOF
+in /tmp
+① run Python: `print(1)`
+  summary: run Python
+
+$ grep <<EOF -i foo
+FOO
+EOF
+① keep lines matching `foo` (ignoring case)
+  summary: keep `foo`
+
+$ sed -i '' 's/old/new/g' a.py
+① replace `old` with `new` in a.py
+  summary: replace `old`
+
+$ sed -i.new 's/old/new/g' a.py
+① replace `old` with `new` in a.py
+  summary: replace `old`
+
+$ sed -ni 's/a/b/p' f
+① replace `a` with `b` in f (first match per line)
+  summary: replace `a`
+
+$ find . | xargs -i cp {} backup/
+① find files under the current folder
+  → copy each input to backup/
+  summary: find files, copy each input
+
+$ grep --color foo file.txt
+① search file.txt for `foo`
+  summary: search for `foo`
+
+$ ls --color src
+① list src
+  summary: list src
+
+$ cp --backup a.txt b.txt
+① copy a.txt to b.txt
+  summary: copy a.txt
+
+$ diff --unified a.txt b.txt
+① compare a.txt and b.txt
+  summary: compare a.txt and b.txt
+
+$ bash -ec 'rm -rf build'
+① run in a new shell:
+   ② delete build (with everything inside)
+  summary: run shell, delete build
+
+$ bash -o errexit deploy.sh
+① run the shell script deploy.sh
+  summary: run deploy.sh
+
+$ echo hi > "$(mktemp)"
+① write `hi` to $(mktemp)
+`$(mktemp)` comes from:
+   ② create a temporary file
+  summary: write $(mktemp)
+
+$ cat <<< "$(git status)"
+① print 1 line of text
+`$(git status)` comes from:
+   ② run `git status`
+  summary: print text
+
+$ cd src && a || b
+in src
+① run `a`
+② if the `cd` or ① fails: run `b`
+  summary: a, b
+
+$ cd - && ls
+① go back to the previous folder
+② then list the current folder
+  summary: list the current folder

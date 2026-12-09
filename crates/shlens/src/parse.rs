@@ -32,6 +32,8 @@ pub(crate) struct Lower<'a, 'c> {
     counters: &'c mut Counters,
     cwd: Option<String>,
     dir_stack: Vec<Option<String>>,
+    /// The directory before the last `cd` (for `cd -`).
+    oldpwd: Option<Option<String>>,
     depth: usize,
 }
 
@@ -54,6 +56,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             counters,
             cwd,
             dir_stack: Vec::new(),
+            oldpwd: None,
             depth: 0,
         }
     }
@@ -139,7 +142,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn statement_inner(&mut self, n: TsNode) -> Option<Node> {
         let span = self.span(n);
         Some(match n.kind() {
-            "command" => self.command(n, None, Vec::new()),
+            "command" => self.command(n, None, Vec::new(), Vec::new()),
             "pipeline" => self.pipeline(n, false),
             "negated_command" => {
                 let inner = named_children(n).into_iter().next()?;
@@ -347,57 +350,61 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// A pipeline stage: a plain command joins the pipeline's group.
     fn stage(&mut self, n: TsNode, group: usize) -> Option<Node> {
         match n.kind() {
-            "command" => Some(self.command(n, Some(group), Vec::new())),
-            "redirected_statement" => {
-                let body = n.child_by_field_name("body");
-                let redirects = self.redirects_of(n);
-                match body {
-                    Some(b) if b.kind() == "command" => {
-                        Some(self.command(b, Some(group), redirects))
-                    }
-                    _ => {
-                        let mut node = self.statement(n)?;
-                        if body.is_none() {
-                            attach_redirects(&mut node, redirects);
-                        }
-                        Some(node)
-                    }
-                }
+            "command" => Some(self.command(n, Some(group), Vec::new(), Vec::new())),
+            "redirected_statement"
+                if n.child_by_field_name("body")
+                    .is_none_or(|b| b.kind() == "command") =>
+            {
+                Some(self.redirected_in(n, Some(group)))
             }
             _ => self.statement(n),
         }
     }
 
     fn redirected(&mut self, n: TsNode) -> Node {
-        let redirects = self.redirects_of(n);
+        self.redirected_in(n, None)
+    }
+
+    /// A statement with trailing redirects; `group` when it is a pipeline stage.
+    fn redirected_in(&mut self, n: TsNode, group: Option<usize>) -> Node {
+        let (redirects, subst) = self.redirects_of(n);
         let Some(body) = n.child_by_field_name("body") else {
             // A bare redirect (`> file`): truncates or creates the file.
-            let group = self.next_group();
+            let group = group.unwrap_or_else(|| self.next_group());
             return self.make_command(
                 Vec::new(),
                 Vec::new(),
                 redirects,
-                Vec::new(),
+                subst,
                 Some(group),
                 self.span(n),
             );
         };
-        if body.kind() == "command" {
-            let node = self.command(body, None, redirects);
-            return self.heredoc_line(n, node);
-        }
-        let mut node = match self.statement(body) {
-            Some(node) => node,
-            None => return self.opaque(n),
+        let node = if body.kind() == "command" {
+            self.command(body, group, redirects, subst)
+        } else {
+            let Some(mut node) = self.statement(body) else {
+                return self.opaque(n);
+            };
+            let substitutions = self.lower_substitutions(subst);
+            attach_redirects(&mut node, redirects);
+            // The redirects (a heredoc among them) arrived after the command was built.
+            if let Some(Node::Command(cmd)) = rightmost_command_mut(&mut node) {
+                cmd.substitutions.extend(substitutions);
+                if cmd.inner.is_none() && cmd.embedded.is_none() {
+                    self.specials(cmd);
+                }
+            }
+            node
         };
-        attach_redirects(&mut node, redirects);
-        node
+        self.heredoc_line(n, node)
     }
 
     /// tree-sitter-bash puts the rest of a heredoc's first line (`cat <<EOF > f && x`,
     /// `python - <<EOF 2>&1 | tail`) inside the heredoc node, sometimes as an error.
-    /// Parses that rest again as `: <rest>` and puts the command in place of `:`.
-    fn heredoc_line(&mut self, n: TsNode, node: Node) -> Node {
+    /// Parses that rest again as `: <rest>` and puts the heredoc's command (the last
+    /// command of `node`) in place of `:`.
+    fn heredoc_line(&mut self, n: TsNode, mut node: Node) -> Node {
         let Some(heredoc) = named_children(n)
             .into_iter()
             .find(|k| k.kind() == "heredoc_redirect")
@@ -425,47 +432,82 @@ impl<'a, 'c> Lower<'a, 'c> {
         if tree.root_node().has_error() {
             self.counters.error = true;
         }
-        let Node::Command(mut cmd) = node else {
-            return node;
+        let leaf = if matches!(node, Node::Command(_)) {
+            &mut node
+        } else {
+            match rightmost_command_mut(&mut node) {
+                Some(leaf) => leaf,
+                None => return node,
+            }
         };
+        let placeholder_span = Span {
+            start: from,
+            end: from,
+        };
+        let Node::Command(mut cmd) = std::mem::replace(leaf, empty(placeholder_span)) else {
+            unreachable!("rightmost_command_mut returns commands");
+        };
+        // `:` stands on the byte before `rest`; spans starting there are fixed below.
         let (offset, fixed_span) = match self.fixed_span {
             Some(s) => (0, Some(s)),
             None => (self.offset + from - 1, None),
         };
-        let cwd = self.cwd.clone();
-        let depth = self.depth + 1;
         let mut lower = Lower {
             src: &code,
             offset,
             fixed_span,
             counters: &mut *self.counters,
-            cwd,
-            dir_stack: Vec::new(),
-            depth,
+            cwd: self.cwd.clone(),
+            dir_stack: self.dir_stack.clone(),
+            oldpwd: self.oldpwd.clone(),
+            depth: self.depth + 1,
         };
         let mut rest_node = lower.program(tree.root_node());
+        let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
         let Some(slot) = leftmost_command_mut(&mut rest_node) else {
-            return Node::Command(cmd);
+            *leaf = Node::Command(cmd);
+            return node;
         };
         if let Node::Command(placeholder) = slot {
+            // Words after the heredoc (`grep <<EOF -i foo`) are arguments too.
+            cmd.argv.extend(placeholder.argv.drain(1..));
             cmd.redirects.append(&mut placeholder.redirects);
+            cmd.substitutions.append(&mut placeholder.substitutions);
             cmd.group = placeholder.group;
             cmd.span.end = cmd.span.end.max(placeholder.span.end);
         }
+        let cmd_start = cmd.span.start;
         *slot = Node::Command(cmd);
-        // The parts after the heredoc may have changed the working directory.
-        rest_node
+        fix_spine_start(&mut rest_node, cmd_start);
+        self.cwd = cwd;
+        self.dir_stack = dir_stack;
+        self.oldpwd = oldpwd;
+        *leaf = rest_node;
+        node
     }
 
-    fn redirects_of(&mut self, n: TsNode) -> Vec<Redirect> {
+    /// Trailing redirects and the `$(…)` / `<(…)` inside them.
+    fn redirects_of<'t>(&mut self, n: TsNode<'t>) -> (Vec<Redirect>, Vec<TsNode<'t>>) {
         let mut out = Vec::new();
+        let mut subst = Vec::new();
         let mut c = n.walk();
         for child in n.children_by_field_name("redirect", &mut c) {
             if let Some(r) = self.redirect(child) {
                 out.push(r);
             }
+            if child.kind() == "heredoc_redirect" {
+                // The rest of the heredoc line is parsed again by `heredoc_line`.
+                for body in named_children(child)
+                    .into_iter()
+                    .filter(|k| k.kind() == "heredoc_body")
+                {
+                    collect_substitutions(body, &mut subst);
+                }
+            } else {
+                collect_substitutions(child, &mut subst);
+            }
         }
-        out
+        (out, subst)
     }
 
     fn for_loop(&mut self, n: TsNode) -> Node {
@@ -542,6 +584,8 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut else_body = None;
         let children = all_children(n);
         let (cond, body, rest) = split_if(&children);
+        // Only one branch runs: each starts from the directory before the `if`.
+        let saved = self.cwd.clone();
         branches.push(IfBranch {
             condition: self.statement_list(&cond, &[], span),
             body: self.statement_list(&body, &[], span),
@@ -550,6 +594,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             let kids = all_children(clause);
             match clause.kind() {
                 "elif_clause" => {
+                    self.cwd = saved.clone();
                     let (c, b, _) = split_if(&kids);
                     branches.push(IfBranch {
                         condition: self.statement_list(&c, &[], span),
@@ -557,6 +602,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     });
                 }
                 "else_clause" => {
+                    self.cwd = saved.clone();
                     else_body = Some(Box::new(self.statement_list(
                         &kids,
                         &["else"],
@@ -566,6 +612,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ => {}
             }
         }
+        // Which branch ran is unknown: continue from the directory before the `if`.
+        self.cwd = saved;
         Node::If {
             branches,
             else_body,
@@ -579,7 +627,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             .child_by_field_name("value")
             .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
         let mut arms = Vec::new();
+        let saved = self.cwd.clone();
         for item in named_children(n) {
+            self.cwd = saved.clone();
             if item.kind() != "case_item" {
                 continue;
             }
@@ -608,6 +658,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
             arms.push(CaseArm { patterns, body });
         }
+        self.cwd = saved;
         Node::Case {
             subject,
             arms,
@@ -617,7 +668,13 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     // ---------------------------------------------------------------- commands
 
-    fn command(&mut self, n: TsNode, group: Option<usize>, extra_redirects: Vec<Redirect>) -> Node {
+    fn command<'t>(
+        &mut self,
+        n: TsNode<'t>,
+        group: Option<usize>,
+        extra_redirects: Vec<Redirect>,
+        extra_subst: Vec<TsNode<'t>>,
+    ) -> Node {
         let span = self.span(n);
         let mut env = Vec::new();
         let mut argv = Vec::new();
@@ -650,6 +707,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         redirects.extend(extra_redirects);
+        subst_nodes.extend(extra_subst);
         let group = group.unwrap_or_else(|| self.next_group());
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
     }
@@ -665,19 +723,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     ) -> Node {
         let id = self.next_id();
         let group = group.unwrap_or_else(|| self.next_group());
-        let saved = self.cwd.clone();
-        let substitutions: Vec<Node> = subst_nodes
-            .into_iter()
-            .map(|s| {
-                let body = self.statements(s, &["$(", ")", "`", "<(", ">("]);
-                self.cwd = saved.clone();
-                // Keep the span of the whole `$(…)`.
-                Node::Seq {
-                    items: vec![body],
-                    span: self.span(s),
-                }
-            })
-            .collect();
+        let substitutions = self.lower_substitutions(subst_nodes);
         let mut cmd = Command {
             id,
             group,
@@ -696,6 +742,23 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.specials(&mut cmd);
         self.track_cwd(&cmd);
         Node::Command(Box::new(cmd))
+    }
+
+    /// `$(…)` / `<(…)` as nested flows (they run in a subshell: `cd` doesn't leak).
+    fn lower_substitutions(&mut self, nodes: Vec<TsNode>) -> Vec<Node> {
+        let saved = self.cwd.clone();
+        nodes
+            .into_iter()
+            .map(|s| {
+                let body = self.statements(s, &["$(", ")", "`", "<(", ">("]);
+                self.cwd = saved.clone();
+                // Keep the span of the whole `$(…)`.
+                Node::Seq {
+                    items: vec![body],
+                    span: self.span(s),
+                }
+            })
+            .collect()
     }
 
     fn assignment(&mut self, n: TsNode) -> Assignment {
@@ -959,12 +1022,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             .and_then(|r| r.target.clone());
         match name.as_str() {
             "sh" | "bash" | "zsh" | "dash" => {
-                let script = flag_value(&cmd.argv[1..], "-c");
-                let code = script.or_else(|| {
-                    // `bash <<EOF … EOF` or `bash -s <<EOF`: the heredoc is the script.
-                    let has_file = cmd.argv[1..].iter().any(|w| !w.text.starts_with('-'));
-                    if has_file { None } else { heredoc.clone() }
-                });
+                let args = shell_args(&cmd.argv[1..]);
+                // `bash <<EOF … EOF` or `bash -s <<EOF`: the heredoc is the script.
+                let code = match (args.code, args.script) {
+                    (Some(c), _) => Some(c.clone()),
+                    (None, None) => heredoc.clone(),
+                    (None, Some(_)) => None,
+                };
                 if let Some(code) = code
                     && !code.dynamic
                 {
@@ -1053,6 +1117,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             counters,
             cwd,
             dir_stack: Vec::new(),
+            oldpwd: None,
             depth: self.depth + 1,
         };
         lower.program(tree.root_node())
@@ -1116,21 +1181,27 @@ impl<'a, 'c> Lower<'a, 'c> {
             .find(|w| !w.text.starts_with('-') || w.text == "-");
         match name {
             "cd" => {
-                self.cwd = match operand {
-                    Some(w) if w.text == "-" => self.dir_stack.last().cloned().flatten(),
+                let new = match operand {
+                    // Without a known previous directory, `cd -` leaves it unknown: keep it.
+                    Some(w) if w.text == "-" => match self.oldpwd.clone() {
+                        Some(prev) => prev,
+                        None => return,
+                    },
                     Some(w) => Some(path::join(self.cwd.as_deref(), &w.text)),
                     None => Some("~".into()),
                 };
+                self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
             }
             "pushd" => {
                 if let Some(w) = operand {
                     self.dir_stack.push(self.cwd.clone());
+                    self.oldpwd = Some(self.cwd.clone());
                     self.cwd = Some(path::join(self.cwd.as_deref(), &w.text));
                 }
             }
             "popd" => {
                 if let Some(prev) = self.dir_stack.pop() {
-                    self.cwd = prev;
+                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
                 }
             }
             _ => {}
@@ -1139,6 +1210,48 @@ impl<'a, 'c> Lower<'a, 'c> {
 }
 
 // -------------------------------------------------------------------- helpers
+
+/// The command whose redirects a trailing redirect becomes (see [`attach_redirects`]).
+fn rightmost_command_mut(n: &mut Node) -> Option<&mut Node> {
+    if matches!(n, Node::Command(_)) {
+        return Some(n);
+    }
+    match n {
+        Node::And { right, .. } | Node::Or { right, .. } => rightmost_command_mut(right),
+        Node::Seq { items, .. } => items.last_mut().and_then(rightmost_command_mut),
+        Node::Pipeline { stages, .. } => stages.last_mut().and_then(rightmost_command_mut),
+        Node::Background { body, .. } => rightmost_command_mut(body),
+        _ => None,
+    }
+}
+
+/// Sets the start of the nodes on the left edge of `n` (after `heredoc_line` replaced
+/// its `:` placeholder).
+fn fix_spine_start(n: &mut Node, start: usize) {
+    match n {
+        Node::And { left, span, .. } | Node::Or { left, span, .. } => {
+            span.start = start;
+            fix_spine_start(left, start);
+        }
+        Node::Seq { items, span } => {
+            span.start = start;
+            if let Some(first) = items.first_mut() {
+                fix_spine_start(first, start);
+            }
+        }
+        Node::Pipeline { stages, span, .. } => {
+            span.start = start;
+            if let Some(first) = stages.first_mut() {
+                fix_spine_start(first, start);
+            }
+        }
+        Node::Group { body, span, .. } | Node::Background { body, span } => {
+            span.start = start;
+            fix_spine_start(body, start);
+        }
+        _ => {}
+    }
+}
 
 /// The first command of a flow (the `:` placeholder of [`Lower::heredoc_line`]).
 fn leftmost_command_mut(n: &mut Node) -> Option<&mut Node> {
@@ -1418,6 +1531,58 @@ fn flag_value(args: &[Word], flag: &str) -> Option<Word> {
     args.get(pos + 1).cloned()
 }
 
+/// What `sh` / `bash` arguments mean: `-c CODE` (also clustered: `-ec`, `-lc`), a script
+/// file, or neither (commands from stdin).
+pub(crate) struct ShellArgs<'a> {
+    pub code: Option<&'a Word>,
+    pub script: Option<&'a Word>,
+}
+
+pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
+    let mut c_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" || t == "-" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
+            if t[1..].contains('c') {
+                c_mode = true;
+            }
+            // `-o pipefail`, `+O extglob`: the option name is the next word.
+            i += if t[1..].ends_with('o') || t[1..].ends_with('O') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        break;
+    }
+    let first = args.get(i);
+    if c_mode {
+        ShellArgs {
+            code: first,
+            script: None,
+        }
+    } else {
+        ShellArgs {
+            code: None,
+            script: first,
+        }
+    }
+}
+
 /// The awk program: the first operand that isn't an option or option value.
 pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
     let mut i = 0;
@@ -1466,12 +1631,10 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                     "-E",
                     "-s",
                     "-a",
-                    "-i",
                     "--max-args",
                     "--max-procs",
                     "--delimiter",
                     "--arg-file",
-                    "--replace",
                     "--max-lines",
                 ],
             ),
@@ -1536,9 +1699,7 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
 /// The wrapper as recorded: its name, plus the `-I` replacement string for xargs.
 fn wrapper_spec(name: &str, args: &[Word]) -> String {
     if name == "xargs" {
-        if let Some(pos) = args
-            .iter()
-            .position(|w| w.text == "-I" || w.text == "--replace")
+        if let Some(pos) = args.iter().position(|w| w.text == "-I")
             && let Some(r) = args.get(pos + 1)
         {
             return format!("xargs -I {}", r.text);
@@ -1549,8 +1710,18 @@ fn wrapper_spec(name: &str, args: &[Word]) -> String {
         {
             return format!("xargs -I {}", &w.text[2..]);
         }
-        if args.iter().any(|w| w.text == "-i") {
-            return "xargs -I {}".into();
+        // `-i[R]` / `--replace[=R]`: an optional replacement string, `{}` by default.
+        for w in args {
+            if let Some(r) = w.text.strip_prefix("--replace=").or_else(|| {
+                w.text
+                    .strip_prefix("-i")
+                    .filter(|r| !r.is_empty() && !w.text.starts_with("--"))
+            }) {
+                return format!("xargs -I {r}");
+            }
+            if w.text == "-i" || w.text == "--replace" {
+                return "xargs -I {}".into();
+            }
         }
     }
     name.to_string()

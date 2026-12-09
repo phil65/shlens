@@ -560,9 +560,8 @@ fn run_code(cx: &Cx) -> Operation {
 }
 
 fn shell(cx: &Cx) -> Operation {
-    if let Some(script) = cx.args.iter().find(|w| !w.text.starts_with('-'))
-        && !cx.args.iter().any(|w| w.text == "-c")
-    {
+    let args = crate::parse::shell_args(cx.args);
+    if let Some(script) = args.script {
         return op(
             Category::RunCode,
             &format!("run the shell script {}", cx.show(script)),
@@ -574,11 +573,8 @@ fn shell(cx: &Cx) -> Operation {
             source: None,
         });
     }
-    let source = cx
-        .args
-        .iter()
-        .position(|w| w.text == "-c")
-        .and_then(|p| cx.args.get(p + 1))
+    let source = args
+        .code
         .map(|w| w.text.clone())
         .or_else(|| match &cx.io.stdin {
             Stdin::Text(t) => Some(t.text.clone()),

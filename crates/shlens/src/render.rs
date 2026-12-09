@@ -8,12 +8,14 @@ const INDENT: &str = "   ";
 pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
     let mut out = String::new();
     let mut steps: &[Step] = steps;
+    let mut hoisted: Option<usize> = None;
     // `cd x && …` at the start becomes a header.
     if let [first, second, ..] = steps
         && first.blocks.is_empty()
         && second.blocks.is_empty()
         && first.argv.first().is_some_and(|a| a == "cd")
         && first.argv.len() == 2
+        && first.argv[1] != "-"
         && first
             .op
             .as_ref()
@@ -24,6 +26,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
             })
     {
         out.push_str(&format!("in {}\n", first.argv[1]));
+        hoisted = Some(first.group);
         steps = &steps[1..];
     }
     // Display numbers in order of appearance (the hoisted `cd` takes none).
@@ -34,7 +37,13 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
             numbers.entry(s.group).or_insert(next);
         }
     }
-    let num = |g: &usize| numbers.get(g).copied().unwrap_or(*g);
+    // The hoisted `cd` has no number: conditions name it.
+    let num = |g: &usize| -> String {
+        if Some(*g) == hoisted {
+            return "the `cd`".into();
+        }
+        circled(numbers.get(g).copied().unwrap_or(*g))
+    };
     let mut prev: Vec<Block> = Vec::new();
     for (i, step) in steps.iter().enumerate() {
         let common = prev
@@ -73,7 +82,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
                 let n = if step.group == 0 {
                     "·".to_string()
                 } else {
-                    circled(num(&step.group))
+                    num(&step.group)
                 };
                 format!("{n} {}{phrase}", cond_word(c, &num))
             }
@@ -87,12 +96,12 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
     out
 }
 
-fn cond_word(c: &Condition, num: &dyn Fn(&usize) -> usize) -> String {
+fn cond_word(c: &Condition, num: &dyn Fn(&usize) -> String) -> String {
     match c {
         Condition::Start | Condition::Next | Condition::Pipe { .. } => String::new(),
         Condition::OnSuccess { .. } => "then ".into(),
         Condition::OnFailure { after } => {
-            let which: Vec<String> = after.iter().map(|g| circled(num(g))).collect();
+            let which: Vec<String> = after.iter().map(num).collect();
             match which.as_slice() {
                 [] => "otherwise: ".into(),
                 [one] => format!("if {one} fails: "),

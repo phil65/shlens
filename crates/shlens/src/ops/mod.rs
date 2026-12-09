@@ -190,7 +190,7 @@ impl<'a> Args<'a> {
             let w = &words[i];
             let t = w.text.as_str();
             i += 1;
-            if only_operands || t == "-" || !t.starts_with('-') || w.dynamic {
+            if only_operands || t == "-" || !t.starts_with('-') {
                 operands.push(w);
                 continue;
             }

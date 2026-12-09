@@ -323,7 +323,6 @@ fn ls(cx: &Cx) -> Operation {
         "-I",
         "--ignore",
         "--sort",
-        "--color",
         "--format",
         "-w",
         "--width",
@@ -547,7 +546,7 @@ fn find_time(flag: &str, v: &str) -> String {
 }
 
 fn copy_move(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-t", "--target-directory", "-S", "--suffix", "--backup"]);
+    let a = cx.parse(&["-t", "--target-directory", "-S", "--suffix"]);
     let target_dir = a.value(&["-t", "--target-directory"]);
     let (sources, dest): (Vec<&Word>, Option<&Word>) = match target_dir {
         Some(t) => (a.operands.clone(), Some(t)),
