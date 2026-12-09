@@ -90,5 +90,9 @@ create a GitHub release for the tag; `release_python.yml` builds abi3 + free-thr
 for Linux, macOS and Windows, tests them, and publishes with Trusted Publishing (PyPI
 environment `pypi`). `release_npm.yml` does the same for npm (Trusted Publishing with
 provenance, GitHub environment `npm`; the trusted publisher must be set up on npmjs.com
-for the first release). Bump `crates/shlens-wasm/npm/package.json` with the Cargo version.
+for the first release). `release_crates.yml` publishes `shlens` and then `shlens-cli` to
+crates.io (Trusted Publishing, GitHub environment `crates-io`; 0.1.0 was published by hand,
+since crates.io only takes a trusted publisher for an existing crate). Bump
+`crates/shlens-wasm/npm/package.json` and `shlens-cli`'s `shlens` requirement with the Cargo
+version.
 Manual runs build and test without publishing.

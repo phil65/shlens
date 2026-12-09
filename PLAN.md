@@ -7,7 +7,10 @@ condition, and where data goes. Each command becomes an **operation** in plain t
 `grep -rn foo src` is "search src for foo".
 
 Status (2026-12-09): milestones 1–4 built (core, CLI, Python bindings, release workflows)
-plus the wasm/npm package; pushed, not released. Next: milestone 5 (Claude Code hook, ACP `_meta` in acptui).
+plus the wasm/npm package. 0.1.0 released on PyPI, npm and crates.io (`shlens`,
+`shlens-cli`; crates.io by hand, later releases via `release_crates.yml`). First user:
+agentpool-rs (shell tool call summaries and hover cards). Next: milestone 5 (Claude Code
+hook, ACP `_meta` in acptui).
 
 ## Scope
 
