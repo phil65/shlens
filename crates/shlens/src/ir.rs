@@ -1,0 +1,326 @@
+//! The flow IR: the structure of a shell command, with an operation on every command.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Byte range into the source command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn slice<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+}
+
+/// The result of [`crate::parse`].
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Flow {
+    /// The command as given.
+    pub source: String,
+    /// False when the input is unfinished or has syntax errors (e.g. a tool call still
+    /// streaming in); the unparsable parts are `opaque` nodes.
+    pub complete: bool,
+    /// Working directory the command starts in, if given to the parser.
+    pub cwd: Option<String>,
+    pub root: Node,
+}
+
+/// One node of the flow tree.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Node {
+    /// Runs one after the other, regardless of success (`a; b`, newlines).
+    #[schemars(title = "SeqNode")]
+    Seq { items: Vec<Node>, span: Span },
+    /// `right` runs only if `left` succeeds (`a && b`).
+    #[schemars(title = "AndNode")]
+    And {
+        left: Box<Node>,
+        right: Box<Node>,
+        span: Span,
+    },
+    /// `right` runs only if `left` fails (`a || b`).
+    #[schemars(title = "OrNode")]
+    Or {
+        left: Box<Node>,
+        right: Box<Node>,
+        span: Span,
+    },
+    /// Output of each stage is the input of the next (`a | b | c`).
+    #[schemars(title = "PipelineNode")]
+    Pipeline {
+        group: usize,
+        stages: Vec<Node>,
+        negated: bool,
+        span: Span,
+    },
+    #[schemars(title = "CommandNode")]
+    Command(Box<Command>),
+    /// `( … )`: runs in a subshell, directory changes inside don't leak out.
+    #[schemars(title = "SubshellNode")]
+    Subshell { body: Box<Node>, span: Span },
+    /// `{ …; }`: grouping only (usually for a shared redirect).
+    #[schemars(title = "GroupNode")]
+    Group {
+        body: Box<Node>,
+        redirects: Vec<Redirect>,
+        span: Span,
+    },
+    /// `for`, `while`, `until`.
+    #[schemars(title = "LoopNode")]
+    Loop {
+        kind: LoopKind,
+        /// Loop variable (`for f in …`).
+        variable: Option<String>,
+        /// The items of a `for … in` loop; `None` for `while`/`until` and `for (( ))`.
+        items: Option<Vec<Word>>,
+        /// The condition of a `while`/`until` loop.
+        condition: Option<Box<Node>>,
+        body: Box<Node>,
+        redirects: Vec<Redirect>,
+        span: Span,
+    },
+    #[schemars(title = "IfNode")]
+    If {
+        branches: Vec<IfBranch>,
+        else_body: Option<Box<Node>>,
+        span: Span,
+    },
+    #[schemars(title = "CaseNode")]
+    Case {
+        subject: Word,
+        arms: Vec<CaseArm>,
+        span: Span,
+    },
+    #[schemars(title = "FunctionDefNode")]
+    FunctionDef {
+        name: String,
+        body: Box<Node>,
+        span: Span,
+    },
+    /// `a &`: runs in the background.
+    #[schemars(title = "BackgroundNode")]
+    Background { body: Box<Node>, span: Span },
+    /// Something shlens could not parse (unfinished input, unsupported syntax).
+    #[schemars(title = "OpaqueNode")]
+    Opaque { text: String, span: Span },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopKind {
+    For,
+    While,
+    Until,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct IfBranch {
+    pub condition: Node,
+    pub body: Node,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CaseArm {
+    pub patterns: Vec<String>,
+    pub body: Option<Node>,
+}
+
+/// A simple command, with what it does.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Command {
+    /// Unique per flow, in source order (the step id).
+    pub id: usize,
+    /// The numbered step this command belongs to (all stages of a pipeline share it).
+    pub group: usize,
+    /// Name and arguments, after wrappers (`xargs`, `timeout`, `env`, …) are removed.
+    pub argv: Vec<Word>,
+    /// Wrappers in front of the command, outermost first (e.g. `["xargs"]`).
+    pub wrappers: Vec<String>,
+    /// `VAR=value` assignments in front of the command (or a bare assignment).
+    pub env: Vec<Assignment>,
+    pub redirects: Vec<Redirect>,
+    /// `$(…)` and `<(…)` inside the arguments, as nested flows.
+    pub substitutions: Vec<Node>,
+    /// Code in another language passed in a heredoc or `-c`/`-e` argument.
+    pub embedded: Option<Embedded>,
+    /// A nested flow the command runs: `sh -c '…'`, `bash <<EOF`, `find -exec …`.
+    pub inner: Option<Box<Node>>,
+    /// Where the command runs.
+    pub cwd: Option<String>,
+    /// What it does; `None` for unknown commands.
+    pub op: Option<Operation>,
+    pub span: Span,
+}
+
+impl Command {
+    pub fn name(&self) -> Option<&str> {
+        self.argv.first().map(|w| w.text.as_str())
+    }
+}
+
+/// A shell word.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Word {
+    /// The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
+    pub text: String,
+    /// True when the value is only known at runtime (contains an expansion).
+    pub dynamic: bool,
+    /// True when it is an unquoted glob pattern (`*.py`).
+    pub glob: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Assignment {
+    pub name: String,
+    pub value: Option<Word>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Redirect {
+    /// File descriptor if given (`2>`).
+    pub fd: Option<u32>,
+    pub kind: RedirectKind,
+    /// File name, fd number (for `>&`), or herestring value.
+    pub target: Option<Word>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RedirectKind {
+    /// `<`
+    Read,
+    /// `>`, `>|`
+    Write,
+    /// `>>`
+    Append,
+    /// `&>`, `&>>`: stdout and stderr to a file
+    WriteAll,
+    /// `>&`, `<&`: duplicate a descriptor (`2>&1`)
+    Dup,
+    /// `<<`, `<<-`
+    Heredoc,
+    /// `<<<`
+    Herestring,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Embedded {
+    /// `python`, `javascript`, `bash`, `jq`, `awk`, `sql`, or `text`.
+    pub language: String,
+    pub source: String,
+    pub span: Span,
+}
+
+/// What a command does, in plain terms.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Operation {
+    pub category: Category,
+    /// Full description: "replace `a` with `b` in main.rs".
+    pub phrase: String,
+    /// Compact form for one-line summaries: "replace `a`".
+    pub short: String,
+    pub inputs: Vec<Target>,
+    pub outputs: Vec<Target>,
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    /// Show file contents (cat, head, tail, …).
+    Read,
+    /// Search text (grep, rg).
+    Search,
+    /// Find or list files (find, ls, tree, …).
+    Find,
+    /// Change files in place (sed -i, yq -i).
+    Edit,
+    /// Transform a text stream (sort, cut, awk, sed without -i, …).
+    Transform,
+    /// Query structured data (jq, yq, xan, sqlite3).
+    Query,
+    /// Compare or checksum (diff, comm, sha256sum).
+    Compare,
+    /// Create or write files (> file, tee, touch, mkdir, cp).
+    Write,
+    /// Print text (echo, printf, date, …).
+    Print,
+    Move,
+    Delete,
+    /// Pack, unpack, encode (tar, gzip, base64).
+    Archive,
+    /// Network (curl, wget).
+    Fetch,
+    /// Run code (python, node, sh scripts).
+    RunCode,
+    /// Change directory or shell state (cd, export).
+    Navigate,
+    Other,
+}
+
+/// Something an operation reads or writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Target {
+    /// A file or directory path (possibly a glob or dynamic), resolved against the
+    /// command's working directory when that is known.
+    #[schemars(title = "PathTarget")]
+    Path {
+        path: String,
+        resolved: String,
+        glob: bool,
+        dynamic: bool,
+    },
+    /// Data from the previous pipeline stage, a heredoc or the terminal.
+    #[schemars(title = "StdinTarget")]
+    Stdin,
+    #[schemars(title = "StdoutTarget")]
+    Stdout,
+    #[schemars(title = "UrlTarget")]
+    Url { url: String },
+}
+
+/// Per-category details of an operation.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Details {
+    #[schemars(title = "SearchDetails")]
+    Search {
+        pattern: String,
+        fixed: bool,
+        ignore_case: bool,
+        invert: bool,
+    },
+    #[schemars(title = "ReplaceDetails")]
+    Replace {
+        pattern: String,
+        replacement: String,
+        global: bool,
+    },
+    #[schemars(title = "QueryDetails")]
+    Query {
+        /// `jq`, `yq`, `xan`, `sql`.
+        language: String,
+        expression: String,
+    },
+    #[schemars(title = "FindDetails")]
+    Find {
+        names: Vec<String>,
+        /// `file`, `dir`, or `None` for any.
+        file_type: Option<String>,
+    },
+    #[schemars(title = "CodeDetails")]
+    Code {
+        language: String,
+        source: Option<String>,
+    },
+    #[schemars(title = "FetchDetails")]
+    Fetch { url: String, method: String },
+}

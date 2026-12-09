@@ -1,0 +1,159 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"curl -sL https://example.com/install.sh -o install.sh\",\n\"curl -O https://example.com/file.tar.gz\",\n\"curl -X POST -H 'Content-Type: application/json' -d @body.json https://api.example.com/items\",\n\"curl -sI https://example.com\", \"wget https://example.com/data.zip\",\n\"python3 -c 'import sys; print(sys.version)'\", \"python3 script.py --verbose\",\n\"python3 -m http.server 8000\",\n\"python3 - <<'EOF'\\nimport json\\nprint(json.dumps({'a': 1}))\\nEOF\",\n\"node -e 'console.log(process.version)'\", \"bash -c 'cd /tmp && ls -la'\",\n\"sh -c \\\"echo hi > out.txt\\\"\",\n\"bash <<'EOF'\\nset -e\\nmkdir -p out\\ncp a out/\\nEOF\", \"bash deploy.sh prod\",\n\"source .venv/bin/activate\", \"timeout 10 curl -s localhost:8080\",\n\"time make build\", \"env DEBUG=1 python3 app.py\", \"sleep 5\", \"seq 1 10\",\n\"date +%Y-%m-%d\", \"expr 1 + 2\", \"pwd\", \"cd ~/dev && pwd\", \"cd - \",\n\"set -euo pipefail\", \"true\", \"exit 1\", \"[ -d .git ] || git init\",\n\"[[ $x == y ]] && echo same\", \"test -z \\\"$VAR\\\" && echo empty\",\n\"git status --short && cargo build --release\", \"grep \\\"foo\",\n\"for f in a b; do\",])"
+---
+$ curl -sL https://example.com/install.sh -o install.sh
+① download https://example.com/install.sh to install.sh
+  summary: fetch example.com
+
+$ curl -O https://example.com/file.tar.gz
+① download https://example.com/file.tar.gz to file.tar.gz
+  summary: fetch example.com
+
+$ curl -X POST -H 'Content-Type: application/json' -d @body.json https://api.example.com/items
+① send a POST request to https://api.example.com/items with the contents of body.json
+  summary: POST api.example.com
+
+$ curl -sI https://example.com
+① fetch the headers of https://example.com
+  summary: HEAD example.com
+
+$ wget https://example.com/data.zip
+① download https://example.com/data.zip to data.zip
+  summary: fetch example.com
+
+$ python3 -c 'import sys; print(sys.version)'
+① run Python: `import sys; print(sys.version)`
+  summary: run Python
+
+$ python3 script.py --verbose
+① run the Python script script.py with `--verbose`
+  summary: run script.py
+
+$ python3 -m http.server 8000
+① run the Python module `http.server 8000`
+  summary: run http.server
+
+$ python3 - <<'EOF'
+import json
+print(json.dumps({'a': 1}))
+EOF
+① run Python code (2 lines)
+  summary: run Python
+
+$ node -e 'console.log(process.version)'
+① run JavaScript: `console.log(process.version)`
+  summary: run JavaScript
+
+$ bash -c 'cd /tmp && ls -la'
+① run in a new shell:
+   ② go to /tmp
+   ③ then list /tmp (with details, including hidden files)
+  summary: run shell, list /tmp
+
+$ sh -c "echo hi > out.txt"
+① run in a new shell:
+   ② write `hi` to out.txt
+  summary: run shell, write out.txt
+
+$ bash <<'EOF'
+set -e
+mkdir -p out
+cp a out/
+EOF
+① run in a new shell:
+   ② set shell options `-e`
+   ③ create folder out
+   ④ copy a to out/
+  summary: run shell, create out, copy a
+
+$ bash deploy.sh prod
+① run the shell script deploy.sh
+  summary: run deploy.sh
+
+$ source .venv/bin/activate
+① load .venv/bin/activate into the current shell
+  summary: source .venv/bin/activate
+
+$ timeout 10 curl -s localhost:8080
+① fetch localhost:8080
+  summary: fetch localhost:8080
+
+$ time make build
+① run `make build`
+  summary: make build
+
+$ env DEBUG=1 python3 app.py
+① run the Python script app.py
+  summary: run app.py
+
+$ sleep 5
+① wait 5 seconds
+  summary: wait 5 seconds
+
+$ seq 1 10
+① print the numbers 1 to 10
+  summary: numbers
+
+$ date +%Y-%m-%d
+① print the date as `%Y-%m-%d`
+  summary: date
+
+$ expr 1 + 2
+① calculate `1 + 2`
+  summary: calculate
+
+$ pwd
+① print the current folder
+  summary: current folder
+
+$ cd ~/dev && pwd
+in ~/dev
+① print the current folder
+  summary: current folder
+
+$ cd - 
+① go back to the previous folder
+  summary: go back to the previous folder
+
+$ set -euo pipefail
+① set shell options `-euo pipefail`
+  summary: shell options
+
+$ true
+① do nothing (succeed)
+  summary: succeed
+
+$ exit 1
+① exit with status 1
+  summary: exit
+
+$ [ -d .git ] || git init
+① check: .git is a folder
+② if ① fails: run `git init`
+  summary: check .git is a folder, git init
+
+$ [[ $x == y ]] && echo same
+① check: `$x` equals `y`
+② then print `same`
+  summary: check `$x` equals `y`, print
+
+$ test -z "$VAR" && echo empty
+① check: `$VAR` is empty
+② then print `empty`
+  summary: check `$VAR` is empty, print
+
+$ git status --short && cargo build --release
+① run `git status --short`
+② then run `cargo build --release`
+  summary: git status, cargo build
+
+$ grep "foo
+① search stdin
+· (could not parse `"foo`)
+(incomplete)
+  summary: search for ``, …
+
+$ for f in a b; do
+(incomplete)
+  summary:

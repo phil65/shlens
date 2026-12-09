@@ -1,0 +1,175 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"sed -i 's/old/new/g' a.py b.py\",\n\"sed -i.bak -e 's|/usr/local|/opt|' conf\", \"sed 's/foo/bar/' input.txt\",\n\"echo hi | sed 's/h/H/'\", \"sed -i '/^debug/d' settings.ini\",\n\"sed -i '3d' file\", \"sed -e 's/a/b/' -e 's/c/d/' f\",\n\"awk '{print $1}' access.log\", \"awk -F: '{print $1, $3}' /etc/passwd\",\n\"awk '/ERROR/' app.log\", \"awk 'NR>1 {s+=$2} END {print s}' data.txt\",\n\"sort -u names.txt\", \"sort -t, -k2 -n data.csv\",\n\"du -sh * | sort -rh | head -10\", \"uniq -c\", \"cut -d: -f1,3 /etc/passwd\",\n\"tr a-z A-Z\", \"tr -d '\\\\r' < win.txt > unix.txt\", \"wc -l src/*.rs\",\n\"cat f | wc -l\", \"paste a b\", \"column -t -s, data.csv\", \"fold -w 72 msg.txt\",\n\"jq '.items[].name' data.json\", \"jq -r '.version' package.json\",\n\"curl -s https://api.github.com/repos/x/y | jq '.stargazers_count'\",\n\"jq . data.json\", \"jq -n --arg v 1 '{version: $v}'\",\n\"yq '.services.web.image' compose.yml\",\n\"yq -i '.version = \\\"2\\\"' config.yaml\", \"xan headers data.csv\",\n\"xan select name,age people.csv\",\n\"sqlite3 app.db 'SELECT count(*) FROM users'\",\n\"sqlite3 app.db <<'EOF'\\nCREATE TABLE t (x);\\nINSERT INTO t VALUES (1);\\nEOF\",\n\"diff -u old.txt new.txt\", \"diff -rq dir1 dir2\", \"comm -12 a.txt b.txt\",\n\"sha256sum dist/*.whl\", \"md5sum -c sums.md5\", \"html-to-markdown page.html\",\n\"basename /a/b/c.txt\",])"
+---
+$ sed -i 's/old/new/g' a.py b.py
+① replace `old` with `new` in a.py and b.py
+  summary: replace `old`
+
+$ sed -i.bak -e 's|/usr/local|/opt|' conf
+① replace `/usr/local` with `/opt` in conf (first match per line)
+  summary: replace `/usr/local`
+
+$ sed 's/foo/bar/' input.txt
+① show input.txt with `foo` replaced by `bar` (first match per line)
+  summary: replace `foo`
+
+$ echo hi | sed 's/h/H/'
+① print `hi`
+  → replace `h` with `H` (first match per line)
+  summary: print, replace `h`
+
+$ sed -i '/^debug/d' settings.ini
+① delete the lines matching `^debug` in settings.ini
+  summary: delete the lines matching `^debug`
+
+$ sed -i '3d' file
+① delete line 3 in file
+  summary: delete line 3
+
+$ sed -e 's/a/b/' -e 's/c/d/' f
+① show f with `a` replaced by `b` and `c` replaced by `d` (first match per line)
+  summary: replace `a`
+
+$ awk '{print $1}' access.log
+① extract column 1 of access.log
+  summary: extract column 1
+
+$ awk -F: '{print $1, $3}' /etc/passwd
+① extract columns 1 and 3 of /etc/passwd (split on `:`)
+  summary: extract columns 1 and 3
+
+$ awk '/ERROR/' app.log
+① show the lines of app.log matching `ERROR`
+  summary: keep `ERROR`
+
+$ awk 'NR>1 {s+=$2} END {print s}' data.txt
+① process data.txt with awk: `NR>1 {s+=$2} END {print s}`
+  summary: awk
+
+$ sort -u names.txt
+① sort and deduplicate names.txt
+  summary: sort and deduplicate
+
+$ sort -t, -k2 -n data.csv
+① sort data.csv numerically, by field 2
+  summary: sort
+
+$ du -sh * | sort -rh | head -10
+① measure the size of *
+  → sort lines by size, in reverse
+  → keep the first 10 lines
+  summary: disk usage, sort, first 10 lines
+
+$ uniq -c
+① count repeated lines
+  summary: count repeats
+
+$ cut -d: -f1,3 /etc/passwd
+① extract fields 1,3 of /etc/passwd (split on `:`)
+  summary: extract fields
+
+$ tr a-z A-Z
+① convert to upper case
+  summary: upper case
+
+$ tr -d '\r' < win.txt > unix.txt
+① delete characters `\r`, save to unix.txt
+  summary: translate characters
+
+$ wc -l src/*.rs
+① count lines in src/*.rs
+  summary: count lines
+
+$ cat f | wc -l
+① read f
+  → count lines
+  summary: read f, count lines
+
+$ paste a b
+① merge lines of a and b side by side
+  summary: merge lines
+
+$ column -t -s, data.csv
+① align data.csv as a table
+  summary: align columns
+
+$ fold -w 72 msg.txt
+① wrap the lines of msg.txt at 72 characters
+  summary: wrap lines
+
+$ jq '.items[].name' data.json
+① query JSON in data.json: `.items[].name`
+  summary: query JSON `.items[].name`
+
+$ jq -r '.version' package.json
+① query JSON in package.json: `.version` (as plain text)
+  summary: query JSON `.version`
+
+$ curl -s https://api.github.com/repos/x/y | jq '.stargazers_count'
+① fetch https://api.github.com/repos/x/y
+  → query JSON: `.stargazers_count`
+  summary: fetch api.github.com, query JSON `.stargazers_count`
+
+$ jq . data.json
+① pretty-print JSON from data.json
+  summary: pretty-print JSON
+
+$ jq -n --arg v 1 '{version: $v}'
+① build JSON with jq: `{version: $v}`
+  summary: build JSON
+
+$ yq '.services.web.image' compose.yml
+① query YAML in compose.yml: `.services.web.image`
+  summary: query YAML `.services.web.image`
+
+$ yq -i '.version = "2"' config.yaml
+① edit YAML in config.yaml: `.version = "2"`
+  summary: edit YAML `.version = "2"`
+
+$ xan headers data.csv
+① show the column names in data.csv
+  summary: CSV headers
+
+$ xan select name,age people.csv
+① select columns `name,age` in people.csv
+  summary: CSV select
+
+$ sqlite3 app.db 'SELECT count(*) FROM users'
+① query SQLite app.db: `SELECT count(*) FROM users`
+  summary: query SQLite
+
+$ sqlite3 app.db <<'EOF'
+CREATE TABLE t (x);
+INSERT INTO t VALUES (1);
+EOF
+① run SQL on SQLite app.db: `CREATE TABLE t (x); …`
+  summary: query SQLite
+
+$ diff -u old.txt new.txt
+① compare old.txt and new.txt
+  summary: compare old.txt and new.txt
+
+$ diff -rq dir1 dir2
+① compare dir1 and dir2 (recursively), report only whether they differ
+  summary: compare dir1 and dir2
+
+$ comm -12 a.txt b.txt
+① compare sorted a.txt and b.txt: lines in both
+  summary: compare a.txt and b.txt
+
+$ sha256sum dist/*.whl
+① compute SHA256 checksum of dist/*.whl
+  summary: checksum
+
+$ md5sum -c sums.md5
+① verify MD5 checksums listed in sums.md5
+  summary: checksum
+
+$ html-to-markdown page.html
+① convert page.html from HTML to Markdown
+  summary: HTML to Markdown
+
+$ basename /a/b/c.txt
+① get the file name of /a/b/c.txt
+  summary: file name

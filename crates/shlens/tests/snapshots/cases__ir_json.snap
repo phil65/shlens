@@ -1,0 +1,225 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: f
+---
+{
+  "source": "cd src && grep -rn TODO . | head -3 > todo.txt",
+  "complete": true,
+  "cwd": null,
+  "root": {
+    "type": "and",
+    "left": {
+      "type": "command",
+      "id": 1,
+      "group": 1,
+      "argv": [
+        {
+          "text": "cd",
+          "dynamic": false,
+          "glob": false,
+          "span": {
+            "start": 0,
+            "end": 2
+          }
+        },
+        {
+          "text": "src",
+          "dynamic": false,
+          "glob": false,
+          "span": {
+            "start": 3,
+            "end": 6
+          }
+        }
+      ],
+      "wrappers": [],
+      "env": [],
+      "redirects": [],
+      "substitutions": [],
+      "embedded": null,
+      "inner": null,
+      "cwd": null,
+      "op": {
+        "category": "navigate",
+        "phrase": "go to src",
+        "short": "go to src",
+        "inputs": [],
+        "outputs": [],
+        "details": null
+      },
+      "span": {
+        "start": 0,
+        "end": 6
+      }
+    },
+    "right": {
+      "type": "pipeline",
+      "group": 2,
+      "stages": [
+        {
+          "type": "command",
+          "id": 2,
+          "group": 2,
+          "argv": [
+            {
+              "text": "grep",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 10,
+                "end": 14
+              }
+            },
+            {
+              "text": "-rn",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 15,
+                "end": 18
+              }
+            },
+            {
+              "text": "TODO",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 19,
+                "end": 23
+              }
+            },
+            {
+              "text": ".",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 24,
+                "end": 25
+              }
+            }
+          ],
+          "wrappers": [],
+          "env": [],
+          "redirects": [],
+          "substitutions": [],
+          "embedded": null,
+          "inner": null,
+          "cwd": "src",
+          "op": {
+            "category": "search",
+            "phrase": "search src for `TODO`",
+            "short": "search for `TODO`",
+            "inputs": [
+              {
+                "kind": "path",
+                "path": ".",
+                "resolved": "src",
+                "glob": false,
+                "dynamic": false
+              }
+            ],
+            "outputs": [
+              {
+                "kind": "stdout"
+              }
+            ],
+            "details": {
+              "kind": "search",
+              "pattern": "TODO",
+              "fixed": false,
+              "ignore_case": false,
+              "invert": false
+            }
+          },
+          "span": {
+            "start": 10,
+            "end": 25
+          }
+        },
+        {
+          "type": "command",
+          "id": 3,
+          "group": 2,
+          "argv": [
+            {
+              "text": "head",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 28,
+                "end": 32
+              }
+            },
+            {
+              "text": "-3",
+              "dynamic": false,
+              "glob": false,
+              "span": {
+                "start": 33,
+                "end": 35
+              }
+            }
+          ],
+          "wrappers": [],
+          "env": [],
+          "redirects": [
+            {
+              "fd": null,
+              "kind": "write",
+              "target": {
+                "text": "todo.txt",
+                "dynamic": false,
+                "glob": false,
+                "span": {
+                  "start": 38,
+                  "end": 46
+                }
+              },
+              "span": {
+                "start": 36,
+                "end": 46
+              }
+            }
+          ],
+          "substitutions": [],
+          "embedded": null,
+          "inner": null,
+          "cwd": "src",
+          "op": {
+            "category": "read",
+            "phrase": "keep the first 3 lines, save to todo.txt",
+            "short": "first 3 lines",
+            "inputs": [
+              {
+                "kind": "stdin"
+              }
+            ],
+            "outputs": [
+              {
+                "kind": "path",
+                "path": "todo.txt",
+                "resolved": "src/todo.txt",
+                "glob": false,
+                "dynamic": false
+              }
+            ],
+            "details": null
+          },
+          "span": {
+            "start": 28,
+            "end": 35
+          }
+        }
+      ],
+      "negated": false,
+      "span": {
+        "start": 10,
+        "end": 35
+      }
+    },
+    "span": {
+      "start": 0,
+      "end": 35
+    }
+  }
+}

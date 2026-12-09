@@ -1,0 +1,78 @@
+# AGENTS.md (`shlens`)
+
+## Overview
+
+`shlens` parses a shell command (as an agent sends it to a Bash tool) into a **flow**: the
+structure (sequence, `&&`/`||`, pipelines, loops, branches, subshells, substitutions) with an
+**operation** on every command ("replace `a` with `b` in f", "query JSON"). Views derived
+from the flow: steps, data-flow graph, files, one-line summary, text tree. Scope: describe
+what an agent does; no security analysis, lints or policy rules (owner decision,
+2026-12-09; see [PLAN.md](PLAN.md)).
+
+## Layout
+
+- `crates/shlens/` — the library:
+  - `parse.rs` — tree-sitter-bash tree → IR (`ir.rs`): structure, working directory,
+    wrapper unwrapping (`xargs`, `timeout`, `env`, …), nested code (`sh -c`, `bash <<EOF`,
+    `find -exec`), and fixes for tree-sitter-bash quirks (see below).
+  - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
+    heredoc) and stdout (pipe, `> file`).
+  - `ops/` — the operation registry: `text.rs` (read, search, sed/awk, sort & co,
+    jq/yq/xan/sqlite3), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
+    sh, cd/export, test, …). `Args::parse` is the shared GNU-style option parser.
+  - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree.
+- `crates/shlens-cli/` — the `shlens` CLI: a library (`main_from_args`) and a thin binary;
+  the Python package runs the same CLI.
+- `crates/shlens-py/` — PyO3 + maturin, PyPI `shlens`, import `shlens`. `analyze()` returns
+  the flow and all views as JSON; `python/shlens/models.py` holds pydantic models
+  **generated** from `shlens::schema()` (`scripts/generate_models.py`, never edit by hand).
+
+## Commands
+
+Build through `mbx` (it shims `cargo` on the owner's machine):
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+INSTA_UPDATE=always cargo test -p shlens   # rewrite snapshots, then read the diff
+cargo run -p shlens --example dump -- '<cmd>'          # rendered flow; TREE=1 adds the raw tree
+cargo run --release -p shlens --example corpus -- cmds.json [--prefixes]   # robustness run
+
+cd crates/shlens-py && uv sync && uv run pytest -q
+uv sync --reinstall-package shlens          # after Rust changes
+uv run python scripts/generate_models.py    # after changing IR / view types (CI runs --check)
+```
+
+`corpus` takes a JSON list of commands; the Bash `command` fields of Claude Code session
+logs (`~/.claude/projects/*/*.jsonl`) make a good one (~50k commands: 0 panics, ~80 µs each).
+Don't commit that corpus (private paths); the committed cases in `tests/cases.rs` are made up.
+
+## tree-sitter-bash quirks handled in `parse.rs`
+
+- A trailing redirect binds to the whole list: `a && b > f` → applied to the last command.
+- `a && b 2>&1 | c` parses as `(a && b) | c`: `splice_pipeline` moves the pipeline onto the
+  last command of the list.
+- Everything after `<<'EOF'` on its line (`> f`, `2>&1 | tail`, `&& x`) lands inside the
+  heredoc node, sometimes as an ERROR: `heredoc_line` parses that rest again as `: <rest>`
+  and puts the command in place of `:`. Errors there don't make the flow incomplete.
+- Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
+  `complete = false`).
+
+## Conventions
+
+- Rust edition 2024, MSRV 1.95. Sync API (parsing takes microseconds).
+- `parse()` never fails or panics, also on every prefix of a command (streaming input);
+  `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
+- Phrases: English, lowercase, verb first, values in backticks, paths as written.
+  Unknown commands get no operation (rendered as "run `cmd`"). New commands: add a handler
+  in the matching `ops/*.rs` and a case in `tests/cases.rs`.
+- IR / view types derive `serde` + `schemars`; tagged enum variants carry
+  `#[schemars(title = "…")]` so the Python models get readable class names.
+
+## Releases
+
+Version in the workspace `Cargo.toml` (the Python package takes it from there). Publishing:
+create a GitHub release for the tag; `release_python.yml` builds abi3 + free-threaded wheels
+for Linux, macOS and Windows, tests them, and publishes with Trusted Publishing (PyPI
+environment `pypi`). A manual run builds and tests without publishing.

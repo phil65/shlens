@@ -1,0 +1,8 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "edges.join(\"\\n\")"
+---
+1-File->2 a.txt
+2-Pipe->3 
+3-File->5 b.txt
+5-Substitution->4

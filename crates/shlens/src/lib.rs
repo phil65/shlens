@@ -1,0 +1,129 @@
+//! Parse shell commands into a readable flow of operations.
+//!
+//! ```
+//! let flow = shlens::parse("rg -l old_name src | xargs sed -i 's/old_name/new_name/g'");
+//! let steps = flow.steps();
+//! assert_eq!(steps[0].op.as_ref().unwrap().phrase, "search src for `old_name`, list matching files");
+//! assert_eq!(steps[1].op.as_ref().unwrap().phrase, "replace `old_name` with `new_name` in each listed file");
+//! ```
+
+mod annotate;
+pub mod ir;
+mod ops;
+mod parse;
+pub mod path;
+mod render;
+mod views;
+
+pub use ir::*;
+pub use views::{Block, Condition, Edge, EdgeKind, Files, Graph, GraphNode, Step};
+
+/// Parses a shell command. Never fails: unfinished or unknown parts become
+/// [`Node::Opaque`] and [`Flow::complete`] is false.
+pub fn parse(source: &str) -> Flow {
+    parse_with(source, None)
+}
+
+/// Like [`parse`], with the directory the command starts in (used to resolve paths).
+pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
+    let mut counters = parse::Counters::default();
+    let cwd_owned = cwd.map(str::to_string);
+    let (mut root, complete) = match parse::parse_tree(source) {
+        Some(tree) => {
+            let root = tree.root_node();
+            let mut lower = parse::Lower::new(source, &mut counters, cwd_owned.clone());
+            let node = lower.program(root);
+            (node, !parse::has_real_error(root) && !counters.error)
+        }
+        None => (
+            Node::Opaque {
+                text: source.to_string(),
+                span: Span {
+                    start: 0,
+                    end: source.len(),
+                },
+            },
+            false,
+        ),
+    };
+    annotate::annotate(
+        &mut root,
+        &ops::Io {
+            base_cwd: cwd_owned.clone(),
+            ..ops::Io::default()
+        },
+    );
+    Flow {
+        source: source.to_string(),
+        complete,
+        cwd: cwd_owned,
+        root,
+    }
+}
+
+/// JSON Schema of [`Flow`] and the views.
+pub fn schema() -> serde_json::Value {
+    #[derive(schemars::JsonSchema)]
+    #[allow(dead_code)]
+    struct Shlens {
+        flow: Flow,
+        steps: Vec<Step>,
+        graph: Graph,
+        files: Files,
+    }
+    serde_json::to_value(schemars::schema_for!(Shlens)).expect("schema serialises")
+}
+
+impl Flow {
+    /// The flow as a flat list of steps, each with its condition and enclosing blocks.
+    pub fn steps(&self) -> Vec<Step> {
+        views::steps(self)
+    }
+
+    /// Data flow: operations as nodes, edges for pipes, files and substitutions.
+    pub fn graph(&self) -> Graph {
+        views::graph(&self.steps())
+    }
+
+    /// Files and folders read, written and deleted (resolved against the working directory).
+    pub fn files(&self) -> Files {
+        views::files(&self.steps())
+    }
+
+    /// One line: "search for `x`, replace `a`, query JSON `.items`".
+    pub fn summary(&self) -> String {
+        views::summary(&self.steps())
+    }
+
+    /// The flow as an indented text tree.
+    pub fn render(&self) -> String {
+        render::render(self, &self.steps())
+    }
+}
+
+/// The raw tree-sitter syntax tree (for debugging).
+#[doc(hidden)]
+pub fn dump_tree(src: &str) -> String {
+    fn walk(n: tree_sitter::Node, src: &str, field: Option<&str>, depth: usize, out: &mut String) {
+        let text = if n.child_count() == 0 {
+            format!(" {:?}", &src[n.byte_range()])
+        } else {
+            String::new()
+        };
+        let field = field.map(|f| format!("{f}: ")).unwrap_or_default();
+        out.push_str(&format!(
+            "{}{field}{}{text}\n",
+            "  ".repeat(depth),
+            n.kind()
+        ));
+        let mut c = n.walk();
+        for (i, ch) in n.children(&mut c).enumerate() {
+            walk(ch, src, n.field_name_for_child(i as u32), depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    if let Some(t) = parse::parse_tree(src) {
+        walk(t.root_node(), src, None, 0, &mut out);
+    }
+    out
+}

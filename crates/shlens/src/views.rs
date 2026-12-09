@@ -1,0 +1,713 @@
+//! Views derived from the flow tree: steps, graph, files, summary.
+
+use std::collections::{BTreeSet, HashMap};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::ir::{Category, Command, Flow, LoopKind, Node, Operation, Span, Target};
+use crate::ops::trunc;
+
+/// One command of the flow, flattened.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Step {
+    /// The command id (unique, source order); 0 for unparsed parts.
+    pub id: usize,
+    /// The numbered step it belongs to (pipeline stages share it).
+    pub group: usize,
+    /// How this step is reached from the step before it in the same block.
+    pub condition: Condition,
+    /// Enclosing blocks, outermost first (loops, branches, subshells, …).
+    pub blocks: Vec<Block>,
+    /// The command name and arguments (after wrappers); empty for unparsed parts.
+    pub argv: Vec<String>,
+    /// Wrappers removed from the front (`xargs`, `timeout`, …).
+    pub wrappers: Vec<String>,
+    /// Working directory, relative to where the command starts (`None`: unchanged).
+    pub cwd: Option<String>,
+    /// What it does; `None` for unknown commands and unparsed parts.
+    pub op: Option<Operation>,
+    /// The text to show: the operation's phrase, or "run `cmd`" for unknown commands.
+    pub phrase: String,
+    /// Compact form for one-line summaries.
+    pub short: String,
+    /// Embedded code (heredoc, `python -c`).
+    pub embedded: Option<crate::ir::Embedded>,
+    /// True for a part shlens could not parse.
+    pub opaque: bool,
+    /// `! cmd`: the exit status of this step (the last of its pipeline) is inverted.
+    pub negated: bool,
+    /// The source text of the step.
+    pub text: String,
+    pub span: Span,
+}
+
+impl Step {
+    fn with_phrases(mut self) -> Self {
+        self.phrase = self.make_phrase();
+        self.short = self.make_short();
+        self
+    }
+
+    fn make_phrase(&self) -> String {
+        match &self.op {
+            Some(op) => op.phrase.clone(),
+            None if self.opaque => format!("(could not parse `{}`)", trunc(&self.text, 40)),
+            None => format!("run `{}`", trunc(&self.argv.join(" "), 60)),
+        }
+    }
+
+    fn make_short(&self) -> String {
+        match &self.op {
+            Some(op) => op.short.clone(),
+            None if self.opaque => "…".into(),
+            None => {
+                let mut parts = self.argv.iter().take(2).cloned().collect::<Vec<_>>();
+                if parts.len() == 2
+                    && (parts[1].starts_with('-') || parts[1].contains(['/', '.', '$']))
+                {
+                    parts.pop();
+                }
+                parts.join(" ")
+            }
+        }
+    }
+}
+
+/// How a step is reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Condition {
+    /// The first step of its block.
+    #[schemars(title = "StartCondition")]
+    Start,
+    /// After the previous step, whatever its result (`;`, newline).
+    #[schemars(title = "NextCondition")]
+    Next,
+    /// Only if the given steps (groups) succeeded (`&&`).
+    #[schemars(title = "OnSuccessCondition")]
+    OnSuccess { after: Vec<usize> },
+    /// Only if the given steps (groups) failed (`||`).
+    #[schemars(title = "OnFailureCondition")]
+    OnFailure { after: Vec<usize> },
+    /// Reads the output of the given step (by id) (`|`).
+    #[schemars(title = "PipeCondition")]
+    Pipe { from: usize },
+}
+
+/// A block enclosing steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Block {
+    /// Body of a `for` / `while` / `until` loop.
+    #[schemars(title = "LoopBlock")]
+    Loop {
+        loop_kind: LoopKind,
+        variable: Option<String>,
+        items: Option<Vec<String>>,
+        span: Span,
+    },
+    /// The condition of a `while` / `until` loop.
+    #[schemars(title = "LoopConditionBlock")]
+    LoopCondition { loop_kind: LoopKind, span: Span },
+    /// The condition of an `if` (branch 0) or `elif` (branch 1, 2, …).
+    #[schemars(title = "IfConditionBlock")]
+    IfCondition { branch: usize, span: Span },
+    /// The body run when that condition succeeded.
+    #[schemars(title = "IfBodyBlock")]
+    IfBody { branch: usize, span: Span },
+    #[schemars(title = "ElseBlock")]
+    Else { span: Span },
+    #[schemars(title = "CaseArmBlock")]
+    CaseArm {
+        subject: String,
+        patterns: Vec<String>,
+        span: Span,
+    },
+    #[schemars(title = "SubshellBlock")]
+    Subshell { span: Span },
+    #[schemars(title = "BackgroundBlock")]
+    Background { span: Span },
+    /// A function body (runs when called).
+    #[schemars(title = "FunctionBlock")]
+    Function { name: String, span: Span },
+    /// `$(…)` / `<(…)` whose output the command `of` uses.
+    #[schemars(title = "SubstitutionBlock")]
+    Substitution { of: usize, span: Span },
+    /// Code a command runs: `sh -c`, `bash <<EOF`, `find -exec`.
+    #[schemars(title = "InnerBlock")]
+    Inner {
+        of: usize,
+        /// "each found file" for `find -exec`.
+        each: Option<String>,
+        span: Span,
+    },
+}
+
+// ------------------------------------------------------------------ steps
+
+pub(crate) fn steps(flow: &Flow) -> Vec<Step> {
+    let mut out = Vec::new();
+    walk(
+        &flow.root,
+        &flow.source,
+        Condition::Start,
+        &mut Vec::new(),
+        &mut out,
+    );
+    out
+}
+
+fn walk(node: &Node, src: &str, cond: Condition, blocks: &mut Vec<Block>, out: &mut Vec<Step>) {
+    match node {
+        Node::Seq { items, .. } => {
+            let mut c = cond;
+            for item in items {
+                walk(item, src, c, blocks, out);
+                c = Condition::Next;
+            }
+        }
+        Node::And { left, right, .. } => {
+            walk(left, src, cond, blocks, out);
+            let after = last_groups(left);
+            walk(right, src, Condition::OnSuccess { after }, blocks, out);
+        }
+        Node::Or { left, right, .. } => {
+            walk(left, src, cond, blocks, out);
+            let after = fail_groups(left);
+            walk(right, src, Condition::OnFailure { after }, blocks, out);
+        }
+        Node::Pipeline {
+            stages, negated, ..
+        } => {
+            let start = out.len();
+            let depth = blocks.len();
+            let mut c = cond;
+            for stage in stages {
+                walk(stage, src, c, blocks, out);
+                c = Condition::Pipe {
+                    from: last_id(stage).unwrap_or(0),
+                };
+            }
+            // Substitutions of the stages come after the whole pipeline, so the stages
+            // stay together.
+            let (mut main, subst): (Vec<Step>, Vec<Step>) = out
+                .drain(start..)
+                .partition(|s| !matches!(s.blocks.get(depth), Some(Block::Substitution { .. })));
+            if *negated && let Some(last) = main.iter_mut().rev().find(|s| s.blocks.len() == depth)
+            {
+                last.negated = true;
+            }
+            out.append(&mut main);
+            out.extend(subst);
+        }
+        Node::Command(cmd) => command(cmd, src, cond, blocks, out),
+        Node::Subshell { body, span } => nested(
+            body,
+            src,
+            cond,
+            Block::Subshell { span: *span },
+            blocks,
+            out,
+        ),
+        Node::Background { body, span } => nested(
+            body,
+            src,
+            cond,
+            Block::Background { span: *span },
+            blocks,
+            out,
+        ),
+        Node::Group { body, .. } => walk(body, src, cond, blocks, out),
+        Node::FunctionDef { name, body, span } => nested(
+            body,
+            src,
+            cond,
+            Block::Function {
+                name: name.clone(),
+                span: *span,
+            },
+            blocks,
+            out,
+        ),
+        Node::Loop {
+            kind,
+            variable,
+            items,
+            condition,
+            body,
+            span,
+            ..
+        } => {
+            let mut c = cond;
+            if let Some(cn) = condition {
+                nested(
+                    cn,
+                    src,
+                    c,
+                    Block::LoopCondition {
+                        loop_kind: *kind,
+                        span: *span,
+                    },
+                    blocks,
+                    out,
+                );
+                c = Condition::Next;
+            }
+            let block = Block::Loop {
+                loop_kind: *kind,
+                variable: variable.clone(),
+                items: items
+                    .as_ref()
+                    .map(|ws| ws.iter().map(|w| w.text.clone()).collect()),
+                span: *span,
+            };
+            nested(body, src, c, block, blocks, out);
+        }
+        Node::If {
+            branches,
+            else_body,
+            span,
+        } => {
+            let mut c = cond;
+            for (i, b) in branches.iter().enumerate() {
+                nested(
+                    &b.condition,
+                    src,
+                    c,
+                    Block::IfCondition {
+                        branch: i,
+                        span: *span,
+                    },
+                    blocks,
+                    out,
+                );
+                nested(
+                    &b.body,
+                    src,
+                    Condition::Start,
+                    Block::IfBody {
+                        branch: i,
+                        span: *span,
+                    },
+                    blocks,
+                    out,
+                );
+                c = Condition::Next;
+            }
+            if let Some(e) = else_body {
+                nested(
+                    e,
+                    src,
+                    Condition::Start,
+                    Block::Else { span: *span },
+                    blocks,
+                    out,
+                );
+            }
+        }
+        Node::Case {
+            subject,
+            arms,
+            span,
+        } => {
+            let mut c = cond;
+            for arm in arms {
+                if let Some(body) = &arm.body {
+                    let block = Block::CaseArm {
+                        subject: subject.text.clone(),
+                        patterns: arm.patterns.clone(),
+                        span: *span,
+                    };
+                    nested(body, src, c, block, blocks, out);
+                    c = Condition::Start;
+                }
+            }
+        }
+        Node::Opaque { text, span } => out.push(
+            Step {
+                id: 0,
+                group: 0,
+                condition: cond,
+                blocks: blocks.clone(),
+                argv: Vec::new(),
+                wrappers: Vec::new(),
+                cwd: None,
+                op: None,
+                phrase: String::new(),
+                short: String::new(),
+                embedded: None,
+                opaque: true,
+                negated: false,
+                text: text.clone(),
+                span: *span,
+            }
+            .with_phrases(),
+        ),
+    }
+}
+
+fn nested(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    block: Block,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    // The condition applies to the block's first step; inside, the block starts fresh.
+    let first = out.len();
+    blocks.push(block);
+    walk(node, src, Condition::Start, blocks, out);
+    blocks.pop();
+    if let Some(s) = out.get_mut(first)
+        && cond != Condition::Start
+        && s.condition == Condition::Start
+    {
+        s.condition = cond;
+    }
+}
+
+fn command(
+    cmd: &Command,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    out.push(
+        Step {
+            id: cmd.id,
+            group: cmd.group,
+            condition: cond,
+            blocks: blocks.clone(),
+            argv: cmd.argv.iter().map(|w| w.text.clone()).collect(),
+            wrappers: cmd.wrappers.clone(),
+            cwd: cmd.cwd.clone(),
+            op: cmd.op.clone(),
+            phrase: String::new(),
+            short: String::new(),
+            embedded: cmd.embedded.clone(),
+            opaque: false,
+            negated: false,
+            text: src
+                .get(cmd.span.start..cmd.span.end)
+                .unwrap_or("")
+                .to_string(),
+            span: cmd.span,
+        }
+        .with_phrases(),
+    );
+    if let Some(inner) = &cmd.inner {
+        let each = (cmd.name() == Some("find")).then(|| "each found file".to_string());
+        nested(
+            inner,
+            src,
+            Condition::Start,
+            Block::Inner {
+                of: cmd.id,
+                each,
+                span: cmd.span,
+            },
+            blocks,
+            out,
+        );
+    }
+    for s in &cmd.substitutions {
+        nested(
+            s,
+            src,
+            Condition::Start,
+            Block::Substitution {
+                of: cmd.id,
+                span: crate::parse::node_span(s),
+            },
+            blocks,
+            out,
+        );
+    }
+}
+
+/// The groups whose result decides whether `&&` / `||` after `node` runs.
+fn last_groups(node: &Node) -> Vec<usize> {
+    match node {
+        Node::Seq { items, .. } => items.last().map(last_groups).unwrap_or_default(),
+        Node::And { right, .. } => last_groups(right),
+        Node::Or { left, right, .. } => {
+            let mut g = last_groups(left);
+            g.extend(last_groups(right));
+            g.sort_unstable();
+            g.dedup();
+            g
+        }
+        Node::Pipeline { group, .. } => vec![*group],
+        Node::Command(c) => vec![c.group],
+        Node::Subshell { body, .. } | Node::Group { body, .. } | Node::Background { body, .. } => {
+            last_groups(body)
+        }
+        Node::Loop { body, .. } => last_groups(body),
+        Node::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            let mut g: Vec<usize> = branches.iter().flat_map(|b| last_groups(&b.body)).collect();
+            if let Some(e) = else_body {
+                g.extend(last_groups(e));
+            }
+            g
+        }
+        Node::Case { arms, .. } => arms
+            .iter()
+            .filter_map(|a| a.body.as_ref())
+            .flat_map(last_groups)
+            .collect(),
+        Node::FunctionDef { .. } | Node::Opaque { .. } => Vec::new(),
+    }
+}
+
+/// The groups whose failure makes the `||` after `node` run: in `a && b || c`,
+/// either `a` or `b` failing runs `c`.
+fn fail_groups(node: &Node) -> Vec<usize> {
+    let mut g = match node {
+        Node::And { left, right, .. } => {
+            let mut g = fail_groups(left);
+            g.extend(fail_groups(right));
+            g
+        }
+        Node::Or { right, .. } => fail_groups(right),
+        Node::Seq { items, .. } => items.last().map(fail_groups).unwrap_or_default(),
+        Node::Subshell { body, .. } | Node::Group { body, .. } => fail_groups(body),
+        n => last_groups(n),
+    };
+    g.sort_unstable();
+    g.dedup();
+    g
+}
+
+/// The id of the command whose output leaves `node` (for pipes).
+fn last_id(node: &Node) -> Option<usize> {
+    match node {
+        Node::Command(c) => Some(c.id),
+        Node::Pipeline { stages, .. } => stages.last().and_then(last_id),
+        Node::Seq { items, .. } => items.last().and_then(last_id),
+        Node::And { right, .. } | Node::Or { right, .. } => last_id(right),
+        Node::Subshell { body, .. } | Node::Group { body, .. } | Node::Background { body, .. } => {
+            last_id(body)
+        }
+        Node::Loop { body, .. } => last_id(body),
+        Node::If {
+            branches,
+            else_body,
+            ..
+        } => else_body
+            .as_ref()
+            .and_then(|e| last_id(e))
+            .or_else(|| branches.last().and_then(|b| last_id(&b.body))),
+        Node::Case { arms, .. } => arms
+            .iter()
+            .rev()
+            .find_map(|a| a.body.as_ref().and_then(last_id)),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------------ files
+
+/// Paths touched by the flow, resolved against each command's working directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Files {
+    pub read: Vec<String>,
+    pub written: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+pub(crate) fn files(steps: &[Step]) -> Files {
+    let mut f = Files::default();
+    let push = |v: &mut Vec<String>, p: &str| {
+        if !v.iter().any(|x| x == p) {
+            v.push(p.to_string());
+        }
+    };
+    for s in steps.iter().filter(|s| !in_function(s)) {
+        let Some(op) = &s.op else { continue };
+        let paths = |ts: &[Target]| -> Vec<String> {
+            ts.iter()
+                .filter_map(|t| match t {
+                    Target::Path { resolved, .. } => Some(resolved.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let ins = paths(&op.inputs);
+        let outs = paths(&op.outputs);
+        match op.category {
+            Category::Delete => outs.iter().for_each(|p| push(&mut f.deleted, p)),
+            Category::Move => {
+                ins.iter().for_each(|p| push(&mut f.deleted, p));
+                outs.iter()
+                    .filter(|p| !ins.contains(p))
+                    .for_each(|p| push(&mut f.written, p));
+            }
+            _ => {
+                ins.iter().for_each(|p| push(&mut f.read, p));
+                outs.iter().for_each(|p| push(&mut f.written, p));
+            }
+        }
+    }
+    f
+}
+
+fn in_function(s: &Step) -> bool {
+    s.blocks.iter().any(|b| matches!(b, Block::Function { .. }))
+}
+
+// ------------------------------------------------------------------ graph
+
+/// Data flow between steps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Graph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GraphNode {
+    /// The step id.
+    pub id: usize,
+    pub group: usize,
+    pub category: Option<Category>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Edge {
+    pub from: usize,
+    pub to: usize,
+    pub kind: EdgeKind,
+    /// The file for `file` edges.
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    /// stdout → stdin (`|`).
+    Pipe,
+    /// One step writes a file a later step reads.
+    File,
+    /// The output of `$(…)` becomes part of a command.
+    Substitution,
+    /// `find -exec`: runs once for each result.
+    Each,
+}
+
+pub(crate) fn graph(steps: &[Step]) -> Graph {
+    let mut g = Graph::default();
+    let mut writers: HashMap<String, usize> = HashMap::new();
+    for s in steps.iter().filter(|s| !s.opaque) {
+        g.nodes.push(GraphNode {
+            id: s.id,
+            group: s.group,
+            category: s.op.as_ref().map(|o| o.category),
+            label: s.phrase.clone(),
+        });
+        if let Condition::Pipe { from } = s.condition {
+            g.edges.push(Edge {
+                from,
+                to: s.id,
+                kind: EdgeKind::Pipe,
+                label: None,
+            });
+        }
+        // Inputs written by an earlier step.
+        if let Some(op) = &s.op {
+            let mut seen = BTreeSet::new();
+            for t in &op.inputs {
+                if let Target::Path { resolved, .. } = t
+                    && let Some(&from) = writers.get(resolved)
+                    && from != s.id
+                    && seen.insert(resolved.clone())
+                {
+                    g.edges.push(Edge {
+                        from,
+                        to: s.id,
+                        kind: EdgeKind::File,
+                        label: Some(resolved.clone()),
+                    });
+                }
+            }
+            for t in &op.outputs {
+                if let Target::Path { resolved, .. } = t
+                    && op.category != Category::Delete
+                {
+                    writers.insert(resolved.clone(), s.id);
+                }
+            }
+        }
+    }
+    // Substitutions and inner code: the last step of the block feeds the command.
+    for (i, s) in steps.iter().enumerate() {
+        let Some(block) = s.blocks.last() else {
+            continue;
+        };
+        let next_in_block = steps.get(i + 1).is_some_and(|n| {
+            n.blocks.len() >= s.blocks.len() && n.blocks[..s.blocks.len()] == s.blocks[..]
+        });
+        match block {
+            Block::Substitution { of, .. } if !next_in_block => g.edges.push(Edge {
+                from: s.id,
+                to: *of,
+                kind: EdgeKind::Substitution,
+                label: None,
+            }),
+            Block::Inner {
+                of, each: Some(_), ..
+            } if s.condition == Condition::Start => g.edges.push(Edge {
+                from: *of,
+                to: s.id,
+                kind: EdgeKind::Each,
+                label: None,
+            }),
+            _ => {}
+        }
+    }
+    g
+}
+
+// ------------------------------------------------------------------ summary
+
+pub(crate) fn summary(steps: &[Step]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let only_navigation = steps.iter().all(|s| {
+        s.op.as_ref()
+            .is_some_and(|o| o.category == Category::Navigate)
+    });
+    for s in steps.iter().filter(|s| !in_function(s)) {
+        if !only_navigation
+            && s.op
+                .as_ref()
+                .is_some_and(|o| o.category == Category::Navigate)
+        {
+            continue;
+        }
+        if s.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Substitution { .. }))
+        {
+            continue;
+        }
+        let short = s.short.clone();
+        if short.is_empty() || parts.last() == Some(&short) {
+            continue;
+        }
+        parts.push(short);
+    }
+    const MAX: usize = 5;
+    if parts.len() > MAX {
+        let more = parts.len() - MAX;
+        parts.truncate(MAX);
+        parts.push(format!("{more} more"));
+    }
+    parts.join(", ")
+}

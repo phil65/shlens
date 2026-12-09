@@ -1,0 +1,146 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"a; b\", \"a && b && c\", \"a || b\", \"a && b || c\", \"(a || b) && c\",\n\"a | b | c\", \"! a\", \"a &\", \"(cd sub && ls)\", \"{ echo a; echo b; } > out.txt\",\n\"for f in *.py; do wc -l \\\"$f\\\"; done\",\n\"for ((i=0; i<3; i++)); do echo $i; done\",\n\"while read -r line; do echo \\\"$line\\\"; done < list.txt\",\n\"until curl -s localhost:8000/health; do sleep 1; done\",\n\"if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi\",\n\"case \\\"$1\\\" in start|run) ./run.sh ;; *) echo usage ;; esac\",\n\"f() { ls; }; f\", \"X=1\", \"export A=1 B=2\", \"FOO=bar make test\",\n\"cd \\\"$(git rev-parse --show-toplevel)\\\" && ls\", \"cat <(sort a) <(sort b)\",\n\"a && b 2>&1 | tail -3; c\", \"> empty.txt\",])"
+---
+$ a; b
+① run `a`
+② run `b`
+  summary: a, b
+
+$ a && b && c
+① run `a`
+② then run `b`
+③ then run `c`
+  summary: a, b, c
+
+$ a || b
+① run `a`
+② if ① fails: run `b`
+  summary: a, b
+
+$ a && b || c
+① run `a`
+② then run `b`
+③ if ① or ② fails: run `c`
+  summary: a, b, c
+
+$ (a || b) && c
+in a subshell:
+   ① run `a`
+   ② if ① fails: run `b`
+③ then run `c`
+  summary: a, b, c
+
+$ a | b | c
+① run `a`
+  → run `b`
+  → run `c`
+  summary: a, b, c
+
+$ ! a
+① run `a` (success and failure swapped)
+  summary: a
+
+$ a &
+in the background:
+   ① run `a`
+  summary: a
+
+$ (cd sub && ls)
+in a subshell:
+   ① go to sub
+   ② then list sub
+  summary: list sub
+
+$ { echo a; echo b; } > out.txt
+① write `a` to out.txt
+② write `b` to out.txt
+  summary: write out.txt
+
+$ for f in *.py; do wc -l "$f"; done
+for each f in *.py:
+   ① count lines in $f
+  summary: count lines
+
+$ for ((i=0; i<3; i++)); do echo $i; done
+repeat:
+   ① print `$i`
+  summary: print
+
+$ while read -r line; do echo "$line"; done < list.txt
+repeat while:
+   ① read a line from list.txt into line
+do:
+   ② print `$line`
+  summary: read a line, print
+
+$ until curl -s localhost:8000/health; do sleep 1; done
+repeat until:
+   ① fetch localhost:8000/health
+do:
+   ② wait 1 second
+  summary: fetch localhost:8000, wait 1 second
+
+$ if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi
+if:
+   ① check: x is a file
+then:
+   ② show x
+else if:
+   ③ check: y is a folder
+then:
+   ④ list y
+else:
+   ⑤ print `none`
+  summary: check x is a file, read x, check y is a folder, list y, print
+
+$ case "$1" in start|run) ./run.sh ;; *) echo usage ;; esac
+if $1 is start or run:
+   ① run `./run.sh`
+otherwise:
+   ② print `usage`
+  summary: ./run.sh, print
+
+$ f() { ls; }; f
+define the function f:
+   ① list the current folder
+② run `f`
+  summary: f
+
+$ X=1
+① set X
+  summary: set X
+
+$ export A=1 B=2
+① export A and B
+  summary: export A and B
+
+$ FOO=bar make test
+① run `make test`
+  summary: make test
+
+$ cd "$(git rev-parse --show-toplevel)" && ls
+① go to $(git rev-parse --show-toplevel)
+`$(git rev-parse --show-toplevel)` comes from:
+   ② run `git rev-parse --show-toplevel`
+③ then list $(git rev-parse --show-toplevel)
+  summary: list $(git rev-parse --show-toplevel)
+
+$ cat <(sort a) <(sort b)
+① show the output of `sort a` and the output of `sort b`
+`<(sort a)` comes from:
+   ② sort a
+`<(sort b)` comes from:
+   ③ sort b
+  summary: read the output of `sort a` and the output of `sort b`
+
+$ a && b 2>&1 | tail -3; c
+① run `a`
+② then run `b`
+  → keep the last 3 lines
+③ run `c`
+  summary: a, b, last 3 lines, c
+
+$ > empty.txt
+① empty empty.txt
+  summary: empty empty.txt

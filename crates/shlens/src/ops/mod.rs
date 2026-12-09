@@ -1,0 +1,354 @@
+//! The operation registry: what a known command does, in plain terms.
+
+mod files;
+mod misc;
+mod text;
+
+use crate::ir::{Category, Command, Details, Operation, Target, Word};
+use crate::parse::base_name;
+use crate::path;
+
+/// Where a command's input comes from and where its output goes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Io {
+    pub stdin: Stdin,
+    /// stdout feeds the next pipeline stage (or a substitution).
+    pub piped_out: bool,
+    /// stdout redirected to a file (`> f`: false, `>> f`: true).
+    pub stdout_to: Option<(Word, bool)>,
+    /// Run by `xargs` without `-I`: the inputs become extra arguments.
+    pub args_from_stdin: bool,
+    /// A word that stands for each input (`{}` in `find -exec`, `xargs -I R`) and how to
+    /// call it.
+    pub placeholder: Option<(String, &'static str)>,
+    /// The directory the whole command starts in, if known.
+    pub base_cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Stdin {
+    #[default]
+    Terminal,
+    /// The previous pipeline stage.
+    Pipe,
+    /// `< file`
+    File(Word),
+    /// A heredoc or herestring.
+    Text(Word),
+}
+
+pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
+    let Some(first) = cmd.argv.first() else {
+        if cmd.env.is_empty() {
+            return Some(op(Category::Other, "redirect only", "redirect"));
+        }
+        let names: Vec<&str> = cmd.env.iter().map(|a| a.name.as_str()).collect();
+        let phrase = format!(
+            "set {}",
+            list(names.iter().map(|n| n.to_string()).collect())
+        );
+        return Some(op(Category::Navigate, &phrase, &phrase));
+    };
+    let name = base_name(&first.text);
+    let cx = Cx {
+        cmd,
+        io,
+        name,
+        args: &cmd.argv[1..],
+    };
+    text::describe(&cx)
+        .or_else(|| files::describe(&cx))
+        .or_else(|| misc::describe(&cx))
+}
+
+/// What a handler sees.
+pub(crate) struct Cx<'a> {
+    pub cmd: &'a Command,
+    pub io: &'a Io,
+    pub name: &'a str,
+    pub args: &'a [Word],
+}
+
+impl Cx<'_> {
+    fn cwd(&self) -> Option<&str> {
+        self.cmd.cwd.as_deref()
+    }
+
+    fn parse(&self, value_flags: &[&str]) -> Args<'_> {
+        Args::parse(self.args, value_flags)
+    }
+
+    /// A word as shown in a phrase (the placeholder becomes "each input").
+    fn show(&self, w: &Word) -> String {
+        if let Some((token, label)) = &self.io.placeholder
+            && w.text.contains(token.as_str())
+        {
+            if w.text == *token {
+                return (*label).to_string();
+            }
+            return w.text.replace(token.as_str(), &format!("<{label}>"));
+        }
+        if w.text == "." || w.text == "./" {
+            return self.here();
+        }
+        if let Some(inner) = w
+            .text
+            .strip_prefix("<(")
+            .or_else(|| w.text.strip_prefix(">("))
+        {
+            return format!("the output of {}", q(inner.trim_end_matches(')')));
+        }
+        w.text.clone()
+    }
+
+    /// The working directory as shown in phrases: "the current folder" unless a `cd`
+    /// changed it.
+    fn here(&self) -> String {
+        match self.cwd() {
+            Some(c) if Some(c) != self.io.base_cwd.as_deref() => c.to_string(),
+            _ => "the current folder".into(),
+        }
+    }
+
+    /// The files a command works on, as a phrase. `None`: no operands (stdin).
+    fn files_phrase(&self, operands: &[&Word]) -> Option<String> {
+        if operands.is_empty() {
+            if self.io.args_from_stdin {
+                if let Stdin::File(f) = &self.io.stdin {
+                    return Some(format!("each file listed in {}", f.text));
+                }
+                return Some("each listed file".into());
+            }
+            return None;
+        }
+        Some(list(operands.iter().map(|w| self.show(w)).collect()))
+    }
+
+    /// Files, or where stdin comes from; `None` when the input is the previous stage.
+    fn source_phrase(&self, operands: &[&Word]) -> Option<String> {
+        self.files_phrase(operands)
+            .or_else(|| match &self.io.stdin {
+                Stdin::Pipe => None,
+                Stdin::File(w) => Some(w.text.clone()),
+                Stdin::Text(_) => Some("the given text".into()),
+                Stdin::Terminal => Some("stdin".into()),
+            })
+    }
+
+    fn target(&self, w: &Word) -> Target {
+        if let Some((token, _)) = &self.io.placeholder
+            && w.text.contains(token.as_str())
+        {
+            return Target::Stdin;
+        }
+        if w.text.starts_with("<(") || w.text.starts_with(">(") {
+            return Target::Stdin;
+        }
+        Target::Path {
+            path: w.text.clone(),
+            resolved: path::join(self.cwd(), &w.text),
+            glob: w.glob,
+            dynamic: w.dynamic,
+        }
+    }
+
+    fn targets(&self, operands: &[&Word]) -> Vec<Target> {
+        operands.iter().map(|w| self.target(w)).collect()
+    }
+
+    /// Input targets: the operands, else stdin (or the `< file`).
+    fn inputs(&self, operands: &[&Word]) -> Vec<Target> {
+        if !operands.is_empty() {
+            return self.targets(operands);
+        }
+        match &self.io.stdin {
+            Stdin::File(w) => vec![self.target(w)],
+            _ => vec![Target::Stdin],
+        }
+    }
+
+    fn in_pipe(&self) -> bool {
+        matches!(self.io.stdin, Stdin::Pipe)
+    }
+}
+
+/// Parsed options and operands of one command.
+pub(crate) struct Args<'a> {
+    pub flags: Vec<(String, Option<Word>)>,
+    pub operands: Vec<&'a Word>,
+}
+
+impl<'a> Args<'a> {
+    /// GNU-style parsing: `-abc` clusters, `-n5` / `-n 5`, `--long=v` / `--long v`, `--`.
+    /// `value_flags` lists the options that take a value (short `-n` and long `--lines`).
+    pub fn parse(words: &'a [Word], value_flags: &[&str]) -> Self {
+        let mut flags = Vec::new();
+        let mut operands = Vec::new();
+        let mut i = 0;
+        let mut only_operands = false;
+        while i < words.len() {
+            let w = &words[i];
+            let t = w.text.as_str();
+            i += 1;
+            if only_operands || t == "-" || !t.starts_with('-') || w.dynamic {
+                operands.push(w);
+                continue;
+            }
+            if t == "--" {
+                only_operands = true;
+                continue;
+            }
+            if let Some(long) = t.strip_prefix("--") {
+                if let Some((k, v)) = long.split_once('=') {
+                    flags.push((format!("--{k}"), Some(sub_word(w, v))));
+                } else if value_flags.contains(&t) {
+                    flags.push((t.to_string(), words.get(i).cloned()));
+                    i += 1;
+                } else {
+                    flags.push((t.to_string(), None));
+                }
+                continue;
+            }
+            // Short cluster.
+            let chars: Vec<char> = t[1..].chars().collect();
+            if chars.first().is_some_and(|c| c.is_ascii_digit()) {
+                // `head -20`
+                flags.push(("-#".into(), Some(sub_word(w, &t[1..]))));
+                continue;
+            }
+            let mut j = 0;
+            while j < chars.len() {
+                let f = format!("-{}", chars[j]);
+                if value_flags.contains(&f.as_str()) {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    if rest.is_empty() {
+                        flags.push((f, words.get(i).cloned()));
+                        i += 1;
+                    } else {
+                        flags.push((f, Some(sub_word(w, &rest))));
+                    }
+                    break;
+                }
+                flags.push((f, None));
+                j += 1;
+            }
+        }
+        Self { flags, operands }
+    }
+
+    pub fn has(&self, names: &[&str]) -> bool {
+        self.flags.iter().any(|(f, _)| names.contains(&f.as_str()))
+    }
+
+    /// The last value given for one of `names`.
+    pub fn value(&self, names: &[&str]) -> Option<&Word> {
+        self.flags
+            .iter()
+            .rev()
+            .find(|(f, _)| names.contains(&f.as_str()))
+            .and_then(|(_, v)| v.as_ref())
+    }
+
+    pub fn values(&self, names: &[&str]) -> Vec<&Word> {
+        self.flags
+            .iter()
+            .filter(|(f, _)| names.contains(&f.as_str()))
+            .filter_map(|(_, v)| v.as_ref())
+            .collect()
+    }
+}
+
+/// A word made from part of another (an option value attached to its flag).
+fn sub_word(w: &Word, text: &str) -> Word {
+    Word {
+        text: text.to_string(),
+        dynamic: w.dynamic,
+        glob: w.glob,
+        span: w.span,
+    }
+}
+
+// ------------------------------------------------------------------ phrase helpers
+
+pub(crate) fn op(category: Category, phrase: &str, short: &str) -> Operation {
+    Operation {
+        category,
+        phrase: phrase.to_string(),
+        short: short.to_string(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        details: None,
+    }
+}
+
+pub(crate) trait OpExt {
+    fn inputs(self, t: Vec<Target>) -> Self;
+    fn outputs(self, t: Vec<Target>) -> Self;
+    fn details(self, d: Details) -> Self;
+}
+
+impl OpExt for Operation {
+    fn inputs(mut self, t: Vec<Target>) -> Self {
+        self.inputs = t;
+        self
+    }
+    fn outputs(mut self, t: Vec<Target>) -> Self {
+        self.outputs = t;
+        self
+    }
+    fn details(mut self, d: Details) -> Self {
+        self.details = Some(d);
+        self
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`, `a, b and 3 more`.
+pub(crate) fn list(items: Vec<String>) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        2 => format!("{} and {}", items[0], items[1]),
+        3 => format!("{}, {} and {}", items[0], items[1], items[2]),
+        n => format!("{}, {} and {} more", items[0], items[1], n - 2),
+    }
+}
+
+/// A value in backticks, shortened.
+pub fn q(s: &str) -> String {
+    format!("`{}`", trunc(s, 48))
+}
+
+pub fn trunc(s: &str, max: usize) -> String {
+    let one_line = s.trim();
+    let first = one_line.lines().next().unwrap_or("");
+    let multi = one_line.lines().nth(1).is_some();
+    if first.chars().count() > max {
+        let cut: String = first.chars().take(max - 1).collect();
+        format!("{cut}…")
+    } else if multi {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
+}
+
+/// " in X" / " of X" etc. when there is a source.
+pub(crate) fn suffix(prep: &str, source: Option<String>) -> String {
+    match source {
+        Some(s) if prep.is_empty() => format!(" {s}"),
+        Some(s) => format!(" {prep} {s}"),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn line_count(s: &str) -> usize {
+    s.trim_end_matches('\n').lines().count().max(1)
+}
+
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}

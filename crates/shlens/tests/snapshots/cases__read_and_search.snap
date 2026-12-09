@@ -1,0 +1,109 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"cat README.md\", \"cat a.txt b.txt > both.txt\", \"cat -n src/main.rs\",\n\"head -n 20 log.txt\", \"head -20 log.txt\", \"tail -f server.log\",\n\"tail -n +5 data.csv\", \"sed -n '10,40p' src/lib.rs\",\n\"sed -n '/^## Specs/,/^## /p' AGENTS.md\", \"grep -rn 'TODO' src\",\n\"grep -rn --include='*.py' 'def main' .\", \"grep -l foo *.md\",\n\"grep -c error log.txt\", \"grep -v '^#' config.ini\",\n\"grep -q needle file && echo found\", \"grep -E 'a|b' -e c file\",\n\"rg 'fn parse' crates\", \"rg -l old_name\", \"rg -i -t py 'import os'\",\n\"rg --files -g '*.toml'\", \"ps aux | grep python\", \"nl file.txt\",\n\"tac log.txt\", \"strings binary.bin\", \"zcat logs.gz\", \"od -c file.bin\",])"
+---
+$ cat README.md
+① show README.md
+  summary: read README.md
+
+$ cat a.txt b.txt > both.txt
+① concatenate a.txt and b.txt, save to both.txt
+  summary: concatenate
+
+$ cat -n src/main.rs
+① show src/main.rs with line numbers
+  summary: read src/main.rs
+
+$ head -n 20 log.txt
+① show the first 20 lines of log.txt
+  summary: first 20 lines
+
+$ head -20 log.txt
+① show the first 20 lines of log.txt
+  summary: first 20 lines
+
+$ tail -f server.log
+① follow server.log as it grows
+  summary: follow server.log
+
+$ tail -n +5 data.csv
+① show data.csv from line 5 on
+  summary: from line 5
+
+$ sed -n '10,40p' src/lib.rs
+① show lines 10–40 of src/lib.rs
+  summary: show lines 10–40
+
+$ sed -n '/^## Specs/,/^## /p' AGENTS.md
+① show AGENTS.md from the line matching `^## Specs` to the line matching `^##`
+  summary: show a range of lines
+
+$ grep -rn 'TODO' src
+① search src for `TODO`
+  summary: search for `TODO`
+
+$ grep -rn --include='*.py' 'def main' .
+① search the current folder for `def main` (only `*.py` files)
+  summary: search for `def main`
+
+$ grep -l foo *.md
+① search *.md for `foo`, list matching files
+  summary: search for `foo`
+
+$ grep -c error log.txt
+① search log.txt for `error`, count matches
+  summary: search for `error`
+
+$ grep -v '^#' config.ini
+① show config.ini without the lines matching `^#`
+  summary: drop `^#`
+
+$ grep -q needle file && echo found
+① check whether file contains `needle`
+② then print `found`
+  summary: check for `needle`, print
+
+$ grep -E 'a|b' -e c file
+① search a|b and file for `c`
+  summary: search for `c`
+
+$ rg 'fn parse' crates
+① search crates for `fn parse`
+  summary: search for `fn parse`
+
+$ rg -l old_name
+① search the current folder for `old_name`, list matching files
+  summary: search for `old_name`
+
+$ rg -i -t py 'import os'
+① search the current folder for `import os` (ignoring case, only py files)
+  summary: search for `import os`
+
+$ rg --files -g '*.toml'
+① list `*.toml` files under the current folder
+  summary: list files
+
+$ ps aux | grep python
+① run `ps aux`
+  → keep lines matching `python`
+  summary: ps aux, keep `python`
+
+$ nl file.txt
+① show file.txt with line numbers
+  summary: number lines
+
+$ tac log.txt
+① show log.txt in reverse line order
+  summary: reverse lines
+
+$ strings binary.bin
+① extract printable strings from binary.bin
+  summary: extract strings
+
+$ zcat logs.gz
+① show logs.gz decompressed
+  summary: decompress
+
+$ od -c file.bin
+① dump the bytes of file.bin
+  summary: dump bytes

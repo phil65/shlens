@@ -1,0 +1,1577 @@
+//! tree-sitter-bash syntax tree → flow IR.
+//!
+//! Lowering builds the structure, follows the working directory, unwraps wrappers
+//! (`xargs`, `timeout`, `env`, …) and parses nested shell code (`sh -c`, `bash <<EOF`,
+//! `find -exec`). Operations are added afterwards by [`crate::annotate`], once every
+//! command has all its redirects.
+
+use tree_sitter::Node as TsNode;
+
+use crate::ir::{
+    Assignment, CaseArm, Command, Embedded, IfBranch, LoopKind, Node, Redirect, RedirectKind, Span,
+    Word,
+};
+use crate::path;
+
+/// Counters shared by nested parses (ids and groups stay unique per flow).
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    pub next_id: usize,
+    pub next_group: usize,
+    /// A nested parse (`sh -c`, heredoc line) had syntax errors.
+    pub error: bool,
+}
+
+pub(crate) struct Lower<'a, 'c> {
+    src: &'a str,
+    /// Added to every byte position (nested code inside a word or heredoc).
+    offset: usize,
+    /// When nested code doesn't map 1:1 onto the outer source (escapes), every span
+    /// becomes the span of the outer word.
+    fixed_span: Option<Span>,
+    counters: &'c mut Counters,
+    cwd: Option<String>,
+    dir_stack: Vec<Option<String>>,
+    depth: usize,
+}
+
+const MAX_DEPTH: usize = 16;
+
+pub(crate) fn parse_tree(src: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .expect("tree-sitter-bash grammar is compatible");
+    parser.parse(src, None)
+}
+
+impl<'a, 'c> Lower<'a, 'c> {
+    pub(crate) fn new(src: &'a str, counters: &'c mut Counters, cwd: Option<String>) -> Self {
+        Self {
+            src,
+            offset: 0,
+            fixed_span: None,
+            counters,
+            cwd,
+            dir_stack: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Lowers a whole program (the root of a tree).
+    pub(crate) fn program(&mut self, root: TsNode) -> Node {
+        self.statements(root, &[])
+    }
+
+    fn span(&self, n: TsNode) -> Span {
+        if let Some(s) = self.fixed_span {
+            return s;
+        }
+        Span {
+            start: n.start_byte() + self.offset,
+            end: n.end_byte() + self.offset,
+        }
+    }
+
+    fn text(&self, n: TsNode) -> &'a str {
+        &self.src[n.byte_range()]
+    }
+
+    fn next_id(&mut self) -> usize {
+        self.counters.next_id += 1;
+        self.counters.next_id
+    }
+
+    fn next_group(&mut self) -> usize {
+        self.counters.next_group += 1;
+        self.counters.next_group
+    }
+
+    // ---------------------------------------------------------------- statements
+
+    /// Lowers the statement children of `parent` into one node, skipping keyword tokens
+    /// listed in `skip` and handling `&`.
+    fn statements(&mut self, parent: TsNode, skip: &[&str]) -> Node {
+        let children: Vec<TsNode> = {
+            let mut c = parent.walk();
+            parent.children(&mut c).collect()
+        };
+        self.statement_list(&children, skip, self.span(parent))
+    }
+
+    fn statement_list(&mut self, children: &[TsNode], skip: &[&str], span: Span) -> Node {
+        let mut items: Vec<Node> = Vec::new();
+        for child in children {
+            let kind = child.kind();
+            if kind == "&" {
+                if let Some(last) = items.pop() {
+                    let span = node_span(&last);
+                    items.push(Node::Background {
+                        body: Box::new(last),
+                        span,
+                    });
+                }
+                continue;
+            }
+            if skip.contains(&kind) || !child.is_named() || kind == "comment" {
+                continue;
+            }
+            if let Some(n) = self.statement(*child) {
+                items.push(n);
+            }
+        }
+        match items.len() {
+            1 => items.pop().unwrap(),
+            _ => Node::Seq { items, span },
+        }
+    }
+
+    fn statement(&mut self, n: TsNode) -> Option<Node> {
+        if self.depth > MAX_DEPTH {
+            return Some(self.opaque(n));
+        }
+        self.depth += 1;
+        let out = self.statement_inner(n);
+        self.depth -= 1;
+        out
+    }
+
+    fn statement_inner(&mut self, n: TsNode) -> Option<Node> {
+        let span = self.span(n);
+        Some(match n.kind() {
+            "command" => self.command(n, None, Vec::new()),
+            "pipeline" => self.pipeline(n, false),
+            "negated_command" => {
+                let inner = named_children(n).into_iter().next()?;
+                if inner.kind() == "pipeline" {
+                    self.pipeline(inner, true)
+                } else {
+                    let group = self.next_group();
+                    let stage = self.stage(inner, group)?;
+                    Node::Pipeline {
+                        group,
+                        stages: vec![stage],
+                        negated: true,
+                        span,
+                    }
+                }
+            }
+            "list" => self.list(n),
+            "redirected_statement" => self.redirected(n),
+            "subshell" => {
+                let saved = self.cwd.clone();
+                let body = self.statements(n, &["(", ")"]);
+                self.cwd = saved;
+                Node::Subshell {
+                    body: Box::new(body),
+                    span,
+                }
+            }
+            "compound_statement" => Node::Group {
+                body: Box::new(self.statements(n, &["{", "}"])),
+                redirects: Vec::new(),
+                span,
+            },
+            "do_group" => self.statements(n, &["do", "done"]),
+            "for_statement" => self.for_loop(n),
+            "c_style_for_statement" => {
+                let body = n
+                    .child_by_field_name("body")
+                    .map(|b| self.body(b))
+                    .unwrap_or_else(|| empty(span));
+                Node::Loop {
+                    kind: LoopKind::For,
+                    variable: None,
+                    items: None,
+                    condition: None,
+                    body: Box::new(body),
+                    redirects: Vec::new(),
+                    span,
+                }
+            }
+            "while_statement" => self.while_loop(n),
+            "if_statement" => self.if_statement(n),
+            "case_statement" => self.case_statement(n),
+            "function_definition" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .map(|w| self.text(w).to_string())
+                    .unwrap_or_default();
+                let saved = self.cwd.clone();
+                let body = n
+                    .child_by_field_name("body")
+                    .map(|b| self.body(b))
+                    .unwrap_or_else(|| empty(span));
+                self.cwd = saved;
+                Node::FunctionDef {
+                    name,
+                    body: Box::new(body),
+                    span,
+                }
+            }
+            "variable_assignment" | "variable_assignments" => self.assignment_command(n),
+            "declaration_command" | "unset_command" => self.declaration(n),
+            "test_command" => self.test_command(n, None),
+            "ERROR" => self.error(n),
+            k if k.ends_with("_statement") || k == "program" => self.statements(n, &[]),
+            _ => self.opaque(n),
+        })
+    }
+
+    fn body(&mut self, n: TsNode) -> Node {
+        match n.kind() {
+            "do_group" | "compound_statement" => self.statements(n, &["do", "done", "{", "}"]),
+            _ => self.statement(n).unwrap_or_else(|| empty(self.span(n))),
+        }
+    }
+
+    fn opaque(&self, n: TsNode) -> Node {
+        Node::Opaque {
+            text: self.text(n).to_string(),
+            span: self.span(n),
+        }
+    }
+
+    /// Unparsable input: keep the statements tree-sitter recovered inside the error.
+    fn error(&mut self, n: TsNode) -> Node {
+        let kids = named_children(n);
+        if kids.iter().any(|k| is_statement(k.kind())) {
+            let mut items = Vec::new();
+            for k in kids {
+                if is_statement(k.kind()) {
+                    if let Some(s) = self.statement(k) {
+                        items.push(s);
+                    }
+                } else if k.kind() != "comment" {
+                    items.push(self.opaque(k));
+                }
+            }
+            return Node::Seq {
+                items,
+                span: self.span(n),
+            };
+        }
+        self.opaque(n)
+    }
+
+    fn list(&mut self, n: TsNode) -> Node {
+        // tree-sitter-bash nests lists left-associatively; operators are anonymous children.
+        let mut result: Option<Node> = None;
+        let mut op: Option<&str> = None;
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            match child.kind() {
+                "&&" | "||" | ";" | "\n" => op = Some(child.kind()),
+                "&" => {
+                    if let Some(prev) = result.take() {
+                        let span = node_span(&prev);
+                        result = Some(Node::Background {
+                            body: Box::new(prev),
+                            span,
+                        });
+                    }
+                }
+                _ if child.is_named() && child.kind() != "comment" => {
+                    let Some(node) = self.statement(child) else {
+                        continue;
+                    };
+                    result = Some(match (result.take(), op.take()) {
+                        (None, _) => node,
+                        (Some(left), o) => {
+                            let span = Span {
+                                start: node_span(&left).start,
+                                end: node_span(&node).end,
+                            };
+                            match o {
+                                Some("||") => Node::Or {
+                                    left: Box::new(left),
+                                    right: Box::new(node),
+                                    span,
+                                },
+                                Some("&&") => Node::And {
+                                    left: Box::new(left),
+                                    right: Box::new(node),
+                                    span,
+                                },
+                                _ => Node::Seq {
+                                    items: vec![left, node],
+                                    span,
+                                },
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        result.unwrap_or_else(|| empty(self.span(n)))
+    }
+
+    fn pipeline(&mut self, n: TsNode, negated: bool) -> Node {
+        let group = self.next_group();
+        let mut stages = Vec::new();
+        let mut negated = negated;
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            match child.kind() {
+                "!" => negated = true,
+                _ if child.is_named() && child.kind() != "comment" => {
+                    // Every stage runs in its own subshell: `cd` doesn't leak.
+                    let saved = self.cwd.clone();
+                    let stage = self.stage(child, group);
+                    // A list here is the tree-sitter quirk fixed below: its commands
+                    // are not part of the pipeline, their `cd` does count.
+                    let list_head = stages.is_empty() && stage.as_ref().is_some_and(is_list);
+                    if let Some(s) = stage {
+                        stages.push(s);
+                    }
+                    if !list_head {
+                        self.cwd = saved;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let span = self.span(n);
+        if stages.first().is_some_and(is_list) {
+            return splice_pipeline(stages, group, negated, span);
+        }
+        Node::Pipeline {
+            group,
+            stages,
+            negated,
+            span,
+        }
+    }
+
+    /// A pipeline stage: a plain command joins the pipeline's group.
+    fn stage(&mut self, n: TsNode, group: usize) -> Option<Node> {
+        match n.kind() {
+            "command" => Some(self.command(n, Some(group), Vec::new())),
+            "redirected_statement" => {
+                let body = n.child_by_field_name("body");
+                let redirects = self.redirects_of(n);
+                match body {
+                    Some(b) if b.kind() == "command" => {
+                        Some(self.command(b, Some(group), redirects))
+                    }
+                    _ => {
+                        let mut node = self.statement(n)?;
+                        if body.is_none() {
+                            attach_redirects(&mut node, redirects);
+                        }
+                        Some(node)
+                    }
+                }
+            }
+            _ => self.statement(n),
+        }
+    }
+
+    fn redirected(&mut self, n: TsNode) -> Node {
+        let redirects = self.redirects_of(n);
+        let Some(body) = n.child_by_field_name("body") else {
+            // A bare redirect (`> file`): truncates or creates the file.
+            let group = self.next_group();
+            return self.make_command(
+                Vec::new(),
+                Vec::new(),
+                redirects,
+                Vec::new(),
+                Some(group),
+                self.span(n),
+            );
+        };
+        if body.kind() == "command" {
+            let node = self.command(body, None, redirects);
+            return self.heredoc_line(n, node);
+        }
+        let mut node = match self.statement(body) {
+            Some(node) => node,
+            None => return self.opaque(n),
+        };
+        attach_redirects(&mut node, redirects);
+        node
+    }
+
+    /// tree-sitter-bash puts the rest of a heredoc's first line (`cat <<EOF > f && x`,
+    /// `python - <<EOF 2>&1 | tail`) inside the heredoc node, sometimes as an error.
+    /// Parses that rest again as `: <rest>` and puts the command in place of `:`.
+    fn heredoc_line(&mut self, n: TsNode, node: Node) -> Node {
+        let Some(heredoc) = named_children(n)
+            .into_iter()
+            .find(|k| k.kind() == "heredoc_redirect")
+        else {
+            return node;
+        };
+        let Some(start) = named_children(heredoc)
+            .into_iter()
+            .find(|k| k.kind() == "heredoc_start")
+        else {
+            return node;
+        };
+        let from = start.end_byte();
+        let line_end = self.src[from..]
+            .find('\n')
+            .map_or(self.src.len(), |i| from + i);
+        let rest = &self.src[from..line_end];
+        if rest.trim().is_empty() {
+            return node;
+        }
+        let code = format!(":{rest}");
+        let Some(tree) = parse_tree(&code) else {
+            return node;
+        };
+        if tree.root_node().has_error() {
+            self.counters.error = true;
+        }
+        let Node::Command(mut cmd) = node else {
+            return node;
+        };
+        let (offset, fixed_span) = match self.fixed_span {
+            Some(s) => (0, Some(s)),
+            None => (self.offset + from - 1, None),
+        };
+        let cwd = self.cwd.clone();
+        let depth = self.depth + 1;
+        let mut lower = Lower {
+            src: &code,
+            offset,
+            fixed_span,
+            counters: &mut *self.counters,
+            cwd,
+            dir_stack: Vec::new(),
+            depth,
+        };
+        let mut rest_node = lower.program(tree.root_node());
+        let Some(slot) = leftmost_command_mut(&mut rest_node) else {
+            return Node::Command(cmd);
+        };
+        if let Node::Command(placeholder) = slot {
+            cmd.redirects.append(&mut placeholder.redirects);
+            cmd.group = placeholder.group;
+            cmd.span.end = cmd.span.end.max(placeholder.span.end);
+        }
+        *slot = Node::Command(cmd);
+        // The parts after the heredoc may have changed the working directory.
+        rest_node
+    }
+
+    fn redirects_of(&mut self, n: TsNode) -> Vec<Redirect> {
+        let mut out = Vec::new();
+        let mut c = n.walk();
+        for child in n.children_by_field_name("redirect", &mut c) {
+            if let Some(r) = self.redirect(child) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    fn for_loop(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let variable = n
+            .child_by_field_name("variable")
+            .map(|v| self.text(v).to_string());
+        let items = {
+            let mut c = n.walk();
+            let values: Vec<TsNode> = n.children_by_field_name("value", &mut c).collect();
+            let has_in = {
+                let mut c = n.walk();
+                n.children(&mut c).any(|k| k.kind() == "in")
+            };
+            if has_in {
+                Some(values.into_iter().map(|v| self.word(v)).collect())
+            } else {
+                Some(vec![Word {
+                    text: "\"$@\"".into(),
+                    dynamic: true,
+                    glob: false,
+                    span,
+                }])
+            }
+        };
+        let body = n
+            .child_by_field_name("body")
+            .map(|b| self.body(b))
+            .unwrap_or_else(|| empty(span));
+        Node::Loop {
+            kind: LoopKind::For,
+            variable,
+            items,
+            condition: None,
+            body: Box::new(body),
+            redirects: Vec::new(),
+            span,
+        }
+    }
+
+    fn while_loop(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let kind = {
+            let mut c = n.walk();
+            if n.children(&mut c).any(|k| k.kind() == "until") {
+                LoopKind::Until
+            } else {
+                LoopKind::While
+            }
+        };
+        let cond_nodes: Vec<TsNode> = {
+            let mut c = n.walk();
+            n.children_by_field_name("condition", &mut c).collect()
+        };
+        let condition = self.statement_list(&cond_nodes, &[], span);
+        let body = n
+            .child_by_field_name("body")
+            .map(|b| self.body(b))
+            .unwrap_or_else(|| empty(span));
+        Node::Loop {
+            kind,
+            variable: None,
+            items: None,
+            condition: Some(Box::new(condition)),
+            body: Box::new(body),
+            redirects: Vec::new(),
+            span,
+        }
+    }
+
+    fn if_statement(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let mut branches = Vec::new();
+        let mut else_body = None;
+        let children = all_children(n);
+        let (cond, body, rest) = split_if(&children);
+        branches.push(IfBranch {
+            condition: self.statement_list(&cond, &[], span),
+            body: self.statement_list(&body, &[], span),
+        });
+        for clause in rest {
+            let kids = all_children(clause);
+            match clause.kind() {
+                "elif_clause" => {
+                    let (c, b, _) = split_if(&kids);
+                    branches.push(IfBranch {
+                        condition: self.statement_list(&c, &[], span),
+                        body: self.statement_list(&b, &[], span),
+                    });
+                }
+                "else_clause" => {
+                    else_body = Some(Box::new(self.statement_list(
+                        &kids,
+                        &["else"],
+                        self.span(clause),
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Node::If {
+            branches,
+            else_body,
+            span,
+        }
+    }
+
+    fn case_statement(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let subject = n
+            .child_by_field_name("value")
+            .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
+        let mut arms = Vec::new();
+        for item in named_children(n) {
+            if item.kind() != "case_item" {
+                continue;
+            }
+            let mut patterns = Vec::new();
+            let mut body_nodes = Vec::new();
+            let mut seen_paren = false;
+            let mut c = item.walk();
+            for (i, k) in item.children(&mut c).enumerate() {
+                let field = item.field_name_for_child(i as u32);
+                if !seen_paren {
+                    if k.kind() == ")" {
+                        seen_paren = true;
+                    } else if field == Some("value") {
+                        patterns.push(self.text(k).to_string());
+                    }
+                    continue;
+                }
+                if field != Some("termination") && k.kind() != ";;" {
+                    body_nodes.push(k);
+                }
+            }
+            let body = if body_nodes.iter().any(|k| k.is_named()) {
+                Some(self.statement_list(&body_nodes, &[], self.span(item)))
+            } else {
+                None
+            };
+            arms.push(CaseArm { patterns, body });
+        }
+        Node::Case {
+            subject,
+            arms,
+            span,
+        }
+    }
+
+    // ---------------------------------------------------------------- commands
+
+    fn command(&mut self, n: TsNode, group: Option<usize>, extra_redirects: Vec<Redirect>) -> Node {
+        let span = self.span(n);
+        let mut env = Vec::new();
+        let mut argv = Vec::new();
+        let mut redirects = Vec::new();
+        let mut subst_nodes = Vec::new();
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            match child.kind() {
+                "variable_assignment" => {
+                    env.push(self.assignment(child));
+                    collect_substitutions(child, &mut subst_nodes);
+                }
+                "command_name" => {
+                    let w = child.named_child(0).unwrap_or(child);
+                    argv.push(self.word(w));
+                    collect_substitutions(child, &mut subst_nodes);
+                }
+                k if k.ends_with("redirect") => {
+                    if let Some(r) = self.redirect(child) {
+                        redirects.push(r);
+                    }
+                    collect_substitutions(child, &mut subst_nodes);
+                }
+                "comment" => {}
+                _ if child.is_named() => {
+                    argv.push(self.word(child));
+                    collect_substitutions(child, &mut subst_nodes);
+                }
+                _ => {}
+            }
+        }
+        redirects.extend(extra_redirects);
+        let group = group.unwrap_or_else(|| self.next_group());
+        self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
+    }
+
+    fn make_command(
+        &mut self,
+        argv: Vec<Word>,
+        env: Vec<Assignment>,
+        redirects: Vec<Redirect>,
+        subst_nodes: Vec<TsNode>,
+        group: Option<usize>,
+        span: Span,
+    ) -> Node {
+        let id = self.next_id();
+        let group = group.unwrap_or_else(|| self.next_group());
+        let saved = self.cwd.clone();
+        let substitutions: Vec<Node> = subst_nodes
+            .into_iter()
+            .map(|s| {
+                let body = self.statements(s, &["$(", ")", "`", "<(", ">("]);
+                self.cwd = saved.clone();
+                // Keep the span of the whole `$(…)`.
+                Node::Seq {
+                    items: vec![body],
+                    span: self.span(s),
+                }
+            })
+            .collect();
+        let mut cmd = Command {
+            id,
+            group,
+            argv,
+            wrappers: Vec::new(),
+            env,
+            redirects,
+            substitutions,
+            embedded: None,
+            inner: None,
+            cwd: self.cwd.clone(),
+            op: None,
+            span,
+        };
+        unwrap_wrappers(&mut cmd);
+        self.specials(&mut cmd);
+        self.track_cwd(&cmd);
+        Node::Command(Box::new(cmd))
+    }
+
+    fn assignment(&mut self, n: TsNode) -> Assignment {
+        Assignment {
+            name: n
+                .child_by_field_name("name")
+                .map(|v| self.text(v).to_string())
+                .unwrap_or_default(),
+            value: n.child_by_field_name("value").map(|v| self.word(v)),
+        }
+    }
+
+    fn assignment_command(&mut self, n: TsNode) -> Node {
+        let mut env = Vec::new();
+        let mut subst = Vec::new();
+        let assigns = if n.kind() == "variable_assignment" {
+            vec![n]
+        } else {
+            named_children(n)
+        };
+        for a in assigns {
+            if a.kind() == "variable_assignment" {
+                env.push(self.assignment(a));
+                collect_substitutions(a, &mut subst);
+            }
+        }
+        self.make_command(Vec::new(), env, Vec::new(), subst, None, self.span(n))
+    }
+
+    /// `export A=1`, `local x`, `unset y`.
+    fn declaration(&mut self, n: TsNode) -> Node {
+        let mut argv = Vec::new();
+        let mut env = Vec::new();
+        let mut subst = Vec::new();
+        let mut c = n.walk();
+        for child in n.children(&mut c) {
+            match child.kind() {
+                "variable_assignment" => {
+                    env.push(self.assignment(child));
+                    collect_substitutions(child, &mut subst);
+                }
+                "variable_name"
+                | "word"
+                | "simple_expansion"
+                | "command_substitution"
+                | "string"
+                | "concatenation" => {
+                    collect_substitutions(child, &mut subst);
+                    if argv.is_empty() {
+                        argv.push(self.word_from_text("", self.span(child)));
+                    }
+                    let w = self.word(child);
+                    if w.text.starts_with('-') {
+                        argv.push(w);
+                    } else {
+                        env.push(Assignment {
+                            name: w.text,
+                            value: None,
+                        });
+                    }
+                }
+                _ if !child.is_named() && argv.is_empty() => {
+                    argv.push(self.word(child));
+                }
+                _ => {}
+            }
+        }
+        if let Some(first) = argv.first_mut()
+            && first.text.is_empty()
+        {
+            first.text = self
+                .text(n)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+        }
+        self.make_command(argv, env, Vec::new(), subst, None, self.span(n))
+    }
+
+    /// `[ … ]` / `[[ … ]]` as a `test` command with the expression's words as argv.
+    fn test_command(&mut self, n: TsNode, group: Option<usize>) -> Node {
+        let span = self.span(n);
+        let bracket = n.child(0).map(|c| self.text(c)).unwrap_or("[");
+        let mut argv = vec![self.word_from_text(bracket, span)];
+        let mut subst = Vec::new();
+        let mut stack: Vec<TsNode> = named_children(n);
+        stack.reverse();
+        while let Some(k) = stack.pop() {
+            match k.kind() {
+                "unary_expression"
+                | "binary_expression"
+                | "parenthesized_expression"
+                | "negated_expression" => {
+                    let mut kids = all_children(k);
+                    kids.reverse();
+                    stack.extend(kids);
+                }
+                _ => {
+                    collect_substitutions(k, &mut subst);
+                    argv.push(self.word(k));
+                }
+            }
+        }
+        self.make_command(argv, Vec::new(), Vec::new(), subst, group, span)
+    }
+
+    // ---------------------------------------------------------------- words
+
+    pub(crate) fn word(&self, n: TsNode) -> Word {
+        let span = self.span(n);
+        let (text, dynamic, glob) = self.word_parts(n);
+        Word {
+            text,
+            dynamic,
+            glob,
+            span,
+        }
+    }
+
+    fn word_from_text(&self, text: &str, span: Span) -> Word {
+        Word {
+            text: text.to_string(),
+            dynamic: false,
+            glob: false,
+            span,
+        }
+    }
+
+    fn word_parts(&self, n: TsNode) -> (String, bool, bool) {
+        let raw = self.text(n);
+        match n.kind() {
+            "word" | "number" | "test_operator" | "extglob_pattern" | "variable_name" => {
+                let glob = has_unescaped_glob(raw);
+                (unescape(raw), false, glob)
+            }
+            "raw_string" => (strip(raw, "'", "'").to_string(), false, false),
+            "ansi_c_string" => (strip(raw, "$'", "'").to_string(), false, false),
+            "string" | "translated_string" => {
+                let mut text = String::new();
+                let mut dynamic = false;
+                let mut c = n.walk();
+                for child in n.children(&mut c) {
+                    match child.kind() {
+                        "\"" | "$\"" => {}
+                        "string_content" => text.push_str(&unescape_dq(self.text(child))),
+                        _ if child.is_named() => {
+                            dynamic = true;
+                            text.push_str(self.text(child));
+                        }
+                        _ => text.push_str(self.text(child)),
+                    }
+                }
+                (text, dynamic, false)
+            }
+            "concatenation" => {
+                let mut text = String::new();
+                let (mut dynamic, mut glob) = (false, false);
+                let mut c = n.walk();
+                for child in n.children(&mut c) {
+                    let (t, d, g) = self.word_parts(child);
+                    text.push_str(&t);
+                    dynamic |= d;
+                    glob |= g;
+                }
+                (text, dynamic, glob)
+            }
+            "simple_expansion"
+            | "expansion"
+            | "command_substitution"
+            | "process_substitution"
+            | "arithmetic_expansion"
+            | "brace_expression" => (raw.to_string(), true, false),
+            _ if n.child_count() == 0 => (raw.to_string(), false, has_unescaped_glob(raw)),
+            _ => (raw.to_string(), true, false),
+        }
+    }
+
+    fn redirect(&self, n: TsNode) -> Option<Redirect> {
+        let span = self.span(n);
+        match n.kind() {
+            "file_redirect" => {
+                let fd = n
+                    .child_by_field_name("descriptor")
+                    .and_then(|d| self.text(d).parse().ok());
+                let op = all_children(n)
+                    .into_iter()
+                    .find(|k| !k.is_named())
+                    .map(|k| self.text(k))
+                    .unwrap_or(">");
+                let kind = match op {
+                    "<" | "<>" => RedirectKind::Read,
+                    ">>" => RedirectKind::Append,
+                    "&>" | "&>>" => RedirectKind::WriteAll,
+                    ">&" | "<&" | ">&-" | "<&-" => RedirectKind::Dup,
+                    _ => RedirectKind::Write,
+                };
+                let target = n.child_by_field_name("destination").map(|d| self.word(d));
+                // `> &2` style or `>&file`: `>&` with a non-number target writes a file.
+                let kind = match (&kind, &target) {
+                    (RedirectKind::Dup, Some(t))
+                        if !t.text.chars().all(|c| c.is_ascii_digit() || c == '-') =>
+                    {
+                        RedirectKind::WriteAll
+                    }
+                    _ => kind,
+                };
+                Some(Redirect {
+                    fd,
+                    kind,
+                    target,
+                    span,
+                })
+            }
+            "heredoc_redirect" => {
+                let body = named_children(n)
+                    .into_iter()
+                    .find(|k| k.kind() == "heredoc_body");
+                let target = body.map(|b| {
+                    let mut w = self.word(b);
+                    w.text = self.text(b).to_string();
+                    w.dynamic = named_children(b).iter().any(|k| {
+                        matches!(
+                            k.kind(),
+                            "simple_expansion" | "expansion" | "command_substitution"
+                        )
+                    });
+                    w
+                });
+                Some(Redirect {
+                    fd: None,
+                    kind: RedirectKind::Heredoc,
+                    target,
+                    span,
+                })
+            }
+            "herestring_redirect" => {
+                let target = named_children(n).into_iter().next().map(|w| self.word(w));
+                Some(Redirect {
+                    fd: None,
+                    kind: RedirectKind::Herestring,
+                    target,
+                    span,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- specials
+
+    /// Nested shell code and embedded code in other languages.
+    fn specials(&mut self, cmd: &mut Command) {
+        let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
+            return;
+        };
+        let heredoc = cmd
+            .redirects
+            .iter()
+            .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
+            .and_then(|r| r.target.clone());
+        match name.as_str() {
+            "sh" | "bash" | "zsh" | "dash" => {
+                let script = flag_value(&cmd.argv[1..], "-c");
+                let code = script.or_else(|| {
+                    // `bash <<EOF … EOF` or `bash -s <<EOF`: the heredoc is the script.
+                    let has_file = cmd.argv[1..].iter().any(|w| !w.text.starts_with('-'));
+                    if has_file { None } else { heredoc.clone() }
+                });
+                if let Some(code) = code
+                    && !code.dynamic
+                {
+                    cmd.inner = Some(Box::new(self.nested(&code, cmd.cwd.clone())));
+                }
+            }
+            "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
+                let lang = match name.as_str() {
+                    "python" | "python3" => "python",
+                    "ruby" => "ruby",
+                    "perl" => "perl",
+                    _ => "javascript",
+                };
+                let code = flag_value(&cmd.argv[1..], "-c")
+                    .or_else(|| flag_value(&cmd.argv[1..], "-e"))
+                    .or_else(|| flag_value(&cmd.argv[1..], "--eval"))
+                    .or_else(|| {
+                        let has_script = cmd.argv[1..]
+                            .iter()
+                            .any(|w| !w.text.starts_with('-') || w.text == "-");
+                        let only_dash = cmd.argv[1..].iter().all(|w| w.text.starts_with('-'));
+                        if !has_script || only_dash {
+                            heredoc.clone()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(code) = code {
+                    cmd.embedded = Some(Embedded {
+                        language: lang.into(),
+                        source: code.text,
+                        span: code.span,
+                    });
+                }
+            }
+            "sqlite3" => {
+                if let Some(h) = heredoc {
+                    cmd.embedded = Some(Embedded {
+                        language: "sql".into(),
+                        source: h.text,
+                        span: h.span,
+                    });
+                }
+            }
+            "awk" | "gawk" | "mawk" => {
+                if let Some(script) = awk_script(&cmd.argv[1..]) {
+                    cmd.embedded = Some(Embedded {
+                        language: "awk".into(),
+                        source: script.text.clone(),
+                        span: script.span,
+                    });
+                }
+            }
+            "find" => self.find_exec(cmd),
+            _ => {}
+        }
+    }
+
+    /// Parses shell code found inside a word or heredoc as a nested flow.
+    fn nested(&mut self, code: &Word, cwd: Option<String>) -> Node {
+        let Some(tree) = parse_tree(&code.text) else {
+            return Node::Opaque {
+                text: code.text.clone(),
+                span: code.span,
+            };
+        };
+        let (offset, fixed_span) = match self.fixed_span {
+            Some(s) => (0, Some(s)),
+            None => {
+                // Spans map 1:1 when the text appears verbatim inside the word.
+                let outer = &self.full_source_slice(code.span);
+                match outer.find(code.text.as_str()) {
+                    Some(pos) if !code.text.is_empty() => (code.span.start + pos, None),
+                    _ => (0, Some(code.span)),
+                }
+            }
+        };
+        if tree.root_node().has_error() {
+            self.counters.error = true;
+        }
+        let counters = &mut *self.counters;
+        let mut lower = Lower {
+            src: &code.text,
+            offset,
+            fixed_span,
+            counters,
+            cwd,
+            dir_stack: Vec::new(),
+            depth: self.depth + 1,
+        };
+        lower.program(tree.root_node())
+    }
+
+    /// The outer source text for a span (spans are in outer coordinates).
+    fn full_source_slice(&self, span: Span) -> String {
+        let start = span.start.saturating_sub(self.offset);
+        let end = span.end.saturating_sub(self.offset);
+        self.src.get(start..end).unwrap_or("").to_string()
+    }
+
+    /// `find … -exec cmd {} \;` → the exec'd command as a nested flow.
+    fn find_exec(&mut self, cmd: &mut Command) {
+        let Some(pos) = cmd
+            .argv
+            .iter()
+            .position(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+        else {
+            return;
+        };
+        let rest: Vec<Word> = cmd.argv[pos + 1..]
+            .iter()
+            .take_while(|w| w.text != ";" && w.text != "+")
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            return;
+        }
+        let span = Span {
+            start: rest[0].span.start,
+            end: rest.last().map_or(rest[0].span.end, |w| w.span.end),
+        };
+        let id = self.next_id();
+        let group = self.next_group();
+        let mut inner = Command {
+            id,
+            group,
+            argv: rest,
+            wrappers: Vec::new(),
+            env: Vec::new(),
+            redirects: Vec::new(),
+            substitutions: Vec::new(),
+            embedded: None,
+            inner: None,
+            cwd: cmd.cwd.clone(),
+            op: None,
+            span,
+        };
+        unwrap_wrappers(&mut inner);
+        self.specials(&mut inner);
+        cmd.inner = Some(Box::new(Node::Command(Box::new(inner))));
+    }
+
+    /// `cd`, `pushd`, `popd` change the directory of the following commands;
+    /// `git -C`, `make -C`, `uv --directory` only their own.
+    fn track_cwd(&mut self, cmd: &Command) {
+        let Some(name) = cmd.name() else { return };
+        let operand = cmd.argv[1..]
+            .iter()
+            .find(|w| !w.text.starts_with('-') || w.text == "-");
+        match name {
+            "cd" => {
+                self.cwd = match operand {
+                    Some(w) if w.text == "-" => self.dir_stack.last().cloned().flatten(),
+                    Some(w) => Some(path::join(self.cwd.as_deref(), &w.text)),
+                    None => Some("~".into()),
+                };
+            }
+            "pushd" => {
+                if let Some(w) = operand {
+                    self.dir_stack.push(self.cwd.clone());
+                    self.cwd = Some(path::join(self.cwd.as_deref(), &w.text));
+                }
+            }
+            "popd" => {
+                if let Some(prev) = self.dir_stack.pop() {
+                    self.cwd = prev;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+/// The first command of a flow (the `:` placeholder of [`Lower::heredoc_line`]).
+fn leftmost_command_mut(n: &mut Node) -> Option<&mut Node> {
+    let is_cmd = matches!(n, Node::Command(c) if c.argv.first().is_some_and(|w| w.text == ":"));
+    if is_cmd {
+        return Some(n);
+    }
+    match n {
+        Node::And { left, .. } | Node::Or { left, .. } => leftmost_command_mut(left),
+        Node::Seq { items, .. } => items.first_mut().and_then(leftmost_command_mut),
+        Node::Pipeline { stages, .. } => stages.first_mut().and_then(leftmost_command_mut),
+        Node::Group { body, .. } | Node::Background { body, .. } => leftmost_command_mut(body),
+        _ => None,
+    }
+}
+
+/// Syntax errors outside heredoc lines (those are parsed again, see `heredoc_line`).
+pub(crate) fn has_real_error(n: TsNode) -> bool {
+    if !n.has_error() {
+        return false;
+    }
+    if n.is_error() || n.is_missing() {
+        return true;
+    }
+    if n.kind() == "heredoc_redirect" {
+        return false;
+    }
+    let mut c = n.walk();
+    n.children(&mut c).any(has_real_error)
+}
+
+fn is_list(n: &Node) -> bool {
+    matches!(n, Node::And { .. } | Node::Or { .. } | Node::Seq { .. })
+}
+
+/// tree-sitter-bash parses `a && b 2>&1 | c` as `(a && b 2>&1) | c`; bash means
+/// `a && (b 2>&1 | c)`. Moves the pipeline onto the last command of the list.
+fn splice_pipeline(mut stages: Vec<Node>, group: usize, negated: bool, span: Span) -> Node {
+    let mut head = stages.remove(0);
+    let leaf = rightmost_mut(&mut head);
+    let placeholder = Node::Seq {
+        items: Vec::new(),
+        span,
+    };
+    let leaf_node = std::mem::replace(leaf, placeholder);
+    let (new_group, mut new_stages, leaf_negated) = match leaf_node {
+        Node::Pipeline {
+            group: g,
+            stages: s,
+            negated: n,
+            ..
+        } => (g, s, n),
+        Node::Command(c) => (c.group, vec![Node::Command(c)], false),
+        other => (group, vec![other], false),
+    };
+    for s in &mut stages {
+        if let Node::Command(c) = s
+            && c.group == group
+        {
+            c.group = new_group;
+        }
+    }
+    new_stages.extend(stages);
+    let start = new_stages
+        .first()
+        .map_or(span.start, |n| node_span(n).start);
+    *leaf = Node::Pipeline {
+        group: new_group,
+        stages: new_stages,
+        negated: negated || leaf_negated,
+        span: Span {
+            start,
+            end: span.end,
+        },
+    };
+    head
+}
+
+fn rightmost_mut(n: &mut Node) -> &mut Node {
+    let descend = match n {
+        Node::And { .. } | Node::Or { .. } => true,
+        Node::Seq { items, .. } => !items.is_empty(),
+        _ => false,
+    };
+    if !descend {
+        return n;
+    }
+    match n {
+        Node::And { right, .. } | Node::Or { right, .. } => rightmost_mut(right),
+        Node::Seq { items, .. } => rightmost_mut(items.last_mut().unwrap()),
+        _ => unreachable!(),
+    }
+}
+
+fn empty(span: Span) -> Node {
+    Node::Seq {
+        items: Vec::new(),
+        span,
+    }
+}
+
+fn is_statement(kind: &str) -> bool {
+    matches!(
+        kind,
+        "command"
+            | "pipeline"
+            | "list"
+            | "redirected_statement"
+            | "subshell"
+            | "compound_statement"
+            | "for_statement"
+            | "c_style_for_statement"
+            | "while_statement"
+            | "if_statement"
+            | "case_statement"
+            | "function_definition"
+            | "negated_command"
+            | "variable_assignment"
+            | "variable_assignments"
+            | "declaration_command"
+            | "unset_command"
+            | "test_command"
+    )
+}
+
+fn named_children(n: TsNode) -> Vec<TsNode> {
+    let mut c = n.walk();
+    n.named_children(&mut c).collect()
+}
+
+fn all_children(n: TsNode) -> Vec<TsNode> {
+    let mut c = n.walk();
+    n.children(&mut c).collect()
+}
+
+/// Splits the children of an `if`/`elif` into condition, body, and trailing clauses.
+fn split_if<'t>(children: &[TsNode<'t>]) -> (Vec<TsNode<'t>>, Vec<TsNode<'t>>, Vec<TsNode<'t>>) {
+    let mut cond = Vec::new();
+    let mut body = Vec::new();
+    let mut rest = Vec::new();
+    let mut in_body = false;
+    for k in children {
+        match k.kind() {
+            "if" | "elif" | "fi" => {}
+            "then" => in_body = true,
+            "elif_clause" | "else_clause" => rest.push(*k),
+            _ if in_body => body.push(*k),
+            _ => cond.push(*k),
+        }
+    }
+    (cond, body, rest)
+}
+
+fn collect_substitutions<'t>(n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
+    if matches!(n.kind(), "command_substitution" | "process_substitution") {
+        out.push(n);
+        return;
+    }
+    let mut c = n.walk();
+    for child in n.named_children(&mut c) {
+        collect_substitutions(child, out);
+    }
+}
+
+pub(crate) fn node_span(n: &Node) -> Span {
+    match n {
+        Node::Seq { span, .. }
+        | Node::And { span, .. }
+        | Node::Or { span, .. }
+        | Node::Pipeline { span, .. }
+        | Node::Subshell { span, .. }
+        | Node::Group { span, .. }
+        | Node::Loop { span, .. }
+        | Node::If { span, .. }
+        | Node::Case { span, .. }
+        | Node::FunctionDef { span, .. }
+        | Node::Background { span, .. }
+        | Node::Opaque { span, .. } => *span,
+        Node::Command(c) => c.span,
+    }
+}
+
+/// Puts the redirects of `{ …; } > f`, `a && b > f`, `while …; done < f` where bash
+/// applies them.
+fn attach_redirects(node: &mut Node, redirects: Vec<Redirect>) {
+    if redirects.is_empty() {
+        return;
+    }
+    match node {
+        Node::Command(c) => c.redirects.extend(redirects),
+        Node::Group { redirects: r, .. } | Node::Loop { redirects: r, .. } => r.extend(redirects),
+        // tree-sitter-bash attaches a trailing redirect to the whole list;
+        // bash applies it to the last command only.
+        Node::And { right, .. } | Node::Or { right, .. } => attach_redirects(right, redirects),
+        Node::Seq { items, .. } if !items.is_empty() => {
+            attach_redirects(items.last_mut().unwrap(), redirects);
+        }
+        Node::Pipeline { stages, .. } if !stages.is_empty() => {
+            attach_redirects(stages.last_mut().unwrap(), redirects);
+        }
+        Node::Background { body, .. } => attach_redirects(body, redirects),
+        _ => {
+            let span = node_span(node);
+            let inner = std::mem::replace(
+                node,
+                Node::Seq {
+                    items: Vec::new(),
+                    span,
+                },
+            );
+            *node = Node::Group {
+                body: Box::new(inner),
+                redirects,
+                span,
+            };
+        }
+    }
+}
+
+fn strip<'s>(s: &'s str, prefix: &str, suffix: &str) -> &'s str {
+    let s = s.strip_prefix(prefix).unwrap_or(s);
+    s.strip_suffix(suffix).unwrap_or(s)
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\n') | None => {}
+                Some(n) => out.push(n),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unescape_dq(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) {
+            out.push(chars.next().unwrap());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn has_unescaped_glob(s: &str) -> bool {
+    let mut escaped = false;
+    for c in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '*' | '?' | '[' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn base_name(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+/// The value after `flag` (as its own word: `-c 'code'`).
+fn flag_value(args: &[Word], flag: &str) -> Option<Word> {
+    let pos = args.iter().position(|w| w.text == flag)?;
+    args.get(pos + 1).cloned()
+}
+
+/// The awk program: the first operand that isn't an option or option value.
+pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            return args.get(i + 1);
+        }
+        if matches!(t, "-F" | "-v" | "-f") {
+            if t == "-f" {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if t.starts_with("-F") || t.starts_with("-v") {
+            i += 1;
+            continue;
+        }
+        if t.starts_with('-') && t.len() > 1 {
+            i += 1;
+            continue;
+        }
+        return Some(&args[i]);
+    }
+    None
+}
+
+/// Removes `xargs`, `timeout`, `time`, `env`, `nice`, `nohup`, `exec`, `command`,
+/// `builtin`, `sudo` from the front of argv, recording them in `wrappers`.
+pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
+    loop {
+        let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
+            return;
+        };
+        let args = &cmd.argv[1..];
+        let skip = match name.as_str() {
+            "xargs" => skip_flags(
+                args,
+                &[
+                    "-I",
+                    "-n",
+                    "-P",
+                    "-d",
+                    "-L",
+                    "-E",
+                    "-s",
+                    "-a",
+                    "-i",
+                    "--max-args",
+                    "--max-procs",
+                    "--delimiter",
+                    "--arg-file",
+                    "--replace",
+                    "--max-lines",
+                ],
+            ),
+            "timeout" => skip_flags(args, &["-s", "-k", "--signal", "--kill-after"]).map(|n| n + 1),
+            "time" | "nohup" | "exec" | "builtin" => skip_flags(args, &[]),
+            "nice" => skip_flags(args, &["-n", "--adjustment"]),
+            "command" => {
+                if args.iter().any(|w| w.text == "-v" || w.text == "-V") {
+                    return;
+                }
+                skip_flags(args, &[])
+            }
+            "sudo" | "doas" => skip_flags(args, &["-u", "-g", "-C", "-D", "-h", "-p", "-U"]),
+            "env" => {
+                let mut i = 0;
+                while i < args.len() {
+                    let t = &args[i].text;
+                    if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else if let Some((k, v)) = t.split_once('=') {
+                        cmd.env.push(Assignment {
+                            name: k.to_string(),
+                            value: Some(Word {
+                                text: v.to_string(),
+                                dynamic: args[i].dynamic,
+                                glob: false,
+                                span: args[i].span,
+                            }),
+                        });
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(i)
+            }
+            _ => return,
+        };
+        let Some(skip) = skip else { return };
+        if 1 + skip >= cmd.argv.len() {
+            // `xargs` alone runs echo; `env` alone prints the environment.
+            if name == "xargs" {
+                let span = cmd.argv[0].span;
+                let wrapper_args = std::mem::take(&mut cmd.argv);
+                cmd.wrappers.push(wrapper_spec(&name, &wrapper_args[1..]));
+                cmd.argv = vec![Word {
+                    text: "echo".into(),
+                    dynamic: false,
+                    glob: false,
+                    span,
+                }];
+            }
+            return;
+        }
+        let removed: Vec<Word> = cmd.argv.drain(..1 + skip).collect();
+        cmd.wrappers.push(wrapper_spec(&name, &removed[1..]));
+    }
+}
+
+/// The wrapper as recorded: its name, plus the `-I` replacement string for xargs.
+fn wrapper_spec(name: &str, args: &[Word]) -> String {
+    if name == "xargs" {
+        if let Some(pos) = args
+            .iter()
+            .position(|w| w.text == "-I" || w.text == "--replace")
+            && let Some(r) = args.get(pos + 1)
+        {
+            return format!("xargs -I {}", r.text);
+        }
+        if let Some(w) = args
+            .iter()
+            .find(|w| w.text.starts_with("-I") && w.text.len() > 2)
+        {
+            return format!("xargs -I {}", &w.text[2..]);
+        }
+        if args.iter().any(|w| w.text == "-i") {
+            return "xargs -I {}".into();
+        }
+    }
+    name.to_string()
+}
+
+/// Number of leading option words (with their values) before the wrapped command.
+fn skip_flags(args: &[Word], value_flags: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            return Some(i + 1);
+        }
+        if !t.starts_with('-') || t == "-" {
+            return Some(i);
+        }
+        if value_flags.contains(&t) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(i)
+}

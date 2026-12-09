@@ -1,0 +1,105 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"cd ~/dev/project && git fetch origin && git worktree add --detach ../wt origin/main\",\n\"cd src && rg -l 'old_name' | xargs sed -i 's/old_name/new_name/g' && cat out.json | jq '.items[].id'\",\n\"for r in api web; do (cd $r && uv run pytest -q) || echo \\\"broken $r\\\"; done\",\n\"ls -la ~/.config/app/ 2>/dev/null; cat ~/.config/app/settings.json 2>/dev/null | head -50\",\n\"find . -name '*.toml' -not -path './node_modules/*' | head -20\",\n\"sed -n '1,80p' src/main.rs; echo ---; grep -n 'fn ' src/main.rs | head -40\",\n\"python3 -I - <<'EOF'\\nimport pathlib\\np = pathlib.Path('README.md')\\ns = p.read_text()\\np.write_text(s.replace('old', 'new'))\\nEOF\",\n\"cat package.json | jq -r '.dependencies | keys[]' | sort\",\n\"wc -l $(git ls-files '*.py') | sort -n | tail -5\",\n\"curl -s localhost:3000/api/health | jq . && echo OK || echo FAIL\",\n\"mkdir -p out && for f in data/*.json; do jq '.name' \\\"$f\\\" >> out/names.txt; done\",\n\"test -f .env && export $(grep -v '^#' .env | xargs)\",\n\"grep -rn 'deprecated' --include='*.ts' src | cut -d: -f1 | sort | uniq -c | sort -rn | head\",\n\"cat <<'EOF' > /tmp/patch.py\\nprint(1)\\nEOF\\npython3 /tmp/patch.py && rm /tmp/patch.py\",])"
+---
+$ cd ~/dev/project && git fetch origin && git worktree add --detach ../wt origin/main
+in ~/dev/project
+① run `git fetch origin`
+② then run `git worktree add --detach ../wt origin/main`
+  summary: git fetch, git worktree
+
+$ cd src && rg -l 'old_name' | xargs sed -i 's/old_name/new_name/g' && cat out.json | jq '.items[].id'
+in src
+① search src for `old_name`, list matching files
+  → replace `old_name` with `new_name` in each listed file
+② then read out.json
+  → query JSON: `.items[].id`
+  summary: search for `old_name`, replace `old_name`, read out.json, query JSON `.items[].id`
+
+$ for r in api web; do (cd $r && uv run pytest -q) || echo "broken $r"; done
+for each r in api web:
+   in a subshell:
+      ① go to $r
+      ② then run `uv run pytest -q`
+   ③ if ① or ② fails: print `broken $r`
+  summary: uv run, print
+
+$ ls -la ~/.config/app/ 2>/dev/null; cat ~/.config/app/settings.json 2>/dev/null | head -50
+① list ~/.config/app/ (with details, including hidden files)
+② read ~/.config/app/settings.json
+  → keep the first 50 lines
+  summary: list ~/.config/app/, read ~/.config/app/settings.json, first 50 lines
+
+$ find . -name '*.toml' -not -path './node_modules/*' | head -20
+① find `*.toml` files under the current folder (skipping `./node_modules/*`)
+  → keep the first 20 lines
+  summary: find `*.toml` files, first 20 lines
+
+$ sed -n '1,80p' src/main.rs; echo ---; grep -n 'fn ' src/main.rs | head -40
+① show lines 1–80 of src/main.rs
+② print `---`
+③ search src/main.rs for `fn`
+  → keep the first 40 lines
+  summary: show lines 1–80, print, search for `fn`, first 40 lines
+
+$ python3 -I - <<'EOF'
+import pathlib
+p = pathlib.Path('README.md')
+s = p.read_text()
+p.write_text(s.replace('old', 'new'))
+EOF
+① run Python code (4 lines)
+  summary: run Python
+
+$ cat package.json | jq -r '.dependencies | keys[]' | sort
+① read package.json
+  → query JSON: `.dependencies | keys[]` (as plain text)
+  → sort lines
+  summary: read package.json, query JSON `.dependencies | keys[]`, sort
+
+$ wc -l $(git ls-files '*.py') | sort -n | tail -5
+① count lines in $(git ls-files '*.py')
+  → sort lines numerically
+  → keep the last 5 lines
+`$(git ls-files '*.py')` comes from:
+   ② run `git ls-files *.py`
+  summary: count lines, sort, last 5 lines
+
+$ curl -s localhost:3000/api/health | jq . && echo OK || echo FAIL
+① fetch localhost:3000/api/health
+  → pretty-print JSON
+② then print `OK`
+③ if ① or ② fails: print `FAIL`
+  summary: fetch localhost:3000, pretty-print JSON, print
+
+$ mkdir -p out && for f in data/*.json; do jq '.name' "$f" >> out/names.txt; done
+① create folder out
+then for each f in data/*.json:
+   ② query JSON in $f: `.name`, append to out/names.txt
+  summary: create out, query JSON `.name`
+
+$ test -f .env && export $(grep -v '^#' .env | xargs)
+① check: .env is a file
+② then export $(grep -v '^#' .env | xargs)
+`$(grep -v '^#' .env | xargs)` comes from:
+   ③ show .env without the lines matching `^#`
+     → join the input into one line
+  summary: check .env is a file
+
+$ grep -rn 'deprecated' --include='*.ts' src | cut -d: -f1 | sort | uniq -c | sort -rn | head
+① search src for `deprecated` (only `*.ts` files)
+  → extract field 1 (split on `:`)
+  → sort lines
+  → count repeated lines
+  → sort lines numerically, in reverse
+  → keep the first 10 lines
+  summary: search for `deprecated`, extract fields, sort, count repeats, sort, 1 more
+
+$ cat <<'EOF' > /tmp/patch.py
+print(1)
+EOF
+python3 /tmp/patch.py && rm /tmp/patch.py
+① write 1 line of text to /tmp/patch.py
+② run the Python script /tmp/patch.py
+③ then delete /tmp/patch.py
+  summary: write /tmp/patch.py, run /tmp/patch.py, delete /tmp/patch.py

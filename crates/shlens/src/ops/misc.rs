@@ -1,0 +1,657 @@
+//! Network, running code, shell state and small utilities.
+
+use super::{Cx, OpExt, Stdin, line_count, list, op, plural, q, trunc};
+use crate::ir::{Category, Details, Operation, Target, Word};
+
+pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    Some(match cx.name {
+        "curl" | "wget" => fetch(cx),
+        "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
+            run_code(cx)
+        }
+        "sh" | "bash" | "zsh" | "dash" => shell(cx),
+        "source" | "." => {
+            let f = cx.args.first().map(|w| w.text.clone()).unwrap_or_default();
+            op(
+                Category::RunCode,
+                &format!("load {f} into the current shell"),
+                &format!("source {f}"),
+            )
+            .inputs(
+                cx.args
+                    .first()
+                    .map(|w| vec![cx.target(w)])
+                    .unwrap_or_default(),
+            )
+        }
+        "cd" | "pushd" => {
+            let dir = cx
+                .args
+                .iter()
+                .find(|w| !w.text.starts_with('-') || w.text == "-");
+            let phrase = match dir {
+                Some(d) if d.text == "-" => "go back to the previous folder".to_string(),
+                Some(d) => format!("go to {}", d.text),
+                None => "go to the home folder".to_string(),
+            };
+            op(Category::Navigate, &phrase, &phrase)
+        }
+        "popd" => op(
+            Category::Navigate,
+            "go back to the previous folder",
+            "go back",
+        ),
+        "export" | "local" | "declare" | "typeset" | "readonly" => {
+            let names: Vec<String> = cx.cmd.env.iter().map(|a| a.name.clone()).collect();
+            let verb = if cx.name == "export" { "export" } else { "set" };
+            let phrase = if names.is_empty() {
+                format!("{verb} variables")
+            } else {
+                format!("{verb} {}", list(names))
+            };
+            op(Category::Navigate, &phrase, &phrase)
+        }
+        "unset" => {
+            let names: Vec<String> = cx.cmd.env.iter().map(|a| a.name.clone()).collect();
+            let phrase = format!("unset {}", list(names));
+            op(Category::Navigate, &phrase, &phrase)
+        }
+        "set" => {
+            let opts: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
+            let phrase = if opts
+                .iter()
+                .any(|o| o.starts_with('-') && (o.contains('e') || o.contains('u') || *o == "-o"))
+            {
+                format!("set shell options {}", q(&opts.join(" ")))
+            } else {
+                "set shell options".to_string()
+            };
+            op(Category::Navigate, &phrase, "shell options")
+        }
+        "alias" | "unalias" => op(
+            Category::Navigate,
+            &format!(
+                "{} an alias",
+                if cx.name == "alias" {
+                    "define"
+                } else {
+                    "remove"
+                }
+            ),
+            cx.name,
+        ),
+        "env" | "printenv" => {
+            let what = cx.args.first().map_or("the environment".to_string(), |w| {
+                format!("the variable {}", w.text)
+            });
+            op(Category::Print, &format!("print {what}"), "environment")
+                .outputs(vec![Target::Stdout])
+        }
+        "history" => {
+            op(Category::Print, "show the shell history", "history").outputs(vec![Target::Stdout])
+        }
+        "true" | ":" => op(Category::Other, "do nothing (succeed)", "succeed"),
+        "false" => op(Category::Other, "fail", "fail"),
+        "exit" | "return" => {
+            let code = cx
+                .args
+                .first()
+                .map(|w| w.text.clone())
+                .unwrap_or_else(|| "0".into());
+            let what = if cx.name == "exit" { "exit" } else { "return" };
+            let phrase = if code == "0" {
+                format!("{what} successfully")
+            } else {
+                format!("{what} with status {code}")
+            };
+            op(Category::Other, &phrase, what)
+        }
+        "yes" => {
+            let w = cx.args.first().map_or("y".to_string(), |w| w.text.clone());
+            op(
+                Category::Print,
+                &format!("repeat {} endlessly", q(&w)),
+                "repeat",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "clear" => op(Category::Other, "clear the screen", "clear"),
+        "help" => op(Category::Print, "show shell help", "help").outputs(vec![Target::Stdout]),
+        "hostname" => {
+            op(Category::Print, "print the host name", "host name").outputs(vec![Target::Stdout])
+        }
+        "whoami" | "id" => op(Category::Print, "print the current user", "current user")
+            .outputs(vec![Target::Stdout]),
+        "date" => {
+            let fmt = cx
+                .args
+                .iter()
+                .find(|w| w.text.starts_with('+'))
+                .map(|w| format!(" as {}", q(&w.text[1..])));
+            op(
+                Category::Print,
+                &format!("print the date{}", fmt.unwrap_or_default()),
+                "date",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "sleep" => {
+            let d = cx.args.first().map_or(String::new(), |w| w.text.clone());
+            op(
+                Category::Other,
+                &format!("wait {}", duration(&d)),
+                &format!("wait {}", duration(&d)),
+            )
+        }
+        "seq" => {
+            let nums: Vec<&str> = cx
+                .args
+                .iter()
+                .filter(|w| !w.text.starts_with('-') || w.text.parse::<f64>().is_ok())
+                .map(|w| w.text.as_str())
+                .collect();
+            let range = match nums.as_slice() {
+                [n] => format!("1 to {n}"),
+                [a, b] => format!("{a} to {b}"),
+                [a, s, b] => format!("{a} to {b} in steps of {s}"),
+                _ => "a sequence".into(),
+            };
+            op(
+                Category::Print,
+                &format!("print the numbers {range}"),
+                "numbers",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "expr" | "let" | "bc" => {
+            let e: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
+            op(
+                Category::Print,
+                &format!("calculate {}", q(&e.join(" "))),
+                "calculate",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "read" => {
+            let vars: Vec<String> = cx
+                .args
+                .iter()
+                .filter(|w| !w.text.starts_with('-'))
+                .map(|w| w.text.clone())
+                .collect();
+            let src = match &cx.io.stdin {
+                Stdin::File(f) => format!(" from {}", f.text),
+                Stdin::Pipe => " from the input".into(),
+                _ => String::new(),
+            };
+            let into = if vars.is_empty() {
+                String::new()
+            } else {
+                format!(" into {}", list(vars))
+            };
+            op(
+                Category::Read,
+                &format!("read a line{src}{into}"),
+                "read a line",
+            )
+            .inputs(vec![Target::Stdin])
+        }
+        "test" | "[" | "[[" => test(cx),
+        "wait" => op(Category::Other, "wait for background jobs", "wait"),
+        "break" => op(Category::Other, "leave the loop", "break"),
+        "continue" => op(
+            Category::Other,
+            "skip to the next round of the loop",
+            "continue",
+        ),
+        "command" if cx.args.iter().any(|w| w.text == "-v" || w.text == "-V") => {
+            let names = list(
+                cx.args
+                    .iter()
+                    .filter(|w| !w.text.starts_with('-'))
+                    .map(|w| q(&w.text))
+                    .collect(),
+            );
+            op(
+                Category::Find,
+                &format!("locate the command {names}"),
+                "locate command",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "trap" => op(Category::Navigate, "set a signal handler", "trap"),
+        "shift" => op(Category::Navigate, "shift the arguments", "shift"),
+        "kill" | "pkill" | "killall" => {
+            let what = list(
+                cx.args
+                    .iter()
+                    .filter(|w| !w.text.starts_with('-'))
+                    .map(|w| w.text.clone())
+                    .collect(),
+            );
+            op(
+                Category::Other,
+                &format!("stop the process {what}"),
+                "stop process",
+            )
+        }
+        _ => return None,
+    })
+}
+
+fn duration(d: &str) -> String {
+    let (n, unit) = match d.char_indices().find(|(_, c)| c.is_alphabetic()) {
+        Some((i, _)) => (&d[..i], &d[i..]),
+        None => (d, "s"),
+    };
+    let unit = match unit {
+        "s" => "second",
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        u => return format!("{n}{u}"),
+    };
+    if n == "1" {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
+fn fetch(cx: &Cx) -> Operation {
+    let curl = cx.name == "curl";
+    let value_flags: &[&str] = if curl {
+        &[
+            "-o",
+            "-X",
+            "-d",
+            "-H",
+            "-u",
+            "-A",
+            "-e",
+            "-F",
+            "-T",
+            "-w",
+            "-m",
+            "-x",
+            "-b",
+            "-c",
+            "-K",
+            "-r",
+            "-E",
+            "-U",
+            "--output",
+            "--request",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--json",
+            "--header",
+            "--user",
+            "--user-agent",
+            "--referer",
+            "--form",
+            "--upload-file",
+            "--write-out",
+            "--max-time",
+            "--connect-timeout",
+            "--proxy",
+            "--cookie",
+            "--cookie-jar",
+            "--retry",
+            "--config",
+            "--range",
+            "--cert",
+            "--cacert",
+            "--resolve",
+            "--url",
+            "--output-dir",
+            "--variable",
+            "--expand-url",
+        ]
+    } else {
+        &[
+            "-O",
+            "-o",
+            "-P",
+            "-U",
+            "-T",
+            "-t",
+            "--output-document",
+            "--directory-prefix",
+            "--header",
+            "--user-agent",
+            "--post-data",
+            "--post-file",
+            "--method",
+            "--body-data",
+            "--timeout",
+            "--tries",
+            "--user",
+            "--password",
+        ]
+    };
+    let a = cx.parse(value_flags);
+    let urls: Vec<&Word> = a
+        .values(&["--url"])
+        .into_iter()
+        .chain(a.operands.iter().copied())
+        .collect();
+    let url = urls.first().map_or(String::new(), |w| w.text.clone());
+    let short_url = trunc(&url, 60);
+    let method = if curl {
+        if let Some(m) = a.value(&["-X", "--request"]) {
+            m.text.to_uppercase()
+        } else if a.has(&[
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "-F",
+            "--form",
+            "--json",
+        ]) {
+            "POST".into()
+        } else if a.has(&["-T", "--upload-file"]) {
+            "PUT".into()
+        } else if a.has(&["-I", "--head"]) {
+            "HEAD".into()
+        } else {
+            "GET".into()
+        }
+    } else if let Some(m) = a.value(&["--method"]) {
+        m.text.to_uppercase()
+    } else if a.has(&["--post-data", "--post-file"]) {
+        "POST".into()
+    } else {
+        "GET".into()
+    };
+    let out_file: Option<&Word> = if curl {
+        a.value(&["-o", "--output"])
+    } else {
+        a.value(&["-O", "--output-document"])
+            .filter(|w| w.text != "-")
+    };
+    let remote_name = curl && a.has(&["-O", "--remote-name", "--remote-name-all"]);
+    let wget_stdout = !curl
+        && a.value(&["-O", "--output-document"])
+            .is_some_and(|w| w.text == "-");
+    let mut outputs = Vec::new();
+    let phrase = if method == "GET" {
+        if let Some(f) = out_file.filter(|f| f.text != "-" && f.text != "/dev/null") {
+            outputs.push(cx.target(f));
+            format!("download {short_url} to {}", f.text)
+        } else if remote_name || (!curl && !wget_stdout) {
+            let name = url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("a file");
+            let name = name.split('?').next().unwrap_or(name);
+            outputs.push(cx.target(&Word {
+                text: name.to_string(),
+                dynamic: false,
+                glob: false,
+                span: cx.cmd.span,
+            }));
+            format!("download {short_url} to {name}")
+        } else {
+            outputs.push(Target::Stdout);
+            format!("fetch {short_url}")
+        }
+    } else if method == "HEAD" {
+        outputs.push(Target::Stdout);
+        format!("fetch the headers of {short_url}")
+    } else {
+        outputs.push(Target::Stdout);
+        let body = a
+            .value(&["-d", "--data", "--data-raw", "--data-binary", "--json"])
+            .map(|d| {
+                if let Some(f) = d.text.strip_prefix('@') {
+                    format!(" with the contents of {f}")
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        format!("send a {method} request to {short_url}{body}")
+    };
+    let mut inputs = vec![Target::Url { url: url.clone() }];
+    for d in a.values(&[
+        "-d",
+        "--data",
+        "--data-binary",
+        "-T",
+        "--upload-file",
+        "--post-file",
+        "-F",
+        "--form",
+    ]) {
+        if let Some(f) = d.text.strip_prefix('@') {
+            inputs.push(cx.target(&Word {
+                text: f.to_string(),
+                dynamic: d.dynamic,
+                glob: false,
+                span: d.span,
+            }));
+        } else if cx.name == "wget" || d.text.contains('@') && d.text.contains('=') {
+            // form fields `name=@file`
+            if let Some((_, f)) = d.text.split_once("=@") {
+                inputs.push(cx.target(&Word {
+                    text: f.to_string(),
+                    dynamic: d.dynamic,
+                    glob: false,
+                    span: d.span,
+                }));
+            }
+        }
+    }
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&url)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let short = if method == "GET" {
+        format!("fetch {host}")
+    } else {
+        format!("{method} {host}")
+    };
+    op(Category::Fetch, &phrase, &short)
+        .inputs(inputs)
+        .outputs(outputs)
+        .details(Details::Fetch { url, method })
+}
+
+fn language(name: &str) -> &'static str {
+    match name {
+        "python" | "python3" => "Python",
+        "ruby" => "Ruby",
+        "perl" => "Perl",
+        _ => "JavaScript",
+    }
+}
+
+fn run_code(cx: &Cx) -> Operation {
+    let lang = language(cx.name);
+    let lang_id = lang.to_lowercase();
+    if let Some(e) = &cx.cmd.embedded {
+        let n = line_count(&e.source);
+        let phrase = if n == 1 && e.source.trim().chars().count() <= 60 {
+            format!("run {lang}: {}", q(&e.source))
+        } else {
+            format!("run {lang} code ({})", plural(n, "line", "lines"))
+        };
+        return op(Category::RunCode, &phrase, &format!("run {lang}"))
+            .inputs(Vec::new())
+            .details(Details::Code {
+                language: lang_id,
+                source: Some(e.source.clone()),
+            });
+    }
+    // `python -m module args`, `python script.py args`
+    let args = cx.args;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "-m" {
+            let module = args.get(i + 1).map_or(String::new(), |w| w.text.clone());
+            let rest: Vec<&str> = args.iter().skip(i + 2).map(|w| w.text.as_str()).collect();
+            let what = if rest.is_empty() {
+                q(&module)
+            } else {
+                q(&format!("{module} {}", rest.join(" ")))
+            };
+            return op(
+                Category::RunCode,
+                &format!("run the {lang} module {what}"),
+                &format!("run {module}"),
+            )
+            .details(Details::Code {
+                language: lang_id,
+                source: None,
+            });
+        }
+        if matches!(t, "-W" | "-X" | "--require" | "-r") {
+            i += 2;
+            continue;
+        }
+        if !t.starts_with('-') {
+            let script = &args[i];
+            let rest: Vec<&str> = args.iter().skip(i + 1).map(|w| w.text.as_str()).collect();
+            let with = if rest.is_empty() {
+                String::new()
+            } else {
+                format!(" with {}", q(&rest.join(" ")))
+            };
+            return op(
+                Category::RunCode,
+                &format!("run the {lang} script {}{with}", cx.show(script)),
+                &format!("run {}", script.text),
+            )
+            .inputs(vec![cx.target(script)])
+            .details(Details::Code {
+                language: lang_id,
+                source: None,
+            });
+        }
+        i += 1;
+    }
+    if args.iter().any(|w| w.text == "--version" || w.text == "-V") {
+        return op(
+            Category::Print,
+            &format!("print the {lang} version"),
+            "version",
+        )
+        .outputs(vec![Target::Stdout]);
+    }
+    let phrase = match &cx.io.stdin {
+        Stdin::Pipe => format!("run {lang} code from the input"),
+        _ => format!("start {lang}"),
+    };
+    op(Category::RunCode, &phrase, &format!("run {lang}")).details(Details::Code {
+        language: lang_id,
+        source: None,
+    })
+}
+
+fn shell(cx: &Cx) -> Operation {
+    if let Some(script) = cx.args.iter().find(|w| !w.text.starts_with('-'))
+        && !cx.args.iter().any(|w| w.text == "-c")
+    {
+        return op(
+            Category::RunCode,
+            &format!("run the shell script {}", cx.show(script)),
+            &format!("run {}", script.text),
+        )
+        .inputs(vec![cx.target(script)])
+        .details(Details::Code {
+            language: "bash".into(),
+            source: None,
+        });
+    }
+    let source = cx
+        .args
+        .iter()
+        .position(|w| w.text == "-c")
+        .and_then(|p| cx.args.get(p + 1))
+        .map(|w| w.text.clone())
+        .or_else(|| match &cx.io.stdin {
+            Stdin::Text(t) => Some(t.text.clone()),
+            _ => None,
+        });
+    let phrase = match (&source, cx.cmd.inner.is_some()) {
+        (Some(_), true) => "run in a new shell:".to_string(),
+        (Some(s), false) => format!("run shell code {}", q(s)),
+        (None, _) if matches!(cx.io.stdin, Stdin::Pipe) => {
+            "run shell code from the input".to_string()
+        }
+        (None, _) => "start a shell".to_string(),
+    };
+    op(Category::RunCode, &phrase, "run shell").details(Details::Code {
+        language: "bash".into(),
+        source,
+    })
+}
+
+fn test(cx: &Cx) -> Operation {
+    let mut words: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
+    if matches!(words.last(), Some(&"]") | Some(&"]]")) {
+        words.pop();
+    }
+    let negate = words.first() == Some(&"!");
+    if negate {
+        words.remove(0);
+    }
+    let phrase = match words.as_slice() {
+        [flag, x] => {
+            let x = x.to_string();
+            match *flag {
+                "-f" => format!("{x} is a file"),
+                "-d" => format!("{x} is a folder"),
+                "-e" | "-a" => format!("{x} exists"),
+                "-s" => format!("{x} is not empty"),
+                "-x" => format!("{x} is executable"),
+                "-r" => format!("{x} is readable"),
+                "-w" => format!("{x} is writable"),
+                "-L" | "-h" => format!("{x} is a symlink"),
+                "-z" => format!("{} is empty", q(&x)),
+                "-n" => format!("{} is not empty", q(&x)),
+                _ => q(&words.join(" ")),
+            }
+        }
+        [x] => format!("{} is not empty", q(x)),
+        [a, opr, b] => {
+            let rel = match *opr {
+                "=" | "==" => "equals",
+                "!=" => "differs from",
+                "-eq" => "=",
+                "-ne" => "≠",
+                "-lt" => "<",
+                "-le" => "≤",
+                "-gt" => ">",
+                "-ge" => "≥",
+                "=~" => "matches",
+                "-nt" => "is newer than",
+                "-ot" => "is older than",
+                _ => opr,
+            };
+            format!("{} {rel} {}", q(a), q(b))
+        }
+        _ => q(&words.join(" ")),
+    };
+    let phrase = if negate {
+        format!("not ({phrase})")
+    } else {
+        phrase
+    };
+    op(
+        Category::Other,
+        &format!("check: {phrase}"),
+        &format!("check {phrase}"),
+    )
+}

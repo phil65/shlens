@@ -1,0 +1,80 @@
+"""Tests of the Python bindings (the Rust crate has the detailed phrase tests)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import pytest
+import shlens
+from shlens import models
+
+
+def test_parse_returns_flow_with_views() -> None:
+    flow = shlens.parse("cd src && rg -l old_name | xargs sed -i 's/old_name/new_name/g'")
+    assert flow.complete
+    assert isinstance(flow.root, models.AndNode)
+    assert flow.render().startswith("in src\n")
+    assert flow.summary() == "search for `old_name`, replace `old_name`"
+
+    steps = flow.steps()
+    assert [s.argv[0] for s in steps] == ["cd", "rg", "sed"]
+    assert isinstance(steps[1].condition, models.OnSuccessCondition)
+    assert isinstance(steps[2].condition, models.PipeCondition)
+    assert steps[2].condition.from_ == steps[1].id
+    assert steps[2].wrappers == ["xargs"]
+    op = steps[2].op
+    assert op is not None
+    assert op.category == shlens.Category.edit
+    assert isinstance(op.details, models.ReplaceDetails)
+    assert (op.details.pattern, op.details.replacement) == ("old_name", "new_name")
+
+
+def test_files_and_graph() -> None:
+    flow = shlens.parse("echo x > a.txt && sort a.txt > b.txt && rm a.txt", cwd="/repo")
+    files = flow.files()
+    assert files.read == ["/repo/a.txt"]
+    assert files.written == ["/repo/a.txt", "/repo/b.txt"]
+    assert files.deleted == ["/repo/a.txt"]
+    edges = flow.graph().edges
+    assert [(e.kind, e.label) for e in edges] == [(models.EdgeKind.file, "/repo/a.txt")]
+
+
+def test_incomplete_input() -> None:
+    flow = shlens.parse('grep -rn foo src && echo "unfinished')
+    assert not flow.complete
+    assert flow.steps()[0].phrase == "search src for `foo`"
+
+
+@pytest.mark.parametrize(
+    ("command", "phrase"),
+    [
+        ("jq '.items[].name' data.json", "query JSON in data.json: `.items[].name`"),
+        ("sed -n '10,40p' src/lib.rs", "show lines 10–40 of src/lib.rs"),
+        ("find . -name '*.py' -delete", "delete `*.py` files under the current folder"),
+        ("git push origin main", "run `git push origin main`"),
+    ],
+)
+def test_phrases(command: str, phrase: str) -> None:
+    assert shlens.parse(command).steps()[0].phrase == phrase
+
+
+def test_flow_json_round_trip() -> None:
+    flow = shlens.parse('for f in *.md; do wc -l "$f"; done')
+    again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))
+    assert again.root == flow.root
+
+
+def test_schema() -> None:
+    schema = shlens.schema()
+    assert {"Flow", "Node", "Step", "Operation"} <= set(schema["$defs"])
+
+
+def test_cli() -> None:
+    out = subprocess.run(
+        [sys.executable, "-m", "shlens", "explain", "-f", "summary", "cat a | wc -l"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "read a, count lines"

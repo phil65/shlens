@@ -1,0 +1,194 @@
+//! Adds an [`Operation`] to every command, knowing where its input comes from and where
+//! its output goes.
+
+use crate::ir::{Category, Command, Node, Operation, RedirectKind, Target, Word};
+use crate::ops::{self, Io, Stdin};
+use crate::path;
+
+pub(crate) fn annotate(node: &mut Node, io: &Io) {
+    match node {
+        Node::Seq { items, .. } => items.iter_mut().for_each(|n| annotate(n, io)),
+        Node::And { left, right, .. } | Node::Or { left, right, .. } => {
+            annotate(left, io);
+            annotate(right, io);
+        }
+        Node::Pipeline { stages, .. } => {
+            let last = stages.len().saturating_sub(1);
+            for (i, stage) in stages.iter_mut().enumerate() {
+                let stage_io = Io {
+                    stdin: if i == 0 {
+                        io.stdin.clone()
+                    } else {
+                        Stdin::Pipe
+                    },
+                    piped_out: i < last || io.piped_out,
+                    stdout_to: if i < last { None } else { io.stdout_to.clone() },
+                    ..fresh(io)
+                };
+                annotate(stage, &stage_io);
+            }
+        }
+        Node::Command(cmd) => command(cmd, io),
+        Node::Subshell { body, .. } | Node::Background { body, .. } => annotate(body, io),
+        Node::FunctionDef { body, .. } => annotate(body, &fresh(io)),
+        Node::Group {
+            body, redirects, ..
+        } => {
+            let inner = with_redirects(io, redirects);
+            annotate(body, &inner);
+        }
+        Node::Loop {
+            condition,
+            body,
+            redirects,
+            ..
+        } => {
+            let inner = with_redirects(io, redirects);
+            if let Some(c) = condition {
+                annotate(c, &inner);
+            }
+            annotate(body, &inner);
+        }
+        Node::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            for b in branches {
+                annotate(&mut b.condition, io);
+                annotate(&mut b.body, io);
+            }
+            if let Some(e) = else_body {
+                annotate(e, io);
+            }
+        }
+        Node::Case { arms, .. } => {
+            for arm in arms.iter_mut().filter_map(|a| a.body.as_mut()) {
+                annotate(arm, io);
+            }
+        }
+        Node::Opaque { .. } => {}
+    }
+}
+
+/// The io of a block with its own redirects (`{ …; } > f`, `while …; done < f`).
+fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
+    let mut inner = io.clone();
+    for r in redirects {
+        let Some(t) = &r.target else { continue };
+        match r.kind {
+            RedirectKind::Read => inner.stdin = Stdin::File(t.clone()),
+            RedirectKind::Heredoc | RedirectKind::Herestring => {
+                inner.stdin = Stdin::Text(t.clone())
+            }
+            RedirectKind::Write | RedirectKind::WriteAll if r.fd.is_none_or(|fd| fd == 1) => {
+                inner.stdout_to = Some((t.clone(), false));
+            }
+            RedirectKind::Append if r.fd.is_none_or(|fd| fd == 1) => {
+                inner.stdout_to = Some((t.clone(), true));
+            }
+            _ => {}
+        }
+    }
+    inner
+}
+
+fn command(cmd: &mut Command, io: &Io) {
+    let mut io = with_redirects(io, &cmd.redirects);
+    for w in &cmd.wrappers {
+        if let Some(r) = w.strip_prefix("xargs -I ") {
+            io.placeholder = Some((r.to_string(), "each input"));
+        } else if w == "xargs" {
+            io.args_from_stdin = true;
+        }
+    }
+    let mut op = ops::describe(cmd, &io);
+    if let Some(op) = op.as_mut() {
+        apply_output(cmd, &io, op);
+    }
+    cmd.op = op;
+
+    for s in &mut cmd.substitutions {
+        annotate(
+            s,
+            &Io {
+                piped_out: true,
+                ..fresh(&io)
+            },
+        );
+    }
+    if let Some(inner) = cmd.inner.as_mut() {
+        let name = cmd.argv.first().map_or("", |w| w.text.as_str());
+        let inner_io = if name == "find" {
+            Io {
+                placeholder: Some(("{}".into(), "each found file")),
+                ..fresh(&io)
+            }
+        } else {
+            Io {
+                stdin: if matches!(io.stdin, Stdin::Text(_)) {
+                    Stdin::Terminal
+                } else {
+                    io.stdin.clone()
+                },
+                piped_out: io.piped_out,
+                stdout_to: io.stdout_to.clone(),
+                ..fresh(&io)
+            }
+        };
+        annotate(inner, &inner_io);
+    }
+}
+
+/// A default io that keeps what holds for the whole flow.
+fn fresh(io: &Io) -> Io {
+    Io {
+        base_cwd: io.base_cwd.clone(),
+        ..Io::default()
+    }
+}
+
+fn is_null(w: &Word) -> bool {
+    w.text == "/dev/null"
+}
+
+/// Folds `> file` / `>> file` into the operation.
+fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
+    let Some((target, append)) = io.stdout_to.clone() else {
+        return;
+    };
+    // A redirect on a dup (`2>&1`) or stderr-only doesn't count; with_redirects already
+    // filtered those.
+    if is_null(&target) {
+        op.phrase.push_str(" (output discarded)");
+        op.outputs.retain(|t| *t != Target::Stdout);
+        return;
+    }
+    let file = target.text.clone();
+    op.outputs.retain(|t| *t != Target::Stdout);
+    op.outputs.push(Target::Path {
+        path: file.clone(),
+        resolved: path::join(cmd.cwd.as_deref(), &file),
+        glob: false,
+        dynamic: target.dynamic,
+    });
+    if op.category == Category::Print {
+        op.category = Category::Write;
+        let verb = if append { "append" } else { "write" };
+        let rest = op
+            .phrase
+            .strip_prefix("print ")
+            .unwrap_or(&op.phrase)
+            .to_string();
+        op.phrase = format!("{verb} {rest} to {file}");
+        op.short = format!("{verb} {file}");
+    } else if op.category == Category::Other && cmd.argv.is_empty() && cmd.env.is_empty() {
+        // A bare redirect: `> file`.
+        op.category = Category::Write;
+        op.phrase = format!("empty {file}");
+        op.short = op.phrase.clone();
+    } else {
+        let verb = if append { "append to" } else { "save to" };
+        op.phrase = format!("{}, {verb} {file}", op.phrase);
+    }
+}

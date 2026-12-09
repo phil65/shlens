@@ -1,0 +1,1112 @@
+"""Pydantic models of the shlens flow (generated from the Rust JSON Schema: do not edit).
+
+Regenerate with `uv run python scripts/generate_models.py`.
+"""
+
+from enum import StrEnum
+from typing import Annotated, Literal
+from pydantic import BaseModel, Field
+
+
+class Category(StrEnum):
+    """
+    - `read`: Show file contents (cat, head, tail, …).
+    - `search`: Search text (grep, rg).
+    - `find`: Find or list files (find, ls, tree, …).
+    - `edit`: Change files in place (sed -i, yq -i).
+    - `transform`: Transform a text stream (sort, cut, awk, sed without -i, …).
+    - `query`: Query structured data (jq, yq, xan, sqlite3).
+    - `compare`: Compare or checksum (diff, comm, sha256sum).
+    - `write`: Create or write files (> file, tee, touch, mkdir, cp).
+    - `print`: Print text (echo, printf, date, …).
+    - `archive`: Pack, unpack, encode (tar, gzip, base64).
+    - `fetch`: Network (curl, wget).
+    - `run_code`: Run code (python, node, sh scripts).
+    - `navigate`: Change directory or shell state (cd, export).
+    """
+
+    move = "move"
+    delete = "delete"
+    other = "other"
+    read = "read"
+    search = "search"
+    find_ = "find"
+    edit = "edit"
+    transform = "transform"
+    query = "query"
+    compare = "compare"
+    write = "write"
+    print = "print"
+    archive = "archive"
+    fetch = "fetch"
+    run_code = "run_code"
+    navigate = "navigate"
+
+
+class StartCondition(BaseModel):
+    """
+    The first step of its block.
+    """
+
+    kind: Literal["start"]
+
+
+class NextCondition(BaseModel):
+    """
+    After the previous step, whatever its result (`;`, newline).
+    """
+
+    kind: Literal["next"]
+
+
+class OnSuccessCondition(BaseModel):
+    """
+    Only if the given steps (groups) succeeded (`&&`).
+    """
+
+    after: list[int]
+    kind: Literal["on_success"]
+
+
+class OnFailureCondition(BaseModel):
+    """
+    Only if the given steps (groups) failed (`||`).
+    """
+
+    after: list[int]
+    kind: Literal["on_failure"]
+
+
+class PipeCondition(BaseModel):
+    """
+    Reads the output of the given step (by id) (`|`).
+    """
+
+    from_: Annotated[int, Field(alias="from")]
+    kind: Literal["pipe"]
+
+
+class SearchDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    fixed: bool
+    ignore_case: bool
+    invert: bool
+    kind: Literal["search"]
+    pattern: str
+
+
+class ReplaceDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    global_: Annotated[bool, Field(alias="global")]
+    kind: Literal["replace"]
+    pattern: str
+    replacement: str
+
+
+class QueryDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    expression: str
+    kind: Literal["query"]
+    language: str
+    """
+    `jq`, `yq`, `xan`, `sql`.
+    """
+
+
+class FindDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    file_type: str | None = None
+    """
+    `file`, `dir`, or `None` for any.
+    """
+    kind: Literal["find"]
+    names: list[str]
+
+
+class CodeDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    kind: Literal["code"]
+    language: str
+    source: str | None = None
+
+
+class FetchDetails(BaseModel):
+    """
+    Per-category details of an operation.
+    """
+
+    kind: Literal["fetch"]
+    method: str
+    url: str
+
+
+class EdgeKind(StrEnum):
+    """
+    - `pipe`: stdout → stdin (`|`).
+    - `file`: One step writes a file a later step reads.
+    - `substitution`: The output of `$(…)` becomes part of a command.
+    - `each`: `find -exec`: runs once for each result.
+    """
+
+    pipe = "pipe"
+    file = "file"
+    substitution = "substitution"
+    each = "each"
+
+
+class Files(BaseModel):
+    """
+    Paths touched by the flow, resolved against each command's working directory.
+    """
+
+    deleted: list[str]
+    read: list[str]
+    written: list[str]
+
+
+class GraphNode(BaseModel):
+    category: Category | None = None
+    group: int
+    id: int
+    """
+    The step id.
+    """
+    label: str
+
+
+class LoopKind(StrEnum):
+    for_ = "for"
+    while_ = "while"
+    until = "until"
+
+
+class RedirectKind(StrEnum):
+    """
+    - `read`: `<`
+    - `write`: `>`, `>|`
+    - `append`: `>>`
+    - `write_all`: `&>`, `&>>`: stdout and stderr to a file
+    - `dup`: `>&`, `<&`: duplicate a descriptor (`2>&1`)
+    - `heredoc`: `<<`, `<<-`
+    - `herestring`: `<<<`
+    """
+
+    read = "read"
+    write = "write"
+    append = "append"
+    write_all = "write_all"
+    dup = "dup"
+    heredoc = "heredoc"
+    herestring = "herestring"
+
+
+class Span(BaseModel):
+    """
+    Byte range into the source command.
+    """
+
+    end: int
+    start: int
+
+
+class PathTarget(BaseModel):
+    """
+    A file or directory path (possibly a glob or dynamic), resolved against the
+    command's working directory when that is known.
+    """
+
+    dynamic: bool
+    glob: bool
+    kind: Literal["path"]
+    path: str
+    resolved: str
+
+
+class StdinTarget(BaseModel):
+    """
+    Data from the previous pipeline stage, a heredoc or the terminal.
+    """
+
+    kind: Literal["stdin"]
+
+
+class StdoutTarget(BaseModel):
+    """
+    Something an operation reads or writes.
+    """
+
+    kind: Literal["stdout"]
+
+
+class UrlTarget(BaseModel):
+    """
+    Something an operation reads or writes.
+    """
+
+    kind: Literal["url"]
+    url: str
+
+
+class Word(BaseModel):
+    """
+    A shell word.
+    """
+
+    dynamic: bool
+    """
+    True when the value is only known at runtime (contains an expansion).
+    """
+    glob: bool
+    """
+    True when it is an unquoted glob pattern (`*.py`).
+    """
+    span: Span
+    text: str
+    """
+    The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
+    """
+
+
+class Assignment(BaseModel):
+    name: str
+    value: Word | None = None
+
+
+class LoopBlock(BaseModel):
+    """
+    Body of a `for` / `while` / `until` loop.
+    """
+
+    items: list[str] | None = None
+    kind: Literal["loop"]
+    loop_kind: LoopKind
+    span: Span
+    variable: str | None = None
+
+
+class LoopConditionBlock(BaseModel):
+    """
+    The condition of a `while` / `until` loop.
+    """
+
+    kind: Literal["loop_condition"]
+    loop_kind: LoopKind
+    span: Span
+
+
+class IfConditionBlock(BaseModel):
+    """
+    The condition of an `if` (branch 0) or `elif` (branch 1, 2, …).
+    """
+
+    branch: int
+    kind: Literal["if_condition"]
+    span: Span
+
+
+class IfBodyBlock(BaseModel):
+    """
+    The body run when that condition succeeded.
+    """
+
+    branch: int
+    kind: Literal["if_body"]
+    span: Span
+
+
+class ElseBlock(BaseModel):
+    """
+    A block enclosing steps.
+    """
+
+    kind: Literal["else"]
+    span: Span
+
+
+class CaseArmBlock(BaseModel):
+    """
+    A block enclosing steps.
+    """
+
+    kind: Literal["case_arm"]
+    patterns: list[str]
+    span: Span
+    subject: str
+
+
+class SubshellBlock(BaseModel):
+    """
+    A block enclosing steps.
+    """
+
+    kind: Literal["subshell"]
+    span: Span
+
+
+class BackgroundBlock(BaseModel):
+    """
+    A block enclosing steps.
+    """
+
+    kind: Literal["background"]
+    span: Span
+
+
+class FunctionBlock(BaseModel):
+    """
+    A function body (runs when called).
+    """
+
+    kind: Literal["function"]
+    name: str
+    span: Span
+
+
+class SubstitutionBlock(BaseModel):
+    """
+    `$(…)` / `<(…)` whose output the command `of` uses.
+    """
+
+    kind: Literal["substitution"]
+    of: int
+    span: Span
+
+
+class InnerBlock(BaseModel):
+    """
+    Code a command runs: `sh -c`, `bash <<EOF`, `find -exec`.
+    """
+
+    each: str | None = None
+    """
+    "each found file" for `find -exec`.
+    """
+    kind: Literal["inner"]
+    of: int
+    span: Span
+
+
+class Edge(BaseModel):
+    from_: Annotated[int, Field(alias="from")]
+    kind: EdgeKind
+    label: str | None = None
+    """
+    The file for `file` edges.
+    """
+    to: int
+
+
+class Embedded(BaseModel):
+    language: str
+    """
+    `python`, `javascript`, `bash`, `jq`, `awk`, `sql`, or `text`.
+    """
+    source: str
+    span: Span
+
+
+class Graph(BaseModel):
+    """
+    Data flow between steps.
+    """
+
+    edges: list[Edge]
+    nodes: list[GraphNode]
+
+
+class OpaqueNode(BaseModel):
+    """
+    Something shlens could not parse (unfinished input, unsupported syntax).
+    """
+
+    span: Span
+    text: str
+    type: Literal["opaque"]
+
+
+class Operation(BaseModel):
+    """
+    What a command does, in plain terms.
+    """
+
+    category: Category
+    details: (
+        SearchDetails
+        | ReplaceDetails
+        | QueryDetails
+        | FindDetails
+        | CodeDetails
+        | FetchDetails
+        | None
+    ) = None
+    inputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget]
+    outputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget]
+    phrase: str
+    """
+    Full description: "replace `a` with `b` in main.rs".
+    """
+    short: str
+    """
+    Compact form for one-line summaries: "replace `a`".
+    """
+
+
+class Redirect(BaseModel):
+    fd: int | None = None
+    """
+    File descriptor if given (`2>`).
+    """
+    kind: RedirectKind
+    span: Span
+    target: Word | None = None
+    """
+    File name, fd number (for `>&`), or herestring value.
+    """
+
+
+class Step(BaseModel):
+    """
+    One command of the flow, flattened.
+    """
+
+    argv: list[str]
+    """
+    The command name and arguments (after wrappers); empty for unparsed parts.
+    """
+    blocks: list[
+        LoopBlock
+        | LoopConditionBlock
+        | IfConditionBlock
+        | IfBodyBlock
+        | ElseBlock
+        | CaseArmBlock
+        | SubshellBlock
+        | BackgroundBlock
+        | FunctionBlock
+        | SubstitutionBlock
+        | InnerBlock
+    ]
+    """
+    Enclosing blocks, outermost first (loops, branches, subshells, …).
+    """
+    condition: (
+        StartCondition
+        | NextCondition
+        | OnSuccessCondition
+        | OnFailureCondition
+        | PipeCondition
+    )
+    """
+    How this step is reached from the step before it in the same block.
+    """
+    cwd: str | None = None
+    """
+    Working directory, relative to where the command starts (`None`: unchanged).
+    """
+    embedded: Embedded | None = None
+    """
+    Embedded code (heredoc, `python -c`).
+    """
+    group: int
+    """
+    The numbered step it belongs to (pipeline stages share it).
+    """
+    id: int
+    """
+    The command id (unique, source order); 0 for unparsed parts.
+    """
+    negated: bool
+    """
+    `! cmd`: the exit status of this step (the last of its pipeline) is inverted.
+    """
+    op: Operation | None = None
+    """
+    What it does; `None` for unknown commands and unparsed parts.
+    """
+    opaque: bool
+    """
+    True for a part shlens could not parse.
+    """
+    phrase: str
+    """
+    The text to show: the operation's phrase, or "run `cmd`" for unknown commands.
+    """
+    short: str
+    """
+    Compact form for one-line summaries.
+    """
+    span: Span
+    text: str
+    """
+    The source text of the step.
+    """
+    wrappers: list[str]
+    """
+    Wrappers removed from the front (`xargs`, `timeout`, …).
+    """
+
+
+class Analysis(BaseModel):
+    files: Files
+    flow: Flow
+    graph: Graph
+    steps: list[Step]
+
+
+class CaseArm(BaseModel):
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+        | None
+    ) = None
+    patterns: list[str]
+
+
+class Command(BaseModel):
+    """
+    A simple command, with what it does.
+    """
+
+    argv: list[Word]
+    """
+    Name and arguments, after wrappers (`xargs`, `timeout`, `env`, …) are removed.
+    """
+    cwd: str | None = None
+    """
+    Where the command runs.
+    """
+    embedded: Embedded | None = None
+    """
+    Code in another language passed in a heredoc or `-c`/`-e` argument.
+    """
+    env: list[Assignment]
+    """
+    `VAR=value` assignments in front of the command (or a bare assignment).
+    """
+    group: int
+    """
+    The numbered step this command belongs to (all stages of a pipeline share it).
+    """
+    id: int
+    """
+    Unique per flow, in source order (the step id).
+    """
+    inner: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+        | None
+    ) = None
+    """
+    A nested flow the command runs: `sh -c '…'`, `bash <<EOF`, `find -exec …`.
+    """
+    op: Operation | None = None
+    """
+    What it does; `None` for unknown commands.
+    """
+    redirects: list[Redirect]
+    span: Span
+    substitutions: list[
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    ]
+    """
+    `$(…)` and `<(…)` inside the arguments, as nested flows.
+    """
+    wrappers: list[str]
+    """
+    Wrappers in front of the command, outermost first (e.g. `["xargs"]`).
+    """
+
+
+class Flow(BaseModel):
+    """
+    The result of [`crate::parse`].
+    """
+
+    complete: bool
+    """
+    False when the input is unfinished or has syntax errors (e.g. a tool call still
+    streaming in); the unparsable parts are `opaque` nodes.
+    """
+    cwd: str | None = None
+    """
+    Working directory the command starts in, if given to the parser.
+    """
+    root: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    source: str
+    """
+    The command as given.
+    """
+
+
+class IfBranch(BaseModel):
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    condition: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+
+
+class SeqNode(BaseModel):
+    """
+    Runs one after the other, regardless of success (`a; b`, newlines).
+    """
+
+    items: list[
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    ]
+    span: Span
+    type: Literal["seq"]
+
+
+class AndNode(BaseModel):
+    """
+    `right` runs only if `left` succeeds (`a && b`).
+    """
+
+    left: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    right: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    span: Span
+    type: Literal["and"]
+
+
+class OrNode(BaseModel):
+    """
+    `right` runs only if `left` fails (`a || b`).
+    """
+
+    left: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    right: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    span: Span
+    type: Literal["or"]
+
+
+class PipelineNode(BaseModel):
+    """
+    Output of each stage is the input of the next (`a | b | c`).
+    """
+
+    group: int
+    negated: bool
+    span: Span
+    stages: list[
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    ]
+    type: Literal["pipeline"]
+
+
+class SubshellNode(BaseModel):
+    """
+    `( … )`: runs in a subshell, directory changes inside don't leak out.
+    """
+
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    span: Span
+    type: Literal["subshell"]
+
+
+class GroupNode(BaseModel):
+    """
+    `{ …; }`: grouping only (usually for a shared redirect).
+    """
+
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    redirects: list[Redirect]
+    span: Span
+    type: Literal["group"]
+
+
+class LoopNode(BaseModel):
+    """
+    `for`, `while`, `until`.
+    """
+
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    condition: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+        | None
+    ) = None
+    """
+    The condition of a `while`/`until` loop.
+    """
+    items: list[Word] | None = None
+    """
+    The items of a `for … in` loop; `None` for `while`/`until` and `for (( ))`.
+    """
+    kind: LoopKind
+    redirects: list[Redirect]
+    span: Span
+    type: Literal["loop"]
+    variable: str | None = None
+    """
+    Loop variable (`for f in …`).
+    """
+
+
+class IfNode(BaseModel):
+    """
+    One node of the flow tree.
+    """
+
+    branches: list[IfBranch]
+    else_body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+        | None
+    ) = None
+    span: Span
+    type: Literal["if"]
+
+
+class CaseNode(BaseModel):
+    """
+    One node of the flow tree.
+    """
+
+    arms: list[CaseArm]
+    span: Span
+    subject: Word
+    type: Literal["case"]
+
+
+class FunctionDefNode(BaseModel):
+    """
+    One node of the flow tree.
+    """
+
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    name: str
+    span: Span
+    type: Literal["function_def"]
+
+
+class BackgroundNode(BaseModel):
+    """
+    `a &`: runs in the background.
+    """
+
+    body: (
+        SeqNode
+        | AndNode
+        | OrNode
+        | PipelineNode
+        | CommandNode
+        | SubshellNode
+        | GroupNode
+        | LoopNode
+        | IfNode
+        | CaseNode
+        | FunctionDefNode
+        | BackgroundNode
+        | OpaqueNode
+    )
+    """
+    One node of the flow tree.
+    """
+    span: Span
+    type: Literal["background"]
+
+
+class CommandNode(Command):
+    """
+    One node of the flow tree.
+    """
+
+    type: Literal["command"]
+
+
+Analysis.model_rebuild()
+CaseArm.model_rebuild()
+Command.model_rebuild()
+Flow.model_rebuild()
+IfBranch.model_rebuild()
+SeqNode.model_rebuild()
+AndNode.model_rebuild()
+OrNode.model_rebuild()
+PipelineNode.model_rebuild()
+SubshellNode.model_rebuild()
+GroupNode.model_rebuild()
+LoopNode.model_rebuild()
+IfNode.model_rebuild()
+FunctionDefNode.model_rebuild()
+BackgroundNode.model_rebuild()
+CommandNode.model_rebuild()

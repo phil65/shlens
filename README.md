@@ -1,0 +1,117 @@
+# shlens
+
+See what a shell command does before it runs.
+
+Agents send long chained shell commands. shlens parses one into a structured **flow**:
+which operations run, in which order, under which condition, and where data goes.
+Each command becomes an operation in plain terms. `sed -i 's/a/b/' f` is "replace `a`
+with `b` in f", and `jq '.items[]' x.json` is "query JSON".
+
+shlens describes commands; it doesn't judge them. It is not a security tool.
+
+```console
+$ shlens explain "cd src && rg -l 'old_name' | xargs sed -i 's/old_name/new_name/g' && cat out.json | jq '.items[].id'"
+in src
+① search src for `old_name`, list matching files
+  → replace `old_name` with `new_name` in each listed file
+② then read out.json
+  → query JSON: `.items[].id`
+```
+
+## One parse, several views
+
+`parse()` returns a `Flow`: the tree of the command's structure with an operation on
+every command. Everything else is derived from it:
+
+| View | What | For |
+|---|---|---|
+| `flow` (tree) | the structure: sequence, `&&` / `\|\|`, pipelines, loops, subshells, with spans | exact rendering, tooling |
+| `steps()` | flat list of commands, each with its operation, its condition ("then", "if ① fails", "reads the output of …") and the blocks around it (loop, branch, subshell, `$(…)`) | chat UIs: one row per step |
+| `graph()` | data flow: steps as nodes, edges for pipes, files (written by one step, read by a later one), `$(…)` and `find -exec` | visualising where data goes |
+| `files()` | files and folders read / written / deleted, resolved against each step's working directory | ACP `locations`, "touched files" lists |
+| `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
+| `render()` | the text tree shown above | CLI, logs, hooks |
+
+Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
+unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
+
+## Python
+
+```python
+import shlens
+
+flow = shlens.parse("find . -name '*.py' | xargs grep -l TODO | head -5")
+
+flow.summary()
+# 'find `*.py` files, search for `TODO`, first 5 lines'
+
+for step in flow.steps():
+    print(step.group, step.condition.kind, step.op.category if step.op else None, step.phrase)
+# 1 start find   find `*.py` files under the current folder
+# 1 pipe  search search each listed file for `TODO`, list matching files
+# 1 pipe  read   keep the first 5 lines
+
+flow.files()
+# Files(read=['.'], written=[], deleted=[])
+
+flow.model_dump_json()   # the full tree (pydantic models, generated from the JSON Schema)
+```
+
+`shlens.parse(command, cwd="/repo")` resolves the paths in `files()` against `/repo`.
+
+## Rust
+
+```rust
+let flow = shlens::parse("cd src && sed -i 's/a/b/' main.rs");
+
+println!("{}", flow.render());
+for step in flow.steps() {
+    println!("{:?} {}", step.op.as_ref().map(|o| o.category), step.phrase);
+}
+let json = serde_json::to_string(&flow)?;   // JSON Schema: shlens::schema()
+```
+
+## Operations
+
+Every known command maps to an `Operation`:
+
+```text
+category   read | search | find | edit | transform | query | compare | write | print
+           | move | delete | archive | fetch | run_code | navigate | other
+phrase     "replace `a` with `b` in main.rs"
+short      "replace `a`"                      (for summaries)
+inputs     files, dirs, stdin, URLs
+outputs    files written (incl. in-place edits and redirects), stdout
+details    per-category fields: pattern, replacement, query, language, …
+```
+
+Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bash)
+(grep, rg, sed, awk, jq, yq, xan, sqlite3, find, xargs, tar, curl, python3, …), plus shell
+builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`, `env` and
+`time` are unwrapped and described by the command they run; `sh -c '…'`, `bash <<EOF`
+and `find -exec` are parsed as nested flows. Unknown commands keep their argv and no
+operation (shown as "run `git push`"). Code in heredocs and `python -c` is kept as
+embedded code with its language.
+
+The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
+`files()` are resolved against where each command actually runs.
+
+## Command line
+
+```console
+$ shlens explain '<cmd>'                 # text tree
+$ shlens explain -f summary '<cmd>'      # one line
+$ shlens explain -f json|steps|graph|files '<cmd>'
+$ echo '<cmd>' | shlens explain          # from stdin
+$ shlens schema                          # JSON Schema
+```
+
+## Crates and packages
+
+| | |
+|---|---|
+| `shlens` | Rust core (crate) |
+| `shlens-cli` | the `shlens` binary |
+| `shlens` (PyPI) | Python bindings with pydantic models; also installs the `shlens` command |
+
+Bash only. MIT.

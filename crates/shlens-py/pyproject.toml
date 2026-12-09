@@ -1,0 +1,50 @@
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "shlens"
+description = "See what a shell command does before it runs: parse shell commands into a readable flow of operations"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14"
+dynamic = ["version"]
+dependencies = ["pydantic>=2.12"]
+keywords = ["shell", "bash", "agents", "explain", "parser"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: System :: Shells",
+    "Typing :: Typed",
+]
+
+[project.scripts]
+shlens = "shlens._cli:main"
+
+[project.urls]
+Homepage = "https://github.com/phil65/shlens"
+Repository = "https://github.com/phil65/shlens"
+Issues = "https://github.com/phil65/shlens/issues"
+
+[dependency-groups]
+dev = ["pytest>=9.2", "datamodel-code-generator==0.110.0", "ruff==0.17.6"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "python"
+module-name = "shlens._shlens"
+
+[tool.ruff]
+line-length = 100
+preview = true
+extend-exclude = ["python/shlens/models.py"]
+
+[tool.ruff.lint]
+select = ["ANN", "B", "E", "F", "I", "PL", "PT", "RUF", "SIM", "TC", "UP", "W"]
+ignore = ["any-type", "magic-value-comparison", "ambiguous-unicode-character-string"]

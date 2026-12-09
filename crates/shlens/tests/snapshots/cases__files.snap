@@ -1,0 +1,189 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"find . -name '*.py'\",\n\"find src -type f -name '*.rs' -newer Cargo.toml\",\n\"find . -type d -name node_modules -prune\",\n\"find /tmp -name '*.log' -mtime +7 -delete\", \"find . -maxdepth 1 -type d\",\n\"find . -name '*.pyc' -exec rm {} +\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.py' | xargs grep -l TODO | head -5\", \"ls\", \"ls -la ~/dev\",\n\"ls -t logs | head -1\", \"tree -L 2 src\", \"du -sh .venv\",\n\"stat -c %s file.bin\", \"file image.png\", \"which python3\",\n\"mkdir -p build/out\", \"mktemp -d\", \"touch .keep\", \"rm -rf build dist\",\n\"rm a.txt\", \"rmdir empty\", \"cp -r src backup/\", \"cp a.txt b.txt\",\n\"mv old.py new.py\", \"mv *.log logs/\",\n\"ln -s ../shared/config.toml config.toml\", \"chmod +x run.sh\",\n\"echo hello > greeting.txt\", \"echo more >> notes.txt\", \"printf '%s\\\\n' a b c\",\n\"cat > notes.md <<'EOF'\\n# Notes\\n\\nline\\nEOF\",\n\"some_command | tee output.log\", \"split -l 1000 big.csv part_\",\n\"tar czf backup.tar.gz src docs\", \"tar -xzf release.tar.gz -C /opt\",\n\"tar tf archive.tar\", \"gzip -k data.json\", \"gunzip logs.gz\",\n\"base64 -d token.b64\", \"rg -l old | xargs sed -i 's/old/new/g'\",\n\"ls *.txt | xargs -I {} cp {} backup/{}\", \"xargs rm < files.txt\",])"
+---
+$ find . -name '*.py'
+① find `*.py` files under the current folder
+  summary: find `*.py` files
+
+$ find src -type f -name '*.rs' -newer Cargo.toml
+① find `*.rs` files under src (modified after Cargo.toml)
+  summary: find `*.rs` files
+
+$ find . -type d -name node_modules -prune
+① find `node_modules` folders under the current folder
+  summary: find `node_modules` folders
+
+$ find /tmp -name '*.log' -mtime +7 -delete
+① delete `*.log` files under /tmp (modified more than 7 days ago)
+  summary: delete `*.log` files
+
+$ find . -maxdepth 1 -type d
+① find folders under the current folder (not in subfolders)
+  summary: find folders
+
+$ find . -name '*.pyc' -exec rm {} +
+① find `*.pyc` files under the current folder
+for each found file:
+   ② delete each found file
+  summary: find `*.pyc` files, delete each found file
+
+$ find . -name '*.md' -exec grep -l TODO {} \;
+① find `*.md` files under the current folder
+for each found file:
+   ② search each found file for `TODO`, list matching files
+  summary: find `*.md` files, search for `TODO`
+
+$ find . -name '*.py' | xargs grep -l TODO | head -5
+① find `*.py` files under the current folder
+  → search each listed file for `TODO`, list matching files
+  → keep the first 5 lines
+  summary: find `*.py` files, search for `TODO`, first 5 lines
+
+$ ls
+① list the current folder
+  summary: list the current folder
+
+$ ls -la ~/dev
+① list ~/dev (with details, including hidden files)
+  summary: list ~/dev
+
+$ ls -t logs | head -1
+① list logs (newest first)
+  → keep the first line
+  summary: list logs, first line
+
+$ tree -L 2 src
+① show the folder tree of src (2 levels deep)
+  summary: show tree
+
+$ du -sh .venv
+① measure the size of .venv
+  summary: disk usage
+
+$ stat -c %s file.bin
+① show file details of file.bin
+  summary: file details
+
+$ file image.png
+① detect the file type of image.png
+  summary: file type
+
+$ which python3
+① locate the command `python3`
+  summary: locate command
+
+$ mkdir -p build/out
+① create folder build/out
+  summary: create build/out
+
+$ mktemp -d
+① create a temporary folder
+  summary: temp folder
+
+$ touch .keep
+① create .keep or update its timestamp
+  summary: touch .keep
+
+$ rm -rf build dist
+① delete build and dist (with everything inside)
+  summary: delete build and dist
+
+$ rm a.txt
+① delete a.txt
+  summary: delete a.txt
+
+$ rmdir empty
+① delete the empty folder empty
+  summary: delete empty
+
+$ cp -r src backup/
+① copy src to backup/ (with everything inside)
+  summary: copy src
+
+$ cp a.txt b.txt
+① copy a.txt to b.txt
+  summary: copy a.txt
+
+$ mv old.py new.py
+① rename old.py to new.py
+  summary: rename old.py
+
+$ mv *.log logs/
+① move *.log to logs/
+  summary: move *.log
+
+$ ln -s ../shared/config.toml config.toml
+① create a symlink config.toml pointing to ../shared/config.toml
+  summary: link config.toml
+
+$ chmod +x run.sh
+① make run.sh executable
+  summary: permissions
+
+$ echo hello > greeting.txt
+① write `hello` to greeting.txt
+  summary: write greeting.txt
+
+$ echo more >> notes.txt
+① append `more` to notes.txt
+  summary: append notes.txt
+
+$ printf '%s\n' a b c
+① print `a b c` formatted as `%s\n`
+  summary: print
+
+$ cat > notes.md <<'EOF'
+# Notes
+
+line
+EOF
+① write 3 lines of text to notes.md
+  summary: write notes.md
+
+$ some_command | tee output.log
+① run `some_command`
+  → write the input to output.log and pass it on
+  summary: some_command, write output.log
+
+$ split -l 1000 big.csv part_
+① split big.csv into pieces of 1000 lines
+  summary: split
+
+$ tar czf backup.tar.gz src docs
+① pack src and docs into backup.tar.gz
+  summary: pack backup.tar.gz
+
+$ tar -xzf release.tar.gz -C /opt
+① unpack release.tar.gz into /opt
+  summary: unpack release.tar.gz
+
+$ tar tf archive.tar
+① list the contents of archive.tar
+  summary: list archive.tar
+
+$ gzip -k data.json
+① compress data.json (keeping the original)
+  summary: compress
+
+$ gunzip logs.gz
+① decompress logs.gz
+  summary: decompress
+
+$ base64 -d token.b64
+① decode token.b64 from base64
+  summary: base64
+
+$ rg -l old | xargs sed -i 's/old/new/g'
+① search the current folder for `old`, list matching files
+  → replace `old` with `new` in each listed file
+  summary: search for `old`, replace `old`
+
+$ ls *.txt | xargs -I {} cp {} backup/{}
+① list *.txt
+  → copy each input to backup/<each input>
+  summary: list *.txt, copy each input
+
+$ xargs rm < files.txt
+① delete each file listed in files.txt
+  summary: delete each file listed in files.txt
