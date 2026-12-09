@@ -48,4 +48,12 @@ jobs:
       - name: Publish to npm
         if: github.event_name == 'release'
         working-directory: crates/shlens-wasm/npm
-        run: npm publish --provenance --access public
+        run: |
+          # 0.1.0 was published by hand (npm only takes a trusted publisher for an existing
+          # package): skip a version that is already there instead of failing the release.
+          version=$(node -p "require('./package.json').version")
+          if npm view "shlens@$version" version >/dev/null 2>&1; then
+            echo "shlens@$version is already on npm, skipping"
+          else
+            npm publish --provenance --access public
+          fi
