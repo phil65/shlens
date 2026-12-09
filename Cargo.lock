@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "shlens"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "insta",
  "schemars",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "shlens-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "shlens-py"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pyo3",
  "serde_json",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "shlens-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "shlens",
