@@ -6,8 +6,8 @@ condition, and where data goes. Each command becomes an **operation** in plain t
 `sed -i 's/a/b/' f` is "search & replace in f", `jq '.items[]' x.json` is "query JSON",
 `grep -rn foo src` is "search src for foo".
 
-Status (2026-12-09): milestones 1–4 built (core, CLI, Python bindings, release workflow);
-not yet pushed or released. Next: milestone 5 (Claude Code hook, ACP `_meta` in acptui).
+Status (2026-12-09): milestones 1–4 built (core, CLI, Python bindings, release workflows)
+plus the wasm/npm package; pushed, not released. Next: milestone 5 (Claude Code hook, ACP `_meta` in acptui).
 
 ## Scope
 

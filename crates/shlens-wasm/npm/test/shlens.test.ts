@@ -1,0 +1,41 @@
+import { expect, test } from "bun:test";
+import { parse, schema, version } from "../dist/index.js";
+
+test("parse returns the flow with its views", () => {
+  const flow = parse("cd src && rg -l old_name | xargs sed -i 's/old_name/new_name/g'");
+  expect(flow.complete).toBe(true);
+  expect(flow.root.type).toBe("and");
+  expect(flow.render().startsWith("in src\n")).toBe(true);
+  expect(flow.summary()).toBe("search for `old_name`, replace `old_name`");
+  const steps = flow.steps();
+  expect(steps.map((s) => s.argv[0])).toEqual(["cd", "rg", "sed"]);
+  expect(steps[2].condition).toEqual({ kind: "pipe", from: steps[1].id });
+  expect(steps[2].op?.category).toBe("edit");
+  expect(steps[2].op?.details).toEqual({
+    kind: "replace",
+    pattern: "old_name",
+    replacement: "new_name",
+    global: true,
+  });
+});
+
+test("files and graph resolve against cwd", () => {
+  const flow = parse("echo x > a.txt && sort a.txt > b.txt && rm a.txt", "/repo");
+  expect(flow.files()).toEqual({
+    read: ["/repo/a.txt"],
+    written: ["/repo/a.txt", "/repo/b.txt"],
+    deleted: ["/repo/a.txt"],
+  });
+  expect(flow.graph().edges.map((e) => [e.kind, e.label])).toEqual([["file", "/repo/a.txt"]]);
+});
+
+test("incomplete input", () => {
+  const flow = parse('grep -rn foo src && echo "unfinished');
+  expect(flow.complete).toBe(false);
+  expect(flow.steps()[0].phrase).toBe("search src for `foo`");
+});
+
+test("schema and version", () => {
+  expect(Object.keys(schema().$defs as object)).toContain("Flow");
+  expect(version()).toMatch(/^\d+\.\d+\.\d+/);
+});

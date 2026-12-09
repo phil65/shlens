@@ -1,0 +1,35 @@
+{
+  "name": "shlens",
+  "version": "0.1.0",
+  "description": "See what a shell command does before it runs: shell commands as a readable flow of operations (Rust core, WebAssembly)",
+  "keywords": ["shell", "bash", "agents", "explain", "parser", "wasm"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil65/shlens.git",
+    "directory": "crates/shlens-wasm/npm"
+  },
+  "homepage": "https://github.com/phil65/shlens",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "README.md"],
+  "sideEffects": false,
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "check-types": "bun scripts/build.ts --check-types",
+    "test": "bun test && node --test test/node.test.mjs"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "binaryen": "^132.0.0",
+    "json-schema-to-typescript": "^16.0.0",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,51 @@
+name: Release npm package
+
+# Builds the npm package `shlens` (crates/shlens-wasm/npm: the Rust core as WebAssembly with
+# TypeScript types), tests it under Bun and Node, and publishes it with npm Trusted
+# Publishing (OIDC, provenance) on a GitHub release. A manual run builds and tests only.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing + provenance
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Build and test
+        working-directory: crates/shlens-wasm/npm
+        run: |
+          bun install --frozen-lockfile
+          bun run check-types
+          bun run build
+          bun run test
+
+      - name: Publish to npm
+        if: github.event_name == 'release'
+        working-directory: crates/shlens-wasm/npm
+        run: npm publish --provenance --access public

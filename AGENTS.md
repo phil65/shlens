@@ -26,6 +26,9 @@ what an agent does; no security analysis, lints or policy rules (owner decision,
 - `crates/shlens-py/` — PyO3 + maturin, PyPI `shlens`, import `shlens`. `analyze()` returns
   the flow and all views as JSON; `python/shlens/models.py` holds pydantic models
   **generated** from `shlens::schema()` (`scripts/generate_models.py`, never edit by hand).
+- `crates/shlens-wasm/` — wasm-bindgen crate (`analyze`, `schema`, `version`) and the npm
+  package `shlens` in `npm/`: `src/index.ts` (sync `parse()`; the wasm is embedded as
+  base64), `src/types.ts` **generated** from the schema by `scripts/build.ts`.
 
 ## Commands
 
@@ -42,7 +45,17 @@ cargo run --release -p shlens --example corpus -- cmds.json [--prefixes]   # rob
 cd crates/shlens-py && uv sync && uv run pytest -q
 uv sync --reinstall-package shlens          # after Rust changes
 uv run python scripts/generate_models.py    # after changing IR / view types (CI runs --check)
+
+cd crates/shlens-wasm/npm && bun install && bun run build && bun run test
+bun run check-types                         # src/types.ts up to date (CI)
 ```
+
+The wasm build needs the `wasm32-unknown-unknown` target, clang with the wasm32 backend and
+`wasm-bindgen-cli` at the exact version of the `wasm-bindgen` crate (`=0.2.129`; bump both
+together). tree-sitter-bash 0.25.1 has no wasm libc setup: `build.ts` passes
+tree-sitter-language's wasm headers and `csrc/shim.h` (its scanner uses `isdigit`) through
+`CFLAGS_wasm32_unknown_unknown`. The npm version must equal the Cargo workspace version
+(`build.ts` checks).
 
 `corpus` takes a JSON list of commands; the Bash `command` fields of Claude Code session
 logs (`~/.claude/projects/*/*.jsonl`) make a good one (~50k commands: 0 panics, ~80 µs each).
@@ -75,4 +88,7 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 Version in the workspace `Cargo.toml` (the Python package takes it from there). Publishing:
 create a GitHub release for the tag; `release_python.yml` builds abi3 + free-threaded wheels
 for Linux, macOS and Windows, tests them, and publishes with Trusted Publishing (PyPI
-environment `pypi`). A manual run builds and tests without publishing.
+environment `pypi`). `release_npm.yml` does the same for npm (Trusted Publishing with
+provenance, GitHub environment `npm`; the trusted publisher must be set up on npmjs.com
+for the first release). Bump `crates/shlens-wasm/npm/package.json` with the Cargo version.
+Manual runs build and test without publishing.

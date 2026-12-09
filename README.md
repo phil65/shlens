@@ -59,6 +59,16 @@ flow.model_dump_json()   # the full tree (pydantic models, generated from the JS
 
 `shlens.parse(command, cwd="/repo")` resolves the paths in `files()` against `/repo`.
 
+## TypeScript
+
+```ts
+import { parse } from "shlens";   // npm: the Rust core as WebAssembly, sync, Node / Bun / Deno / browsers
+
+const flow = parse("cat package.json | jq -r '.dependencies | keys[]' | sort");
+flow.summary();   // "read package.json, query JSON `.dependencies | keys[]`, sort"
+for (const step of flow.steps()) console.log(step.op?.category, step.phrase);
+```
+
 ## Rust
 
 ```rust
@@ -113,5 +123,6 @@ $ shlens schema                          # JSON Schema
 | `shlens` | Rust core (crate) |
 | `shlens-cli` | the `shlens` binary |
 | `shlens` (PyPI) | Python bindings with pydantic models; also installs the `shlens` command |
+| `shlens` (npm) | WebAssembly build with TypeScript types (`crates/shlens-wasm`) |
 
 Bash only. MIT.

@@ -103,3 +103,39 @@ jobs:
           uvx ruff format --check .
           uvx ty check --python .venv python tests scripts
           uv run pytest -q
+
+  npm-package:
+    name: npm package (wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (matches the crate's wasm-bindgen)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Build and test
+        working-directory: crates/shlens-wasm/npm
+        run: |
+          bun install --frozen-lockfile
+          bun run check-types
+          bun run build
+          bun run test
