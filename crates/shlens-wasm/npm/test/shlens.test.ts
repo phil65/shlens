@@ -25,8 +25,30 @@ test("files and graph resolve against cwd", () => {
     read: ["/repo/a.txt"],
     written: ["/repo/a.txt", "/repo/b.txt"],
     deleted: ["/repo/a.txt"],
+    deleted_matching: [],
   });
   expect(flow.graph().edges.map((e) => [e.kind, e.label])).toEqual([["file", "/repo/a.txt"]]);
+});
+
+test("entries deleted inside a folder", () => {
+  const flow = parse("find out -name '*.png' -mtime +7 -delete", "/repo");
+  expect(flow.files()).toEqual({
+    read: [],
+    written: [],
+    deleted: [],
+    deleted_matching: [
+      {
+        path: "out",
+        resolved: "/repo/out",
+        dynamic: false,
+        patterns: ["*.png"],
+        file_type: null,
+        recursive: true,
+        conditions: ["modified more than 7 days ago"],
+      },
+    ],
+  });
+  expect(flow.steps()[0].op?.outputs[0]?.kind).toBe("matching");
 });
 
 test("incomplete input", () => {

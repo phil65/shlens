@@ -169,16 +169,6 @@ class EdgeKind(StrEnum):
     each = "each"
 
 
-class Files(BaseModel):
-    """
-    Paths touched by the flow, resolved against each command's working directory.
-    """
-
-    deleted: list[str]
-    read: list[str]
-    written: list[str]
-
-
 class GraphNode(BaseModel):
     category: Category | None = None
     group: int
@@ -193,6 +183,43 @@ class LoopKind(StrEnum):
     for_ = "for"
     while_ = "while"
     until = "until"
+
+
+class Matching(BaseModel):
+    """
+    Entries inside a folder, selected by name, type or other conditions.
+    """
+
+    conditions: list[str]
+    """
+    Further conditions, as phrases: "modified more than 7 days ago", "skipping `.git`".
+    """
+    dynamic: bool
+    """
+    True when the folder is only known at runtime (contains an expansion).
+    """
+    file_type: str | None = None
+    """
+    `file`, `dir`, `link`, or `None` for any.
+    """
+    path: str
+    """
+    The folder as written.
+    """
+    patterns: list[str]
+    """
+    Name or path patterns as given (`-name`, `-path`, `-regex`, the last segment of a
+    glob); empty: any name.
+    """
+    recursive: bool
+    """
+    True when entries in subfolders match too (`find`), false for the folder's direct
+    entries (`DIR/*.log`).
+    """
+    resolved: str
+    """
+    The folder, resolved against the command's working directory when that is known.
+    """
 
 
 class RedirectKind(StrEnum):
@@ -260,6 +287,15 @@ class UrlTarget(BaseModel):
 
     kind: Literal["url"]
     url: str
+
+
+class MatchingTarget(Matching):
+    """
+    The entries inside a folder that match a filter (`find DIR -name '*.png'`,
+    `rm DIR/*.log`); the folder itself is not one of them.
+    """
+
+    kind: Literal["matching"]
 
 
 class Word(BaseModel):
@@ -420,6 +456,24 @@ class Embedded(BaseModel):
     span: Span
 
 
+class Files(BaseModel):
+    """
+    Paths touched by the flow, resolved against each command's working directory.
+    """
+
+    deleted: list[str]
+    """
+    Files and folders deleted as a whole (a folder with everything inside).
+    """
+    deleted_matching: list[Matching]
+    """
+    Entries deleted inside a folder that stays: `find DIR -name '*.png' -delete`,
+    `find … -exec rm {} +`, `find … | xargs rm`, `rm DIR/*.log`.
+    """
+    read: list[str]
+    written: list[str]
+
+
 class Graph(BaseModel):
     """
     Data flow between steps.
@@ -454,8 +508,8 @@ class Operation(BaseModel):
         | FetchDetails
         | None
     ) = None
-    inputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget]
-    outputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget]
+    inputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget]
+    outputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget]
     phrase: str
     """
     Full description: "replace `a` with `b` in main.rs".

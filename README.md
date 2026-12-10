@@ -28,7 +28,7 @@ every command. Everything else is derived from it:
 | `flow` (tree) | the structure: sequence, `&&` / `\|\|`, pipelines, loops, subshells, with spans | exact rendering, tooling |
 | `steps()` | flat list of commands, each with its operation, its condition ("then", "if ① fails", "reads the output of …") and the blocks around it (loop, branch, subshell, `$(…)`) | chat UIs: one row per step |
 | `graph()` | data flow: steps as nodes, edges for pipes, files (written by one step, read by a later one), `$(…)` and `find -exec` | visualising where data goes |
-| `files()` | files and folders read / written / deleted, resolved against each step's working directory | ACP `locations`, "touched files" lists |
+| `files()` | files and folders read / written / deleted, resolved against each step's working directory; entries deleted inside a folder that stays (`find out -name '*.png' -delete`, `rm build/*.log`) as the folder with its filter | ACP `locations`, "touched files" lists |
 | `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
 | `render()` | the text tree shown above | CLI, logs, hooks |
 | `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs | Markdown, docs, chat UIs that render Mermaid |
@@ -68,7 +68,12 @@ for step in flow.steps():
 # 1 pipe  read   keep the first 5 lines
 
 flow.files()
-# Files(read=['.'], written=[], deleted=[])
+# Files(deleted=[], deleted_matching=[], read=['.'], written=[])
+
+# Deleting entries inside a folder names the folder and the filter, not the folder alone:
+shlens.parse("find out -name '*.png' -mtime +7 -delete", cwd="/repo").files().deleted_matching
+# [Matching(conditions=['modified more than 7 days ago'], dynamic=False, file_type=None,
+#           path='out', patterns=['*.png'], recursive=True, resolved='/repo/out')]
 
 flow.model_dump_json()   # the full tree (pydantic models, generated from the JSON Schema)
 ```

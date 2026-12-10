@@ -1,7 +1,7 @@
 //! Finding, listing, creating, moving and packing files.
 
 use super::{Cx, OpExt, list, op, q, suffix};
-use crate::ir::{Category, Details, Operation, Target, Word};
+use crate::ir::{Category, Details, Matching, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     Some(match cx.name {
@@ -164,7 +164,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 &format!("delete {files}"),
             )
             .inputs(Vec::new())
-            .outputs(cx.targets_or_stdin(&a.operands))
+            .outputs(cx.deleted_targets(&a.operands))
         }
         "rmdir" => {
             let a = cx.parse(&[]);
@@ -174,7 +174,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 &format!("delete the empty folder {files}"),
                 &format!("delete {files}"),
             )
-            .outputs(cx.targets_or_stdin(&a.operands))
+            .outputs(cx.deleted_targets(&a.operands))
         }
         "cp" | "mv" | "ln" => copy_move(cx),
         "chmod" | "chown" | "chgrp" => {
@@ -280,16 +280,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     })
 }
 
-impl Cx<'_> {
-    fn targets_or_stdin(&self, operands: &[&Word]) -> Vec<Target> {
-        if operands.is_empty() && self.io.args_from_stdin {
-            vec![Target::Stdin]
-        } else {
-            self.targets(operands)
-        }
-    }
-}
-
 fn info(cx: &Cx, value_flags: &[&str], verb: &str, short: &str) -> Operation {
     let a = cx.parse(value_flags);
     let what = cx
@@ -368,156 +358,277 @@ fn ls(cx: &Cx) -> Operation {
     .outputs(vec![Target::Stdout])
 }
 
-fn find(cx: &Cx) -> Operation {
-    let args = cx.args;
-    // Leading options (-L, -H, -P), then start paths, then the expression.
-    let mut i = 0;
-    while i < args.len()
-        && matches!(
-            args[i].text.as_str(),
-            "-L" | "-H" | "-P" | "-O0" | "-O1" | "-O2" | "-O3"
-        )
-    {
-        i += 1;
-    }
-    let mut paths: Vec<&Word> = Vec::new();
-    while i < args.len() && !is_find_expr(&args[i].text) {
-        paths.push(&args[i]);
-        i += 1;
-    }
-    let mut names = Vec::new();
-    let mut file_type: Option<String> = None;
-    let mut depth = None;
-    let mut extra = Vec::new();
-    let mut delete = false;
-    let mut excluded = Vec::new();
-    let mut negate = false;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        let val = args.get(i + 1).map(|w| w.text.clone());
-        match t {
-            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex" => {
-                if let Some(v) = val {
-                    if negate || t.ends_with("path") && is_prune_next(args, i + 2) {
-                        excluded.push(v);
-                    } else {
-                        names.push(v);
-                    }
-                }
-                negate = false;
-                i += 2;
-            }
-            "-type" => {
-                file_type = val.map(|v| match v.as_str() {
-                    "f" => "file".to_string(),
-                    "d" => "dir".to_string(),
-                    "l" => "link".to_string(),
-                    o => o.to_string(),
-                });
-                i += 2;
-            }
-            "-maxdepth" => {
-                depth = val;
-                i += 2;
-            }
-            "-mtime" | "-mmin" | "-newer" | "-size" | "-user" | "-perm" | "-mindepth"
-            | "-atime" | "-ctime" | "-cmin" | "-amin" | "-links" | "-group" | "-printf"
-            | "-fprint" | "-newermt" => {
-                if let Some(v) = &val {
-                    let note = match t {
-                        "-mtime" | "-mmin" | "-newer" | "-newermt" => {
-                            Some(format!("modified {}", find_time(t, v)))
+/// A parsed `find` command line.
+struct FindExpr<'a> {
+    paths: Vec<&'a Word>,
+    names: Vec<String>,
+    file_type: Option<String>,
+    max_depth: Option<String>,
+    /// `-mindepth N` with N ≥ 1: the start folder itself never matches.
+    skips_start: bool,
+    /// Time, size, permission and emptiness conditions, as phrases.
+    extra: Vec<String>,
+    excluded: Vec<String>,
+    delete: bool,
+    /// The output is the list of found paths (no `-exec`, `-printf`, `-ls`, …).
+    lists_paths: bool,
+}
+
+impl<'a> FindExpr<'a> {
+    fn parse(args: &'a [Word]) -> Self {
+        // Leading options (-L, -H, -P), then start paths, then the expression.
+        let mut i = 0;
+        while i < args.len()
+            && matches!(
+                args[i].text.as_str(),
+                "-L" | "-H" | "-P" | "-O0" | "-O1" | "-O2" | "-O3"
+            )
+        {
+            i += 1;
+        }
+        let mut e = FindExpr {
+            paths: Vec::new(),
+            names: Vec::new(),
+            file_type: None,
+            max_depth: None,
+            skips_start: false,
+            extra: Vec::new(),
+            excluded: Vec::new(),
+            delete: false,
+            lists_paths: true,
+        };
+        while i < args.len() && !is_find_expr(&args[i].text) {
+            e.paths.push(&args[i]);
+            i += 1;
+        }
+        let mut negate = false;
+        while i < args.len() {
+            let t = args[i].text.as_str();
+            let val = args.get(i + 1).map(|w| w.text.clone());
+            match t {
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex" => {
+                    if let Some(v) = val {
+                        if negate || t.ends_with("path") && is_prune_next(args, i + 2) {
+                            e.excluded.push(v);
+                        } else {
+                            e.names.push(v);
                         }
-                        "-size" => Some(format!("size {v}")),
-                        "-perm" => Some(format!("permissions {v}")),
-                        _ => None,
-                    };
-                    if let Some(n) = note {
-                        extra.push(n);
                     }
+                    negate = false;
+                    i += 2;
                 }
-                i += 2;
-            }
-            "-empty" => {
-                extra.push("empty".into());
-                i += 1;
-            }
-            "-delete" => {
-                delete = true;
-                i += 1;
-            }
-            "-exec" | "-execdir" | "-ok" | "-okdir" => {
-                i += 1;
-                while i < args.len() && args[i].text != ";" && args[i].text != "+" {
+                "-type" => {
+                    e.file_type = val.map(|v| match v.as_str() {
+                        "f" => "file".to_string(),
+                        "d" => "dir".to_string(),
+                        "l" => "link".to_string(),
+                        o => o.to_string(),
+                    });
+                    i += 2;
+                }
+                "-maxdepth" => {
+                    e.max_depth = val;
+                    i += 2;
+                }
+                "-mindepth" => {
+                    e.skips_start |= val.is_some_and(|v| v != "0");
+                    i += 2;
+                }
+                "-mtime" | "-mmin" | "-newer" | "-size" | "-user" | "-perm" | "-atime"
+                | "-ctime" | "-cmin" | "-amin" | "-links" | "-group" | "-printf" | "-fprint"
+                | "-newermt" => {
+                    if let Some(v) = &val {
+                        let note = match t {
+                            "-mtime" | "-mmin" | "-newer" | "-newermt" => {
+                                Some(format!("modified {}", find_time(t, v)))
+                            }
+                            "-size" => Some(format!("size {v}")),
+                            "-perm" => Some(format!("permissions {v}")),
+                            _ => None,
+                        };
+                        if let Some(n) = note {
+                            e.extra.push(n);
+                        }
+                    }
+                    if matches!(t, "-printf" | "-fprint") {
+                        e.lists_paths = false;
+                    }
+                    i += 2;
+                }
+                "-empty" => {
+                    e.extra.push("empty".into());
                     i += 1;
                 }
-                i += 1;
+                "-delete" => {
+                    e.delete = true;
+                    i += 1;
+                }
+                "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                    e.lists_paths = false;
+                    i += 1;
+                    while i < args.len() && args[i].text != ";" && args[i].text != "+" {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                "-ls" | "-fls" | "-quit" => {
+                    e.lists_paths = false;
+                    i += 1;
+                }
+                "!" | "-not" => {
+                    negate = true;
+                    i += 1;
+                }
+                _ => i += 1,
             }
-            "!" | "-not" => {
-                negate = true;
-                i += 1;
-            }
-            _ => i += 1,
         }
+        e
     }
-    let noun = match file_type.as_deref() {
-        Some("file") => "files",
+
+    /// Conditions besides names and type, as phrases. `one_level`: include "not in
+    /// subfolders" for `-maxdepth 1` (a [`Matching`] says that with `recursive`).
+    fn notes(&self, one_level: bool) -> Vec<String> {
+        let mut notes = self.extra.clone();
+        match self.max_depth.as_deref() {
+            Some("1") if one_level => notes.push("not in subfolders".into()),
+            Some("1") | None => {}
+            Some(d) => notes.push(format!("at most {d} levels deep")),
+        }
+        if !self.excluded.is_empty() {
+            notes.push(format!(
+                "skipping {}",
+                list(self.excluded.iter().map(|e| q(e)).collect())
+            ));
+        }
+        notes
+    }
+
+    /// True when only some entries match: without any filter, `find DIR` finds DIR itself
+    /// and everything inside.
+    fn filtered(&self) -> bool {
+        !self.names.is_empty()
+            || self.file_type.is_some()
+            || self.max_depth.is_some()
+            || self.skips_start
+            || !self.extra.is_empty()
+            || !self.excluded.is_empty()
+    }
+
+    /// The start paths as words (`.` when none are given).
+    fn start_paths(&self, cx: &Cx) -> Vec<Word> {
+        if self.paths.is_empty() {
+            return vec![Word {
+                text: ".".into(),
+                dynamic: false,
+                glob: false,
+                span: cx.cmd.span,
+            }];
+        }
+        self.paths.iter().map(|w| (*w).clone()).collect()
+    }
+
+    /// What it finds: per start path, the matching entries inside it, or the path itself
+    /// (with everything inside) when nothing is filtered.
+    fn found(&self, cx: &Cx) -> Vec<Target> {
+        self.start_paths(cx)
+            .iter()
+            .map(|w| match cx.target(w) {
+                Target::Path {
+                    path,
+                    resolved,
+                    dynamic,
+                    ..
+                } if self.filtered() => Target::Matching(Matching {
+                    path,
+                    resolved,
+                    dynamic,
+                    patterns: self.names.clone(),
+                    file_type: self.file_type.clone(),
+                    recursive: self.max_depth.as_deref() != Some("1"),
+                    conditions: self.notes(false),
+                }),
+                t => t,
+            })
+            .collect()
+    }
+}
+
+/// What a `find` command lists on stdout, for the command that takes the list as
+/// arguments (`| xargs rm`); `None` when its output is not a list of paths.
+pub(super) fn find_listed(cx: &Cx) -> Option<Vec<Target>> {
+    let e = FindExpr::parse(cx.args);
+    (!e.delete && e.lists_paths).then(|| e.found(cx))
+}
+
+/// What `{}` stands for in `find … -exec`.
+pub(super) fn find_each(cx: &Cx) -> Vec<Target> {
+    FindExpr::parse(cx.args).found(cx)
+}
+
+fn find(cx: &Cx) -> Operation {
+    let e = FindExpr::parse(cx.args);
+    let noun = match e.file_type.as_deref() {
         Some("dir") => "folders",
         Some("link") => "links",
         _ => "files",
     };
-    let named = if names.is_empty() {
+    let named = if e.names.is_empty() {
         noun.to_string()
     } else {
-        format!("{} {noun}", list(names.iter().map(|n| q(n)).collect()))
+        format!("{} {noun}", list(e.names.iter().map(|n| q(n)).collect()))
     };
-    let under = if paths.is_empty() {
+    let under = if e.paths.is_empty() {
         cx.here()
     } else {
-        list(paths.iter().map(|w| cx.show(w)).collect())
+        list(e.paths.iter().map(|w| cx.show(w)).collect())
     };
-    let mut notes = extra;
-    if let Some(d) = depth {
-        notes.push(if d == "1" {
-            "not in subfolders".into()
-        } else {
-            format!("at most {d} levels deep")
-        });
-    }
-    if !excluded.is_empty() {
-        notes.push(format!(
-            "skipping {}",
-            list(excluded.iter().map(|e| q(e)).collect())
-        ));
-    }
+    let notes = e.notes(true);
     let notes = if notes.is_empty() {
         String::new()
     } else {
         format!(" ({})", notes.join(", "))
     };
-    let (category, verb) = if delete {
-        (Category::Delete, "delete")
-    } else {
-        (Category::Find, "find")
+    let details = Details::Find {
+        names: e.names.clone(),
+        file_type: e.file_type.clone(),
     };
-    let phrase = format!("{verb} {named} under {under}{notes}");
-    let short = format!("{verb} {named}");
-    let mut targets: Vec<Target> = paths.iter().map(|w| cx.target(w)).collect();
-    if targets.is_empty() {
-        let dot = Word {
-            text: ".".into(),
-            dynamic: false,
-            glob: false,
-            span: cx.cmd.span,
+    if e.delete {
+        // Without a filter, `find DIR -delete` removes DIR with everything inside.
+        let only_inside = e.skips_start
+            && e.names.is_empty()
+            && e.file_type.is_none()
+            && e.max_depth.is_none()
+            && e.extra.is_empty()
+            && e.excluded.is_empty();
+        let (phrase, short) = if only_inside {
+            (
+                format!("delete everything inside {under}"),
+                format!("empty {under}"),
+            )
+        } else if e.filtered() {
+            (
+                format!("delete {named} under {under}{notes}"),
+                format!("delete {named}"),
+            )
+        } else {
+            (
+                format!("delete {under} (with everything inside)"),
+                format!("delete {under}"),
+            )
         };
-        targets.push(cx.target(&dot));
+        return op(Category::Delete, &phrase, &short)
+            .details(details)
+            .outputs(e.found(cx));
     }
-    let o = op(category, &phrase, &short).details(Details::Find { names, file_type });
-    if delete {
-        o.outputs(targets)
-    } else {
-        o.inputs(targets).outputs(vec![Target::Stdout])
-    }
+    let targets: Vec<Target> = e.start_paths(cx).iter().map(|w| cx.target(w)).collect();
+    op(
+        Category::Find,
+        &format!("find {named} under {under}{notes}"),
+        &format!("find {named}"),
+    )
+    .details(details)
+    .inputs(targets)
+    .outputs(vec![Target::Stdout])
 }
 
 fn is_find_expr(t: &str) -> bool {

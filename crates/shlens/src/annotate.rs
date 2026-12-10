@@ -14,6 +14,7 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
         }
         Node::Pipeline { stages, .. } => {
             let last = stages.len().saturating_sub(1);
+            let mut found = None;
             for (i, stage) in stages.iter_mut().enumerate() {
                 let stage_io = Io {
                     stdin: if i == 0 {
@@ -23,9 +24,14 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
                     },
                     piped_out: i < last || io.piped_out,
                     stdout_to: if i < last { None } else { io.stdout_to.clone() },
+                    found: found.take(),
                     ..fresh(io)
                 };
                 annotate(stage, &stage_io);
+                // `find … | xargs rm`: the next stage gets the paths `find` lists.
+                if let Node::Command(cmd) = stage {
+                    found = ops::find_listed(cmd, &stage_io);
+                }
             }
         }
         Node::Command(cmd) => command(cmd, io),
@@ -117,11 +123,13 @@ fn command(cmd: &mut Command, io: &Io) {
             },
         );
     }
+    let each_found = cmd.inner.as_ref().and_then(|_| ops::find_each(cmd, &io));
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
         let inner_io = if name == "find" {
             Io {
                 placeholder: Some(("{}".into(), "each found file")),
+                found: each_found,
                 ..fresh(&io)
             }
         } else {

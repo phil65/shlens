@@ -4,7 +4,7 @@ mod files;
 mod misc;
 mod text;
 
-use crate::ir::{Category, Command, Details, Operation, Target, Word};
+use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
 use crate::parse::base_name;
 use crate::path;
 
@@ -21,6 +21,9 @@ pub(crate) struct Io {
     /// A word that stands for each input (`{}` in `find -exec`, `xargs -I R`) and how to
     /// call it.
     pub placeholder: Option<(String, &'static str)>,
+    /// What the input paths (or the placeholder) stand for, when a `find` produces them
+    /// (`find … | xargs rm`, `find … -exec rm {} +`): the matching entries it finds.
+    pub found: Option<Vec<Target>>,
     /// The directory the whole command starts in, if known.
     pub base_cwd: Option<String>,
 }
@@ -35,6 +38,29 @@ pub(crate) enum Stdin {
     File(Word),
     /// A heredoc or herestring.
     Text(Word),
+}
+
+/// What a `find` command lists on stdout (for `| xargs …`); `None` for other commands
+/// and for a `find` whose output is not a list of paths.
+pub(crate) fn find_listed(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
+    with_find(cmd, io, files::find_listed).flatten()
+}
+
+/// What `{}` stands for in `find … -exec`.
+pub(crate) fn find_each(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
+    with_find(cmd, io, files::find_each)
+}
+
+fn with_find<T>(cmd: &Command, io: &Io, f: impl FnOnce(&Cx) -> T) -> Option<T> {
+    let name = base_name(&cmd.argv.first()?.text);
+    (name == "find").then(|| {
+        f(&Cx {
+            cmd,
+            io,
+            name,
+            args: &cmd.argv[1..],
+        })
+    })
 }
 
 pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
@@ -154,6 +180,54 @@ impl Cx<'_> {
 
     fn targets(&self, operands: &[&Word]) -> Vec<Target> {
         operands.iter().map(|w| self.target(w)).collect()
+    }
+
+    /// What a delete command removes: the operands, with a glob in the last segment as
+    /// the matching entries of its folder (`build/*.log`), and the paths a `find` lists
+    /// (`find … | xargs rm`, `-exec rm {} +`) as what it found.
+    fn deleted_targets(&self, operands: &[&Word]) -> Vec<Target> {
+        if operands.is_empty() && self.io.args_from_stdin {
+            return self.io.found.clone().unwrap_or_else(|| vec![Target::Stdin]);
+        }
+        operands
+            .iter()
+            .flat_map(|w| match (&self.io.placeholder, &self.io.found) {
+                (Some((token, _)), Some(found)) if w.text == *token => found.clone(),
+                _ => vec![self.glob_target(w)],
+            })
+            .collect()
+    }
+
+    /// A path whose last segment is a glob (`build/*.log`, `*.o`) as the matching entries
+    /// of its folder; other words as [`Cx::target`].
+    fn glob_target(&self, w: &Word) -> Target {
+        let t = self.target(w);
+        let Target::Path {
+            glob: true,
+            dynamic,
+            ..
+        } = &t
+        else {
+            return t;
+        };
+        let has_glob = |s: &str| s.contains(['*', '?', '[']);
+        let (dir, name) = match w.text.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((dir, name)) => (dir, name),
+            None => (".", w.text.as_str()),
+        };
+        if !has_glob(name) || has_glob(dir) {
+            return t;
+        }
+        Target::Matching(Matching {
+            path: dir.to_string(),
+            resolved: path::join(self.cwd(), dir),
+            dynamic: *dynamic,
+            patterns: vec![name.to_string()],
+            file_type: None,
+            recursive: false,
+            conditions: Vec::new(),
+        })
     }
 
     /// Input targets: the operands, else stdin (or the `< file`).

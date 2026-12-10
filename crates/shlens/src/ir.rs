@@ -285,6 +285,59 @@ pub enum Target {
     Stdout,
     #[schemars(title = "UrlTarget")]
     Url { url: String },
+    /// The entries inside a folder that match a filter (`find DIR -name '*.png'`,
+    /// `rm DIR/*.log`); the folder itself is not one of them.
+    #[schemars(title = "MatchingTarget")]
+    Matching(Matching),
+}
+
+/// Entries inside a folder, selected by name, type or other conditions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Matching {
+    /// The folder as written.
+    pub path: String,
+    /// The folder, resolved against the command's working directory when that is known.
+    pub resolved: String,
+    /// True when the folder is only known at runtime (contains an expansion).
+    pub dynamic: bool,
+    /// Name or path patterns as given (`-name`, `-path`, `-regex`, the last segment of a
+    /// glob); empty: any name.
+    pub patterns: Vec<String>,
+    /// `file`, `dir`, `link`, or `None` for any.
+    pub file_type: Option<String>,
+    /// True when entries in subfolders match too (`find`), false for the folder's direct
+    /// entries (`DIR/*.log`).
+    pub recursive: bool,
+    /// Further conditions, as phrases: "modified more than 7 days ago", "skipping `.git`".
+    pub conditions: Vec<String>,
+}
+
+impl Matching {
+    /// A phrase for the entries, with the resolved folder:
+    /// "`*.png` files under /repo/out (modified more than 7 days ago)".
+    pub fn describe(&self) -> String {
+        let noun = match self.file_type.as_deref() {
+            Some("dir") => "folders",
+            Some("link") => "links",
+            Some("file") => "files",
+            Some(other) => other,
+            None if self.patterns.is_empty() => "everything",
+            None => "files",
+        };
+        let what = if self.patterns.is_empty() {
+            noun.to_string()
+        } else {
+            let names: Vec<String> = self.patterns.iter().map(|p| crate::ops::q(p)).collect();
+            format!("{} {noun}", crate::ops::list(names))
+        };
+        let prep = if self.recursive { "under" } else { "in" };
+        let notes = if self.conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.conditions.join(", "))
+        };
+        format!("{what} {prep} {}{notes}", self.resolved)
+    }
 }
 
 /// Per-category details of an operation.

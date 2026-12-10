@@ -40,6 +40,23 @@ def test_files_and_graph() -> None:
     assert [(e.kind, e.label) for e in edges] == [(models.EdgeKind.file, "/repo/a.txt")]
 
 
+def test_deleted_matching() -> None:
+    flow = shlens.parse("find out -name '*.png' -mtime +7 -delete && rm -rf build", cwd="/repo")
+    files = flow.files()
+    assert files.deleted == ["/repo/build"]
+    [entries] = files.deleted_matching
+    assert (entries.resolved, entries.patterns, entries.recursive, entries.conditions) == (
+        "/repo/out",
+        ["*.png"],
+        True,
+        ["modified more than 7 days ago"],
+    )
+    op = flow.steps()[0].op
+    assert op is not None
+    assert isinstance(op.outputs[0], models.MatchingTarget)
+    assert op.outputs[0].path == "out"
+
+
 def test_incomplete_input() -> None:
     flow = shlens.parse('grep -rn foo src && echo "unfinished')
     assert not flow.complete

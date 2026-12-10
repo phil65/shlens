@@ -1,6 +1,6 @@
 ---
 source: crates/shlens/tests/cases.rs
-expression: "show(&[\"find . -name '*.py'\",\n\"find src -type f -name '*.rs' -newer Cargo.toml\",\n\"find . -type d -name node_modules -prune\",\n\"find /tmp -name '*.log' -mtime +7 -delete\", \"find . -maxdepth 1 -type d\",\n\"find . -name '*.pyc' -exec rm {} +\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.py' | xargs grep -l TODO | head -5\", \"ls\", \"ls -la ~/dev\",\n\"ls -t logs | head -1\", \"tree -L 2 src\", \"du -sh .venv\",\n\"stat -c %s file.bin\", \"file image.png\", \"which python3\",\n\"mkdir -p build/out\", \"mktemp -d\", \"touch .keep\", \"rm -rf build dist\",\n\"rm a.txt\", \"rmdir empty\", \"cp -r src backup/\", \"cp a.txt b.txt\",\n\"mv old.py new.py\", \"mv *.log logs/\",\n\"ln -s ../shared/config.toml config.toml\", \"chmod +x run.sh\",\n\"echo hello > greeting.txt\", \"echo more >> notes.txt\", \"printf '%s\\\\n' a b c\",\n\"cat > notes.md <<'EOF'\\n# Notes\\n\\nline\\nEOF\",\n\"some_command | tee output.log\", \"split -l 1000 big.csv part_\",\n\"tar czf backup.tar.gz src docs\", \"tar -xzf release.tar.gz -C /opt\",\n\"tar tf archive.tar\", \"gzip -k data.json\", \"gunzip logs.gz\",\n\"base64 -d token.b64\", \"rg -l old | xargs sed -i 's/old/new/g'\",\n\"ls *.txt | xargs -I {} cp {} backup/{}\", \"xargs rm < files.txt\",])"
+expression: "show(&[\"find . -name '*.py'\",\n\"find src -type f -name '*.rs' -newer Cargo.toml\",\n\"find . -type d -name node_modules -prune\",\n\"find /tmp -name '*.log' -mtime +7 -delete\", \"find . -maxdepth 1 -type d\",\n\"find . -name '*.pyc' -exec rm {} +\",\n\"find . -type d -name __pycache__ -exec rm -rf {} +\",\n\"find . -name '*.tmp' -print0 | xargs -0 rm -f\",\n\"find target/ui-snapshots -name '*.png' -mtime +7 -delete\",\n\"find build -delete\", \"find build -mindepth 1 -delete\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.py' | xargs grep -l TODO | head -5\", \"ls\", \"ls -la ~/dev\",\n\"ls -t logs | head -1\", \"tree -L 2 src\", \"du -sh .venv\",\n\"stat -c %s file.bin\", \"file image.png\", \"which python3\",\n\"mkdir -p build/out\", \"mktemp -d\", \"touch .keep\", \"rm -rf build dist\",\n\"rm a.txt\", \"rm -rf build/*.log\", \"rmdir empty\", \"cp -r src backup/\",\n\"cp a.txt b.txt\", \"mv old.py new.py\", \"mv *.log logs/\",\n\"ln -s ../shared/config.toml config.toml\", \"chmod +x run.sh\",\n\"echo hello > greeting.txt\", \"echo more >> notes.txt\", \"printf '%s\\\\n' a b c\",\n\"cat > notes.md <<'EOF'\\n# Notes\\n\\nline\\nEOF\",\n\"some_command | tee output.log\", \"split -l 1000 big.csv part_\",\n\"tar czf backup.tar.gz src docs\", \"tar -xzf release.tar.gz -C /opt\",\n\"tar tf archive.tar\", \"gzip -k data.json\", \"gunzip logs.gz\",\n\"base64 -d token.b64\", \"rg -l old | xargs sed -i 's/old/new/g'\",\n\"ls *.txt | xargs -I {} cp {} backup/{}\", \"xargs rm < files.txt\",])"
 ---
 $ find . -name '*.py'
 ① find `*.py` files under the current folder
@@ -27,6 +27,29 @@ $ find . -name '*.pyc' -exec rm {} +
 for each found file:
    ② delete each found file
   summary: find `*.pyc` files, delete each found file
+
+$ find . -type d -name __pycache__ -exec rm -rf {} +
+① find `__pycache__` folders under the current folder
+for each found file:
+   ② delete each found file (with everything inside)
+  summary: find `__pycache__` folders, delete each found file
+
+$ find . -name '*.tmp' -print0 | xargs -0 rm -f
+① find `*.tmp` files under the current folder
+  → delete each listed file
+  summary: find `*.tmp` files, delete each listed file
+
+$ find target/ui-snapshots -name '*.png' -mtime +7 -delete
+① delete `*.png` files under target/ui-snapshots (modified more than 7 days ago)
+  summary: delete `*.png` files
+
+$ find build -delete
+① delete build (with everything inside)
+  summary: delete build
+
+$ find build -mindepth 1 -delete
+① delete everything inside build
+  summary: empty build
 
 $ find . -name '*.md' -exec grep -l TODO {} \;
 ① find `*.md` files under the current folder
@@ -92,6 +115,10 @@ $ rm -rf build dist
 $ rm a.txt
 ① delete a.txt
   summary: delete a.txt
+
+$ rm -rf build/*.log
+① delete build/*.log (with everything inside)
+  summary: delete build/*.log
 
 $ rmdir empty
 ① delete the empty folder empty

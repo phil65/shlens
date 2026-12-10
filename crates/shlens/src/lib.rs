@@ -86,7 +86,9 @@ impl Flow {
         views::graph(&self.steps())
     }
 
-    /// Files and folders read, written and deleted (resolved against the working directory).
+    /// Files and folders read, written and deleted (resolved against the working directory);
+    /// entries deleted inside a folder that stays (`find DIR -name '*.png' -delete`) are in
+    /// [`Files::deleted_matching`], not in [`Files::deleted`].
     pub fn files(&self) -> Files {
         views::files(&self.steps())
     }

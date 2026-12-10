@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{Category, Command, Flow, LoopKind, Node, Operation, Span, Target};
+use crate::ir::{Category, Command, Flow, LoopKind, Matching, Node, Operation, Span, Target};
 use crate::ops::trunc;
 
 /// One command of the flow, flattened.
@@ -524,7 +524,11 @@ fn last_id(node: &Node) -> Option<usize> {
 pub struct Files {
     pub read: Vec<String>,
     pub written: Vec<String>,
+    /// Files and folders deleted as a whole (a folder with everything inside).
     pub deleted: Vec<String>,
+    /// Entries deleted inside a folder that stays: `find DIR -name '*.png' -delete`,
+    /// `find … -exec rm {} +`, `find … | xargs rm`, `rm DIR/*.log`.
+    pub deleted_matching: Vec<Matching>,
 }
 
 pub(crate) fn files(steps: &[Step]) -> Files {
@@ -547,7 +551,16 @@ pub(crate) fn files(steps: &[Step]) -> Files {
         let ins = paths(&op.inputs);
         let outs = paths(&op.outputs);
         match op.category {
-            Category::Delete => outs.iter().for_each(|p| push(&mut f.deleted, p)),
+            Category::Delete => {
+                outs.iter().for_each(|p| push(&mut f.deleted, p));
+                for t in &op.outputs {
+                    if let Target::Matching(m) = t
+                        && !f.deleted_matching.contains(m)
+                    {
+                        f.deleted_matching.push(m.clone());
+                    }
+                }
+            }
             Category::Move => {
                 ins.iter().for_each(|p| push(&mut f.deleted, p));
                 outs.iter()

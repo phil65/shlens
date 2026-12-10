@@ -1,6 +1,6 @@
 ---
 source: crates/shlens/tests/mermaid.rs
-expression: "show(&[\"\", \"cat README.md\", \"a; b\", \"a && b && c\", \"a || b\", \"a && b || c; d\",\n\"(a || b) && c\", \"[ -d .git ] || git init; ls\",\n\"cat package.json | jq -r '.dependencies | keys[]' | sort\",\n\"! grep -q foo f && echo missing\",\n\"rg -l old_name src | xargs sed -i 's/old_name/new_name/g'\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.pyc' -exec rm {} + && echo cleaned\",\n\"cd \\\"$(git rev-parse --show-toplevel)\\\" && ls\",\n\"wc -l $(git ls-files '*.py') | sort -n | tail -5\",\n\"diff <(sort a) <(sort b)\",\n\"for f in data/*.json; do jq '.name' \\\"$f\\\" >> names.txt; done && sort names.txt\",\n\"for ((i=0; i<3; i++)); do echo $i; done\",\n\"while read -r line; do echo \\\"$line\\\"; done < list.txt\",\n\"until curl -s localhost:8000/health; do sleep 1; done; echo up\",\n\"if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi\",\n\"if [ -f .env ]; then source .env; fi; make\",\n\"case \\\"$1\\\" in start|run) ./run.sh ;; *) echo usage ;; esac\",\n\"case $x in a) echo a ;; esac && echo done\", \"(cd sub && ls) && echo back\",\n\"for r in api web; do (cd $r && uv run pytest -q) || echo \\\"broken $r\\\"; done\",\n\"sleep 10 & wait\", \"f() { ls; }; f\", \"{ echo a; echo b; } > out.txt\",\n\"bash -c 'cd /tmp && ls -la'\",])"
+expression: "show(&[\"\", \"cat README.md\", \"a; b\", \"a && b && c\", \"a || b\", \"a && b || c; d\",\n\"(a || b) && c\", \"[ -d .git ] || git init; ls\",\n\"cat package.json | jq -r '.dependencies | keys[]' | sort\",\n\"! grep -q foo f && echo missing\",\n\"rg -l old_name src | xargs sed -i 's/old_name/new_name/g'\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.pyc' -exec rm {} + && echo cleaned\",\n\"find out -name '*.png' -mtime +7 -delete; find build -mindepth 1 -delete\",\n\"find . -name '*.tmp' -print0 | xargs -0 rm -f\",\n\"cd \\\"$(git rev-parse --show-toplevel)\\\" && ls\",\n\"wc -l $(git ls-files '*.py') | sort -n | tail -5\",\n\"diff <(sort a) <(sort b)\",\n\"for f in data/*.json; do jq '.name' \\\"$f\\\" >> names.txt; done && sort names.txt\",\n\"for ((i=0; i<3; i++)); do echo $i; done\",\n\"while read -r line; do echo \\\"$line\\\"; done < list.txt\",\n\"until curl -s localhost:8000/health; do sleep 1; done; echo up\",\n\"if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi\",\n\"if [ -f .env ]; then source .env; fi; make\",\n\"case \\\"$1\\\" in start|run) ./run.sh ;; *) echo usage ;; esac\",\n\"case $x in a) echo a ;; esac && echo done\", \"(cd sub && ls) && echo back\",\n\"for r in api web; do (cd $r && uv run pytest -q) || echo \\\"broken $r\\\"; done\",\n\"sleep 10 & wait\", \"f() { ls; }; f\", \"{ echo a; echo b; } > out.txt\",\n\"bash -c 'cd /tmp && ls -la'\",])"
 ---
 $ 
 flowchart TD
@@ -93,6 +93,18 @@ flowchart TD
     s3["print #96;cleaned#96;"]
     s1 -->|"for each found file"| s2
     s1 -->|"then"| s3
+
+$ find out -name '*.png' -mtime +7 -delete; find build -mindepth 1 -delete
+flowchart TD
+    s1["delete #96;*.png#96; files under out (modified more than 7 days ago)"]
+    s2["delete everything inside build"]
+    s1 --> s2
+
+$ find . -name '*.tmp' -print0 | xargs -0 rm -f
+flowchart TD
+    s1["find #96;*.tmp#96; files under the current folder"]
+    s2["delete each listed file"]
+    s1 ==> s2
 
 $ cd "$(git rev-parse --show-toplevel)" && ls
 flowchart TD

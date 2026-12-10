@@ -72,7 +72,14 @@ export type Details =
  * This interface was referenced by `Analysis`'s JSON-Schema
  * via the `definition` "Target".
  */
-export type Target = PathTarget | StdinTarget | StdoutTarget | UrlTarget;
+export type Target = PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget;
+/**
+ * The entries inside a folder that match a filter (`find DIR -name '*.png'`,
+ * `rm DIR/*.log`); the folder itself is not one of them.
+ */
+export type MatchingTarget = Matching & {
+  kind: "matching";
+};
 /**
  * - `read`: `<`
  * - `write`: `>`, `>|`
@@ -142,9 +149,55 @@ export interface Analysis {
  * via the `definition` "Files".
  */
 export interface Files {
+  /**
+   * Files and folders deleted as a whole (a folder with everything inside).
+   */
   deleted: string[];
+  /**
+   * Entries deleted inside a folder that stays: `find DIR -name '*.png' -delete`,
+   * `find … -exec rm {} +`, `find … | xargs rm`, `rm DIR/*.log`.
+   */
+  deleted_matching: Matching[];
   read: string[];
   written: string[];
+}
+/**
+ * Entries inside a folder, selected by name, type or other conditions.
+ *
+ * This interface was referenced by `Analysis`'s JSON-Schema
+ * via the `definition` "Matching".
+ */
+export interface Matching {
+  /**
+   * Further conditions, as phrases: "modified more than 7 days ago", "skipping `.git`".
+   */
+  conditions: string[];
+  /**
+   * True when the folder is only known at runtime (contains an expansion).
+   */
+  dynamic: boolean;
+  /**
+   * `file`, `dir`, `link`, or `None` for any.
+   */
+  file_type?: string | null;
+  /**
+   * The folder as written.
+   */
+  path: string;
+  /**
+   * Name or path patterns as given (`-name`, `-path`, `-regex`, the last segment of a
+   * glob); empty: any name.
+   */
+  patterns: string[];
+  /**
+   * True when entries in subfolders match too (`find`), false for the folder's direct
+   * entries (`DIR/*.log`).
+   */
+  recursive: boolean;
+  /**
+   * The folder, resolved against the command's working directory when that is known.
+   */
+  resolved: string;
 }
 /**
  * The result of [`crate::parse`].

@@ -45,6 +45,8 @@ fn mermaid_structure() {
         "rg -l old_name src | xargs sed -i 's/old_name/new_name/g'",
         "find . -name '*.md' -exec grep -l TODO {} \\;",
         "find . -name '*.pyc' -exec rm {} + && echo cleaned",
+        "find out -name '*.png' -mtime +7 -delete; find build -mindepth 1 -delete",
+        "find . -name '*.tmp' -print0 | xargs -0 rm -f",
         "cd \"$(git rev-parse --show-toplevel)\" && ls",
         "wc -l $(git ls-files '*.py') | sort -n | tail -5",
         "diff <(sort a) <(sort b)",

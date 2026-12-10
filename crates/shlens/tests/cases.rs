@@ -132,6 +132,11 @@ fn files() {
         "find /tmp -name '*.log' -mtime +7 -delete",
         "find . -maxdepth 1 -type d",
         "find . -name '*.pyc' -exec rm {} +",
+        "find . -type d -name __pycache__ -exec rm -rf {} +",
+        "find . -name '*.tmp' -print0 | xargs -0 rm -f",
+        "find target/ui-snapshots -name '*.png' -mtime +7 -delete",
+        "find build -delete",
+        "find build -mindepth 1 -delete",
         "find . -name '*.md' -exec grep -l TODO {} \\;",
         "find . -name '*.py' | xargs grep -l TODO | head -5",
         "ls",
@@ -147,6 +152,7 @@ fn files() {
         "touch .keep",
         "rm -rf build dist",
         "rm a.txt",
+        "rm -rf build/*.log",
         "rmdir empty",
         "cp -r src backup/",
         "cp a.txt b.txt",
@@ -370,6 +376,78 @@ fn files_view() {
     assert_eq!(files.deleted, ["tmp"]);
 }
 
+/// Commands that delete matching entries inside a folder report the folder with the
+/// filter in `deleted_matching`, not the folder in `deleted`.
+#[test]
+fn files_deleted_matching() {
+    let files = |c: &str| {
+        let f = shlens::parse_with(c, Some("/repo")).files();
+        let matching: Vec<String> = f.deleted_matching.iter().map(|m| m.describe()).collect();
+        (f.deleted, matching)
+    };
+    let none: [&str; 0] = [];
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "find target/ui-snapshots -name '*.png' -mtime +7 -delete",
+            &none,
+            &["`*.png` files under /repo/target/ui-snapshots (modified more than 7 days ago)"],
+        ),
+        (
+            "find . -maxdepth 1 -type f -name '*.bak' ! -name keep.bak -delete",
+            &none,
+            &["`*.bak` files in /repo (skipping `keep.bak`)"],
+        ),
+        (
+            "find build -mindepth 1 -delete",
+            &none,
+            &["everything under /repo/build"],
+        ),
+        (
+            "cd src && find . -name '*.pyc' -exec rm {} +",
+            &none,
+            &["`*.pyc` files under /repo/src"],
+        ),
+        (
+            "find . -type d -name __pycache__ -exec rm -rf {} \\;",
+            &none,
+            &["`__pycache__` folders under /repo"],
+        ),
+        (
+            "find . -name '*.tmp' -print0 | xargs -0 rm -f",
+            &none,
+            &["`*.tmp` files under /repo"],
+        ),
+        (
+            "find logs -name '*.log' | xargs -I{} rm {}",
+            &none,
+            &["`*.log` files under /repo/logs"],
+        ),
+        (
+            "rm -rf build/*.log",
+            &none,
+            &["`*.log` files in /repo/build"],
+        ),
+        ("rm *.o", &none, &["`*.o` files in /repo"]),
+        // Without a filter the folder itself goes.
+        ("find build -delete", &["/repo/build"], &none),
+        ("find dist -exec rm -rf {} +", &["/repo/dist"], &none),
+        ("rm -rf build", &["/repo/build"], &none),
+        // Not a list of the found paths: nothing known.
+        (
+            "find . -name '*.md' -exec grep -l x {} + | xargs rm",
+            &none,
+            &none,
+        ),
+        // A glob before the last segment stays a path.
+        ("rm src/*/out.txt", &["/repo/src/*/out.txt"], &none),
+    ];
+    for (cmd, deleted, matching) in cases {
+        let (d, m) = files(cmd);
+        assert_eq!(d, *deleted, "deleted of {cmd}");
+        assert_eq!(m, *matching, "deleted_matching of {cmd}");
+    }
+}
+
 #[test]
 fn graph_view() {
     let f = shlens::parse("echo x > a.txt && sort a.txt | uniq > b.txt; cat $(ls b.txt)");
@@ -449,6 +527,7 @@ fn schema_has_definitions() {
         "Step",
         "Graph",
         "Files",
+        "Matching",
     ] {
         assert!(defs.contains_key(name), "missing {name}");
     }
