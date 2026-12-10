@@ -1,0 +1,244 @@
+---
+source: crates/shlens/tests/mermaid.rs
+expression: "show(&[\"\", \"cat README.md\", \"a; b\", \"a && b && c\", \"a || b\", \"a && b || c; d\",\n\"(a || b) && c\", \"[ -d .git ] || git init; ls\",\n\"cat package.json | jq -r '.dependencies | keys[]' | sort\",\n\"! grep -q foo f && echo missing\",\n\"rg -l old_name src | xargs sed -i 's/old_name/new_name/g'\",\n\"find . -name '*.md' -exec grep -l TODO {} \\\\;\",\n\"find . -name '*.pyc' -exec rm {} + && echo cleaned\",\n\"cd \\\"$(git rev-parse --show-toplevel)\\\" && ls\",\n\"wc -l $(git ls-files '*.py') | sort -n | tail -5\",\n\"diff <(sort a) <(sort b)\",\n\"for f in data/*.json; do jq '.name' \\\"$f\\\" >> names.txt; done && sort names.txt\",\n\"for ((i=0; i<3; i++)); do echo $i; done\",\n\"while read -r line; do echo \\\"$line\\\"; done < list.txt\",\n\"until curl -s localhost:8000/health; do sleep 1; done; echo up\",\n\"if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi\",\n\"if [ -f .env ]; then source .env; fi; make\",\n\"case \\\"$1\\\" in start|run) ./run.sh ;; *) echo usage ;; esac\",\n\"case $x in a) echo a ;; esac && echo done\", \"(cd sub && ls) && echo back\",\n\"for r in api web; do (cd $r && uv run pytest -q) || echo \\\"broken $r\\\"; done\",\n\"sleep 10 & wait\", \"f() { ls; }; f\", \"{ echo a; echo b; } > out.txt\",\n\"bash -c 'cd /tmp && ls -la'\",])"
+---
+$ 
+flowchart TD
+
+$ cat README.md
+flowchart TD
+    s1["show README.md"]
+
+$ a; b
+flowchart TD
+    s1["run #96;a#96;"]
+    s2["run #96;b#96;"]
+    s1 --> s2
+
+$ a && b && c
+flowchart TD
+    s1["run #96;a#96;"]
+    s2["run #96;b#96;"]
+    s3["run #96;c#96;"]
+    s1 -->|"then"| s2
+    s2 -->|"then"| s3
+
+$ a || b
+flowchart TD
+    s1["run #96;a#96;"]
+    s2["run #96;b#96;"]
+    s1 -->|"if it fails"| s2
+
+$ a && b || c; d
+flowchart TD
+    s1["run #96;a#96;"]
+    s2["run #96;b#96;"]
+    s3["run #96;c#96;"]
+    s4["run #96;d#96;"]
+    s1 -->|"then"| s2
+    s1 -->|"if it fails"| s3
+    s2 -->|"if it fails"| s3
+    s2 --> s4
+    s3 --> s4
+
+$ (a || b) && c
+flowchart TD
+    subgraph g1 ["in a subshell"]
+        s1["run #96;a#96;"]
+        s2["run #96;b#96;"]
+    end
+    s3["run #96;c#96;"]
+    g1 -->|"then"| s3
+    s1 -->|"if it fails"| s2
+
+$ [ -d .git ] || git init; ls
+flowchart TD
+    s1["check: .git is a folder"]
+    s2["run #96;git init#96;"]
+    s3["list the current folder"]
+    s1 -->|"if it fails"| s2
+    s1 --> s3
+    s2 --> s3
+
+$ cat package.json | jq -r '.dependencies | keys[]' | sort
+flowchart TD
+    s1["read package.json"]
+    s2["query JSON: #96;.dependencies #124; keys[]#96; (as plain text)"]
+    s3["sort lines"]
+    s1 ==> s2
+    s2 ==> s3
+
+$ ! grep -q foo f && echo missing
+flowchart TD
+    s1["check whether f contains #96;foo#96; (success and failure swapped)"]
+    s2["print #96;missing#96;"]
+    s1 -->|"then"| s2
+
+$ rg -l old_name src | xargs sed -i 's/old_name/new_name/g'
+flowchart TD
+    s1["search src for #96;old_name#96;, list matching files"]
+    s2["replace #96;old_name#96; with #96;new_name#96; in each listed file"]
+    s1 ==> s2
+
+$ find . -name '*.md' -exec grep -l TODO {} \;
+flowchart TD
+    s1["find #96;*.md#96; files under the current folder"]
+    s2["search each found file for #96;TODO#96;, list matching files"]
+    s1 -->|"for each found file"| s2
+
+$ find . -name '*.pyc' -exec rm {} + && echo cleaned
+flowchart TD
+    s1["find #96;*.pyc#96; files under the current folder"]
+    s2["delete each found file"]
+    s3["print #96;cleaned#96;"]
+    s1 -->|"for each found file"| s2
+    s1 -->|"then"| s3
+
+$ cd "$(git rev-parse --show-toplevel)" && ls
+flowchart TD
+    s1["go to $(git rev-parse --show-toplevel)"]
+    s2["run #96;git rev-parse --show-toplevel#96;"]
+    s3["list $(git rev-parse --show-toplevel)"]
+    s1 -->|"then"| s3
+    s2 ==>|"$(…)"| s1
+
+$ wc -l $(git ls-files '*.py') | sort -n | tail -5
+flowchart TD
+    s1["count lines in $(git ls-files '*.py')"]
+    s2["run #96;git ls-files *.py#96;"]
+    s3["sort lines numerically"]
+    s4["keep the last 5 lines"]
+    s1 ==> s3
+    s2 ==>|"$(…)"| s1
+    s3 ==> s4
+
+$ diff <(sort a) <(sort b)
+flowchart TD
+    s1["compare the output of #96;sort a#96; and the output of #96;sort b#96;"]
+    s2["sort a"]
+    s3["sort b"]
+    s2 ==>|"#lt;(…)"| s1
+    s3 ==>|"#lt;(…)"| s1
+
+$ for f in data/*.json; do jq '.name' "$f" >> names.txt; done && sort names.txt
+flowchart TD
+    subgraph g1 ["for each f in data/*.json"]
+        s1["query JSON in $f: #96;.name#96;, append to names.txt"]
+    end
+    s2["sort names.txt"]
+    g1 -->|"then"| s2
+    s1 -.->|"names.txt"| s2
+
+$ for ((i=0; i<3; i++)); do echo $i; done
+flowchart TD
+    subgraph g1 ["repeat"]
+        s1["print #96;$i#96;"]
+    end
+
+$ while read -r line; do echo "$line"; done < list.txt
+flowchart TD
+    subgraph g1 ["repeat while"]
+        s1["read a line from list.txt into line"]
+        s2["print #96;$line#96;"]
+    end
+    s1 -->|"then"| s2
+
+$ until curl -s localhost:8000/health; do sleep 1; done; echo up
+flowchart TD
+    subgraph g1 ["repeat until"]
+        s1["fetch localhost:8000/health"]
+        s2["wait 1 second"]
+    end
+    s3["print #96;up#96;"]
+    g1 --> s3
+    s1 -->|"if it fails"| s2
+
+$ if [ -f x ]; then cat x; elif test -d y; then ls y; else echo none; fi
+flowchart TD
+    s1["check: x is a file"]
+    s2["show x"]
+    s3["check: y is a folder"]
+    s4["list y"]
+    s5["print #96;none#96;"]
+    s1 -->|"then"| s2
+    s1 -->|"else"| s3
+    s3 -->|"then"| s4
+    s3 -->|"else"| s5
+
+$ if [ -f .env ]; then source .env; fi; make
+flowchart TD
+    s1["check: .env is a file"]
+    s2["load .env into the current shell"]
+    s3["run #96;make#96;"]
+    s1 -->|"then"| s2
+    s1 -->|"otherwise"| s3
+    s2 --> s3
+
+$ case "$1" in start|run) ./run.sh ;; *) echo usage ;; esac
+flowchart TD
+    k1{"match #96;$1#96;"}
+    s1["run #96;./run.sh#96;"]
+    s2["print #96;usage#96;"]
+    k1 -->|"if start or run"| s1
+    k1 -->|"otherwise"| s2
+
+$ case $x in a) echo a ;; esac && echo done
+flowchart TD
+    k1{"match #96;$x#96;"}
+    s1["print #96;a#96;"]
+    s2["print #96;done#96;"]
+    k1 -->|"if a"| s1
+    k1 -->|"otherwise"| s2
+    s1 -->|"then"| s2
+
+$ (cd sub && ls) && echo back
+flowchart TD
+    subgraph g1 ["in a subshell"]
+        s1["go to sub"]
+        s2["list sub"]
+    end
+    s3["print #96;back#96;"]
+    g1 -->|"then"| s3
+    s1 -->|"then"| s2
+
+$ for r in api web; do (cd $r && uv run pytest -q) || echo "broken $r"; done
+flowchart TD
+    subgraph g1 ["for each r in api web"]
+        subgraph g2 ["in a subshell"]
+            s1["go to $r"]
+            s2["run #96;uv run pytest -q#96;"]
+        end
+        s3["print #96;broken $r#96;"]
+    end
+    g2 -->|"if it fails"| s3
+    s1 -->|"then"| s2
+
+$ sleep 10 & wait
+flowchart TD
+    subgraph g1 ["in the background"]
+        s1["wait 10 seconds"]
+    end
+    s2["wait for background jobs"]
+    g1 --> s2
+
+$ f() { ls; }; f
+flowchart TD
+    subgraph g1 ["define the function f"]
+        s1["list the current folder"]
+    end
+    s2["run #96;f#96;"]
+    g1 --> s2
+
+$ { echo a; echo b; } > out.txt
+flowchart TD
+    s1["write #96;a#96; to out.txt"]
+    s2["write #96;b#96; to out.txt"]
+    s1 --> s2
+
+$ bash -c 'cd /tmp && ls -la'
+flowchart TD
+    s1["run in a new shell:"]
+    s2["go to /tmp"]
+    s3["list /tmp (with details, including hidden files)"]
+    s1 -->|"runs"| s2
+    s2 -->|"then"| s3

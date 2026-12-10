@@ -5,7 +5,7 @@
 `shlens` parses a shell command (as an agent sends it to a Bash tool) into a **flow**: the
 structure (sequence, `&&`/`||`, pipelines, loops, branches, subshells, substitutions) with an
 **operation** on every command ("replace `a` with `b` in f", "query JSON"). Views derived
-from the flow: steps, data-flow graph, files, one-line summary, text tree. Scope: describe
+from the flow: steps, data-flow graph, files, one-line summary, text tree, Mermaid flowchart. Scope: describe
 what an agent does; no security analysis, lints or policy rules (owner decision,
 2026-12-09; see [PLAN.md](PLAN.md)).
 
@@ -20,7 +20,9 @@ what an agent does; no security analysis, lints or policy rules (owner decision,
   - `ops/` — the operation registry: `text.rs` (read, search, sed/awk, sort & co,
     jq/yq/xan/sqlite3), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
     sh, cd/export, test, …). `Args::parse` is the shared GNU-style option parser.
-  - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree.
+  - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree; `mermaid.rs` —
+    the Mermaid flowchart (`tests/mermaid.rs` parses and lays out every snapshot with the
+    `merman` dev-dependency).
 - `crates/shlens-cli/` — the `shlens` CLI: a library (`main_from_args`) and a thin binary;
   the Python package runs the same CLI.
 - `crates/shlens-py/` — PyO3 + maturin, PyPI `shlens`, import `shlens`. `analyze()` returns

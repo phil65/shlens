@@ -52,7 +52,7 @@ impl Step {
     fn make_phrase(&self) -> String {
         match &self.op {
             Some(op) => op.phrase.clone(),
-            None if self.opaque => format!("(could not parse `{}`)", trunc(&self.text, 40)),
+            None if self.opaque => opaque_phrase(&self.text),
             None => format!("run `{}`", trunc(&self.argv.join(" "), 60)),
         }
     }
@@ -72,6 +72,11 @@ impl Step {
             }
         }
     }
+}
+
+/// The phrase of a part shlens could not parse.
+pub(crate) fn opaque_phrase(text: &str) -> String {
+    format!("(could not parse `{}`)", trunc(text, 40))
 }
 
 /// How a step is reached.

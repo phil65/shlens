@@ -41,6 +41,8 @@ export interface Flow extends FlowData {
   summary(): string;
   /** The flow as an indented text tree. */
   render(): string;
+  /** The flow as a Mermaid flowchart (control flow, pipes, files, loops). */
+  mermaid(): string;
 }
 
 interface Analysis {
@@ -50,6 +52,7 @@ interface Analysis {
   files: Files;
   summary: string;
   render: string;
+  mermaid: string;
 }
 
 /**
@@ -69,6 +72,7 @@ export function parse(command: string, cwd?: string): Flow {
     files: () => a.files,
     summary: () => a.summary,
     render: () => a.render,
+    mermaid: () => a.mermaid,
   });
 }
 

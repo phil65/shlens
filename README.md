@@ -31,6 +31,22 @@ every command. Everything else is derived from it:
 | `files()` | files and folders read / written / deleted, resolved against each step's working directory | ACP `locations`, "touched files" lists |
 | `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
 | `render()` | the text tree shown above | CLI, logs, hooks |
+| `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs | Markdown, docs, chat UIs that render Mermaid |
+
+`shlens explain -f mermaid "curl -s localhost:3000/health > h.json && jq .status h.json | grep -q ok || echo down"`:
+
+```mermaid
+flowchart TD
+    s1["fetch localhost:3000/health, save to h.json"]
+    s2["query JSON in h.json: #96;.status#96;"]
+    s3["check whether the input contains #96;ok#96;"]
+    s4["print #96;down#96;"]
+    s1 -->|"then"| s2
+    s1 -.->|"h.json"| s2
+    s1 -->|"if it fails"| s4
+    s2 ==> s3
+    s3 -->|"if it fails"| s4
+```
 
 Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
 unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
@@ -112,6 +128,7 @@ The working directory is followed through the flow (`cd x &&`, `pushd`), so path
 $ shlens explain '<cmd>'                 # text tree
 $ shlens explain -f summary '<cmd>'      # one line
 $ shlens explain -f json|steps|graph|files '<cmd>'
+$ shlens explain -f mermaid '<cmd>'      # Mermaid flowchart
 $ echo '<cmd>' | shlens explain          # from stdin
 $ shlens schema                          # JSON Schema
 ```

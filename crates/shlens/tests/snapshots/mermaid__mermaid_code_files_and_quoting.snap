@@ -1,0 +1,89 @@
+---
+source: crates/shlens/tests/mermaid.rs
+expression: "show(&[\"python3 - <<'EOF'\\nimport json\\nprint(json.dumps({'a': 1}))\\nEOF\",\n\"python3 -c 'import sys; print(sys.argv[1:])' \\\"a|b\\\"\",\n\"cat <<'EOF' > /tmp/patch.py\\nprint(1)\\nEOF\\npython3 /tmp/patch.py && rm /tmp/patch.py\",\n\"echo x > a.txt && sort a.txt | uniq > b.txt; cat $(ls b.txt)\",\n\"grep -rn 'deprecated' --include='*.ts' src | cut -d: -f1 | sort | uniq -c > counts.txt && head counts.txt\",\n\"echo \\\"a \\\\\\\"quoted\\\\\\\" <b>bold</b> & #hash; `tick` | pipe [x] {y} (z)\\\"\",\n\"sed -i 's/[<>]/#/g; s/\\\"/\\\\x27/g' \\\"f;g.txt\\\"\",\n\"jq '.items[] | select(.n > 1) | {id, \\\"x\\\": .y}' data.json\",\n\"awk -F'|' '{print $1 \\\"#\\\" $2}' t.txt\",\n\"echo 'end' && echo 'subgraph' && echo 'click x call y()'\",\n\"printf '%s\\\\n' \\\"%%{init: {}}%%\\\" 'graph LR; A-->B'\",\n\"git commit -m \\\"fix: handle `a` & <b>\\\"\",])"
+---
+$ python3 - <<'EOF'
+import json
+print(json.dumps({'a': 1}))
+EOF
+flowchart TD
+    s1["run Python code (2 lines)"]
+
+$ python3 -c 'import sys; print(sys.argv[1:])' "a|b"
+flowchart TD
+    s1["run Python: #96;import sys; print(sys.argv[1:])#96;"]
+
+$ cat <<'EOF' > /tmp/patch.py
+print(1)
+EOF
+python3 /tmp/patch.py && rm /tmp/patch.py
+flowchart TD
+    s1["write 1 line of text to /tmp/patch.py"]
+    s3["run the Python script /tmp/patch.py"]
+    s4["delete /tmp/patch.py"]
+    s1 --> s3
+    s1 -.->|"/tmp/patch.py"| s3
+    s3 -->|"then"| s4
+
+$ echo x > a.txt && sort a.txt | uniq > b.txt; cat $(ls b.txt)
+flowchart TD
+    s1["write #96;x#96; to a.txt"]
+    s2["sort a.txt"]
+    s3["remove repeated lines, save to b.txt"]
+    s4["show $(ls b.txt)"]
+    s5["list b.txt"]
+    s1 -->|"then"| s2
+    s1 -.->|"a.txt"| s2
+    s2 ==> s3
+    s3 --> s4
+    s3 -.->|"b.txt"| s5
+    s5 ==>|"$(…)"| s4
+
+$ grep -rn 'deprecated' --include='*.ts' src | cut -d: -f1 | sort | uniq -c > counts.txt && head counts.txt
+flowchart TD
+    s1["search src for #96;deprecated#96; (only #96;*.ts#96; files)"]
+    s2["extract field 1 (split on #96;:#96;)"]
+    s3["sort lines"]
+    s4["count repeated lines, save to counts.txt"]
+    s5["show the first 10 lines of counts.txt"]
+    s1 ==> s2
+    s2 ==> s3
+    s3 ==> s4
+    s4 -->|"then"| s5
+    s4 -.->|"counts.txt"| s5
+
+$ echo "a \"quoted\" <b>bold</b> & #hash; `tick` | pipe [x] {y} (z)"
+flowchart TD
+    s1["print #96;a #quot;quoted#quot; #lt;b#gt;bold#lt;/b#gt; #amp; #35;hash; #96;tick#96; #124; pipe […#96;"]
+    s2["run #96;tick#96;"]
+    s2 ==>|"$(…)"| s1
+
+$ sed -i 's/[<>]/#/g; s/"/\x27/g' "f;g.txt"
+flowchart TD
+    s1["replace #96;[#lt;#gt;]#96; with #96;#35;#96; and #96;#quot;#96; with #96;#92;x27#96; in f;g.txt"]
+
+$ jq '.items[] | select(.n > 1) | {id, "x": .y}' data.json
+flowchart TD
+    s1["query JSON in data.json: #96;.items[] #124; select(.n #gt; 1) #124; {id, #quot;x#quot;: .y}#96;"]
+
+$ awk -F'|' '{print $1 "#" $2}' t.txt
+flowchart TD
+    s1["process t.txt with awk: #96;{print $1 #quot;#35;#quot; $2}#96; (split on #96;#124;#96;)"]
+
+$ echo 'end' && echo 'subgraph' && echo 'click x call y()'
+flowchart TD
+    s1["print #96;end#96;"]
+    s2["print #96;subgraph#96;"]
+    s3["print #96;click x call y()#96;"]
+    s1 -->|"then"| s2
+    s2 -->|"then"| s3
+
+$ printf '%s\n' "%%{init: {}}%%" 'graph LR; A-->B'
+flowchart TD
+    s1["print #96;#37;#37;{init: {}}#37;#37; graph LR; A--#gt;B#96; formatted as #96;#37;s#92;n#96;"]
+
+$ git commit -m "fix: handle `a` & <b>"
+flowchart TD
+    s1["run #96;git commit -m fix: handle #96;a#96; #amp; #lt;b#gt;#96;"]
+    s2["run #96;a#96;"]
+    s2 ==>|"$(…)"| s1

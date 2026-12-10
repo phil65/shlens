@@ -59,6 +59,19 @@ def test_phrases(command: str, phrase: str) -> None:
     assert shlens.parse(command).steps()[0].phrase == phrase
 
 
+def test_mermaid() -> None:
+    chart = shlens.parse("cat a.txt | wc -l && echo 'done | \"ok\"'").mermaid()
+    assert chart.splitlines() == [
+        "flowchart TD",
+        '    s1["read a.txt"]',
+        '    s2["count lines"]',
+        '    s3["print #96;done #124; #quot;ok#quot;#96;"]',
+        "    s1 ==> s2",
+        '    s2 -->|"then"| s3',
+    ]
+    assert "(incomplete)" in shlens.parse("for f in a b; do").mermaid()
+
+
 def test_flow_json_round_trip() -> None:
     flow = shlens.parse('for f in *.md; do wc -l "$f"; done')
     again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))
@@ -68,6 +81,17 @@ def test_flow_json_round_trip() -> None:
 def test_schema() -> None:
     schema = shlens.schema()
     assert {"Flow", "Node", "Step", "Operation"} <= set(schema["$defs"])
+
+
+def test_cli_mermaid() -> None:
+    out = subprocess.run(
+        [sys.executable, "-m", "shlens", "explain", "-f", "mermaid", "a || b"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.splitlines()[0] == "flowchart TD"
+    assert out.stdout.splitlines()[-1] == '    s1 -->|"if it fails"| s2'
 
 
 def test_cli() -> None:

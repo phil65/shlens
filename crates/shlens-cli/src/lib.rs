@@ -46,6 +46,8 @@ enum Format {
     Graph,
     /// Files read, written and deleted as JSON.
     Files,
+    /// A Mermaid flowchart.
+    Mermaid,
 }
 
 /// Runs the CLI with `args` (including the program name); returns the exit code.
@@ -90,6 +92,7 @@ where
                 Format::Steps => pretty(&flow.steps()),
                 Format::Graph => pretty(&flow.graph()),
                 Format::Files => pretty(&flow.files()),
+                Format::Mermaid => flow.mermaid().trim_end().to_string(),
             };
             println!("{out}");
             0

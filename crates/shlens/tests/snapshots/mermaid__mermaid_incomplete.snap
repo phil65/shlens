@@ -1,0 +1,56 @@
+---
+source: crates/shlens/tests/mermaid.rs
+expression: "show(&[\"cd src && rg -l 'old\", \"for f in a b; do\", \"if [ -f x ]; then cat x\",\n\"cat a.txt | \", \"echo \\\"unterminated && ls\",\n\"python3 - <<'EOF'\\nimport json\",])"
+---
+$ cd src && rg -l 'old
+flowchart TD
+    s1["go to src"]
+    s2["search src, list matching files"]
+    u1["(could not parse #96;'old#96;)"]
+    s1 -->|"then"| s2
+    s2 --> u1
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class u1 opaque
+
+$ for f in a b; do
+flowchart TD
+    more["… (incomplete)"]
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class more opaque
+
+$ if [ -f x ]; then cat x
+flowchart TD
+    s1["check: x is a file"]
+    s2["show x"]
+    more["… (incomplete)"]
+    s1 --> s2
+    s2 -.-> more
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class more opaque
+
+$ cat a.txt | 
+flowchart TD
+    s1["read a.txt"]
+    s2["run #96;#96;"]
+    more["… (incomplete)"]
+    s1 ==> s2
+    s2 -.-> more
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class more opaque
+
+$ echo "unterminated && ls
+flowchart TD
+    s1["print an empty line"]
+    u1["(could not parse #96;#quot;unterminated #amp;#amp; ls#96;)"]
+    s1 --> u1
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class u1 opaque
+
+$ python3 - <<'EOF'
+import json
+flowchart TD
+    s1["start Python"]
+    u1["(could not parse #96;#lt;#lt;'EOF' …#96;)"]
+    s1 --> u1
+    classDef opaque stroke-dasharray:4 3,color:#888
+    class u1 opaque

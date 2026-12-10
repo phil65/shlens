@@ -4,7 +4,7 @@
 use pyo3::prelude::*;
 
 /// Parses `source` and returns the flow with all views as one JSON string:
-/// `{"flow", "steps", "graph", "files", "summary", "render"}`.
+/// `{"flow", "steps", "graph", "files", "summary", "render", "mermaid"}`.
 #[pyfunction]
 #[pyo3(signature = (source, cwd = None))]
 fn analyze(py: Python<'_>, source: &str, cwd: Option<&str>) -> String {
@@ -16,6 +16,7 @@ fn analyze(py: Python<'_>, source: &str, cwd: Option<&str>) -> String {
             "files": flow.files(),
             "summary": flow.summary(),
             "render": flow.render(),
+            "mermaid": flow.mermaid(),
             "steps": steps,
             "flow": flow,
         });

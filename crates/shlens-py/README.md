@@ -20,6 +20,7 @@ print(flow.render())
 
 flow.summary()  # "search for `old_name`, replace `old_name`"
 flow.files().read  # ['src']
+flow.mermaid()  # Mermaid flowchart: 'flowchart TD\n    s1["go to src"]\n …'
 for step in flow.steps():
     print(step.condition.kind, step.op.category if step.op else None, step.phrase)
 ```

@@ -20,3 +20,5 @@ tree-sitter-bash.workspace = true
 
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
+# Checks that `Flow::mermaid()` parses and lays out (pure Rust, no browser).
+merman = { version = "0.11", default-features = false, features = ["diagram-flowchart", "svg", "layout-cytoscape"] }

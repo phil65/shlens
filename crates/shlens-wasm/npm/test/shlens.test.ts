@@ -35,6 +35,20 @@ test("incomplete input", () => {
   expect(flow.steps()[0].phrase).toBe("search src for `foo`");
 });
 
+test("mermaid flowchart", () => {
+  const chart = parse("cat a.txt | wc -l && echo 'done | \"ok\"'").mermaid();
+  expect(chart.split("\n")).toEqual([
+    "flowchart TD",
+    '    s1["read a.txt"]',
+    '    s2["count lines"]',
+    '    s3["print #96;done #124; #quot;ok#quot;#96;"]',
+    "    s1 ==> s2",
+    '    s2 -->|"then"| s3',
+    "",
+  ]);
+  expect(parse("for f in a b; do").mermaid()).toContain("(incomplete)");
+});
+
 test("schema and version", () => {
   expect(Object.keys(schema().$defs as object)).toContain("Flow");
   expect(version()).toMatch(/^\d+\.\d+\.\d+/);

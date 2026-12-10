@@ -22,6 +22,7 @@ console.log(flow.render());
 
 flow.summary();      // "search for `old_name`, replace `old_name`"
 flow.files().read;   // ["src"]
+flow.mermaid();      // Mermaid flowchart: 'flowchart TD\n    s1["go to src"]\n …'
 for (const step of flow.steps()) {
   console.log(step.condition.kind, step.op?.category, step.phrase);
 }

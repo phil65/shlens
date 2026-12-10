@@ -36,6 +36,10 @@ class Flow(models.Flow):
         """The flow as an indented text tree."""
         return self._views["render"]
 
+    def mermaid(self) -> str:
+        """The flow as a Mermaid flowchart (control flow, pipes, files, loops)."""
+        return self._views["mermaid"]
+
 
 def parse(command: str, cwd: str | None = None) -> Flow:
     """Parse a shell command. Never fails: unparsable parts become `opaque` nodes.

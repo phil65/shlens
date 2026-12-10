@@ -4,7 +4,7 @@
 use wasm_bindgen::prelude::*;
 
 /// Parses `source` and returns the flow with all views as one JSON string:
-/// `{"flow", "steps", "graph", "files", "summary", "render"}`.
+/// `{"flow", "steps", "graph", "files", "summary", "render", "mermaid"}`.
 #[wasm_bindgen]
 pub fn analyze(source: &str, cwd: Option<String>) -> String {
     let flow = shlens::parse_with(source, cwd.as_deref());
@@ -13,6 +13,7 @@ pub fn analyze(source: &str, cwd: Option<String>) -> String {
         "files": flow.files(),
         "summary": flow.summary(),
         "render": flow.render(),
+        "mermaid": flow.mermaid(),
         "steps": flow.steps(),
         "flow": flow,
     })

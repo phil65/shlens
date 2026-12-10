@@ -9,6 +9,7 @@
 
 mod annotate;
 pub mod ir;
+mod mermaid;
 mod ops;
 mod parse;
 pub mod path;
@@ -98,6 +99,14 @@ impl Flow {
     /// The flow as an indented text tree.
     pub fn render(&self) -> String {
         render::render(self, &self.steps())
+    }
+
+    /// The flow as a Mermaid flowchart (`flowchart TD`): one node per command with its
+    /// phrase, arrows for `;` / `&&` / `||`, thick arrows for pipes and `$(…)`, dotted
+    /// arrows for files handed from one step to a later one, subgraphs for loops,
+    /// subshells and background jobs. Always valid Mermaid, also for incomplete input.
+    pub fn mermaid(&self) -> String {
+        mermaid::mermaid(self, &self.steps())
     }
 }
 
