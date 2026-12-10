@@ -1,6 +1,6 @@
 {
   "name": "shlens",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "See what a shell command does before it runs: shell commands as a readable flow of operations (Rust core, WebAssembly)",
   "keywords": ["shell", "bash", "agents", "explain", "parser", "wasm"],
   "license": "MIT",
