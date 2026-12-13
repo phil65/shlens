@@ -38,7 +38,9 @@ async function buildWasm(): Promise<string> {
   const wasm = join(root, "target", "wasm32-unknown-unknown", "release", "shlens_wasm.wasm");
   rmSync(wasmOut, { recursive: true, force: true });
   mkdirSync(wasmOut, { recursive: true });
-  await $`wasm-bindgen --target web --out-dir ${wasmOut} ${wasm}`;
+  // The wasm is embedded (bytes.js): no default `new URL("…_bg.wasm", import.meta.url)`,
+  // which bundlers (Turbopack, webpack) try to resolve and fail on, as the file isn't shipped.
+  await $`wasm-bindgen --target web --omit-default-module-path --out-dir ${wasmOut} ${wasm}`;
   const bg = join(wasmOut, "shlens_wasm_bg.wasm");
   // wasm-opt from the `binaryen` dev dependency (no system install needed).
   const wasmOpt = join(npmDir, "node_modules", ".bin", "wasm-opt");
