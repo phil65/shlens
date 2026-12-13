@@ -2,6 +2,10 @@
 
 See what a shell command does before it runs.
 
+Documentation: <https://phil65.github.io/shlens/> · Rust API: <https://docs.rs/shlens>
+
+<!-- --8<-- [start:intro] -->
+
 Agents send long chained shell commands. shlens parses one into a structured **flow**:
 which operations run, in which order, under which condition, and where data goes.
 Each command becomes an operation in plain terms. `sed -i 's/a/b/' f` is "replace `a`
@@ -18,7 +22,11 @@ in src
   → query JSON: `.items[].id`
 ```
 
+<!-- --8<-- [end:intro] -->
+
 ## One parse, several views
+
+<!-- --8<-- [start:views] -->
 
 `parse()` returns a `Flow`: the tree of the command's structure with an operation on
 every command. Everything else is derived from it:
@@ -51,7 +59,11 @@ flowchart TD
 Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
 unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
 
+<!-- --8<-- [end:views] -->
+
 ## Python
+
+<!-- --8<-- [start:python] -->
 
 ```python
 import shlens
@@ -80,7 +92,11 @@ flow.model_dump_json()   # the full tree (pydantic models, generated from the JS
 
 `shlens.parse(command, cwd="/repo")` resolves the paths in `files()` against `/repo`.
 
+<!-- --8<-- [end:python] -->
+
 ## TypeScript
+
+<!-- --8<-- [start:typescript] -->
 
 ```ts
 import { parse } from "shlens";   // npm: the Rust core as WebAssembly, sync, Node / Bun / Deno / browsers
@@ -90,7 +106,11 @@ flow.summary();   // "read package.json, query JSON `.dependencies | keys[]`, so
 for (const step of flow.steps()) console.log(step.op?.category, step.phrase);
 ```
 
+<!-- --8<-- [end:typescript] -->
+
 ## Rust
+
+<!-- --8<-- [start:rust] -->
 
 ```rust
 let flow = shlens::parse("cd src && sed -i 's/a/b/' main.rs");
@@ -102,7 +122,11 @@ for step in flow.steps() {
 let json = serde_json::to_string(&flow)?;   // JSON Schema: shlens::schema()
 ```
 
+<!-- --8<-- [end:rust] -->
+
 ## Operations
+
+<!-- --8<-- [start:operations] -->
 
 Every known command maps to an `Operation`:
 
@@ -127,7 +151,11 @@ embedded code with its language.
 The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
 `files()` are resolved against where each command actually runs.
 
+<!-- --8<-- [end:operations] -->
+
 ## Command line
+
+<!-- --8<-- [start:cli] -->
 
 ```console
 $ shlens explain '<cmd>'                 # text tree
@@ -137,6 +165,8 @@ $ shlens explain -f mermaid '<cmd>'      # Mermaid flowchart
 $ echo '<cmd>' | shlens explain          # from stdin
 $ shlens schema                          # JSON Schema
 ```
+
+<!-- --8<-- [end:cli] -->
 
 ## Crates and packages
 

@@ -11,3 +11,7 @@ __pycache__/
 *.egg-info/
 dist/
 *.snap.new
+
+# Docs build (zensical)
+/site/
+/.cache/

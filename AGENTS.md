@@ -9,6 +9,10 @@ from the flow: steps, data-flow graph, files, one-line summary, text tree, Merma
 what an agent does; no security analysis, lints or policy rules (owner decision,
 2026-12-09; see [PLAN.md](PLAN.md)).
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/shlens/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Layout
 
 - `crates/shlens/` — the library:
