@@ -5,6 +5,7 @@ mod files;
 mod gh;
 mod git;
 mod misc;
+mod system;
 mod text;
 
 use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
@@ -95,6 +96,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
     }
     text::describe(&cx)
         .or_else(|| files::describe(&cx))
+        .or_else(|| system::describe(&cx))
         .or_else(|| misc::describe(&cx))
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))

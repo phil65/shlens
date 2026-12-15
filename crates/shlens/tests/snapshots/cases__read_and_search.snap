@@ -84,9 +84,9 @@ $ rg --files -g '*.toml'
   summary: list files
 
 $ ps aux | grep python
-① run `ps aux`
+① list all processes
   → keep lines matching `python`
-  summary: ps aux, keep `python`
+  summary: ps, keep `python`
 
 $ nl file.txt
 ① show file.txt with line numbers

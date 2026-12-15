@@ -118,3 +118,29 @@ Targets are only what is certain: the files gh reads (`--body-file`, `-F` of
 `gist edit ID FILE`, `repo create --source`, `gist create` files; `-` is
 stdin) and writes (`release download -D/-O`, `run download -D`, `repo read-file -o`, the
 folder `repo clone` and `gist clone` create), and the URL of `repo clone URL`.
+
+## System
+
+Read-only system information is described by what the options select, with the option
+tables of each tool's `--help`; options or combinations that aren't understood leave the
+command unknown. `--help` and `--version` (in each tool's spelling: `-h` is help for
+`ss`, but human-readable sizes for `df` and `free`) are `print`.
+
+| Tools | Category | Example |
+|---|---|---|
+| `ss`, `netstat`, `lsof`, `ps`, `pgrep`, `lsblk`; `systemctl list-*`, `tmux ls` | `find` | `ss -tlnp`: "list the listening TCP sockets (with processes)", `pgrep -f NAME`: "find processes whose command line matches `NAME`", `lsof -ti :3000`: "list the IDs of the processes using port 3000" |
+| `uptime`, `free`, `df`, `top`, `lscpu`, `ip` (show), `netstat -r/-i/-s`, `journalctl`, `systemctl status/show/cat/is-*`, `tmux capture-pane -p` | `read` | `df -h /srv`: "show the free disk space of /srv", `journalctl -u app -n 50`: "show the last 50 log entries of the unit `app`" |
+| `nproc`, `uname`, `uptime -s`, `systemctl get-default`, `tmux display -p` | `print` | `uname -r`: "print the kernel release" |
+| `dig`, `host`, `nslookup`, `ping` | `fetch` | `dig +short example.com MX`: "look up the MX records of example.com" |
+| `pkill`, `killall`, `ss -K`; `systemctl start/stop/restart/reload/enable/disable/mask/kill/daemon-reload/reboot/poweroff`; `ip … add/del/set/flush`; `tmux kill-session/kill-server/kill-window/kill-pane/has-session/attach` | `other` | `pkill -9 -f server`: "kill processes whose command line matches `server`", `systemctl enable --now app`: "enable and start the service `app`" |
+| `tmux new-session` / `new-window` with a command, `tmux send-keys` | `run_code` | `tmux send-keys -t web 'npm test' Enter`: "send `npm test` and Enter to the tmux pane `web`" |
+| `journalctl --vacuum-*` | `delete` | `journalctl --vacuum-time=2d`: "delete journal files older than `2d`" |
+
+A signal that doesn't stop a process is named (`pkill -HUP nginx`: "send the signal `HUP`
+to processes whose name matches `nginx`"). `systemctl --user` names the user service,
+`-H HOST` adds "on HOST", `--dry-run` is "show what `systemctl reboot` would do".
+Commands `ip netns exec`, `ip -batch`, `tmux -c`, `tmux run-shell` and several tmux
+commands joined with `\;` run other commands and stay unknown. The command a tmux pane
+runs and the keys sent to it are quoted, not parsed: their paths are no targets. Targets
+are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D` and `pgrep`/`pkill
+-F`; the paths of `df`, `lsof` and `tmux new -c` are named, not read.

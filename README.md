@@ -184,7 +184,12 @@ builtins (cd, export, test / `[ ]`, read, …), and the common dev tools: test r
 (pytest, vitest, jest, `bun test`, Playwright, `cargo test`), linters and formatters (ruff,
 oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
 tsc), cargo, package managers (uv, npm, pnpm, yarn, bun) and task runners (duty, prek /
-pre-commit) ("lint and fix src with ruff", "run `test_login` in tests/test_api.py").
+pre-commit) ("lint and fix src with ruff", "run `test_login` in tests/test_api.py"), and
+system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killall, top),
+the machine (uptime, free, df, nproc, uname, lscpu, lsblk), the network (ip, dig, host,
+nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the listening
+TCP sockets (with processes)"; see
+[Operations](https://phil65.github.io/shlens/operations/#system)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
 the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x

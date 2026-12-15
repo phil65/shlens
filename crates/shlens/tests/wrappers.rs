@@ -14,7 +14,7 @@ fn sudo_is_part_of_the_phrase() {
     assert_eq!(phrase("sudo -u www-data rm f"), "delete f, as www-data");
     assert_eq!(
         phrase("doas systemctl restart app"),
-        "run `systemctl restart app`, as root"
+        "restart the service `app`, as root"
     );
 }
 
