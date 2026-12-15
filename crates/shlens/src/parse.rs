@@ -279,7 +279,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         while let Some(inner) = left_list(spine[spine.len() - 1]) {
             spine.push(inner);
         }
-        // The list itself is counted already; every further level adds one.
+        // The list itself is counted already; every level below it adds one.
         let mut result: Option<Node> = None;
         let over = spine
             .len()
@@ -290,8 +290,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             spine.truncate(keep);
         }
         let saved = self.depth;
-        self.depth += spine.len().saturating_sub(1);
-        for level in spine.iter().rev() {
+        for (above, level) in spine.iter().enumerate().rev() {
+            // The statements of a level are as deep as there are levels above it.
+            self.depth = saved + above;
             // The level below (lowered already, or cut off) is this level's first child.
             result = self.list_level(*level, result, left_list(*level));
         }
@@ -1645,7 +1646,7 @@ pub(crate) fn base_name(s: &str) -> &str {
 /// (the program comes from stdin). Everything after it belongs to the program.
 pub(crate) struct InterpreterArgs<'a> {
     pub code: Option<Word>,
-    pub module: Option<&'a Word>,
+    pub module: Option<Word>,
     pub script: Option<&'a Word>,
     /// The arguments after the module or script.
     pub rest: &'a [Word],
@@ -1737,6 +1738,15 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
         }
         None => out.code = Some(w),
     };
+    // `node -p -e CODE`, `node -pe CODE`: of two code options the first only says what
+    // to do with the result; the code follows the last.
+    let is_code_option = |w: &Word| {
+        let t = w.text.as_str();
+        opts.code_long.contains(&t)
+            || t.strip_prefix('-').is_some_and(|cluster| {
+                !cluster.is_empty() && cluster.chars().all(|c| opts.code.contains(c))
+            })
+    };
     let mut i = 0;
     while i < args.len() {
         let w = &args[i];
@@ -1761,6 +1771,9 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
                 None => (t, None),
             };
             if opts.code_long.contains(&key) {
+                if value.is_none() && args.get(i).is_some_and(is_code_option) {
+                    continue;
+                }
                 let code = match value {
                     Some(v) => Some(part_of(w, v)),
                     None => {
@@ -1784,7 +1797,14 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
         for (pos, c) in cluster.char_indices() {
             let rest = &cluster[pos + c.len_utf8()..];
             if opts.code.contains(c) {
-                if let Some(code) = option_value(w, rest, args, &mut i) {
+                // The rest of the cluster is more code options (`-pe`): the code is the
+                // next word; so it is after a second code option (`-p -e CODE`).
+                let clustered = !rest.is_empty() && rest.chars().all(|r| opts.code.contains(r));
+                if rest.is_empty() && args.get(i).is_some_and(is_code_option) {
+                    break;
+                }
+                if let Some(code) = option_value(w, if clustered { "" } else { rest }, args, &mut i)
+                {
                     add_code(&mut out, code);
                 }
                 if !opts.repeated {
@@ -1793,10 +1813,9 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
                 break;
             }
             if opts.module == Some(c) {
-                if rest.is_empty() {
-                    out.module = args.get(i);
-                    out.rest = args.get(i + 1..).unwrap_or(&[]);
-                }
+                // `-m pytest`, `-mpytest`
+                out.module = option_value(w, rest, args, &mut i);
+                out.rest = args.get(i..).unwrap_or(&[]);
                 return out;
             }
             if opts.value.contains(c) {
@@ -1921,6 +1940,8 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
         };
         let args = &cmd.argv[1..];
         let mut env = Vec::new();
+        // Where the `VAR=value` words of `env` are (among `args`).
+        let mut assigned = Vec::new();
         let skip = match name.as_str() {
             "xargs" => skip_flags(
                 args,
@@ -1960,6 +1981,7 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                     } else if t.starts_with('-') {
                         i += 1;
                     } else if let Some((k, v)) = t.split_once('=') {
+                        assigned.push(i);
                         env.push(Assignment {
                             name: k.to_string(),
                             value: Some(Word {
@@ -1995,12 +2017,17 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                 span,
             }];
         }
-        let args: Vec<Word> = removed.drain(1..).collect();
+        // The assignments of `env` are the command's environment, not its own arguments.
+        let args: Vec<Word> = removed
+            .drain(1..)
+            .enumerate()
+            .filter(|(i, _)| !assigned.contains(i))
+            .map(|(_, w)| w)
+            .collect();
         if name == "env" {
-            // The assignments are the command's environment, not the wrapper's arguments.
             cmd.env.extend(env);
             // `env -C DIR cmd` runs the command there.
-            if let Some(dir) = value_of(&args, &["-C", "--chdir"]) {
+            if let Some(dir) = value_of(&name, &args, &["-C", "--chdir"]) {
                 cmd.cwd = Some(path::join(cmd.cwd.as_deref(), &dir));
             }
         }
@@ -2009,15 +2036,48 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
     }
 }
 
-const SUDO_VALUE_FLAGS: &[&str] = &["-u", "-g", "-C", "-D", "-h", "-p", "-U"];
+const SUDO_VALUE_FLAGS: &[&str] = &[
+    "-u",
+    "--user",
+    "-g",
+    "--group",
+    "-C",
+    "--close-from",
+    "-D",
+    "--chdir",
+    "-h",
+    "--host",
+    "-p",
+    "--prompt",
+    "-U",
+    "--other-user",
+    "-R",
+    "--chroot",
+    "-r",
+    "--role",
+    "-t",
+    "--type",
+    "-T",
+    "--command-timeout",
+];
 const ENV_VALUE_FLAGS: &[&str] = &["-u", "--unset", "-C", "--chdir"];
 
-/// The value of the first of `flags` among `args` (`-C dir`, `--chdir=dir`).
-pub(crate) fn value_of(args: &[Word], flags: &[&str]) -> Option<String> {
+/// The value of the first of `flags` among the arguments of a wrapper (`-C dir`,
+/// `--chdir=dir`); the values of its other options are not options.
+pub(crate) fn value_of(name: &str, args: &[Word], flags: &[&str]) -> Option<String> {
+    let value_flags = match name {
+        "sudo" | "doas" => SUDO_VALUE_FLAGS,
+        "env" => ENV_VALUE_FLAGS,
+        _ => &[],
+    };
     let mut it = args.iter();
     while let Some(w) = it.next() {
         if flags.contains(&w.text.as_str()) {
             return it.next().map(|v| v.text.clone());
+        }
+        if value_flags.contains(&w.text.as_str()) {
+            it.next();
+            continue;
         }
         if let Some((k, v)) = w.text.split_once('=')
             && flags.contains(&k)

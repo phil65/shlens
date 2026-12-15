@@ -103,3 +103,33 @@ fn a_heredoc_is_the_code_only_without_a_script() {
     assert_eq!(embedded("python3 tool.py <<'EOF'\ndata\nEOF"), None);
     assert_eq!(embedded("python3 -m tool <<'EOF'\ndata\nEOF"), None);
 }
+
+#[test]
+fn node_print_with_eval() {
+    for cmd in [
+        "node -pe '1+1'",
+        "node -ep '1+1'",
+        "node -p -e '1+1'",
+        "node --print --eval '1+1'",
+        "node -p '1+1'",
+        "node --print='1+1'",
+    ] {
+        assert_eq!(embedded(cmd).as_deref(), Some("1+1"), "{cmd}");
+    }
+}
+
+#[test]
+fn python_module_attached_to_its_option() {
+    assert_eq!(
+        phrase("python3 -mpytest tests -q"),
+        "run the Python module `pytest tests -q`"
+    );
+    assert_eq!(
+        phrase("python3 -um http.server"),
+        "run the Python module `http.server`"
+    );
+    assert_eq!(
+        embedded("python3 -mjson.tool <<'EOF'\n{\"a\": 1}\nEOF"),
+        None
+    );
+}

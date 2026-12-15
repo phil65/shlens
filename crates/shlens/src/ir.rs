@@ -258,13 +258,16 @@ impl Wrapper {
                 // An optional replacement string, `{}` by default.
                 return Some("{}");
             }
-            if let Some(r) = t.strip_prefix("--replace=") {
-                return Some(r);
+            if !t.starts_with("--replace=") && t.starts_with("--") {
+                continue;
             }
-            if !t.starts_with("--")
-                && let Some(r) = t.strip_prefix("-I").or_else(|| t.strip_prefix("-i"))
+            if let Some(r) = t
+                .strip_prefix("--replace=")
+                .or_else(|| t.strip_prefix("-I"))
+                .or_else(|| t.strip_prefix("-i"))
             {
-                return Some(r);
+                // Without a value it is `{}`.
+                return Some(if r.is_empty() { "{}" } else { r });
             }
         }
         None

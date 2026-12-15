@@ -125,7 +125,7 @@ pub(crate) fn wrapper_note(name: &str, args: &[Word]) -> Option<String> {
     let has = |flags: &[&str]| args.iter().any(|w| flags.contains(&w.text.as_str()));
     Some(match name {
         "sudo" | "doas" => {
-            let user = crate::parse::value_of(args, &["-u", "--user"]);
+            let user = crate::parse::value_of(name, args, &["-u", "--user"]);
             format!("as {}", user.as_deref().unwrap_or("root"))
         }
         "timeout" => {
@@ -151,7 +151,10 @@ pub(crate) fn wrapper_note(name: &str, args: &[Word]) -> Option<String> {
         "nice" => "with lower priority".into(),
         "exec" => "in place of the shell".into(),
         "env" if has(&["-i", "--ignore-environment", "-"]) => "with an empty environment".into(),
-        "env" => format!("in {}", crate::parse::value_of(args, &["-C", "--chdir"])?),
+        "env" => format!(
+            "in {}",
+            crate::parse::value_of(name, args, &["-C", "--chdir"])?
+        ),
         _ => return None,
     })
 }

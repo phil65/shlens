@@ -111,3 +111,39 @@ fn env_chdir_is_the_working_directory_of_its_command() {
     assert_eq!(flow.files().read, ["/repo/sub/x", "/repo/y"]);
     assert_eq!(flow.steps()[0].phrase, "show x, in sub");
 }
+
+#[test]
+fn long_options_of_sudo() {
+    assert_eq!(phrase("sudo --user www rm f"), "delete f, as www");
+    assert_eq!(phrase("sudo --user=www rm f"), "delete f, as www");
+    assert_eq!(
+        phrase("sudo --group wheel --chdir /srv rm f"),
+        "delete f, as root"
+    );
+    // The value of another option is not the user.
+    assert_eq!(phrase("sudo -p -u rm f"), "delete f, as root");
+}
+
+#[test]
+fn assignments_of_env_are_the_environment_not_its_arguments() {
+    let flow = shlens::parse("env -u OLD FOO=1 BAR=2 make");
+    let step = &flow.steps()[0];
+    let args: Vec<&str> = step.wrappers[0]
+        .args
+        .iter()
+        .map(|a| a.text.as_str())
+        .collect();
+    assert_eq!(args, ["-u", "OLD"]);
+    assert_eq!(step.phrase, "run `make`");
+    // `-C` here is the variable to unset, not a directory.
+    let step = &shlens::parse("env -u -C FOO=1 cat x").steps()[0];
+    assert_eq!(step.phrase, "show x");
+    assert_eq!(step.cwd, None);
+}
+
+#[test]
+fn xargs_replace_with_an_empty_value_means_braces() {
+    let step = &shlens::parse("ls | xargs --replace= mv {} logs/").steps()[1];
+    assert_eq!(step.wrappers[0].placeholder(), Some("{}"));
+    assert_eq!(step.phrase, "move each input to logs/");
+}

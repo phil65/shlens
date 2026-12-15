@@ -39,6 +39,28 @@ fn long_chains_keep_every_command() {
 }
 
 #[test]
+fn the_end_of_a_long_chain_has_its_full_depth() {
+    // The last commands of a chain are near the top of the tree: blocks and chains
+    // inside them have the whole depth left.
+    for tail in [
+        "(echo hi)",
+        &format!("({})", chain(60, " || ")),
+        "{ a && (b; c); }",
+    ] {
+        let cmd = format!("{} && {tail}", chain(120, " && "));
+        let flow = shlens::parse(&cmd);
+        let opaque: Vec<String> = flow
+            .steps()
+            .iter()
+            .filter(|s| s.opaque)
+            .map(|s| s.text.clone())
+            .collect();
+        assert!(opaque.is_empty(), "{tail}: unparsed {opaque:?}");
+        assert!(flow.complete, "{tail}");
+    }
+}
+
+#[test]
 fn a_chain_beyond_the_limit_is_reported_as_incomplete() {
     let flow = shlens::parse(&chain(5000, " && "));
     let steps = flow.steps();
