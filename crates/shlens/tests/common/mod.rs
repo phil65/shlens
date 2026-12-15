@@ -166,6 +166,7 @@ pub fn deep_shapes() -> Vec<String> {
         requote(7, |code| format!("eval {code}")),
         requote(7, |code| format!("a | xargs -I{{}} sh -c {code}")),
         requote(7, |code| format!("find . -exec sh -c {code} \\;")),
+        format!("{}x", "find . -exec ".repeat(n)),
         requote(7, |code| format!("ssh host {code}")),
         requote(7, |code| format!("echo $(sh -c {code}; b)")),
         format!("{}x", "sudo env timeout 5 nice ".repeat(n)),

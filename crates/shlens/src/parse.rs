@@ -4025,6 +4025,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         if rest.is_empty() {
             return;
         }
+        // `find -exec find -exec …`: each a level deeper.
+        if self.depth + STATEMENT > MAX_DEPTH {
+            self.counters.error = true;
+            return;
+        }
         let span = Span {
             start: rest[0].span.start,
             end: rest.last().map_or(rest[0].span.end, |w| w.span.end),
@@ -4051,7 +4056,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let each_name_there = inner.name().map(base_name) == Some("ssh")
             && inner.argv.iter().any(|w| w.text.contains("{}"));
         if !each_name_there {
-            self.specials(&mut inner);
+            self.deeper(STATEMENT, |l| l.specials(&mut inner));
         }
         cmd.inner = Some(Box::new(Node::Command(Box::new(inner))));
     }
