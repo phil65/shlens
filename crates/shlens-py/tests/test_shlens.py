@@ -40,13 +40,13 @@ def test_spans_index_the_python_string() -> None:
 
 
 def test_wrappers_and_redirects_of_unknown_commands() -> None:
-    flow = shlens.parse("sudo timeout 30 git log > out.txt")
+    flow = shlens.parse("sudo timeout 30 docker ps > out.txt")
     step = flow.steps()[0]
     assert [(w.name, w.note) for w in step.wrappers] == [
         ("sudo", "as root"),
         ("timeout", "for at most 30 seconds"),
     ]
-    assert step.phrase == "run `git log`, save to out.txt, as root, for at most 30 seconds"
+    assert step.phrase == "run `docker ps`, save to out.txt, as root, for at most 30 seconds"
     assert flow.files().written == ["out.txt"]
 
 
@@ -118,7 +118,8 @@ def test_a_chain_is_validated_once_per_link() -> None:
         ("jq '.items[].name' data.json", "query JSON in data.json: `.items[].name`"),
         ("sed -n '10,40p' src/lib.rs", "show lines 10–40 of src/lib.rs"),
         ("find . -name '*.py' -delete", "delete `*.py` files under the current folder"),
-        ("git push origin main", "run `git push origin main`"),
+        ("git push origin main", "push main to origin"),
+        ("docker ps", "run `docker ps`"),
     ],
 )
 def test_phrases(command: str, phrase: str) -> None:

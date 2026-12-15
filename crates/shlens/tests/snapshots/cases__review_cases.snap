@@ -96,7 +96,7 @@ $ echo hi > "$(mktemp)"
 $ cat <<< "$(git status)"
 ① print 1 line of text
 `$(git status)` comes from:
-   ② run `git status`
+   ② show the working tree status
   summary: print text
 
 $ cd src && a || b

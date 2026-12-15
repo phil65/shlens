@@ -130,7 +130,7 @@ $ exit 1
 
 $ [ -d .git ] || git init
 ① check: .git is a folder
-② if ① fails: run `git init`
+② if ① fails: create a git repository in the current folder
   summary: check .git is a folder, git init
 
 $ [[ $x == y ]] && echo same
@@ -144,7 +144,7 @@ $ test -z "$VAR" && echo empty
   summary: check `$VAR` is empty, print
 
 $ git status --short && cargo build --release
-① run `git status --short`
+① show the working tree status (short)
 ② then run `cargo build --release`
   summary: git status, cargo build
 

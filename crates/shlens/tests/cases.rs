@@ -239,6 +239,26 @@ fn agent_commands() {
     ]));
 }
 
+/// `git` subcommands (more in `tests/git.rs`).
+#[test]
+fn git() {
+    insta::assert_snapshot!(show(&[
+        "git status --short && git diff --stat",
+        "git add -A && git commit -qm 'fix: typo' && git push -q origin main",
+        "git -C ../other log --oneline -5 -- src/lib.rs",
+        "git fetch -q origin && git rebase origin/main",
+        "git checkout -- a.txt; git restore --staged b.txt",
+        "git stash -u && git pull --ff-only && git stash pop",
+        "git clone --depth 1 https://example.com/team/tool.git /tmp/tool",
+        "git worktree add -b fix ../wt origin/main && git -C ../wt status",
+        "git diff main...feature -- docs | git apply -R",
+        "git grep -n 'TODO' -- '*.rs' | wc -l",
+        "git rev-parse --short HEAD > rev.txt",
+        "git reset --hard HEAD~1 && git clean -fd",
+        "git commit -F - <<'EOF'\nfeat: add x\n\nLonger body.\nEOF",
+    ]));
+}
+
 /// Found in review (Gemini 4 Neon, 2026-12-09).
 #[test]
 fn review_cases() {

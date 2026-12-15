@@ -8,7 +8,7 @@ Some operations have `details`, told apart by `details.kind`:
 
 | Kind | Fields | From |
 |---|---|---|
-| `search` | `pattern`, `fixed`, `ignore_case`, `invert` | grep, rg |
+| `search` | `pattern`, `fixed`, `ignore_case`, `invert` | grep, rg, git grep |
 | `replace` | `pattern`, `replacement`, `global` (of the first `s` command) | sed |
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
@@ -25,3 +25,35 @@ Each entry of `inputs` and `outputs` has a `kind`:
 | `matching` | the entries of a folder that match a filter (`find out -name '*.png'`, `rm build/*.log`): `path`, `resolved`, `patterns`, `file_type`, `recursive`, `conditions` |
 | `url` | `url` |
 | `stdin`, `stdout` | the pipeline, a heredoc or the terminal |
+
+## git
+
+`git` is described per subcommand; an unknown subcommand (mostly plumbing such as
+`hash-object` or `update-index`) stays unknown. Global options before the subcommand are
+skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase.
+
+| Subcommands | Category | Example |
+|---|---|---|
+| status, log, show, blame, reflog, shortlog, cherry; listing branches, tags, remotes, stashes, worktrees | `read` | `git log --oneline -5`: "show the last 5 commits (one line each)" |
+| diff | `compare` | `git diff --stat main..HEAD`: "summarize changes between main and HEAD" |
+| grep | `search` | `git grep -n foo -- src`: "search src for `foo`" |
+| ls-files, ls-tree, check-ignore, `clean -n` | `find` | `git ls-files '*.py'`: "list tracked files matching `*.py`" |
+| add, commit, merge, rebase, reset, cherry-pick, revert, stash, apply, restore and `checkout -- FILES`; creating branches and tags, config and remote changes | `edit` | `git checkout -- a.txt`: "discard changes to a.txt" |
+| checkout / switch to a branch | `navigate` | `git switch main`: "switch to main" |
+| push, pull, fetch, clone, ls-remote, `submodule update` | `fetch` | `git push origin main`: "push main to origin" |
+| rm, clean; deleting branches, tags, remotes, stashes, worktrees | `delete` | `git rm a.txt`: "delete a.txt and stop tracking it" |
+| mv, `worktree move` | `move` | `git mv a.txt docs/`: "move a.txt to docs/" |
+| init, `worktree add`, format-patch | `write` | `git worktree add ../wt`: "create a worktree at ../wt" |
+| rev-parse, describe, merge-base, `rev-list --count`, `branch --show-current`, `config KEY`, `remote get-url` | `print` | `git rev-parse --short HEAD`: "print the short hash of the current commit" |
+| bisect, `merge-base --is-ancestor`, `apply --check`, `worktree prune`, gc | `other` | `git bisect bad`: "mark the current commit as bad" |
+
+Whether an operand is a revision or a path is something git decides by looking into the
+repository; shlens goes by its shape (`main..HEAD`, `HEAD~2`, `origin/x`, a hash, `v1.2`
+are revisions; `./x`, `x/`, `a.txt`, globs are paths) and by position (revisions come
+first, everything after `--` is a path). A word that could be either (`main`, `src`) is
+named in the phrase but never becomes a target. Targets are only what is certain: the
+files `add`, `diff -- PATHS`, `log -- PATHS`, `blame`, `apply` and `commit -F` read, the
+files `checkout -- FILES` and `restore` write, what `rm` deletes, what `mv` moves, the
+folder `clone` and `worktree add` create (and `worktree remove` deletes), the untracked
+entries `clean` deletes (as `matching` with the condition `untracked`), and the URL of a
+remote given as one.

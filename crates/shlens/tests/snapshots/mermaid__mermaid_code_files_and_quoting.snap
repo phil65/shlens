@@ -84,6 +84,6 @@ flowchart TD
 
 $ git commit -m "fix: handle `a` & <b>"
 flowchart TD
-    s1["run #96;git commit -m fix: handle #96;a#96; #amp; #lt;b#gt;#96;"]
+    s1["commit staged changes: #96;fix: handle #96;a#96; #amp; #lt;b#gt;#96;"]
     s2["run #96;a#96;"]
     s2 ==>|"$(…)"| s1

@@ -1,0 +1,984 @@
+//! `git` subcommands: phrase, short form, category and the files they touch.
+
+use shlens::{Category, Target};
+
+fn step(cmd: &str) -> shlens::Step {
+    shlens::parse(cmd).steps().remove(0)
+}
+
+fn phrase(cmd: &str) -> String {
+    step(cmd).phrase
+}
+
+fn short(cmd: &str) -> String {
+    step(cmd).short
+}
+
+fn category(cmd: &str) -> Option<Category> {
+    step(cmd).op.map(|o| o.category)
+}
+
+fn files(cmd: &str) -> shlens::Files {
+    shlens::parse_with(cmd, Some("/repo")).files()
+}
+
+fn urls(ts: &[Target]) -> Vec<String> {
+    ts.iter()
+        .filter_map(|t| match t {
+            Target::Url { url } => Some(url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn unknown_subcommands_stay_unknown() {
+    assert_eq!(phrase("git frobnicate --x"), "run `git frobnicate --x`");
+    assert_eq!(category("git frobnicate"), None);
+    assert_eq!(category("git"), None);
+    assert_eq!(category("git -C repo"), None);
+    assert_eq!(category("git update-index --refresh"), None);
+}
+
+#[test]
+fn global_options_come_before_the_subcommand() {
+    assert_eq!(phrase("git --no-pager log -1"), "show the last commit");
+    assert_eq!(
+        phrase("git -c core.pager=cat diff"),
+        "show unstaged changes"
+    );
+    assert_eq!(
+        phrase("git --git-dir=.git --work-tree=. status"),
+        "show the working tree status"
+    );
+    assert_eq!(
+        phrase("git --git-dir .git --work-tree . status"),
+        "show the working tree status"
+    );
+    assert_eq!(phrase("git --version"), "print the git version");
+    assert_eq!(category("git --version"), Some(Category::Print));
+}
+
+#[test]
+fn dash_c_runs_in_another_folder() {
+    assert_eq!(
+        phrase("git -C repo status"),
+        "show the working tree status, in repo"
+    );
+    assert_eq!(short("git -C repo status"), "git status");
+    assert_eq!(
+        phrase("git -C a -C b log -1"),
+        "show the last commit, in a/b"
+    );
+    assert_eq!(files("git -C sub add a.txt").read, ["/repo/sub/a.txt"]);
+    assert_eq!(files("cd x && git -C ../y rm f").deleted, ["/repo/y/f"]);
+    // A redirect is opened by the shell, not by git.
+    assert_eq!(files("git -C sub log > out.txt").written, ["/repo/out.txt"]);
+    assert_eq!(
+        phrase("git -C repo init"),
+        "create a git repository in repo"
+    );
+}
+
+#[test]
+fn status() {
+    assert_eq!(phrase("git status"), "show the working tree status");
+    assert_eq!(short("git status --short"), "git status");
+    assert_eq!(category("git status"), Some(Category::Read));
+    assert_eq!(
+        phrase("git status --short"),
+        "show the working tree status (short)"
+    );
+    assert_eq!(
+        phrase("git status -sb"),
+        "show the working tree status (short, with the branch)"
+    );
+    assert_eq!(
+        phrase("git status --porcelain"),
+        "show the working tree status (machine-readable)"
+    );
+    assert_eq!(
+        phrase("git status src"),
+        "show the working tree status of src"
+    );
+    assert_eq!(files("git status -- src").read, ["/repo/src"]);
+    assert!(
+        step("git status")
+            .op
+            .unwrap()
+            .outputs
+            .contains(&Target::Stdout)
+    );
+}
+
+#[test]
+fn log() {
+    assert_eq!(phrase("git log"), "show the commit log");
+    assert_eq!(short("git log --oneline -5"), "git log");
+    assert_eq!(category("git log"), Some(Category::Read));
+    assert_eq!(phrase("git log -1"), "show the last commit");
+    assert_eq!(
+        phrase("git log --oneline -1"),
+        "show the last commit (one line)"
+    );
+    assert_eq!(
+        phrase("git log --oneline -5"),
+        "show the last 5 commits (one line each)"
+    );
+    assert_eq!(phrase("git log -n 3"), "show the last 3 commits");
+    assert_eq!(phrase("git log -n3"), "show the last 3 commits");
+    assert_eq!(phrase("git log --max-count=10"), "show the last 10 commits");
+    assert_eq!(
+        phrase("git log --oneline main..feature"),
+        "show commits on feature not on main (one line each)"
+    );
+    assert_eq!(
+        phrase("git log origin/main.."),
+        "show commits on HEAD not on origin/main"
+    );
+    assert_eq!(
+        phrase("git log -3 origin/main"),
+        "show the last 3 commits of origin/main"
+    );
+    assert_eq!(
+        phrase("git log --oneline -- src/lib.rs"),
+        "show the commit log of src/lib.rs (one line each)"
+    );
+    assert_eq!(files("git log -- src/lib.rs").read, ["/repo/src/lib.rs"]);
+    assert_eq!(
+        phrase("git log --grep fix --author alice"),
+        "show commits by alice with messages matching `fix`"
+    );
+    assert_eq!(
+        phrase("git log --stat -2"),
+        "show the last 2 commits (with changed files)"
+    );
+    assert_eq!(
+        phrase("git log -p -1 -- a.rs"),
+        "show the last commit of a.rs (with changes)"
+    );
+    assert_eq!(
+        phrase("git log --format=%H -1"),
+        "show the last commit (custom format)"
+    );
+}
+
+#[test]
+fn diff() {
+    assert_eq!(phrase("git diff"), "show unstaged changes");
+    assert_eq!(short("git diff --stat"), "git diff");
+    assert_eq!(category("git diff"), Some(Category::Compare));
+    assert_eq!(phrase("git diff --cached"), "show staged changes");
+    assert_eq!(phrase("git diff --staged"), "show staged changes");
+    assert_eq!(phrase("git diff --stat"), "summarize unstaged changes");
+    assert_eq!(
+        phrase("git diff --name-only"),
+        "list the files with unstaged changes"
+    );
+    assert_eq!(phrase("git diff --quiet"), "check for unstaged changes");
+    assert_eq!(phrase("git diff HEAD"), "show uncommitted changes");
+    assert_eq!(phrase("git diff HEAD~1"), "show changes since HEAD~1");
+    assert_eq!(
+        phrase("git diff main..feature"),
+        "show changes between main and feature"
+    );
+    assert_eq!(
+        phrase("git diff abc1234 def5678"),
+        "show changes between abc1234 and def5678"
+    );
+    assert_eq!(
+        phrase("git diff main...feature"),
+        "show changes on feature since it branched from main"
+    );
+    assert_eq!(
+        phrase("git diff -- src/lib.rs"),
+        "show unstaged changes in src/lib.rs"
+    );
+    assert_eq!(
+        phrase("git diff src/lib.rs"),
+        "show unstaged changes in src/lib.rs"
+    );
+    assert_eq!(files("git diff src/lib.rs").read, ["/repo/src/lib.rs"]);
+    assert_eq!(
+        phrase("git diff --stat origin/main..HEAD -- src"),
+        "summarize changes between origin/main and HEAD in src"
+    );
+    assert_eq!(phrase("git diff main"), "show changes for main");
+    assert!(files("git diff main").read.is_empty());
+    assert_eq!(
+        phrase("git diff --no-index a.txt b.txt"),
+        "compare a.txt and b.txt"
+    );
+    assert_eq!(
+        files("git diff --no-index a.txt b.txt").read,
+        ["/repo/a.txt", "/repo/b.txt"]
+    );
+}
+
+#[test]
+fn show() {
+    assert_eq!(phrase("git show"), "show the last commit");
+    assert_eq!(category("git show"), Some(Category::Read));
+    assert_eq!(phrase("git show abc1234"), "show commit abc1234");
+    assert_eq!(
+        phrase("git show --stat HEAD"),
+        "show the last commit (with changed files)"
+    );
+    assert_eq!(
+        phrase("git show -s --format=%s HEAD~2"),
+        "show commit HEAD~2 (without the diff)"
+    );
+    assert_eq!(phrase("git show HEAD:src/a.py"), "show src/a.py at HEAD");
+    assert_eq!(phrase("git show :a.txt"), "show the staged a.txt");
+    // A file in a commit is not the file on disk.
+    assert!(files("git show HEAD:src/a.py").read.is_empty());
+    assert_eq!(
+        phrase("git show abc1234 -- src/a.py"),
+        "show commit abc1234 in src/a.py"
+    );
+}
+
+#[test]
+fn add() {
+    assert_eq!(phrase("git add a.txt b.txt"), "stage a.txt and b.txt");
+    assert_eq!(short("git add a.txt"), "git add");
+    assert_eq!(category("git add a.txt"), Some(Category::Edit));
+    assert_eq!(files("git add a.txt").read, ["/repo/a.txt"]);
+    assert_eq!(phrase("git add -A"), "stage all changes");
+    assert_eq!(phrase("git add --all"), "stage all changes");
+    assert_eq!(
+        phrase("git add ."),
+        "stage all changes in the current folder"
+    );
+    assert_eq!(phrase("git add -u"), "stage changes to tracked files");
+    assert_eq!(phrase("git add -- a.txt"), "stage a.txt");
+    assert_eq!(
+        phrase("git add -p a.rs"),
+        "stage parts of a.rs interactively"
+    );
+    assert_eq!(phrase("git add -N a.rs"), "record that a.rs will be added");
+    assert_eq!(
+        phrase("git add -f build.log"),
+        "stage build.log (even if ignored)"
+    );
+}
+
+#[test]
+fn commit() {
+    assert_eq!(
+        phrase("git commit -m 'fix typo'"),
+        "commit staged changes: `fix typo`"
+    );
+    assert_eq!(short("git commit -m x"), "git commit");
+    assert_eq!(category("git commit -m x"), Some(Category::Edit));
+    assert_eq!(phrase("git commit"), "commit staged changes");
+    assert_eq!(
+        phrase("git commit -qam 'wip'"),
+        "commit all changes to tracked files: `wip`"
+    );
+    assert_eq!(
+        phrase("git commit -a -m wip"),
+        "commit all changes to tracked files: `wip`"
+    );
+    assert_eq!(
+        phrase("git commit --amend --no-edit"),
+        "amend the last commit (keeping its message)"
+    );
+    assert_eq!(
+        phrase("git commit --amend -m 'better'"),
+        "amend the last commit: `better`"
+    );
+    assert_eq!(
+        phrase("git commit -F msg.txt"),
+        "commit staged changes with the message in msg.txt"
+    );
+    assert_eq!(files("git commit -F msg.txt").read, ["/repo/msg.txt"]);
+    assert_eq!(
+        phrase("git commit -F -"),
+        "commit staged changes with the message from stdin"
+    );
+    assert_eq!(
+        shlens::parse("cat msg.txt | git commit -F -").steps()[1].phrase,
+        "commit staged changes with the message from the input"
+    );
+    assert_eq!(
+        phrase("git commit -F - <<'EOF'\nfeat: add x\n\nbody\nEOF"),
+        "commit staged changes: `feat: add x …`"
+    );
+    assert_eq!(
+        phrase("git commit -m \"$(cat <<'EOF'\nfeat: add y\n\nbody\nEOF\n)\""),
+        "commit staged changes: `feat: add y …`"
+    );
+    assert_eq!(
+        phrase("git commit -m x a.rs b.rs"),
+        "commit changes to a.rs and b.rs: `x`"
+    );
+    assert_eq!(
+        phrase("git commit --no-verify -m x"),
+        "commit staged changes: `x` (skipping hooks)"
+    );
+    assert_eq!(
+        phrase("git commit --allow-empty -m x"),
+        "create an empty commit: `x`"
+    );
+    assert_eq!(
+        phrase("git commit --fixup abc1234"),
+        "commit staged changes as a fixup for abc1234"
+    );
+}
+
+#[test]
+fn push_pull_fetch_are_network_operations() {
+    assert_eq!(phrase("git push"), "push the current branch");
+    assert_eq!(short("git push origin main"), "git push");
+    assert_eq!(category("git push"), Some(Category::Fetch));
+    assert_eq!(
+        phrase("git push origin"),
+        "push the current branch to origin"
+    );
+    assert_eq!(phrase("git push origin main"), "push main to origin");
+    assert_eq!(
+        phrase("git push -u origin feature"),
+        "push feature to origin (and track it)"
+    );
+    assert_eq!(
+        phrase("git push origin HEAD:main"),
+        "push HEAD to main on origin"
+    );
+    assert_eq!(
+        phrase("git push --force-with-lease origin main"),
+        "force-push main to origin (only if unchanged there)"
+    );
+    assert_eq!(
+        phrase("git push -f origin main"),
+        "force-push main to origin"
+    );
+    assert_eq!(phrase("git push origin +main"), "force-push main to origin");
+    assert_eq!(phrase("git push --tags"), "push all tags");
+    assert_eq!(phrase("git push origin --tags"), "push all tags to origin");
+    assert_eq!(phrase("git push origin v1.0"), "push v1.0 to origin");
+    assert_eq!(
+        phrase("git push origin --delete feature"),
+        "delete feature on origin"
+    );
+    assert_eq!(
+        phrase("git push origin :feature"),
+        "delete feature on origin"
+    );
+    assert_eq!(
+        phrase("git push origin main v1.0"),
+        "push main and v1.0 to origin"
+    );
+    let o = step("git push https://example.com/x.git main").op.unwrap();
+    assert_eq!(urls(&o.outputs), ["https://example.com/x.git"]);
+    assert!(urls(&step("git push origin main").op.unwrap().outputs).is_empty());
+
+    assert_eq!(phrase("git pull"), "pull changes into the current branch");
+    assert_eq!(category("git pull"), Some(Category::Fetch));
+    assert_eq!(phrase("git pull origin"), "pull changes from origin");
+    assert_eq!(phrase("git pull origin main"), "pull main from origin");
+    assert_eq!(
+        phrase("git pull --ff-only"),
+        "pull changes into the current branch (fast-forward only)"
+    );
+    assert_eq!(
+        phrase("git pull --rebase origin main"),
+        "pull main from origin (rebasing local commits)"
+    );
+
+    assert_eq!(phrase("git fetch"), "fetch changes from the remote");
+    assert_eq!(category("git fetch"), Some(Category::Fetch));
+    assert_eq!(phrase("git fetch origin"), "fetch changes from origin");
+    assert_eq!(phrase("git fetch -q origin main"), "fetch main from origin");
+    assert_eq!(phrase("git fetch --all"), "fetch changes from all remotes");
+    assert_eq!(
+        phrase("git fetch origin --tags --prune"),
+        "fetch changes from origin (with tags, pruning deleted branches)"
+    );
+    let o = step("git fetch https://example.com/x.git").op.unwrap();
+    assert_eq!(urls(&o.inputs), ["https://example.com/x.git"]);
+}
+
+#[test]
+fn clone() {
+    let url = "https://example.com/team/tool.git";
+    assert_eq!(
+        phrase(&format!("git clone {url}")),
+        format!("clone {url} into tool")
+    );
+    assert_eq!(short(&format!("git clone {url}")), "git clone");
+    assert_eq!(category(&format!("git clone {url}")), Some(Category::Fetch));
+    assert_eq!(files(&format!("git clone {url}")).written, ["/repo/tool"]);
+    let o = step(&format!("git clone {url} dir")).op.unwrap();
+    assert_eq!(urls(&o.inputs), [url]);
+    assert_eq!(
+        phrase(&format!("git clone {url} dir")),
+        format!("clone {url} into dir")
+    );
+    assert_eq!(
+        phrase(&format!("git clone --depth 1 -b dev {url} dir")),
+        format!("clone {url} into dir (branch dev, only the last commit)")
+    );
+    assert_eq!(
+        phrase("git clone git@example.com:team/tool.git"),
+        "clone git@example.com:team/tool.git into tool"
+    );
+    assert_eq!(phrase("git clone ../src copy"), "clone ../src into copy");
+    assert_eq!(files("git clone ../src copy").read, ["/src"]);
+    assert_eq!(files("git clone ../src copy").written, ["/repo/copy"]);
+    // The folder name comes from a URL only known at runtime: no target.
+    assert_eq!(phrase("git clone \"$URL\""), "clone $URL");
+    assert!(files("git clone \"$URL\"").written.is_empty());
+}
+
+#[test]
+fn checkout_switch_restore() {
+    assert_eq!(phrase("git checkout main"), "switch to main");
+    assert_eq!(short("git checkout main"), "git checkout");
+    assert_eq!(category("git checkout main"), Some(Category::Navigate));
+    assert_eq!(phrase("git checkout -"), "switch to the previous branch");
+    assert_eq!(
+        phrase("git checkout -b feature"),
+        "create the branch feature and switch to it"
+    );
+    assert_eq!(category("git checkout -b feature"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git checkout -b feature origin/main"),
+        "create the branch feature from origin/main and switch to it"
+    );
+    assert_eq!(
+        phrase("git checkout --detach origin/main"),
+        "switch to origin/main (detached)"
+    );
+    assert_eq!(phrase("git checkout -- a.txt"), "discard changes to a.txt");
+    assert_eq!(category("git checkout -- a.txt"), Some(Category::Edit));
+    assert_eq!(files("git checkout -- a.txt").written, ["/repo/a.txt"]);
+    assert_eq!(
+        phrase("git checkout ."),
+        "discard all changes in the current folder"
+    );
+    assert_eq!(
+        phrase("git checkout src/a.py"),
+        "discard changes to src/a.py"
+    );
+    assert_eq!(
+        phrase("git checkout main -- a.txt"),
+        "restore a.txt from main"
+    );
+    assert_eq!(files("git checkout main -- a.txt").written, ["/repo/a.txt"]);
+    assert_eq!(
+        phrase("git checkout HEAD~1 a.txt"),
+        "restore a.txt from HEAD~1"
+    );
+    assert_eq!(
+        phrase("git checkout --theirs a.txt"),
+        "take their version of a.txt"
+    );
+    assert!(files("git checkout main").written.is_empty());
+
+    assert_eq!(phrase("git switch main"), "switch to main");
+    assert_eq!(category("git switch main"), Some(Category::Navigate));
+    assert_eq!(
+        phrase("git switch -c feature"),
+        "create the branch feature and switch to it"
+    );
+    assert_eq!(phrase("git switch -"), "switch to the previous branch");
+    assert_eq!(
+        phrase("git switch --detach abc1234"),
+        "switch to abc1234 (detached)"
+    );
+
+    assert_eq!(phrase("git restore a.txt"), "discard changes to a.txt");
+    assert_eq!(category("git restore a.txt"), Some(Category::Edit));
+    assert_eq!(files("git restore a.txt").written, ["/repo/a.txt"]);
+    assert_eq!(phrase("git restore --staged a.txt"), "unstage a.txt");
+    assert!(files("git restore --staged a.txt").written.is_empty());
+    assert_eq!(
+        phrase("git restore -SW a.txt"),
+        "unstage and discard changes to a.txt"
+    );
+    assert_eq!(
+        phrase("git restore --source=HEAD~1 a.txt"),
+        "restore a.txt from HEAD~1"
+    );
+    assert_eq!(
+        phrase("git restore ."),
+        "discard all changes in the current folder"
+    );
+}
+
+#[test]
+fn branch() {
+    assert_eq!(phrase("git branch"), "list branches");
+    assert_eq!(short("git branch -a"), "git branch");
+    assert_eq!(category("git branch"), Some(Category::Read));
+    assert_eq!(phrase("git branch -a"), "list local and remote branches");
+    assert_eq!(phrase("git branch -r"), "list remote branches");
+    assert_eq!(
+        phrase("git branch -vv"),
+        "list branches (with their last commit)"
+    );
+    assert_eq!(
+        phrase("git branch --contains abc1234"),
+        "list branches containing abc1234"
+    );
+    assert_eq!(
+        phrase("git branch --merged main"),
+        "list branches merged into main"
+    );
+    assert_eq!(
+        phrase("git branch --show-current"),
+        "print the current branch"
+    );
+    assert_eq!(category("git branch --show-current"), Some(Category::Print));
+    assert_eq!(phrase("git branch -d old"), "delete the branch old");
+    assert_eq!(category("git branch -d old"), Some(Category::Delete));
+    assert_eq!(
+        phrase("git branch -D a b"),
+        "delete the branches a and b (even if not merged)"
+    );
+    assert_eq!(phrase("git branch feature"), "create the branch feature");
+    assert_eq!(category("git branch feature"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git branch feature origin/main"),
+        "create the branch feature at origin/main"
+    );
+    assert_eq!(
+        phrase("git branch -m new"),
+        "rename the current branch to new"
+    );
+    assert_eq!(
+        phrase("git branch -m old new"),
+        "rename the branch old to new"
+    );
+    assert_eq!(
+        phrase("git branch -u origin/main"),
+        "set the upstream of the current branch to origin/main"
+    );
+}
+
+#[test]
+fn merge_rebase_reset() {
+    assert_eq!(
+        phrase("git merge feature"),
+        "merge feature into the current branch"
+    );
+    assert_eq!(short("git merge feature"), "git merge");
+    assert_eq!(category("git merge feature"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git merge --ff-only origin/main"),
+        "merge origin/main into the current branch (fast-forward only)"
+    );
+    assert_eq!(
+        phrase("git merge --no-ff -m 'merge it' feature"),
+        "merge feature into the current branch (with a merge commit)"
+    );
+    assert_eq!(phrase("git merge --abort"), "abort the merge");
+
+    assert_eq!(
+        phrase("git rebase main"),
+        "rebase the current branch onto main"
+    );
+    assert_eq!(category("git rebase main"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git rebase -i HEAD~3"),
+        "rebase the current branch onto HEAD~3 (interactively)"
+    );
+    assert_eq!(
+        phrase("git rebase main feature"),
+        "rebase feature onto main"
+    );
+    assert_eq!(
+        phrase("git rebase --onto main old feature"),
+        "rebase the commits of feature after old onto main"
+    );
+    assert_eq!(phrase("git rebase --continue"), "continue the rebase");
+    assert_eq!(
+        phrase("git rebase"),
+        "rebase the current branch onto its upstream"
+    );
+
+    assert_eq!(phrase("git reset"), "unstage all changes");
+    assert_eq!(short("git reset"), "git reset");
+    assert_eq!(category("git reset"), Some(Category::Edit));
+    assert_eq!(phrase("git reset a.txt"), "unstage a.txt");
+    assert_eq!(phrase("git reset -- a.txt"), "unstage a.txt");
+    assert_eq!(phrase("git reset HEAD a.txt"), "unstage a.txt");
+    assert!(files("git reset a.txt").written.is_empty());
+    assert_eq!(
+        phrase("git reset --hard"),
+        "discard all uncommitted changes"
+    );
+    assert_eq!(
+        phrase("git reset --hard HEAD"),
+        "discard all uncommitted changes"
+    );
+    assert_eq!(
+        phrase("git reset --hard origin/main"),
+        "reset the current branch to origin/main, discarding all uncommitted changes"
+    );
+    assert_eq!(
+        phrase("git reset --hard HEAD~1"),
+        "drop the last commit and all uncommitted changes"
+    );
+    assert_eq!(
+        phrase("git reset --soft HEAD~1"),
+        "undo the last commit, keeping its changes staged"
+    );
+    assert_eq!(
+        phrase("git reset HEAD~3"),
+        "undo the last 3 commits, keeping their changes"
+    );
+    assert_eq!(
+        phrase("git reset HEAD^"),
+        "undo the last commit, keeping its changes"
+    );
+    assert_eq!(
+        phrase("git reset --soft main"),
+        "reset the current branch to main, keeping the changes staged"
+    );
+    assert_eq!(
+        phrase("git reset main"),
+        "reset the current branch to main, keeping the changes"
+    );
+}
+
+#[test]
+fn stash() {
+    assert_eq!(phrase("git stash"), "stash uncommitted changes");
+    assert_eq!(short("git stash"), "git stash");
+    assert_eq!(category("git stash"), Some(Category::Edit));
+    assert_eq!(phrase("git stash push"), "stash uncommitted changes");
+    assert_eq!(
+        phrase("git stash -u"),
+        "stash uncommitted changes, including untracked files"
+    );
+    assert_eq!(
+        phrase("git stash push -m wip -- a.txt"),
+        "stash changes to a.txt: `wip`"
+    );
+    assert_eq!(
+        phrase("git stash pop"),
+        "apply the latest stash and drop it"
+    );
+    assert_eq!(short("git stash pop"), "git stash pop");
+    assert_eq!(
+        phrase("git stash pop stash@{1}"),
+        "apply stash@{1} and drop it"
+    );
+    assert_eq!(phrase("git stash apply"), "apply the latest stash");
+    assert_eq!(phrase("git stash list"), "list stashes");
+    assert_eq!(category("git stash list"), Some(Category::Read));
+    assert_eq!(
+        phrase("git stash show -p"),
+        "show the changes in the latest stash"
+    );
+    assert_eq!(phrase("git stash drop"), "delete the latest stash");
+    assert_eq!(category("git stash drop"), Some(Category::Delete));
+    assert_eq!(phrase("git stash clear"), "delete all stashes");
+    assert_eq!(category("git stash frobnicate"), None);
+}
+
+#[test]
+fn tag_and_remote() {
+    assert_eq!(phrase("git tag"), "list tags");
+    assert_eq!(category("git tag"), Some(Category::Read));
+    assert_eq!(phrase("git tag --sort=-v:refname"), "list tags");
+    assert_eq!(phrase("git tag -l 'v1.*'"), "list tags matching `v1.*`");
+    assert_eq!(
+        phrase("git tag --points-at HEAD"),
+        "list tags pointing at HEAD"
+    );
+    assert_eq!(phrase("git tag v1.0"), "create the tag v1.0");
+    assert_eq!(category("git tag v1.0"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git tag v1.0 abc1234"),
+        "create the tag v1.0 at abc1234"
+    );
+    assert_eq!(
+        phrase("git tag -a v1.0 -m 'release 1.0'"),
+        "create the annotated tag v1.0: `release 1.0`"
+    );
+    assert_eq!(phrase("git tag -d v1.0"), "delete the tag v1.0");
+    assert_eq!(category("git tag -d v1.0"), Some(Category::Delete));
+
+    assert_eq!(phrase("git remote"), "list remotes");
+    assert_eq!(phrase("git remote -v"), "list remotes (with their URLs)");
+    assert_eq!(short("git remote -v"), "git remote");
+    assert_eq!(
+        phrase("git remote get-url origin"),
+        "print the URL of origin"
+    );
+    assert_eq!(short("git remote get-url origin"), "git remote get-url");
+    assert_eq!(
+        phrase("git remote add upstream https://example.com/x.git"),
+        "add the remote upstream (https://example.com/x.git)"
+    );
+    assert_eq!(
+        phrase("git remote set-url origin https://example.com/y.git"),
+        "set the URL of origin to https://example.com/y.git"
+    );
+    assert_eq!(phrase("git remote remove old"), "remove the remote old");
+    assert_eq!(category("git remote remove old"), Some(Category::Delete));
+}
+
+#[test]
+fn rm_and_mv_touch_files() {
+    assert_eq!(phrase("git rm a.txt"), "delete a.txt and stop tracking it");
+    assert_eq!(short("git rm a.txt"), "git rm");
+    assert_eq!(category("git rm a.txt"), Some(Category::Delete));
+    assert_eq!(files("git rm -q a.txt").deleted, ["/repo/a.txt"]);
+    assert_eq!(
+        phrase("git rm -r build"),
+        "delete build (with everything inside) and stop tracking it"
+    );
+    assert_eq!(
+        phrase("git rm --cached secrets.env"),
+        "stop tracking secrets.env (keeping the file)"
+    );
+    assert!(files("git rm --cached secrets.env").deleted.is_empty());
+
+    assert_eq!(phrase("git mv a.txt b.txt"), "rename a.txt to b.txt");
+    assert_eq!(phrase("git mv a.txt docs/"), "move a.txt to docs/");
+    assert_eq!(category("git mv a.txt b.txt"), Some(Category::Move));
+    let f = files("git mv a.txt b.txt");
+    assert_eq!(f.deleted, ["/repo/a.txt"]);
+    assert_eq!(f.written, ["/repo/b.txt"]);
+}
+
+#[test]
+fn repository_information() {
+    assert_eq!(
+        phrase("git rev-parse --show-toplevel"),
+        "print the top folder of the repository"
+    );
+    assert_eq!(category("git rev-parse HEAD"), Some(Category::Print));
+    assert_eq!(short("git rev-parse HEAD"), "git rev-parse");
+    assert_eq!(
+        phrase("git rev-parse --abbrev-ref HEAD"),
+        "print the current branch"
+    );
+    assert_eq!(
+        phrase("git rev-parse --short HEAD"),
+        "print the short hash of the current commit"
+    );
+    assert_eq!(phrase("git rev-parse main"), "print the hash of main");
+    assert_eq!(
+        phrase("git rev-parse HEAD > sha.txt"),
+        "write the hash of the current commit to sha.txt"
+    );
+    assert_eq!(phrase("git rev-parse --git-dir"), "print the git folder");
+
+    assert_eq!(phrase("git ls-files"), "list tracked files");
+    assert_eq!(category("git ls-files"), Some(Category::Find));
+    assert_eq!(phrase("git ls-files src"), "list tracked files in src");
+    assert_eq!(
+        phrase("git ls-files '*.py'"),
+        "list tracked files matching `*.py`"
+    );
+    assert!(files("git ls-files '*.py'").read.is_empty());
+    assert_eq!(
+        phrase("git ls-files --others --exclude-standard"),
+        "list untracked files (not ignored)"
+    );
+
+    assert_eq!(
+        phrase("git blame src/lib.rs"),
+        "show who last changed each line of src/lib.rs"
+    );
+    assert_eq!(category("git blame a.rs"), Some(Category::Read));
+    assert_eq!(files("git blame -L 10,20 a.rs").read, ["/repo/a.rs"]);
+    assert_eq!(
+        phrase("git blame -L 10,20 a.rs"),
+        "show who last changed lines 10 to 20 of a.rs"
+    );
+
+    assert_eq!(
+        phrase("git config user.name"),
+        "print the config value user.name"
+    );
+    assert_eq!(
+        category("git config --get user.name"),
+        Some(Category::Print)
+    );
+    assert_eq!(
+        phrase("git config --global user.name 'A B'"),
+        "set the config value user.name to `A B` (global)"
+    );
+    assert_eq!(category("git config user.name x"), Some(Category::Edit));
+    assert_eq!(phrase("git config --list"), "list the config");
+    assert_eq!(
+        phrase("git config --unset core.hooksPath"),
+        "remove the config value core.hooksPath"
+    );
+
+    assert_eq!(
+        phrase("git merge-base --is-ancestor a b"),
+        "check whether a is an ancestor of b"
+    );
+    assert_eq!(
+        phrase("git merge-base main HEAD"),
+        "print the common ancestor of main and HEAD"
+    );
+    assert_eq!(
+        phrase("git rev-list --count main..HEAD"),
+        "count the commits on HEAD not on main"
+    );
+    assert_eq!(
+        phrase("git describe --tags --abbrev=0"),
+        "print the nearest tag of the current commit"
+    );
+    assert_eq!(phrase("git reflog -5"), "show the last 5 reflog entries");
+    assert_eq!(
+        phrase("git ls-remote --tags origin"),
+        "list the tags of origin"
+    );
+    assert_eq!(category("git ls-remote origin"), Some(Category::Fetch));
+    assert_eq!(
+        phrase("git check-ignore -v a.log"),
+        "check whether a.log is ignored"
+    );
+    assert_eq!(
+        phrase("git cat-file -t abc1234"),
+        "print the type of abc1234"
+    );
+    assert_eq!(
+        phrase("git cherry -v origin/main"),
+        "list the commits of the current branch not yet in origin/main"
+    );
+    assert_eq!(
+        phrase("git ls-tree -r --name-only HEAD"),
+        "list the files in HEAD"
+    );
+}
+
+#[test]
+fn grep() {
+    assert_eq!(phrase("git grep foo"), "search tracked files for `foo`");
+    assert_eq!(short("git grep foo"), "search for `foo`");
+    assert_eq!(category("git grep foo"), Some(Category::Search));
+    assert_eq!(phrase("git grep -n foo -- src"), "search src for `foo`");
+    assert_eq!(files("git grep -n foo -- src").read, ["/repo/src"]);
+    assert_eq!(
+        phrase("git grep -n foo -- '*.rs'"),
+        "search tracked `*.rs` files for `foo`"
+    );
+    assert!(files("git grep -n foo -- '*.rs'").read.is_empty());
+    assert_eq!(
+        phrase("git grep -i -e foo"),
+        "search tracked files for `foo` (ignoring case)"
+    );
+    assert_eq!(
+        phrase("git grep -l foo"),
+        "search tracked files for `foo`, list matching files"
+    );
+    let o = step("git grep -iF foo").op.unwrap();
+    assert!(matches!(
+        o.details,
+        Some(shlens::Details::Search {
+            ignore_case: true,
+            fixed: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn worktree() {
+    assert_eq!(
+        phrase("git worktree add --detach ../wt origin/main"),
+        "create a worktree at ../wt on origin/main (detached)"
+    );
+    assert_eq!(short("git worktree add ../wt"), "git worktree add");
+    assert_eq!(category("git worktree add ../wt"), Some(Category::Write));
+    assert_eq!(files("git worktree add ../wt").written, ["/wt"]);
+    assert_eq!(
+        phrase("git worktree add -b feature ../wt main"),
+        "create a worktree at ../wt on the new branch feature from main"
+    );
+    assert_eq!(
+        phrase("git worktree add ../wt"),
+        "create a worktree at ../wt"
+    );
+    assert_eq!(
+        phrase("git worktree remove --force ../wt"),
+        "remove the worktree ../wt (even with changes)"
+    );
+    assert_eq!(
+        category("git worktree remove ../wt"),
+        Some(Category::Delete)
+    );
+    assert_eq!(files("git worktree remove ../wt").deleted, ["/wt"]);
+    assert_eq!(phrase("git worktree list"), "list worktrees");
+    assert_eq!(
+        phrase("git worktree prune"),
+        "clean up records of deleted worktrees"
+    );
+}
+
+#[test]
+fn other_subcommands() {
+    assert_eq!(
+        phrase("git cherry-pick abc1234"),
+        "apply commit abc1234 to the current branch"
+    );
+    assert_eq!(category("git cherry-pick abc1234"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git cherry-pick -n a1b2c3d e4f5a6b"),
+        "apply commits a1b2c3d and e4f5a6b to the current branch (without committing)"
+    );
+    assert_eq!(phrase("git cherry-pick --abort"), "abort the cherry-pick");
+    assert_eq!(
+        phrase("git revert --no-edit abc1234"),
+        "undo commit abc1234 with a new commit"
+    );
+
+    assert_eq!(
+        phrase("git clean -fd"),
+        "delete untracked files and folders in the current folder"
+    );
+    assert_eq!(category("git clean -fd"), Some(Category::Delete));
+    let f = files("git clean -fdx build");
+    assert_eq!(f.deleted_matching.len(), 1);
+    assert_eq!(f.deleted_matching[0].resolved, "/repo/build");
+    assert_eq!(
+        phrase("git clean -n"),
+        "list untracked files that would be deleted in the current folder"
+    );
+
+    assert_eq!(
+        phrase("git init"),
+        "create a git repository in the current folder"
+    );
+    assert_eq!(category("git init"), Some(Category::Write));
+    assert_eq!(
+        phrase("git init -b main proj"),
+        "create a git repository in proj (first branch main)"
+    );
+    assert_eq!(files("git init proj").written, ["/repo/proj"]);
+
+    assert_eq!(phrase("git apply fix.patch"), "apply the patch fix.patch");
+    assert_eq!(category("git apply fix.patch"), Some(Category::Edit));
+    assert_eq!(files("git apply fix.patch").read, ["/repo/fix.patch"]);
+    assert_eq!(
+        phrase("git apply --check fix.patch"),
+        "check whether fix.patch applies"
+    );
+    assert_eq!(
+        phrase("git apply -R fix.patch"),
+        "reverse the patch fix.patch"
+    );
+    assert_eq!(
+        shlens::parse("git diff | git apply").steps()[1].phrase,
+        "apply the patch from the input"
+    );
+
+    assert_eq!(phrase("git bisect start"), "start a bisect");
+    assert_eq!(phrase("git bisect bad"), "mark the current commit as bad");
+    assert_eq!(phrase("git bisect good v1.0"), "mark v1.0 as good");
+    assert_eq!(phrase("git bisect reset"), "end the bisect");
+    assert_eq!(
+        phrase("git bisect run ./test.sh"),
+        "find the first bad commit by running `./test.sh`"
+    );
+}

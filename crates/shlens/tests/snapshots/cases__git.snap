@@ -1,0 +1,70 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"git status --short && git diff --stat\",\n\"git add -A && git commit -qm 'fix: typo' && git push -q origin main\",\n\"git -C ../other log --oneline -5 -- src/lib.rs\",\n\"git fetch -q origin && git rebase origin/main\",\n\"git checkout -- a.txt; git restore --staged b.txt\",\n\"git stash -u && git pull --ff-only && git stash pop\",\n\"git clone --depth 1 https://example.com/team/tool.git /tmp/tool\",\n\"git worktree add -b fix ../wt origin/main && git -C ../wt status\",\n\"git diff main...feature -- docs | git apply -R\",\n\"git grep -n 'TODO' -- '*.rs' | wc -l\",\n\"git rev-parse --short HEAD > rev.txt\",\n\"git reset --hard HEAD~1 && git clean -fd\",\n\"git commit -F - <<'EOF'\\nfeat: add x\\n\\nLonger body.\\nEOF\",])"
+---
+$ git status --short && git diff --stat
+① show the working tree status (short)
+② then summarize unstaged changes
+  summary: git status, git diff
+
+$ git add -A && git commit -qm 'fix: typo' && git push -q origin main
+① stage all changes
+② then commit staged changes: `fix: typo`
+③ then push main to origin
+  summary: git add, git commit, git push
+
+$ git -C ../other log --oneline -5 -- src/lib.rs
+① show the last 5 commits of src/lib.rs (one line each), in ../other
+  summary: git log
+
+$ git fetch -q origin && git rebase origin/main
+① fetch changes from origin
+② then rebase the current branch onto origin/main
+  summary: git fetch, git rebase
+
+$ git checkout -- a.txt; git restore --staged b.txt
+① discard changes to a.txt
+② unstage b.txt
+  summary: git checkout, git restore
+
+$ git stash -u && git pull --ff-only && git stash pop
+① stash uncommitted changes, including untracked files
+② then pull changes into the current branch (fast-forward only)
+③ then apply the latest stash and drop it
+  summary: git stash, git pull, git stash pop
+
+$ git clone --depth 1 https://example.com/team/tool.git /tmp/tool
+① clone https://example.com/team/tool.git into /tmp/tool (only the last commit)
+  summary: git clone
+
+$ git worktree add -b fix ../wt origin/main && git -C ../wt status
+① create a worktree at ../wt on the new branch fix from origin/main
+② then show the working tree status, in ../wt
+  summary: git worktree add, git status
+
+$ git diff main...feature -- docs | git apply -R
+① show changes on feature since it branched from main in docs
+  → reverse the patch from the input
+  summary: git diff, git apply
+
+$ git grep -n 'TODO' -- '*.rs' | wc -l
+① search tracked `*.rs` files for `TODO`
+  → count lines
+  summary: search for `TODO`, count lines
+
+$ git rev-parse --short HEAD > rev.txt
+① write the short hash of the current commit to rev.txt
+  summary: write rev.txt
+
+$ git reset --hard HEAD~1 && git clean -fd
+① drop the last commit and all uncommitted changes
+② then delete untracked files and folders in the current folder
+  summary: git reset, git clean
+
+$ git commit -F - <<'EOF'
+feat: add x
+
+Longer body.
+EOF
+① commit staged changes: `feat: add x …`
+  summary: git commit

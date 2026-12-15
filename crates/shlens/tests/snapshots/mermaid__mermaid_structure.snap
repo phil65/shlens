@@ -54,7 +54,7 @@ flowchart TD
 $ [ -d .git ] || git init; ls
 flowchart TD
     s1["check: .git is a folder"]
-    s2["run #96;git init#96;"]
+    s2["create a git repository in the current folder"]
     s3["list the current folder"]
     s1 -->|"if it fails"| s2
     s1 --> s3
@@ -109,7 +109,7 @@ flowchart TD
 $ cd "$(git rev-parse --show-toplevel)" && ls
 flowchart TD
     s1["go to $(git rev-parse --show-toplevel)"]
-    s2["run #96;git rev-parse --show-toplevel#96;"]
+    s2["print the top folder of the repository"]
     s3["list $(git rev-parse --show-toplevel)"]
     s1 -->|"then"| s3
     s2 ==>|"$(…)"| s1
@@ -117,7 +117,7 @@ flowchart TD
 $ wc -l $(git ls-files '*.py') | sort -n | tail -5
 flowchart TD
     s1["count lines in $(git ls-files '*.py')"]
-    s2["run #96;git ls-files *.py#96;"]
+    s2["list tracked files matching #96;*.py#96;"]
     s3["sort lines numerically"]
     s4["keep the last 5 lines"]
     s1 ==> s3

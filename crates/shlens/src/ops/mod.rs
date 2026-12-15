@@ -1,6 +1,7 @@
 //! The operation registry: what a known command does, in plain terms.
 
 mod files;
+mod git;
 mod misc;
 mod text;
 
@@ -87,6 +88,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
     text::describe(&cx)
         .or_else(|| files::describe(&cx))
         .or_else(|| misc::describe(&cx))
+        .or_else(|| git::describe(&cx))
 }
 
 /// A command shlens has no description for, when its redirects name files: what it reads

@@ -146,9 +146,11 @@ builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`
 `sudo` and `time` are unwrapped and described by the command they run; one that changes
 how it runs adds a note (`sudo rm -rf x`: "delete x (with everything inside), as root").
 `sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows. Unknown commands
-keep their argv and no operation (shown as "run `git push`"); when a redirect names a file
-(`git log > out.txt`), they get an operation with that file as output. Code in heredocs
-and `python -c` is kept as embedded code with its language.
+keep their argv and no operation (shown as "run `docker ps`"); when a redirect names a file
+(`docker ps > out.txt`), they get an operation with that file as output. Code in heredocs
+and `python -c` is kept as embedded code with its language. `git` is described per
+subcommand (`git commit -qm 'fix: typo'`: "commit staged changes: `fix: typo`"; see
+[Operations](https://phil65.github.io/shlens/operations/#git)).
 
 The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
 `files()` are resolved against where each command actually runs.

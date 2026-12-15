@@ -4,9 +4,9 @@ expression: "show(&[\"cd ~/dev/project && git fetch origin && git worktree add -
 ---
 $ cd ~/dev/project && git fetch origin && git worktree add --detach ../wt origin/main
 in ~/dev/project
-① run `git fetch origin`
-② then run `git worktree add --detach ../wt origin/main`
-  summary: git fetch, git worktree
+① fetch changes from origin
+② then create a worktree at ../wt on origin/main (detached)
+  summary: git fetch, git worktree add
 
 $ cd src && rg -l 'old_name' | xargs sed -i 's/old_name/new_name/g' && cat out.json | jq '.items[].id'
 in src
@@ -62,7 +62,7 @@ $ wc -l $(git ls-files '*.py') | sort -n | tail -5
   → sort lines numerically
   → keep the last 5 lines
 `$(git ls-files '*.py')` comes from:
-   ② run `git ls-files *.py`
+   ② list tracked files matching `*.py`
   summary: count lines, sort, last 5 lines
 
 $ curl -s localhost:3000/api/health | jq . && echo OK || echo FAIL

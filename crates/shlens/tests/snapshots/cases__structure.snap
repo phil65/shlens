@@ -122,7 +122,7 @@ $ FOO=bar make test
 $ cd "$(git rev-parse --show-toplevel)" && ls
 ① go to $(git rev-parse --show-toplevel)
 `$(git rev-parse --show-toplevel)` comes from:
-   ② run `git rev-parse --show-toplevel`
+   ② print the top folder of the repository
 ③ then list $(git rev-parse --show-toplevel)
   summary: list $(git rev-parse --show-toplevel)
 
