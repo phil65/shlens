@@ -241,12 +241,14 @@ fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
     if op.category == Category::Print {
         op.category = Category::Write;
         let verb = if append { "append" } else { "write" };
-        let rest = op
-            .phrase
-            .strip_prefix("print ")
-            .unwrap_or(&op.phrase)
-            .to_string();
-        op.phrase = format!("{verb} {rest} to {file}");
+        op.phrase = match op.phrase.strip_prefix("print ") {
+            Some(rest) => format!("{verb} {rest} to {file}"),
+            // "show the help of …", "list the hooks": not "write show …".
+            None => {
+                let verb = if append { "append to" } else { "save to" };
+                format!("{}, {verb} {file}", op.phrase)
+            }
+        };
         op.short = format!("{verb} {file}");
     } else if op.category == Category::Other && cmd.argv.is_empty() && cmd.env.is_empty() {
         // A bare redirect: `> file`.

@@ -120,3 +120,27 @@ fn a_phrase_stays_on_one_line() {
         }
     }
 }
+
+/// A printing phrase that doesn't start with "print" keeps its verb.
+#[test]
+fn printed_output_saved_to_a_file_reads_right() {
+    assert_eq!(phrases("echo hi > f"), ["write `hi` to f"]);
+    assert_eq!(phrases("uv --version >> f"), ["append the uv version to f"]);
+    assert_eq!(
+        phrases("uv --help > f"),
+        ["show the help of `uv`, save to f"]
+    );
+    assert_eq!(
+        phrases("git help commit >> f"),
+        ["show help for git commit, append to f"]
+    );
+    assert_eq!(
+        phrases("uv tree > f"),
+        ["show the dependency tree, save to f"]
+    );
+    assert_eq!(phrases("prek list > f"), ["list the hooks, save to f"]);
+    let flow = shlens::parse("uv --help > f");
+    let op = flow.steps()[0].op.clone().unwrap();
+    assert_eq!(op.category, Category::Write);
+    assert_eq!(flow.files().written, ["f"]);
+}

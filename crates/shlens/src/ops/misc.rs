@@ -235,18 +235,22 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "trap" => op(Category::Navigate, "set a signal handler", "trap"),
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
         "kill" | "pkill" | "killall" => {
-            let what = list(
-                cx.args
-                    .iter()
-                    .filter(|w| !w.text.starts_with('-'))
-                    .map(|w| w.text.clone())
-                    .collect(),
-            );
-            op(
-                Category::Other,
-                &format!("stop the process {what}"),
-                "stop process",
-            )
+            let names: Vec<String> = cx
+                .args
+                .iter()
+                .filter(|w| !w.text.starts_with('-'))
+                .map(|w| w.text.clone())
+                .collect();
+            let phrase = match &cx.io.stdin {
+                // `… | xargs kill`: the processes come from the input.
+                _ if !names.is_empty() => format!("stop the process {}", list(names)),
+                Stdin::File(f) if cx.io.args_from_stdin => {
+                    format!("stop each process listed in {}", f.text)
+                }
+                _ if cx.io.args_from_stdin => "stop each listed process".into(),
+                _ => "stop a process".into(),
+            };
+            op(Category::Other, &phrase, "stop process")
         }
         _ => return None,
     })

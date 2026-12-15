@@ -615,3 +615,17 @@ fn hatch_run_selectors_are_words_with_a_sign() {
     // variables (hatch's `run` command), so `-i` is a selector and `py=3.14` the command.
     assert_eq!(argv("hatch run -i py=3.14 pytest"), ["py=3.14", "pytest"]);
 }
+
+/// `xargs kill`: the processes come from the input.
+#[test]
+fn xargs_kill_stops_each_listed_process() {
+    assert_eq!(
+        shlens::parse("pgrep server | xargs kill").steps()[1].phrase,
+        "stop each listed process"
+    );
+    assert_eq!(
+        phrase("xargs kill -9 < pids.txt"),
+        "stop each process listed in pids.txt"
+    );
+    assert_eq!(phrase("kill 123"), "stop the process 123");
+}
