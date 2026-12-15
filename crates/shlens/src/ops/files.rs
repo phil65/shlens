@@ -176,7 +176,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             )
             .outputs(cx.deleted_targets(&a.operands))
         }
-        "cp" | "mv" | "ln" => copy_move(cx),
+        "cp" | "mv" | "ln" => copy_move(cx)?,
         "chmod" | "chown" | "chgrp" => {
             let a = cx.parse(&["--reference"]);
             let mut ops = a.operands.clone();
@@ -656,9 +656,14 @@ fn find_time(flag: &str, v: &str) -> String {
     }
 }
 
-fn copy_move(cx: &Cx) -> Operation {
+fn copy_move(cx: &Cx) -> Option<Operation> {
     let a = cx.parse(&["-t", "--target-directory", "-S", "--suffix"]);
     let target_dir = a.value(&["-t", "--target-directory"]);
+    // Without `-t` the last word is the destination: one the shell may make several
+    // (`mv file.{txt,bak}`, `cp a *.bak`) moves it among the sources.
+    if target_dir.is_none() && a.operands.last().is_some_and(|w| super::may_split(w)) {
+        return None;
+    }
     let (sources, dest): (Vec<&Word>, Option<&Word>) = match target_dir {
         Some(t) => (a.operands.clone(), Some(t)),
         None if a.operands.len() >= 2 => {
@@ -723,9 +728,11 @@ fn copy_move(cx: &Cx) -> Operation {
     if cx.name == "mv" {
         outputs.extend(inputs.iter().cloned());
     }
-    op(category, &phrase, &short)
-        .inputs(inputs)
-        .outputs(outputs)
+    Some(
+        op(category, &phrase, &short)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
 fn parent(p: &str) -> &str {

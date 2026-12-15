@@ -110,8 +110,8 @@ Each entry of `inputs` and `outputs` has a `kind`:
 
 | Kind | |
 |---|---|
-| `path` | a file or folder: `path` as written, `resolved` against the working directory, `glob`, and `dynamic` when the value is only known at runtime (`$x`) |
-| `matching` | the entries of a folder that match a filter (`find out -name '*.png'`, `rm build/*.log`): `path`, `resolved`, `patterns`, `file_type`, `recursive`, `conditions` |
+| `path` | a file or folder: `path` as written, `resolved` against the working directory, `glob` (an unquoted glob, or a brace list the shell expands into several words: `{a,b}.txt`), and `dynamic` when the value is only known at runtime (`$x`) |
+| `matching` | the entries of a folder that match a filter (`find out -name '*.png'`, `rm build/*.log`, `rm build/{a,b}.log`): `path`, `resolved`, `patterns`, `file_type`, `recursive`, `conditions` |
 | `url` | `url` |
 | `stdin`, `stdout` | the pipeline, a heredoc or the terminal (also the archive of `tar` without `-f` or with `-f -`: "pack dir to stdout", "unpack the input") |
 
@@ -158,10 +158,8 @@ and `-z` ("also in compressed files"), and `-l`, `-L` (`--files-without-match` i
   -f - -`, smart case (`-S`) with patterns shlens can't read, and a word the shell may
   make several as the pattern or as an option's value: an unquoted glob (`rg *.txt`, `rg
   -g *.rs x`; attached to its option, `--include=*.py`, it names no file and stays) or a
-  brace list (`-e{a,b}`, `--pre={a,b}`, `'foo'{a,b}`). A word's text does not say which
-  part was quoted: in a word with quotes or escapes a brace list counts as quoted only
-  where it reads as a regex (`'\{0,80\}'`, `'[0-9]{2,}'`, `'\w{2,5}'`). As a file a
-  glob or brace list stays.
+  brace list (`-e{a,b}`, `--pre={a,b}`, `'foo'{a,b}`); a quoted one (`'{ name, content
+  }'`, `"a{2,}"`) is one word. As a file a glob or brace list stays.
 
 ## git
 

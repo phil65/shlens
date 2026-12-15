@@ -332,7 +332,11 @@ fn a_glob_may_shift_the_operands() {
         category("xan map '{a: 1, b: 2} as m' people.csv"),
         Some(Category::Query)
     );
-    unknown("xan map '{a: 1, b: 2} as m'");
+    // Quoted braces are one word (the input is stdin).
+    assert_eq!(
+        category("xan map '{a: 1, b: 2} as m'"),
+        Some(Category::Query)
+    );
 }
 
 #[test]
@@ -368,9 +372,12 @@ fn scrape_builtin_comes_first() {
         category("xan scrape article -e 'h1 {t: attr(\"x\") | shell(_)}' page.html"),
         Some(Category::RunCode)
     );
-    // Quoting is not known: `{…,…}` may be a brace list, whose words would be more
-    // documents here.
-    unknown("xan scrape -e 'h1 {t: text, shell(_)}' page.html");
+    // Quoted, `{…,…}` is one word; unquoted, a list whose words would be more documents.
+    assert_eq!(
+        category("xan scrape -e 'h1 {t: text, shell(_)}' page.html"),
+        Some(Category::RunCode)
+    );
+    unknown("xan scrape -e 'h1 '{t,u} page.html");
 }
 
 #[test]

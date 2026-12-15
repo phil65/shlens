@@ -176,7 +176,7 @@ impl Parsed<'_> {
 /// ends the options, `-` is an operand. `None` for an option not in the table (also one
 /// only known at runtime), a value given to a switch, a missing value, a value of its own
 /// word that starts with `-` (clap refuses it unless the option allows it) or that the
-/// shell may split ([`may_split`](super::search::may_split)).
+/// shell may split ([`may_split`](super::may_split)).
 pub(super) fn clap<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
     clap_with(words, table, false)
 }

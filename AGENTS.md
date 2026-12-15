@@ -132,6 +132,13 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   b 2>&1 c`): they are arguments of the command the redirect belongs to
   (`statements_around`, `redirect_words`); after a block, loop or function (a syntax error
   in bash) the flow is incomplete.
+- Brace lists: tree-sitter-bash splits `{a,b}` into words and reads only `{1..3}` as a
+  `brace_expression`. `brace_expands` decides from the source as written whether bash
+  expands a word into several (`{a,b}`, `'q'{a,b}`, `--include=*.{md,js}`, `{1..3}`; not
+  quoted or escaped braces, `{a}`, `${…}`), checked against bash 5.3 with `set +B`; such a
+  word is marked `glob` (command words, `for` items; not `[[ ]]`, assignments,
+  herestrings), and a declaration's value with one is not its text (`export E={a,b}` is
+  `E=b`). Handlers ask `ops::may_split` / `ops::may_expand_braces`.
 - A word ends at a `$` no name follows (`$a-$b.c` is `$a-$` and `b.c`) and before a
   `<(…)`: siblings that touch are one word (`glued`), dynamic. Done for arguments, the
   command name, assignment values (also of `export`/`local`), redirect targets,

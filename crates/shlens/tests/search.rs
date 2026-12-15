@@ -536,8 +536,9 @@ fn a_glob_in_the_pattern_position_is_unknown() {
         phrase("grep -E '[0-9]{2,}' src"),
         "search src for `[0-9]{2,}`"
     );
-    // Not a regex: which part was quoted is not known (`'a'{b,c}` is two words).
-    unknown("rg 'a{b,c}' src");
+    // Quoted braces are one word; `'a'{b,c}` is two.
+    assert_eq!(phrase("rg 'a{b,c}' src"), "search src for `a{b,c}`");
+    unknown("rg 'a'{b,c} src");
 }
 
 #[test]
@@ -750,8 +751,13 @@ fn brace_lists_the_shell_may_expand() {
     );
     assert_eq!(phrase("rg '\\w{2,5}' src"), "search src for `\\w{2,5}`");
     assert_eq!(phrase("grep -E '^#{1,3} ' src"), "search src for `^#{1,3}`");
-    // After a letter or a space it may be `'a'{2,}` / `foo\ {1,2}`.
-    unknown("grep -E 'a{2,}' src");
+    // Quoted after a letter too; outside the quotes it is a list (`'a'{2,}`).
+    assert_eq!(phrase("grep -E 'a{2,}' src"), "search src for `a{2,}`");
+    unknown("grep -E 'a'{2,} src");
+    assert_eq!(
+        phrase("grep -n '{ name, content }' src"),
+        "search src for `{ name, content }`"
+    );
     assert_eq!(
         phrase("grep -o '\"[^\"]{0,40}' src"),
         "search src for `\"[^\"]{0,40}`, print only the matches"

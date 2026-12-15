@@ -111,7 +111,7 @@ fn popt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
         // An option word only known at runtime may be several, or none. (An unquoted
         // glob attached to an option, `--exclude=*.log`, only matches files named like
         // the option.)
-        if w.dynamic || t.contains(['\\', '{']) {
+        if w.dynamic || t.contains('\\') || super::may_expand_braces(w) {
             return None;
         }
         if let Some(long) = t.strip_prefix("--") {
@@ -269,7 +269,7 @@ fn rsync(cx: &Cx) -> Option<Operation> {
     let list_only = has("--list-only");
     if operands
         .iter()
-        .any(|w| w.dynamic || w.text.contains(['\\', '{']))
+        .any(|w| w.dynamic || w.text.contains('\\') || super::may_expand_braces(w))
         || (last.glob && !list_only)
     {
         return None;

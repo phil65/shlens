@@ -194,6 +194,19 @@ fn program_name<'a>(cmd: &Command, text: &'a str) -> &'a str {
     }
 }
 
+/// Whether the shell may make several words of `w`: an unquoted glob or brace list
+/// (`Word.glob`). A variable is one word, as everywhere in shlens.
+pub(crate) fn may_split(w: &Word) -> bool {
+    w.glob
+}
+
+/// Whether the shell may expand a brace list in `w` (`-e{a,b}`, `--include=*.{md,js}`):
+/// a word it expands with a `{` in it. An unquoted `*` alone in an option word only
+/// matches files named like the option.
+pub(crate) fn may_expand_braces(w: &Word) -> bool {
+    w.glob && w.text.contains('{')
+}
+
 /// The file of a redirect as shown in a phrase (one line, also when the name is not).
 pub(crate) fn file_name(w: &Word) -> String {
     trunc(&w.text, 80)
@@ -432,7 +445,8 @@ impl Cx<'_> {
         else {
             return t;
         };
-        let has_glob = |s: &str| s.contains(['*', '?', '[']);
+        // A brace list (`build/{a,b}.log`) names several entries too.
+        let has_glob = |s: &str| s.contains(['*', '?', '[', '{']);
         let (dir, name) = match w.text.rsplit_once('/') {
             Some(("", name)) => ("/", name),
             Some((dir, name)) => (dir, name),

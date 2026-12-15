@@ -5,7 +5,7 @@
 //! 0.23.0 and difftastic 0.72.0, with the hidden options the probe of each binary found
 //! (see the module docs of [`super`]).
 
-use super::super::search::may_split;
+use super::super::may_split;
 use super::super::{Cx, OpExt, Stdin, dash_files, list, op, q};
 use super::{Parsed, clap, has_placeholder, lookup};
 use crate::ir::{Category, Details, Operation, Target, Word};

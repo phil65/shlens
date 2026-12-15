@@ -6,7 +6,8 @@
 //! the flow can't know where later commands run. `trash` is several tools (trash-cli,
 //! trashy, macOS, the npm package): only the forms they read alike are described.
 
-use super::super::search::{here_word, may_split};
+use super::super::may_split;
+use super::super::search::here_word;
 use super::super::{Cx, OpExt, list, op, q};
 use super::{Parsed, clap, env_set, first_operand, has_placeholder};
 use crate::ir::{Category, Operation, Target, Word};

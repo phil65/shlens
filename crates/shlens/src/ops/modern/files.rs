@@ -4,7 +4,7 @@
 //! checked against it with a probe that runs every option as `fd OPT=v --zzprobe` (clap
 //! fails while reading the arguments, before fd does anything).
 
-use super::super::search::may_split;
+use super::super::may_split;
 use super::super::{Cx, OpExt, Stdin, list, op, q};
 use super::{Parsed, clap, has_placeholder};
 use crate::ir::{Category, Details, Operation, Target, Word};

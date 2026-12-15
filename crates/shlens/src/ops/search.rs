@@ -24,12 +24,14 @@
 //! A word the shell may turn into several (an unquoted glob or brace list) is a file like
 //! any other where files stand, but not where it would move the pattern (the first operand
 //! without `-e` / `-f`) or be an option's value (a brace list also when attached:
-//! `-e{a,b}` is two options): those leave the command unknown. An option word only known at runtime is read up to its expansion
+//! `-e{a,b}` is two options): those leave the command unknown. Which words those are the
+//! parser marks (`Word.glob`): quoted braces (`'{ name, content }'`) are one word. An option
+//! word only known at runtime is read up to its expansion
 //! (`--include=$EXT` has a value only known at runtime, `-$FLAGS` is no option shlens
 //! knows).
 
 use super::system::{help_op, version_op};
-use super::{Cx, OpExt, Stdin, list, op, q, sub_word};
+use super::{Cx, OpExt, Stdin, list, may_expand_braces, may_split, op, q, sub_word};
 use crate::ir::{Category, Details, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -149,64 +151,6 @@ fn lookup_abbreviated(table: &'static str, name: &str) -> Option<Entry> {
 /// The options given (by the name the code uses) with their values, in order.
 pub(super) type Flags = Vec<(&'static str, Option<Word>)>;
 
-/// A word the shell may turn into several: an unquoted glob, or a brace list it expands
-/// ([`braces_may_expand`]). A variable is one word, as everywhere in shlens.
-pub(super) fn may_split(w: &Word) -> bool {
-    w.glob || braces_may_expand(w)
-}
-
-/// Whether a brace list in the word (`{a,b}`, `{1..3}`) may be expanded by the shell into
-/// several words. A word's text has its quotes removed, and nothing says which part was
-/// quoted: a word whose source is as long as its text had no quotes or escapes, so its
-/// brace lists expand. In a word with quotes or escapes a list counts as quoted only
-/// where it reads as a regex: an escaped brace (`\{0,80\}`) or a repetition (`{2,}`,
-/// `{1,3}`) after a punctuation character (`]`, `)`, `.`, `#`, …) or a class like `\w`.
-/// Every other list may expand (`'foo'{a,b}` and `foo\ {1,2}` are two words, and so may
-/// `'*.{rs,toml}'` or `'a{2,}'` be as far as shlens can see).
-pub(super) fn braces_may_expand(w: &Word) -> bool {
-    let quoted = w.span.end.saturating_sub(w.span.start) != w.text.len();
-    brace_lists(&w.text)
-        .into_iter()
-        .any(|(start, inside)| !quoted || !regex_braces(&w.text[..start], inside))
-}
-
-/// The brace lists of a text: where each `{` stands, and what is inside (with a `,` or
-/// `..`). `${…}` is a parameter, no list.
-fn brace_lists(s: &str) -> Vec<(usize, &str)> {
-    let mut lists = Vec::new();
-    let mut opens = Vec::new();
-    for (i, c) in s.char_indices() {
-        match c {
-            '{' => opens.push(i),
-            '}' => {
-                if let Some(start) = opens.pop() {
-                    let inside = &s[start + 1..i];
-                    let parameter = s[..start].ends_with('$');
-                    if !parameter && (inside.contains(',') || inside.contains("..")) {
-                        lists.push((start, inside));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    lists
-}
-
-/// A brace list after `before` that reads as part of a regex (see [`braces_may_expand`]).
-fn regex_braces(before: &str, inside: &str) -> bool {
-    let mut prev = before.chars().rev();
-    let repetition = inside.chars().filter(|&c| c == ',').count() == 1
-        && inside.chars().any(|c| c.is_ascii_digit())
-        && inside.chars().all(|c| c.is_ascii_digit() || c == ',');
-    match prev.next() {
-        Some('\\') => true,
-        Some(c) if c.is_ascii_punctuation() => repetition,
-        Some(c) if c.is_ascii_alphabetic() => repetition && prev.next() == Some('\\'),
-        _ => false,
-    }
-}
-
 /// The value of an option in the next word: `None` when there is none or the shell may
 /// make it several words (the others would become operands, the value another one).
 pub(super) fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Word> {
@@ -219,7 +163,7 @@ pub(super) fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Wor
 /// may expand a brace list in the word (each value would be an option of its own). A
 /// glob stays: the shell would only expand it to files named like the option.
 pub(super) fn attached_value(w: &Word, value: &str) -> Option<Word> {
-    (!braces_may_expand(w)).then(|| sub_word(w, value))
+    (!may_expand_braces(w)).then(|| sub_word(w, value))
 }
 
 /// grep's options and operands, read as getopt_long does (see the module docs). `None` for

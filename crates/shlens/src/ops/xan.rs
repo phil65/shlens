@@ -18,7 +18,7 @@
 //! `cat` and `parallel` (xan commands or shell commands) run code.
 
 use super::system::{help_op, version_op};
-use super::{Cx, OpExt, Stdin, list, op, q, suffix};
+use super::{Cx, OpExt, Stdin, list, may_split, op, q, suffix};
 use crate::ir::{Category, Details, Operation, Span, Target, Word};
 use crate::path;
 
@@ -715,32 +715,6 @@ fn part(w: &Word, text: &str) -> Word {
         glob: w.glob,
         span: w.span,
     }
-}
-
-/// A word the shell may turn into several: a glob, a brace list. (A variable is one
-/// word, as everywhere in shlens.)
-/// Quoting is not known (`'{a,b}'` reads like `{a,b}`): any `{…}` with a `,` or `..`
-/// inside counts.
-fn may_split(w: &Word) -> bool {
-    if w.glob {
-        return true;
-    }
-    let mut opens = Vec::new();
-    for (i, c) in w.text.char_indices() {
-        match c {
-            '{' => opens.push(i),
-            '}' => {
-                if let Some(start) = opens.pop() {
-                    let inside = &w.text[start + 1..i];
-                    if inside.contains(',') || inside.contains("..") {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Stands for an extra word in [`assign`]: it fits any slot, also a literal.

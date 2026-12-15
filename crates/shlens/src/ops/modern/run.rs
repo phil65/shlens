@@ -4,7 +4,8 @@
 //! `run_code`, with the command text in the phrase (as `xargs` and `time` name what they
 //! run).
 
-use super::super::search::{here_word, may_split};
+use super::super::may_split;
+use super::super::search::here_word;
 use super::super::{Cx, OpExt, list, op, q};
 use super::{clap, clap_with, env_set, files_or_here, has_placeholder, joined};
 use crate::ir::{Category, Operation, Target, Word};

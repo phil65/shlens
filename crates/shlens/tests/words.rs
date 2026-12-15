@@ -49,3 +49,102 @@ fn an_argument_of_several_lines_does_not_break_the_phrase() {
     }
     assert_eq!(first("cat \"a\n  b\"").phrase, "show a b");
 }
+
+/// The argument words of the first command.
+fn args(cmd: &str) -> Vec<shlens::Word> {
+    match shlens::parse(cmd).root {
+        shlens::Node::Command(c) => c.argv[1..].to_vec(),
+        other => panic!("{cmd}: {other:?}"),
+    }
+}
+
+/// Each shape checked against bash 5.3: `printf '[%s]' WORD` with and without `set +B`.
+#[test]
+fn unquoted_brace_lists_expand_to_several_words() {
+    for w in [
+        "{a,b}",
+        "x{a,b}y",
+        "'foo'{a,b}",
+        "{1..3}",
+        "{a..c}",
+        "{1..9..2}",
+        "--include=*.{md,js}",
+        "{a,}",
+        "{,}",
+        "$'a'{b,c}",
+        "{x{a,b},c}",
+        "x{,a}",
+        "{a,b}{c,d}",
+        "{a}x{b,c}",
+        "{a,\"b c\"}",
+        "{a,$(echo x)}",
+        "{{a,b}}",
+        "{a,b}}",
+        "{{a,b}",
+        "{+1..3}",
+        "{1..3..-1}",
+        "{$'a',b}",
+        "@{a,b}",
+        "${#}{a,b}",
+        "\\${a,b}",
+        "'$'{a,b}",
+        "{\\${a},b}",
+        "{a..Z}",
+        "{-3..3}",
+        "{01..3}",
+        "-e{a,b}",
+    ] {
+        let words = args(&format!("echo {w}"));
+        assert!(words[0].glob, "{w}: {:?}", words[0]);
+    }
+    for w in [
+        "'{ name, content }'",
+        "{a}",
+        "${x}",
+        "{}",
+        "a\\{b,c}",
+        "{a,b\\}",
+        "\"{a,b}\"",
+        "a{b,c",
+        "${a,b}",
+        "{1..a}",
+        "{1..3..a}",
+        "{%..+}",
+        "{a..}",
+        "{a',b'}",
+        "{a\\,b}",
+        "${a:-{b,c}}",
+        "{aa..cc}",
+        "{1.5..3}",
+        "{a..c..}",
+        "$${a,b}",
+        "'{a,b}'x",
+        "x'{1..3}'",
+    ] {
+        let words = args(&format!("echo {w}"));
+        assert!(!words[0].glob, "{w}: {:?}", words[0]);
+    }
+}
+
+#[test]
+fn brace_lists_where_bash_expands_them() {
+    // `for` items and the words of `[`, not `[[ ]]`, plain assignments or herestrings.
+    let flow = shlens::parse("for f in {a,b}.txt; do cat $f; done");
+    let shlens::Node::Loop {
+        items: Some(items), ..
+    } = &flow.root
+    else {
+        panic!("{:?}", flow.root)
+    };
+    assert!(items[0].glob);
+    assert!(args("[ x = {a,b} ]")[2].glob);
+    assert!(!args("[[ x == {a,b} ]]")[2].glob);
+    // `export E={a,b}` is `export E=a E=b`: E is not `{a,b}`.
+    let steps = shlens::parse("export E={a,b}; rm $E").steps();
+    assert_eq!(steps[1].argv, ["rm", "$E"]);
+    let steps = shlens::parse("E={a,b}; rm $E").steps();
+    assert_eq!(steps[1].argv, ["rm", "{a,b}"]);
+    // Nothing reads an expanding word as one path.
+    let flow = shlens::parse_with("rm build/{a,b}.log", Some("/work"));
+    assert!(flow.files().deleted.is_empty(), "{:?}", flow.files());
+}

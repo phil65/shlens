@@ -1240,6 +1240,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                         None => items.push(self.glued_word(v, &rest)),
                     }
                 }
+                for w in &mut items {
+                    self.mark_braces(w);
+                }
                 Some(items)
             } else if let Some(all) = self.vars.params().all().filter(|_| {
                 !self.vflags.disabled && self.in_function == 0 && self.vflags.suspended == 0
@@ -1695,6 +1698,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             op: None,
             span,
         };
+        // Words bash expands into several by their braces (not in `[[ ]]`).
+        if cmd.argv.first().is_none_or(|w| w.text != "[[") {
+            for w in &mut cmd.argv {
+                self.mark_braces(w);
+            }
+        }
         // `$P` with `P='f /x'`, `f` a function: the call is `f /x …`.
         if let Some(first) = cmd.argv.first().filter(|w| w.dynamic)
             && let Some(fields) = self.split_fields(first)
@@ -2288,6 +2297,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                             None => a.value = Some(self.glued_word(*first, more)),
                         }
                     }
+                    // `export E={a,b}` is `export E=a E=b`: the value is not the text.
+                    if let Some(v) = a.value.as_mut() {
+                        let mut braces = v.clone();
+                        self.mark_braces(&mut braces);
+                        v.dynamic |= braces.glob;
+                    }
                     effects.push(DeclArg::Assign(child, a.clone()));
                     env.push(a);
                     self.collect_subst(child, &mut subst);
@@ -2446,6 +2461,19 @@ impl<'a, 'c> Lower<'a, 'c> {
             glob,
             span,
         }
+    }
+
+    /// Marks a word that bash's brace expansion makes several (`{a,b}`, `{1..3}`) as a
+    /// glob: it expands to several words at runtime. Read from the source as written; in
+    /// nested code that doesn't map onto it, from the text (a `{…}` with `,` or `..`).
+    fn mark_braces(&self, w: &mut Word) {
+        if w.glob {
+            return;
+        }
+        w.glob = match self.raw(w.span) {
+            Some(raw) => brace_expands(raw),
+            None => may_hold_brace_list(&w.text),
+        };
     }
 
     fn word_from_text(&self, text: &str, span: Span) -> Word {
@@ -4990,6 +5018,148 @@ fn unescape_backticks(s: &str) -> String {
         }
     }
     out
+}
+
+/// Whether bash's brace expansion makes several words of a word as written (`raw`, with
+/// its quotes): an unquoted, unescaped `{…}` with an unquoted `,` at its own level
+/// (`{a,b}`, `{a,}`, `{,}`, `x{a,b}y`, `'q'{a,b}`, `--include=*.{md,js}`) or a sequence
+/// (`{1..3}`, `{a..e}`, `{01..9..2}`). Not: quoted or escaped braces, `{a}`, `{}`, `${…}`
+/// (also `$${a,b}`; but `\${a,b}` and `'$'{a,b}` expand), what is inside `$(…)`, backticks
+/// and quotes.
+/// A `{` that starts no list is a plain character: the scan goes on after it
+/// (`{{a,b}}` expands the inner list). Checked against bash 5.3 (`printf '[%s]' WORD`).
+fn brace_expands(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                if let Some((close, comma)) = brace_close(b, i + 1)
+                    && (comma || is_sequence(&raw[i + 1..close]))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i = skip_quoted(b, i),
+        }
+    }
+    false
+}
+
+/// The index after what starts at `b[i]` when it is quoted or an expansion bash keeps
+/// whole (`'…'`, `"…"`, `$'…'`, `\x`, `$(…)`, `${…}`, `` `…` ``); else `i + 1`.
+fn skip_quoted(b: &[u8], i: usize) -> usize {
+    let close = |from: usize, end: u8, escapes: bool| {
+        let mut j = from;
+        while j < b.len() {
+            if escapes && b[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if b[j] == end {
+                return j + 1;
+            }
+            j += 1;
+        }
+        b.len()
+    };
+    // A nested `(…)` / `{…}`: by depth, skipping what is quoted inside.
+    let nested = |from: usize, open: u8, end: u8| {
+        let mut depth = 1;
+        let mut j = from;
+        while j < b.len() {
+            if b[j] == open {
+                depth += 1;
+            } else if b[j] == end {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            } else {
+                j = skip_quoted(b, j);
+                continue;
+            }
+            j += 1;
+        }
+        b.len()
+    };
+    match (b[i], b.get(i + 1)) {
+        (b'\\', _) => i + 2,
+        (b'\'', _) => close(i + 1, b'\'', false),
+        (b'"', _) => close(i + 1, b'"', true),
+        (b'`', _) => close(i + 1, b'`', true),
+        (b'$', Some(b'\'')) => close(i + 2, b'\'', true),
+        (b'$', Some(b'(')) => nested(i + 2, b'(', b')'),
+        (b'$', Some(b'{')) => nested(i + 2, b'{', b'}'),
+        _ => i + 1,
+    }
+    .min(b.len())
+}
+
+/// The `}` closing a `{` whose contents start at `from`, and whether a `,` stands at its
+/// own level, unquoted; `None` without one.
+fn brace_close(b: &[u8], from: usize) -> Option<(usize, bool)> {
+    let mut depth = 0usize;
+    let mut comma = false;
+    let mut j = from;
+    while j < b.len() {
+        match b[j] {
+            b'{' => {
+                depth += 1;
+                j += 1;
+            }
+            b'}' if depth == 0 => return Some((j, comma)),
+            b'}' => {
+                depth -= 1;
+                j += 1;
+            }
+            b',' if depth == 0 => {
+                comma = true;
+                j += 1;
+            }
+            _ => j = skip_quoted(b, j),
+        }
+    }
+    None
+}
+
+/// `x..y` or `x..y..incr` as bash's `expand_seqterm` takes it: integers (a sign allowed)
+/// or single letters, the increment an integer.
+fn is_sequence(s: &str) -> bool {
+    let int = |t: &str| {
+        let d = t.strip_prefix(['+', '-']).unwrap_or(t);
+        !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())
+    };
+    let letter = |t: &str| t.len() == 1 && t.bytes().all(|c| c.is_ascii_alphabetic());
+    let parts: Vec<&str> = s.split("..").collect();
+    let (x, y) = match parts.as_slice() {
+        [x, y] => (x, y),
+        [x, y, incr] if int(incr) => (x, y),
+        _ => return false,
+    };
+    (int(x) && int(y)) || (letter(x) && letter(y))
+}
+
+/// Whether a word's text, its quotes no longer known, may hold a brace list: a `{…}`
+/// with a `,` or `..` inside. For nested code whose words don't map onto the source.
+fn may_hold_brace_list(s: &str) -> bool {
+    let mut opens = Vec::new();
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => opens.push(i),
+            '}' => {
+                if let Some(start) = opens.pop() {
+                    let inside = &s[start + 1..i];
+                    if inside.contains(',') || inside.contains("..") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn has_unescaped_glob(s: &str) -> bool {

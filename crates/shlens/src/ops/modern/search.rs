@@ -15,7 +15,8 @@
 //! xh (0.26.3) reads the standard input as the request body when it is no terminal and
 //! `-I` is not given: a POST then, whatever it looked like.
 
-use super::super::search::{here_word, lexopt, may_split};
+use super::super::may_split;
+use super::super::search::{here_word, lexopt};
 use super::super::{Cx, OpExt, Stdin, list, op, q, sub_word, trunc};
 use super::{Parsed, clap, has_placeholder};
 use crate::ir::{Category, Details, Operation, Target, Word};
