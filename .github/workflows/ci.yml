@@ -64,17 +64,23 @@ jobs:
         run: cargo test -p shlens
 
   python-bindings:
-    name: Python bindings (${{ matrix.python }})
-    runs-on: ubuntu-latest
+    name: Python bindings (${{ matrix.python }}${{ matrix.os == 'windows-latest' && ', Windows' || '' }})
+    runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         python: ["3.14", "3.15"]
+        os: [ubuntu-latest]
         experimental: [false]
         include:
           - python: "3.16"
+            os: ubuntu-latest
             experimental: true
+          # pydantic nests fewer levels on Windows (99 instead of 255).
+          - python: "3.14"
+            os: windows-latest
+            experimental: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -96,6 +102,7 @@ jobs:
 
       - name: Build, lint and test the Python bindings
         working-directory: crates/shlens-py
+        shell: bash
         run: |
           uv sync --python ${{ matrix.python }}
           uv run python scripts/generate_models.py --check

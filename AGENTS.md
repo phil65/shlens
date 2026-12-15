@@ -85,8 +85,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Depth budget (`MAX_DEPTH` in `parse.rs`, in levels of the flow's JSON): a chain link is
   1, a statement 3, branches, pipeline stages and `$(…)` add theirs (`Lower::deeper`).
   What lies deeper stays unparsed and makes the flow incomplete. It keeps the JSON under
-  the 128 levels serde_json reads (pydantic: 200) and the recursion bounded: about 100
-  chained commands or 18 to 36 nested statements fit. Anything that walks the syntax
+  the 99 levels pydantic validates and serializes on Windows and PyPy (255 elsewhere;
+  serde_json reads 128) and the recursion bounded: 84 chained commands or 14 to 28
+  nested statements fit. The wheels are tested on Windows only by `release_python.yml`
+  (a manual run builds and tests without publishing) and by CI's Windows Python job. Anything that walks the syntax
   tree or a word must loop, not recurse (words nest without limit: `${a:-${b:-…}}`).
   `tests/robustness.rs` has the shapes; `tests/stack.rs` runs them on a 768 KiB stack
   (alone in its file: glibc reuses the larger stacks of finished test threads). A

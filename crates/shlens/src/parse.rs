@@ -58,10 +58,10 @@ pub(crate) struct Lower<'a, 'c> {
 /// unparsed. A link of an `&&` / `||` chain is one level (a chain is a left-nested tree),
 /// a statement [`STATEMENT`], and what puts more between a statement and the ones inside
 /// it adds that (`Lower::deeper`). Keeps the JSON readable for parsers with a depth limit
-/// (the strictest, serde_json, stops at 128 levels; a few lie around and below the tree)
-/// and bounds the recursion of everything that walks the tree, also on a small stack: a
+/// (the strictest, pydantic on Windows and PyPy, stops at 99 levels when it validates or
+/// serializes, 255 elsewhere; serde_json at 128; a few levels lie below the tree) and bounds the recursion of everything that walks the tree, also on a small stack: a
 /// link costs none, so at most `MAX_DEPTH / STATEMENT` statements are ever nested.
-const MAX_DEPTH: usize = 112;
+const MAX_DEPTH: usize = 88;
 
 /// The levels of a statement: its node, and the sequence it may be an item of (the
 /// sequence's node and its `items`).

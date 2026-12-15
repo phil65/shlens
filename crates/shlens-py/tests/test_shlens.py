@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -83,6 +84,15 @@ def test_incomplete_input() -> None:
     assert flow.steps()[0].phrase == "search src for `foo`"
 
 
+def _nesting(value: object) -> int:
+    """How deep dicts and lists nest in a JSON value."""
+    if isinstance(value, dict):
+        return 1 + max(map(_nesting, value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max(map(_nesting, value), default=0)
+    return 0
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -97,8 +107,11 @@ def test_deep_input_is_cut_off(command: str) -> None:
     assert not flow.complete
     assert any(step.opaque for step in flow.steps())
     assert flow.render()
-    # Shallow enough for pydantic's JSON parser, which stops at 200 levels.
-    again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))
+    # Shallow enough for pydantic, which validates and serializes 255 nested levels,
+    # but only 99 on Windows and PyPy.
+    dumped = flow.model_dump_json(by_alias=True)
+    assert _nesting(json.loads(dumped)) < 99
+    again = models.Flow.model_validate_json(dumped)
     assert again.root == flow.root
 
 
