@@ -17,7 +17,8 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
 
 - `crates/shlens/` — the library:
   - `parse.rs` — tree-sitter-bash tree → IR (`ir.rs`): structure, working directory,
-    wrapper unwrapping (`xargs`, `timeout`, `env`, …), nested code (`sh -c`, `bash <<EOF`,
+    wrapper unwrapping (`xargs`, `timeout`, `env`, …; their option tables, notes,
+    directories and files in `wrappers.rs`, the runners in `runner.rs`), nested code (`sh -c`, `bash <<EOF`,
     `find -exec`, `ssh host '…'`), and fixes for tree-sitter-bash quirks (see below).
     The flow `ssh` runs is on another machine: every command in it gets a wrapper named
     `ssh` (`mark_remote`), which the views check (`views::remote`: no files, file edges

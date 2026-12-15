@@ -403,7 +403,7 @@ fn a_heredoc_for_a_shell_there_is_code_there() {
         phrases(cmd),
         [
             "run on `web1`:",
-            "run in a new shell:, on `web1`",
+            "run in a new shell, on `web1`:",
             "go to /srv/app, on `web1`",
             "delete cache (with everything inside), on `web1`",
         ]
@@ -613,7 +613,7 @@ fn nested_shells_and_hops() {
         phrases(cmd),
         [
             "run on `web1`:",
-            "run in a new shell:, on `web1`, as root",
+            "run in a new shell, on `web1`, as root:",
             "delete /var/cache/app (with everything inside), on `web1`",
         ]
     );
@@ -897,7 +897,10 @@ fn local_files_of_ssh_and_scp() {
 
 #[test]
 fn words_added_at_runtime_make_ssh_unknown() {
-    unknown_step("xargs -a args.txt ssh web1 echo");
+    // The words come from args.txt: the step reads it, nothing is known about the host.
+    let s = steps("xargs -a args.txt ssh web1 echo");
+    assert!(s.iter().all(|s| host(s).is_none()));
+    assert_eq!(s[0].phrase, "run `ssh web1 echo`, input from args.txt");
     unknown_step("echo x | xargs ssh web1 echo");
     unknown_step("cat hosts | xargs -I{} ssh {} uptime");
     unknown_step(r"find . -name '*.txt' -exec ssh web1 cat {} \;");

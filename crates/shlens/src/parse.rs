@@ -1705,7 +1705,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             cmd.argv.splice(0..1, words);
         }
         // A function of the flow shadows a wrapper of that name (`sudo() { …; }`).
-        unwrap_wrappers_until(&mut cmd, |name| self.vars.function(name).is_some());
+        let time_keyword = self.time_keyword(&cmd);
+        unwrap_wrappers_until(
+            &mut cmd,
+            |name| self.vars.function(name).is_some(),
+            time_keyword,
+        );
         match self.called(&cmd).filter(|_| !declaration) {
             None => {
                 self.specials(&mut cmd);
@@ -1772,21 +1777,29 @@ impl<'a, 'c> Lower<'a, 'c> {
         if !keyword {
             return None;
         }
-        let written = match self.fixed_span {
-            Some(_) => None,
-            None => cmd
-                .span
-                .start
-                .checked_sub(self.offset)
-                .and_then(|s| self.orig.get(s..)),
-        };
-        match written {
-            Some(t) if t.starts_with("time") && t[4..].starts_with([' ', '\t']) => {
-                Some(defined.clone())
-            }
-            Some(_) => None,
+        match self.time_keyword(cmd) {
+            Some(true) => Some(defined.clone()),
+            Some(false) => None,
             None => Some(Defined::Uncertain),
         }
+    }
+
+    /// Whether a `time` in front of the command is the bash keyword: written as `time` at
+    /// the start of the command (`X=1 time f`, `\time` and `/usr/bin/time` run the
+    /// program). `None` in nested code that doesn't map onto the source.
+    fn time_keyword(&self, cmd: &Command) -> Option<bool> {
+        if !cmd.env.is_empty() {
+            return Some(false);
+        }
+        if self.fixed_span.is_some() {
+            return None;
+        }
+        let written = cmd
+            .span
+            .start
+            .checked_sub(self.offset)
+            .and_then(|s| self.orig.get(s..))?;
+        Some(written.starts_with("time") && written[4..].starts_with([' ', '\t']))
     }
 
     /// The command name `$P` stands for when the value of P is known but splits into
@@ -3684,8 +3697,28 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             "find" => self.find_exec(cmd),
             "ssh" => self.ssh(cmd),
+            "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             _ => {}
         }
+    }
+
+    /// `sudo -s CMD…`, `su -c CODE`, `flock FILE -c CODE`, `script -c CODE`: another shell
+    /// runs the code, a nested flow. `sudo -s` joins its words: they must be known as
+    /// written (as for `ssh`). A login shell (`sudo -i`, `su -`) starts in the home folder
+    /// when it can go there: the directory is not known (`$PWD`).
+    fn shell_runner(&mut self, cmd: &mut Command, name: &str) {
+        let Some(sc) = crate::wrappers::shell_code(name, &cmd.argv[1..]) else {
+            return;
+        };
+        if sc.code.dynamic || (!sc.words.is_empty() && self.remote_command(&sc.words).is_none()) {
+            return;
+        }
+        let cwd = match (&sc.dir, sc.login) {
+            (Some(d), _) => Some(path::join(run_cwd(cmd).as_deref(), d)),
+            (None, true) => Some("$PWD".to_string()),
+            (None, false) => run_cwd(cmd),
+        };
+        cmd.inner = Some(Box::new(self.nested(&sc.code, cwd, Params::default())));
     }
 
     /// `ssh host CMD…`: ssh joins the command words with blanks and the shell there
@@ -3960,6 +3993,15 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// `git -C`, `make -C`, `uv --directory` only their own.
     fn track_cwd(&mut self, cmd: &Command) {
         let Some(name) = cmd.name() else { return };
+        // Behind `sudo`, `env`, `nohup`, … a program of that name runs, not the shell's.
+        let mut wrappers = cmd.wrappers.iter().peekable();
+        if wrappers.peek().is_some_and(|w| w.name == "time") && self.time_keyword(cmd) == Some(true)
+        {
+            wrappers.next();
+        }
+        if !wrappers.all(|w| matches!(w.name.as_str(), "builtin" | "command")) {
+            return;
+        }
         let operand = cmd.argv[1..]
             .iter()
             .find(|w| !w.text.starts_with('-') || w.text == "-");
@@ -5277,15 +5319,20 @@ pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
     None
 }
 
-/// Removes `xargs`, `timeout`, `time`, `env`, `nice`, `nohup`, `exec`, `command`,
-/// `builtin`, `sudo`, `sshpass` from the front of argv, recording them in `wrappers`.
+/// Removes wrappers (`sudo`, `env`, `timeout`, `xargs`, … and the runners) from the front
+/// of argv, recording them in `wrappers` (see [`crate::wrappers`]).
 pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
-    unwrap_wrappers_until(cmd, |_| false);
+    unwrap_wrappers_until(cmd, |_| false, Some(false));
 }
 
 /// [`unwrap_wrappers`], stopping at a name `function` says is a function of the flow,
-/// while the shell itself runs it (after `time`, not after `sudo`).
-pub(crate) fn unwrap_wrappers_until(cmd: &mut Command, function: impl Fn(&str) -> bool) {
+/// while the shell itself runs it (after `time`, not after `sudo`). `time_keyword`: whether
+/// a `time` at the front is the bash keyword (`None`: not known).
+pub(crate) fn unwrap_wrappers_until(
+    cmd: &mut Command,
+    function: impl Fn(&str) -> bool,
+    time_keyword: Option<bool>,
+) {
     loop {
         if cmd.wrappers.iter().all(|w| w.name == "time")
             && cmd
@@ -5307,80 +5354,27 @@ pub(crate) fn unwrap_wrappers_until(cmd: &mut Command, function: impl Fn(&str) -
             unwrap_runner(cmd, name, r);
             continue;
         }
-        let args = &cmd.argv[1..];
-        let mut env = Vec::new();
-        // Where the `VAR=value` words of `env` are (among `args`).
-        let mut assigned = Vec::new();
-        let skip = match name.as_str() {
-            "xargs" => skip_flags(
-                args,
-                &[
-                    "-I",
-                    "-n",
-                    "-P",
-                    "-d",
-                    "-L",
-                    "-E",
-                    "-s",
-                    "-a",
-                    "--max-args",
-                    "--max-procs",
-                    "--delimiter",
-                    "--arg-file",
-                    "--max-lines",
-                ],
-            ),
-            "timeout" => skip_flags(args, &["-s", "-k", "--signal", "--kill-after"]).map(|n| n + 1),
-            "time" => skip_flags(args, &["-f", "-o", "--format", "--output"]),
-            "nohup" | "exec" | "builtin" => skip_flags(args, &[]),
-            "nice" => skip_flags(args, &["-n", "--adjustment"]),
-            "command" => {
-                if args.iter().any(|w| w.text == "-v" || w.text == "-V") {
-                    return;
-                }
-                skip_flags(args, &[])
-            }
-            "sudo" | "doas" => skip_flags(args, SUDO_VALUE_FLAGS),
-            // `sshpass -p PASS ssh …` (`man sshpass`): types the password for the command.
-            "sshpass" => skip_flags(args, &["-p", "-f", "-d", "-P"]),
-            "env" => {
-                let mut i = 0;
-                while i < args.len() {
-                    let t = &args[i].text;
-                    if ENV_VALUE_FLAGS.contains(&t.as_str()) {
-                        i += 2;
-                    } else if t.starts_with('-') {
-                        i += 1;
-                    } else if let Some((k, v)) = t.split_once('=') {
-                        assigned.push(i);
-                        env.push(Assignment {
-                            name: k.to_string(),
-                            value: Some(Word {
-                                text: v.to_string(),
-                                dynamic: args[i].dynamic,
-                                glob: false,
-                                span: args[i].span,
-                            }),
-                        });
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(i)
-            }
-            _ => return,
-        };
-        let Some(skip) = skip else { return };
-        let alone = 1 + skip >= cmd.argv.len();
-        // `xargs` alone runs echo; the others do something else alone (`env` prints the
-        // environment, `exec 3>&1` only redirects).
-        if alone && name != "xargs" {
+        if !crate::wrappers::is_wrapper(&name) {
             return;
         }
+        let assigned: Vec<&str> = cmd.env.iter().map(|a| a.name.as_str()).collect();
+        let cx = crate::wrappers::Context {
+            time_keyword: if cmd.wrappers.is_empty() {
+                time_keyword
+            } else {
+                Some(false)
+            },
+            assigned: &assigned,
+        };
+        let Some(p) = crate::wrappers::parse(&name, &cmd.argv[1..], &cx) else {
+            return;
+        };
         let span = cmd.argv[0].span;
-        let mut removed: Vec<Word> = cmd.argv.drain(..(1 + skip).min(cmd.argv.len())).collect();
-        if alone {
+        let skip = p.start.min(cmd.argv.len() - 1);
+        let mut removed: Vec<Word> = cmd.argv.drain(..1 + skip).collect();
+        cmd.argv.splice(0..0, p.prefix);
+        // `xargs` alone runs `echo`.
+        if cmd.argv.is_empty() {
             cmd.argv = vec![Word {
                 text: "echo".into(),
                 dynamic: false,
@@ -5388,30 +5382,43 @@ pub(crate) fn unwrap_wrappers_until(cmd: &mut Command, function: impl Fn(&str) -
                 span,
             }];
         }
-        // The assignments of `env` are the command's environment, not its own arguments.
-        let args: Vec<Word> = removed
-            .drain(1..)
-            .enumerate()
-            .filter(|(i, _)| !assigned.contains(i))
-            .map(|(_, w)| w)
-            .collect();
-        if name == "env" {
-            cmd.env.extend(env);
+        // The assignments of `env` and `sudo` are the command's environment, not their
+        // own arguments.
+        let mut args = Vec::new();
+        for (i, w) in removed.drain(1..).enumerate() {
+            if !p.env.contains(&i) {
+                args.push(w);
+                continue;
+            }
+            if let Some((k, v)) = w.text.split_once('=') {
+                cmd.env.push(Assignment {
+                    name: k.to_string(),
+                    value: Some(Word {
+                        text: v.to_string(),
+                        dynamic: w.dynamic,
+                        glob: false,
+                        span: w.span,
+                    }),
+                });
+            }
         }
-        let note = crate::ops::wrapper_note(&name, &args);
+        let note = crate::wrappers::note(&name, &args);
         cmd.wrappers.push(Wrapper { name, args, note });
     }
 }
 
 /// The directory a command runs in: `cmd.cwd` (where the shell is) changed by its
-/// wrappers (`env -C DIR`, `uv run --directory DIR`). Its redirects stay in `cmd.cwd`:
-/// the shell opens them before the wrapper changes the directory.
+/// wrappers (`env -C DIR`, `sudo -D DIR`, `uv run --directory DIR`). Its redirects stay
+/// in `cmd.cwd`: the shell opens them before the wrapper changes the directory.
 pub(crate) fn run_cwd(cmd: &Command) -> Option<String> {
-    cmd.wrappers.iter().fold(cmd.cwd.clone(), |cwd, w| {
-        let dir = match w.name.as_str() {
-            "env" => value_of("env", &w.args, &["-C", "--chdir"]),
-            name => crate::runner::dir(name, &w.args),
-        };
+    wrapper_cwd(cmd.cwd.clone(), &cmd.wrappers)
+}
+
+/// The directory after `wrappers`, starting in `cwd`.
+pub(crate) fn wrapper_cwd(cwd: Option<String>, wrappers: &[Wrapper]) -> Option<String> {
+    wrappers.iter().fold(cwd, |cwd, w| {
+        let dir =
+            crate::wrappers::dir(&w.name, &w.args).or_else(|| crate::runner::dir(&w.name, &w.args));
         match dir.filter(|d| !d.is_empty()) {
             Some(d) => Some(path::join(cwd.as_deref(), &d)),
             None => cwd,
@@ -5437,76 +5444,4 @@ fn unwrap_runner(cmd: &mut Command, name: String, r: crate::runner::Runner) {
         args,
         note: Some(r.note),
     });
-}
-
-const SUDO_VALUE_FLAGS: &[&str] = &[
-    "-u",
-    "--user",
-    "-g",
-    "--group",
-    "-C",
-    "--close-from",
-    "-D",
-    "--chdir",
-    "-h",
-    "--host",
-    "-p",
-    "--prompt",
-    "-U",
-    "--other-user",
-    "-R",
-    "--chroot",
-    "-r",
-    "--role",
-    "-t",
-    "--type",
-    "-T",
-    "--command-timeout",
-];
-const ENV_VALUE_FLAGS: &[&str] = &["-u", "--unset", "-C", "--chdir"];
-
-/// The value of the first of `flags` among the arguments of a wrapper (`-C dir`,
-/// `--chdir=dir`); the values of its other options are not options.
-pub(crate) fn value_of(name: &str, args: &[Word], flags: &[&str]) -> Option<String> {
-    let value_flags = match name {
-        "sudo" | "doas" => SUDO_VALUE_FLAGS,
-        "env" => ENV_VALUE_FLAGS,
-        _ => &[],
-    };
-    let mut it = args.iter();
-    while let Some(w) = it.next() {
-        if flags.contains(&w.text.as_str()) {
-            return it.next().map(|v| v.text.clone());
-        }
-        if value_flags.contains(&w.text.as_str()) {
-            it.next();
-            continue;
-        }
-        if let Some((k, v)) = w.text.split_once('=')
-            && flags.contains(&k)
-        {
-            return Some(v.to_string());
-        }
-    }
-    None
-}
-
-/// Number of leading option words (with their values) before the wrapped command.
-fn skip_flags(args: &[Word], value_flags: &[&str]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "--" {
-            return Some(i + 1);
-        }
-        if !t.starts_with('-') || t == "-" {
-            return Some(i);
-        }
-        if value_flags.contains(&t) {
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    Some(i)
 }

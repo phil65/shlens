@@ -239,7 +239,9 @@ ast-grep, xh, hyperfine, watchexec, just, zoxide (`z`), trash, rip and ouch ("fi
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
 the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x
-(with everything inside), as root").
+(with everything inside), as root"), and `env -C DIR` / `sudo -D DIR` run it in DIR. Their
+options are read as the tools read them: one they don't know leaves the command unknown
+(see [Operations](https://phil65.github.io/shlens/operations/#wrappers)).
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
 `dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --` and
 `bundle exec` ("search src for `foo`, via uv"). Their own options are skipped,

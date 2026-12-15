@@ -43,7 +43,7 @@ fn other_wrappers_with_something_to_say() {
     assert_eq!(phrase("time make"), "run `make`, timed");
     assert_eq!(
         phrase("/usr/bin/time -f '%e s' -o t.txt make"),
-        "run `make`, timed"
+        "run `make`, timed (written to t.txt)"
     );
     assert_eq!(phrase("nice -n 19 make"), "run `make`, with lower priority");
     assert_eq!(
@@ -118,7 +118,7 @@ fn long_options_of_sudo() {
     assert_eq!(phrase("sudo --user=www rm f"), "delete f, as www");
     assert_eq!(
         phrase("sudo --group wheel --chdir /srv rm f"),
-        "delete f, as root"
+        "delete f, as root, in /srv"
     );
     // The value of another option is not the user.
     assert_eq!(phrase("sudo -p -u rm f"), "delete f, as root");
@@ -628,4 +628,484 @@ fn xargs_kill_stops_each_listed_process() {
         "stop each process listed in pids.txt"
     );
     assert_eq!(phrase("kill 123"), "stop the process 123");
+}
+
+// ------------------------------------------------------------------ strict options
+
+fn files(cmd: &str) -> shlens::Files {
+    shlens::parse_with(cmd, Some("/work")).files()
+}
+
+/// The wrapper is not removed and nothing behind it is described.
+fn stays_unknown(cmd: &str) {
+    let flow = shlens::parse(cmd);
+    let step = &flow.steps()[0];
+    assert!(step.wrappers.is_empty(), "{cmd}: {:?}", step.wrappers);
+    assert!(step.op.is_none(), "{cmd}: {:?}", step.op);
+    let f = files(cmd);
+    assert!(
+        f.read.is_empty() && f.written.is_empty() && f.deleted.is_empty(),
+        "{cmd}: {f:?}"
+    );
+}
+
+#[test]
+fn sudo_runs_the_command_where_its_options_say() {
+    let flow = shlens::parse_with("sudo -D /srv rm -rf data; rm y", Some("/work"));
+    assert_eq!(flow.files().deleted, ["/srv/data", "/work/y"]);
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "delete data (with everything inside), as root, in /srv"
+    );
+    assert_eq!(files("sudo --chdir=sub cat x").read, ["/work/sub/x"]);
+    assert_eq!(files("sudo -Dsub cat x").read, ["/work/sub/x"]);
+    // The redirect is the shell's.
+    assert_eq!(files("sudo -D /srv cat x > out").written, ["/work/out"]);
+}
+
+#[test]
+fn sudo_forms_that_dont_run_the_command_here_stay_unknown() {
+    for cmd in [
+        // Another root, another host.
+        "sudo -R /mnt rm -rf data",
+        "sudo --chroot=/mnt rm -rf data",
+        "sudo -h web1 rm x",
+        "sudo -hweb1 rm x",
+        "sudo --host web1 rm x",
+        // Options sudo doesn't have, a missing value.
+        "sudo --bogus 5 rm x",
+        "sudo -x rm x",
+        "sudo -u",
+        "sudo -C",
+        // Modes without the command.
+        "sudo -l rm x",
+        "sudo -v",
+        "sudo -K",
+        "sudo -k",
+        "sudo -V",
+        "sudo -i",
+        "sudo -s",
+        // A value given twice, an empty user (sudo refuses them).
+        "sudo -u a -u b rm x",
+        "sudo -u '' rm x",
+        // sudo 1.9 and sudo-rs read these differently.
+        "sudo =x rm x",
+        "sudo a-b=c rm x",
+        "sudo - rm x",
+        // Long options of sudo take no `=` value when they are switches.
+        "sudo --non-interactive=1 rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn sudo_reads_clusters_and_abbreviations() {
+    assert_eq!(phrase("sudo -nu www rm f"), "delete f, as www");
+    assert_eq!(phrase("sudo -uwww rm f"), "delete f, as www");
+    assert_eq!(phrase("sudo --us=www rm f"), "delete f, as www");
+    assert_eq!(phrase("sudo -k rm f"), "delete f, as root");
+    assert_eq!(
+        phrase("sudo -b rm f"),
+        "delete f, as root, in the background"
+    );
+    assert_eq!(phrase("sudo -- rm f"), "delete f, as root");
+    // After `--` an assignment is the command.
+    assert_eq!(argv("sudo -- A=1 rm f"), ["A=1", "rm", "f"]);
+}
+
+#[test]
+fn sudo_assignments_are_the_environment() {
+    let flow = shlens::parse("sudo FOO=1 -u www BAR=2 rm x");
+    let step = &flow.steps()[0];
+    assert_eq!(step.argv, ["rm", "x"]);
+    assert_eq!(step.phrase, "delete x, as www");
+    let args: Vec<&str> = step.wrappers[0]
+        .args
+        .iter()
+        .map(|a| a.text.as_str())
+        .collect();
+    assert_eq!(args, ["-u", "www"]);
+    // `/x=y` is the command for both sudo implementations.
+    assert_eq!(argv("sudo /x=y a"), ["/x=y", "a"]);
+}
+
+#[test]
+fn sudo_askpass_from_the_command_line_runs_that_program() {
+    stays_unknown("SUDO_ASKPASS=./pw.sh sudo -A rm x");
+    assert_eq!(phrase("sudo -A rm x"), "delete x, as root");
+}
+
+#[test]
+fn sudo_edit_writes_the_files() {
+    for cmd in [
+        "sudo -e /etc/hosts",
+        "sudoedit /etc/hosts",
+        "sudo -n -e -- /etc/hosts",
+    ] {
+        let flow = shlens::parse_with(cmd, Some("/work"));
+        let step = &flow.steps()[0];
+        assert_eq!(step.phrase, "edit /etc/hosts, as root", "{cmd}");
+        assert_eq!(flow.files().written, ["/etc/hosts"], "{cmd}");
+    }
+    assert_eq!(
+        phrase("sudoedit -u www a.conf b.conf"),
+        "edit a.conf and b.conf, as www"
+    );
+    // Edit mode refuses these; `-D` is left unknown.
+    for cmd in [
+        "sudo -e",
+        "sudo -e -s /etc/hosts",
+        "sudo -e A=1 /etc/hosts",
+        "sudo -e -D /srv hosts",
+        "sudoedit -D /srv hosts",
+        "sudoedit -R /mnt hosts",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn sudo_shell_runs_the_words_as_shell_code() {
+    let flow = shlens::parse_with("sudo -s rm -rf 'my dir'", Some("/work"));
+    let steps = flow.steps();
+    assert_eq!(steps[0].phrase, "run in a shell, as root:");
+    assert_eq!(steps[1].phrase, "delete my dir (with everything inside)");
+    assert_eq!(flow.files().deleted, ["/work/my dir"]);
+    // sudo escapes every character but letters, digits, `_`, `-` and `$`: `;` stays a word.
+    let steps = shlens::parse("sudo -s echo 'a;b'").steps();
+    assert_eq!(steps[1].argv, ["echo", "a;b"]);
+    // `$NAME` expands there.
+    let steps = shlens::parse("sudo -s rm '$HOME/x'").steps();
+    assert_eq!(steps[1].argv, ["rm", "$HOME/x"]);
+    assert!(steps[1].op.as_ref().is_some());
+    // A login shell starts in the home folder when it can go there: not known.
+    let flow = shlens::parse_with("sudo -i -u www rm data", Some("/work"));
+    assert_eq!(flow.steps()[0].phrase, "run in a login shell, as www:");
+    assert_eq!(flow.files().deleted, ["$PWD/data"]);
+    // With `-D` the directory is known.
+    assert_eq!(files("sudo -i -D /srv rm data").deleted, ["/srv/data"]);
+    // Words only known at runtime: the code is not known.
+    assert_eq!(shlens::parse("sudo -s rm $X").steps().len(), 1);
+}
+
+#[test]
+fn a_cd_behind_a_program_wrapper_does_not_move_the_shell() {
+    for cmd in [
+        "sudo cd /srv; rm data",
+        "env cd /srv; rm data",
+        "nohup cd /srv; rm data",
+    ] {
+        assert_eq!(files(cmd).deleted, ["/work/data"], "{cmd}");
+    }
+    for cmd in [
+        "builtin cd /srv; rm data",
+        "command cd /srv; rm data",
+        "time cd /srv; rm data",
+    ] {
+        assert_eq!(files(cmd).deleted, ["/srv/data"], "{cmd}");
+    }
+}
+
+#[test]
+fn env_reads_its_options_then_assignments() {
+    // After the first assignment no more options: `-i` is the command.
+    assert_eq!(argv("env FOO=1 -i rm x"), ["-i", "rm", "x"]);
+    assert_eq!(
+        phrase("env -i FOO=1 rm x"),
+        "delete x, with an empty environment"
+    );
+    assert_eq!(phrase("env - rm x"), "delete x, with an empty environment");
+    assert_eq!(files("env -Csub cat x").read, ["/work/sub/x"]);
+    assert_eq!(files("env --chd=sub cat x").read, ["/work/sub/x"]);
+    // `-S` splits plain words.
+    assert_eq!(argv("env -S 'python3 -u' a.py"), ["python3", "-u", "a.py"]);
+    for cmd in [
+        "env --bogus rm x",
+        "env -u",
+        "env -0 rm x",
+        "env -C '' rm x",
+        "env -S 'A=1 rm' x",
+        "env -S \"rm 'x y'\"",
+        "env -S rm -i x",
+        "env --help rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+    // Without a command it prints the environment.
+    for cmd in ["env", "env A=1", "env -i", "env -u X"] {
+        assert_eq!(phrase(cmd), "print the environment", "{cmd}");
+    }
+    stays_unknown("env --bogus");
+}
+
+#[test]
+fn timeout_reads_its_duration() {
+    assert_eq!(
+        phrase("timeout -k5 -sKILL 1m rm x"),
+        "delete x, for at most 1 minute"
+    );
+    assert_eq!(
+        phrase("timeout --sig=HUP 2h rm x"),
+        "delete x, for at most 2 hours"
+    );
+    // A duration of 0 disables the limit.
+    assert_eq!(phrase("timeout 0 rm x"), "delete x");
+    for cmd in [
+        "timeout abc rm x",
+        "timeout 5S rm x",
+        "timeout -x 5 rm x",
+        "timeout -k abc 5 rm x",
+        "timeout --v 5 rm x",
+        // uutils' timeout reads options after the duration, GNU's runs `-s`.
+        "timeout 5 -s KILL rm x",
+        "timeout 5",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn the_time_keyword_and_the_time_program() {
+    // The keyword takes `-p` only: `-o` is the command.
+    assert_eq!(argv("time -o t.txt make"), ["-o", "t.txt", "make"]);
+    assert_eq!(argv("time -p -- make"), ["make"]);
+    // The program writes its report to the file.
+    for cmd in [
+        "/usr/bin/time -o t.txt make",
+        "X=1 time -o t.txt make",
+        "command time -o t.txt make",
+    ] {
+        assert_eq!(files(cmd).written, ["/work/t.txt"], "{cmd}");
+        assert_eq!(shlens::parse(cmd).steps()[0].argv, ["make"], "{cmd}");
+    }
+    assert_eq!(
+        phrase("/usr/bin/time -a -o t.txt make"),
+        "run `make`, timed (appended to t.txt)"
+    );
+    // A device is no file.
+    assert!(
+        files("/usr/bin/time -o /dev/stdout make")
+            .written
+            .is_empty()
+    );
+    stays_unknown("/usr/bin/time -x make");
+}
+
+#[test]
+fn nice_reads_its_adjustment() {
+    assert_eq!(phrase("nice make"), "run `make`, with lower priority");
+    assert_eq!(phrase("nice -n 5 make"), "run `make`, with lower priority");
+    assert_eq!(phrase("nice -5 make"), "run `make`, with lower priority");
+    assert_eq!(
+        phrase("nice -n -5 make"),
+        "run `make`, with higher priority"
+    );
+    assert_eq!(phrase("nice --10 make"), "run `make`, with higher priority");
+    // `-10` is +10; the last adjustment counts.
+    assert_eq!(
+        phrase("nice -n -5 -10 make"),
+        "run `make`, with lower priority"
+    );
+    assert_eq!(phrase("nice -n 0 make"), "run `make`");
+    for cmd in [
+        "nice -n x make",
+        "nice -5x make",
+        "nice -x make",
+        "nice -n 5",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn xargs_options() {
+    let steps = shlens::parse("ls | xargs -0 -P4 -n1 rm").steps();
+    assert_eq!(steps[1].argv, ["rm"]);
+    assert_eq!(steps[1].phrase, "delete each listed file");
+    // `-a FILE`: the inputs come from the file.
+    let flow = shlens::parse_with("ls | xargs -a list rm", Some("/work"));
+    assert_eq!(flow.steps()[1].phrase, "delete each file listed in list");
+    assert_eq!(flow.files().read, ["/work/list"]);
+    assert_eq!(
+        shlens::parse_with("xargs -a list mv -t dst", Some("/work"))
+            .files()
+            .read,
+        ["/work/list"]
+    );
+    // The placeholder in a cluster, the last one given.
+    assert_eq!(
+        shlens::parse("ls | xargs -ri mv {} logs/").steps()[1].wrappers[0].placeholder(),
+        Some("{}")
+    );
+    assert_eq!(
+        shlens::parse("ls | xargs -I % -I @ mv @ logs/").steps()[1].wrappers[0].placeholder(),
+        Some("@")
+    );
+    assert_eq!(
+        shlens::parse("ls | xargs -p rm").steps()[1].phrase,
+        "delete each listed file, asking before each run"
+    );
+    let flow = shlens::parse("ls | xargs --bogus rm");
+    assert!(flow.steps()[1].wrappers.is_empty());
+    assert!(flow.steps()[1].op.is_none());
+}
+
+#[test]
+fn builtins_read_their_options() {
+    assert_eq!(phrase("command -pv ls"), "locate the command `ls`");
+    // `-v` of the command run is not `command`'s.
+    assert_eq!(
+        phrase("command grep -v test f"),
+        "show f without the lines matching `test`"
+    );
+    assert_eq!(
+        phrase("exec -c make"),
+        "run `make`, in place of the shell, with an empty environment"
+    );
+    assert_eq!(argv("exec -a name make"), ["make"]);
+    for cmd in [
+        "builtin -x cd",
+        "command -x ls",
+        "exec --help make",
+        "nohup -x make",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn a_function_of_the_flow_still_wins() {
+    assert_eq!(
+        shlens::parse("sudo() { echo hi; }; sudo rm x").steps()[1].phrase,
+        "call the function `sudo` with `rm` and `x`:"
+    );
+    // `sudo f` runs a program called f.
+    let steps = shlens::parse("f() { rm x; }; sudo f").steps();
+    assert_eq!(steps.last().unwrap().phrase, "run `f`, as root");
+}
+
+// ------------------------------------------------------------------ more wrappers
+
+#[test]
+fn more_wrappers_run_their_command() {
+    for (cmd, phrase_) in [
+        ("stdbuf -oL rm x", "delete x"),
+        ("stdbuf --output=0 -eL rm x", "delete x"),
+        ("setsid -f rm x", "delete x"),
+        ("ionice -c3 rm x", "delete x, with idle I/O priority"),
+        ("ionice -c 2 -n 7 rm x", "delete x"),
+        ("taskset -c 0,1 rm x", "delete x"),
+        ("taskset 03 rm x", "delete x"),
+        ("chrt -o 0 rm x", "delete x"),
+        ("chrt -b rm x", "delete x"),
+        ("chrt 50 rm x", "delete x"),
+        (
+            "systemd-run --user --scope -q -p MemoryMax=4G rm x",
+            "delete x, in a systemd scope",
+        ),
+        ("runuser -u www -- rm x", "delete x, as www"),
+        ("doas -u www rm x", "delete x, as www"),
+        ("doas -n rm x", "delete x, as root"),
+    ] {
+        assert_eq!(phrase(cmd), phrase_, "{cmd}");
+        assert_eq!(argv(cmd), ["rm", "x"], "{cmd}");
+    }
+    for cmd in [
+        "stdbuf rm x",
+        "stdbuf -x L rm x",
+        "ionice -p 5",
+        "taskset -p 3 77",
+        "chrt -p 5 77",
+        "systemd-run rm x",
+        "systemd-run --user rm x",
+        "systemd-run --scope -H web1 rm x",
+        "systemd-run --scope rm '$HOME'",
+        "runuser -u www rm -f x",
+        "doas -s rm x",
+        "doas -C doas.conf rm x",
+        "chroot /mnt rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn pkexec_runs_in_the_home_folder() {
+    let flow = shlens::parse_with("pkexec rm data", Some("/work"));
+    assert_eq!(flow.files().deleted, ["~root/data"]);
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "delete data, as root, in the home folder of root"
+    );
+    assert_eq!(files("pkexec -u www rm data").deleted, ["~www/data"]);
+    assert_eq!(files("pkexec --keep-cwd rm data").deleted, ["/work/data"]);
+    // Exact words only, no `--`.
+    for cmd in [
+        "pkexec --user=www rm x",
+        "pkexec -- rm x",
+        "pkexec --help rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn flock_holds_a_lock_file() {
+    let flow = shlens::parse_with("flock -n lk rm x", Some("/work"));
+    assert_eq!(flow.steps()[0].phrase, "delete x, holding a lock on lk");
+    assert_eq!(flow.files().written, ["/work/lk"]);
+    assert_eq!(flow.files().deleted, ["/work/x"]);
+    let flow = shlens::parse_with("flock lk rm lk", Some("/work"));
+    assert_eq!(flow.files().deleted, ["/work/lk"]);
+    // `-c CODE` after the file is shell code.
+    let flow = shlens::parse_with("flock lk -c 'rm x; cat y'", Some("/work"));
+    let steps = flow.steps();
+    assert_eq!(steps[0].phrase, "run in a shell, holding a lock on lk:");
+    assert_eq!(steps[1].phrase, "delete x");
+    assert_eq!(flow.files().written, ["/work/lk"]);
+    for cmd in [
+        "flock 9",
+        "flock -c 'rm x' lk",
+        "flock lk -c 'rm x' y",
+        "flock -q lk rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+#[test]
+fn su_and_script_run_shell_code() {
+    let flow = shlens::parse_with("su -c 'rm data'", Some("/work"));
+    assert_eq!(flow.steps()[0].phrase, "run in a shell, as root:");
+    assert_eq!(flow.files().deleted, ["/work/data"]);
+    // Options after the user, a login shell.
+    let flow = shlens::parse_with("su - www -c 'rm data'", Some("/work"));
+    assert_eq!(flow.steps()[0].phrase, "run in a login shell, as www:");
+    assert_eq!(flow.files().deleted, ["$PWD/data"]);
+    assert_eq!(
+        shlens::parse("runuser www -c 'rm data'").steps()[0].phrase,
+        "run in a shell, as www:"
+    );
+    let flow = shlens::parse_with("script -qc 'rm data' build.log", Some("/work"));
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "run in a shell, recording the session to build.log:"
+    );
+    assert_eq!(flow.files().written, ["/work/build.log"]);
+    assert_eq!(flow.files().deleted, ["/work/data"]);
+    assert_eq!(
+        shlens::parse_with("script -c make", Some("/work"))
+            .files()
+            .written,
+        ["/work/typescript"]
+    );
+    for cmd in [
+        "su www -s /bin/fish -c 'rm data'",
+        "su www -c 'rm data' extra",
+        "su www",
+        "script -c make a b",
+    ] {
+        stays_unknown(cmd);
+    }
 }

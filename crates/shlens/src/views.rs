@@ -718,6 +718,9 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
         };
         let ins = paths(&op.inputs);
         let outs = paths(&op.outputs);
+        // Files the wrappers open (`xargs -a list`, `flock lk`) are read and written, also
+        // when the command deletes or moves what it names.
+        let (wrapper_read, wrapper_written) = crate::wrappers::file_paths(&s.wrappers);
         match op.category {
             Category::Delete => {
                 // What it reads besides (`rsync --delete SRC DST` reads SRC).
@@ -725,6 +728,7 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 // Its outputs name what it deletes; the files its redirects write
                 // (`rm x > log`) come last among them.
                 let mut open = redirected.get(&s.id).cloned().unwrap_or_default();
+                open.extend(wrapper_written);
                 let mut deleted = op.outputs.len();
                 while let Some(Target::Path { path, .. }) = op.outputs[..deleted].last()
                     && let Some(i) = open.iter().position(|t| t == path)
@@ -745,7 +749,12 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 }
             }
             Category::Move => {
-                ins.iter().for_each(|p| push(&mut f.deleted, p));
+                for t in &op.inputs {
+                    if let Target::Path { path, resolved, .. } = t {
+                        let read = wrapper_read.contains(path);
+                        push(if read { &mut f.read } else { &mut f.deleted }, resolved);
+                    }
+                }
                 outs.iter()
                     .filter(|p| !ins.contains(p))
                     .for_each(|p| push(&mut f.written, p));

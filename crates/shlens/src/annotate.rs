@@ -133,10 +133,20 @@ fn command(cmd: &mut Command, io: &Io) {
     // The command runs where its wrappers take it; its redirects stay with the shell.
     io.shell_cwd = cmd.cwd.clone();
     cmd.cwd = crate::parse::run_cwd(cmd);
-    for w in cmd.wrappers.iter().filter(|w| w.name == "xargs") {
+    for (k, w) in cmd.wrappers.iter().enumerate() {
+        if w.name != "xargs" {
+            continue;
+        }
         match w.placeholder() {
             Some(r) => io.placeholder = Some((r.to_string(), "each input")),
             None => io.args_from_stdin = true,
+        }
+        // `xargs -a FILE`: the inputs come from the file (opened where xargs runs).
+        if let Some(mut f) = crate::wrappers::xargs_input(&w.args) {
+            if let Some(d) = crate::parse::wrapper_cwd(None, &cmd.wrappers[..k]) {
+                f.text = path::join(Some(&d), &f.text);
+            }
+            io.stdin = Stdin::File(f);
         }
     }
     let call = io.calls.get(&cmd.id).copied();
@@ -155,9 +165,33 @@ fn command(cmd: &mut Command, io: &Io) {
         Some(Call::Uncertain) => ops::unknown(cmd, &io),
         None => ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io)),
     };
+    // Files the wrappers open themselves (`time -o FILE`, `flock FILE`).
+    let (read, written) = wrapper_files(cmd, &io);
+    if op.is_none() && (!read.is_empty() || !written.is_empty()) {
+        let argv: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
+        op = Some(ops::op(
+            Category::Other,
+            &ops::unknown_phrase(&argv),
+            &ops::unknown_short(&argv),
+        ));
+    }
+    if let Some(op) = op.as_mut() {
+        for t in read {
+            if !op.inputs.contains(&t) {
+                op.inputs.push(t);
+            }
+        }
+        // The outputs of a deletion are what it deletes: a file it deletes is written
+        // first all the same (`flock lk rm lk`).
+        for t in written {
+            if op.category == Category::Delete || !op.outputs.contains(&t) {
+                op.outputs.push(t);
+            }
+        }
+    }
     if let Some(op) = op.as_mut() {
         // "run on `web1`:" is followed by the steps there: what is added comes first.
-        let colon = (ssh || call.is_some()) && op.phrase.ends_with(':');
+        let colon = (ssh || call.is_some() || cmd.inner.is_some()) && op.phrase.ends_with(':');
         if colon {
             op.phrase.pop();
         }
@@ -394,6 +428,32 @@ fn is_null(w: &Word) -> bool {
 }
 
 /// The file of a redirect, opened where the shell is.
+/// The files the wrappers of `cmd` open themselves, read and written, each resolved where
+/// that wrapper runs.
+fn wrapper_files(cmd: &Command, io: &Io) -> (Vec<Target>, Vec<Target>) {
+    let (mut read, mut written) = (Vec::new(), Vec::new());
+    for (k, w) in cmd.wrappers.iter().enumerate() {
+        let mut f = crate::wrappers::files(&w.name, &w.args);
+        if w.name == "xargs" {
+            f.read.extend(crate::wrappers::xargs_input(&w.args));
+        }
+        if f.read.is_empty() && f.written.is_empty() {
+            continue;
+        }
+        let cwd = crate::parse::wrapper_cwd(io.shell_cwd.clone(), &cmd.wrappers[..k]);
+        let target = |w: &Word| Target::Path {
+            path: w.text.clone(),
+            resolved: path::join(cwd.as_deref(), &w.text),
+            glob: w.glob,
+            dynamic: w.dynamic,
+        };
+        let file = |w: &&Word| !ops::is_device(w);
+        read.extend(f.read.iter().filter(file).map(target));
+        written.extend(f.written.iter().map(|(w, _)| w).filter(file).map(target));
+    }
+    (read, written)
+}
+
 fn file_target(io: &Io, w: &Word) -> Target {
     Target::Path {
         path: w.text.clone(),

@@ -249,28 +249,7 @@ impl Wrapper {
         if self.name != "xargs" {
             return None;
         }
-        let mut args = self.args.iter().map(|w| w.text.as_str());
-        while let Some(t) = args.next() {
-            if t == "-I" {
-                return args.next();
-            }
-            if t == "-i" || t == "--replace" {
-                // An optional replacement string, `{}` by default.
-                return Some("{}");
-            }
-            if !t.starts_with("--replace=") && t.starts_with("--") {
-                continue;
-            }
-            if let Some(r) = t
-                .strip_prefix("--replace=")
-                .or_else(|| t.strip_prefix("-I"))
-                .or_else(|| t.strip_prefix("-i"))
-            {
-                // Without a value it is `{}`.
-                return Some(if r.is_empty() { "{}" } else { r });
-            }
-        }
-        None
+        crate::wrappers::xargs_placeholder(&self.args)
     }
 }
 

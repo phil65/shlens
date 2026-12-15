@@ -11,6 +11,14 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             run_code(cx)
         }
         "sh" | "bash" | "zsh" | "dash" => shell(cx),
+        "sudo" | "sudoedit" if crate::wrappers::sudoedit(cx.name, cx.args).is_some() => {
+            sudoedit(cx)?
+        }
+        "sudo" | "su" | "runuser" | "flock" | "script"
+            if crate::wrappers::shell_code(cx.name, cx.args).is_some() =>
+        {
+            shell_runner(cx)?
+        }
         "source" | "." => {
             let f = cx.args.first().map(|w| w.text.clone()).unwrap_or_default();
             op(
@@ -120,7 +128,11 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             ),
             cx.name,
         ),
-        "env" | "printenv" => {
+        "env" if crate::wrappers::env_prints(cx.args) => {
+            op(Category::Print, "print the environment", "environment")
+                .outputs(vec![Target::Stdout])
+        }
+        "printenv" => {
             let what = cx.args.first().map_or("the environment".to_string(), |w| {
                 format!("the variable {}", w.text)
             });
@@ -256,11 +268,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             "skip to the next round of the loop",
             "continue",
         ),
-        "command" if cx.args.iter().any(|w| w.text == "-v" || w.text == "-V") => {
+        "command" if crate::wrappers::command_lookup(cx.args).is_some() => {
             let names = list(
-                cx.args
+                crate::wrappers::command_lookup(cx.args)?
                     .iter()
-                    .filter(|w| !w.text.starts_with('-'))
                     .map(|w| q(&w.text))
                     .collect(),
             );
@@ -295,7 +306,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     })
 }
 
-pub(super) fn duration(d: &str) -> String {
+pub(crate) fn duration(d: &str) -> String {
     let (n, unit) = match d.char_indices().find(|(_, c)| c.is_alphabetic()) {
         Some((i, _)) => (&d[..i], &d[i..]),
         None => (d, "s"),
@@ -727,6 +738,48 @@ fn shell(cx: &Cx) -> Operation {
             language: "bash".into(),
             source,
         })
+}
+
+/// `sudo -e FILE…`, `sudoedit FILE…`: the files are copied, edited as the invoking user
+/// (with `SUDO_EDITOR`, `VISUAL` or `EDITOR`, whichever it is) and written back as the
+/// target user.
+fn sudoedit(cx: &Cx) -> Option<Operation> {
+    let (files, user) = crate::wrappers::sudoedit(cx.name, cx.args)?;
+    let names = list(files.iter().map(|f| cx.show(f)).collect());
+    Some(
+        op(
+            Category::Edit,
+            &format!("edit {names}, as {user}"),
+            &format!("edit {names}"),
+        )
+        .inputs(cx.targets(&files))
+        .outputs(cx.targets(&files)),
+    )
+}
+
+/// `sudo -s CMD`, `su -c CODE`, `flock FILE -c CODE`, `script -c CODE`: shell code run by
+/// another shell (its steps follow when they could be read).
+fn shell_runner(cx: &Cx) -> Option<Operation> {
+    let sc = crate::wrappers::shell_code(cx.name, cx.args)?;
+    let shell = if sc.login { "a login shell" } else { "a shell" };
+    let phrase = if cx.cmd.inner.is_some() {
+        format!("run in {shell}, {}:", sc.note)
+    } else {
+        format!(
+            "run shell code {} in {shell}, {}",
+            q(&sc.code.text),
+            sc.note
+        )
+    };
+    let outputs = sc.written.iter().map(|(w, _)| cx.target(w)).collect();
+    Some(
+        op(Category::RunCode, &phrase, "run shell")
+            .outputs(outputs)
+            .details(Details::Code {
+                language: "bash".into(),
+                source: Some(sc.code.text),
+            }),
+    )
 }
 
 fn test(cx: &Cx) -> Operation {

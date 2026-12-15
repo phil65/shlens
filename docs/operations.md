@@ -15,6 +15,46 @@ Some operations have `details`, told apart by `details.kind`:
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, xan (`run`, expressions from a file, preprocessing) |
 | `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (`-K`, wget `--config`) are `send`) |
 
+## Wrappers
+
+A wrapper is taken off the front of the command (`step.wrappers`: name, its own words, a
+`note`) and the command behind it is described as usual. Each wrapper's options are read
+the way the tool reads them (clusters, attached values, `--opt=v`, long options
+abbreviated where getopt allows it, `--`, options up to the first other word), from
+tables checked against GNU coreutils 9.7, GNU time, GNU findutils (`xargs`),
+util-linux 2.42, sudo 1.9.17 and sudo-rs 0.2.13, systemd 259, polkit 127 and bash 5.3
+(OpenDoas and sshpass from their sources). An option a table doesn't know, a missing
+value, an option word only known at runtime or a value the shell may split leave the whole
+command unknown: the wrapper stays and nothing behind it is described.
+
+| Wrapper | What it changes |
+|---|---|
+| `sudo`, `doas` | "as root" / "as www" (`-u`); `-D DIR` runs the command in DIR; `VAR=value` words set its environment (only where sudo 1.9 and sudo-rs agree); `-b`: "in the background". Unknown: `-R` (another root), `-h HOST`, `-l`, `-v`, `-k` / `-K` alone, `-V`, `SUDO_ASKPASS=prog sudo -A` (runs `prog`) |
+| `sudo -e`, `sudoedit` | an operation of their own: "edit /etc/hosts, as root" (`edit`; the files read and written, whatever editor `SUDO_EDITOR` / `VISUAL` / `EDITOR` names: it edits a copy that sudo writes back) |
+| `sudo -s CMD`, `sudo -i CMD` | the words joined as sudo joins them (every character but letters, digits, `_`, `-` and `$` escaped) are parsed as shell code: "run in a shell, as root:" and the steps; a login shell (`-i`) starts in the home folder when it can, so its directory is `$PWD` |
+| `env` | options, then `NAME=VALUE` words (the command's environment), then the command; `-C DIR` runs it in DIR; `-i` / `-`: "with an empty environment"; `-S 'cmd args'` is split when it is plain words; without a command: "print the environment" |
+| `timeout` | "for at most 30 seconds" (not for 0); a duration in another form (`1e3`, `0x10`) or an option after it (uutils reads one, GNU runs it) leaves it unknown |
+| `time` | the bash keyword takes `-p` only (`time -o f cmd` runs `-o`); the program (`/usr/bin/time`, `X=1 time`, `command time`) writes its report with `-o FILE` (a file written, "timed (written to t.txt)") |
+| `nice` | "with lower priority" / "with higher priority" (`-n`, `-NUM`, `--NUM`, the last one counts) |
+| `nohup`, `exec`, `command`, `builtin` | "keeps running when the shell exits", "in place of the shell" (`exec -c`: "with an empty environment"); `command -v` / `-V` look the name up |
+| `xargs` | the inputs become arguments ("each listed file"); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read); `-p`: "asking before each run" |
+| `sshpass` | `-f FILE` is read |
+| `stdbuf`, `setsid`, `taskset`, `chrt` | nothing to say; `taskset -p`, `chrt -p` (a running process) stay unknown |
+| `ionice` | `-c 3`: "with idle I/O priority"; `-p` / `-P` / `-u` stay unknown |
+| `flock FILE` | "holding a lock on FILE" (the lock file is written: created when missing); `flock FILE -c CODE`: the code is parsed as shell code |
+| `pkexec` | "as root, in the home folder of root": it runs the command there unless `--keep-cwd` |
+| `runuser -u USER -- CMD` | "as USER" (without `--`, a word of the command starting with `-` would be runuser's: unknown) |
+| `su -c CODE`, `runuser USER -c CODE`, `script -c CODE [FILE]` | the code is parsed as shell code ("run in a login shell, as www:" for `su -`); `script` writes its log (`typescript` by default) |
+| `systemd-run --scope` | "in a systemd scope"; a service (without `--scope`) runs in the service manager's environment: unknown |
+| `chroot` | unknown (the paths are inside another root) |
+
+A `cd` behind a wrapper that runs a program (`sudo cd /srv`, `env cd x`) does not move
+the shell; behind `builtin`, `command` and the `time` keyword it does. The files a
+wrapper opens (`time -o`, `flock`, `xargs -a`, `sshpass -f`) are resolved where that
+wrapper runs, the redirects where the shell is. A function of the flow with a wrapper's
+name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not a function
+(`sudo f`).
+
 ## Dev tools
 
 | Tool | Category | Phrase |

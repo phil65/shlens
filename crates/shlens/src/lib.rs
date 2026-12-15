@@ -18,6 +18,7 @@ mod render;
 mod runner;
 mod vars;
 mod views;
+mod wrappers;
 
 pub use ir::*;
 pub use views::{Block, Condition, Edge, EdgeKind, Files, Graph, GraphNode, Step};
