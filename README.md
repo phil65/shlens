@@ -183,8 +183,10 @@ Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bas
 builtins (cd, export, test / `[ ]`, read, …), and the common dev tools: test runners
 (pytest, vitest, jest, `bun test`, Playwright, `cargo test`), linters and formatters (ruff,
 oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
-tsc), cargo, package managers (uv, npm, pnpm, yarn, bun) and task runners (duty, prek /
-pre-commit) ("lint and fix src with ruff", "run `test_login` in tests/test_api.py"), and
+tsc), cargo, package managers (uv, npm, pnpm, yarn, bun), task runners (duty, prek /
+pre-commit), project templates (copier), docs builders (mkdocs, mknodes, zensical),
+tombi, deptry, knip, esbuild, dpkg-deb and tsx ("lint and fix src with ruff", "run
+`test_login` in tests/test_api.py"), and
 system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killall, top),
 the machine (uptime, free, df, nproc, uname, lscpu, lsblk), the network (ip, dig, host,
 nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the listening

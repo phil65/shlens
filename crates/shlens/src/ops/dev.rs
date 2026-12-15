@@ -212,7 +212,7 @@ fn paths(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
 }
 
 /// "lint src with ruff"; with `fix`, the files are changed.
-fn lint(cx: &Cx, tool: &str, operands: &[&Word], fix: bool) -> Operation {
+pub(super) fn lint(cx: &Cx, tool: &str, operands: &[&Word], fix: bool) -> Operation {
     let what = place(cx, operands);
     let targets = paths(cx, operands);
     if fix {
@@ -228,7 +228,7 @@ fn lint(cx: &Cx, tool: &str, operands: &[&Word], fix: bool) -> Operation {
 }
 
 /// "format src with ruff" (changes the files); with `check`, only reports.
-fn format(cx: &Cx, tool: &str, operands: &[&Word], check: bool) -> Operation {
+pub(super) fn format(cx: &Cx, tool: &str, operands: &[&Word], check: bool) -> Operation {
     let what = place(cx, operands);
     let targets = paths(cx, operands);
     if check {

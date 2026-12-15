@@ -33,6 +33,25 @@ Some operations have `details`, told apart by `details.kind`:
 | `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
 | `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
 | duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
+| `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust`; `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
+| `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
+| `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
+| `mkdocs gh-deploy` | `send` | "build the MkDocs site and push it to GitHub Pages" |
+| `tombi format` (`--check`: `other`), `tombi lint`, deptry, knip (`--fix`: `edit`, with `--allow-remove-files` `delete`) | `edit` / `other` | "format Cargo.toml with tombi", "check the dependencies of src with deptry", "remove unused code found by knip (`exports,types`)" |
+| esbuild | `write` with `--outfile` / `--outdir`; `transform` to stdout | "bundle src/app.ts into dist/app.js (minified)" |
+| `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
+| `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
+| `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
+
+The project tools of the rows from copier on take only the options of their `--help`
+(copier 9.19, mkdocs 1.6, mknodes 4, zensical, tombi 1.12, deptry, knip, esbuild, dpkg-deb,
+tsx); another option or a wrong number of operands leaves the command unknown. Targets are
+the folder copier renders into (the template is read: a folder, or a `url` for `gh:` and
+git URLs), the site folder of `mkdocs build -d` (only without `-f`: it is relative to the
+config's folder), of `mknodes build -d` and `generate --generated-dir`, the files and
+folders tombi, deptry (`-o` is written) and esbuild (`--outfile`, `--outdir`, `--metafile`)
+work on, the package and folder of dpkg-deb (`-b` without a file name names the package
+itself: no target) and the script tsx runs.
 
 Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
 note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is

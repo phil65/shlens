@@ -10,6 +10,7 @@ mod media;
 mod misc;
 mod system;
 mod text;
+mod tools;
 
 use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
 use crate::parse::base_name;
@@ -103,6 +104,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| docker::describe(&cx))
         .or_else(|| media::describe(&cx))
         .or_else(|| browser::describe(&cx))
+        .or_else(|| tools::describe(&cx))
         .or_else(|| misc::describe(&cx))
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))

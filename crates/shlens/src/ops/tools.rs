@@ -1,0 +1,1301 @@
+//! Project tools: copier (project templates), docs builders (mkdocs, mknodes /
+//! mkdocs-mknodes, zensical), tombi (TOML), deptry and knip (unused dependencies and
+//! code), esbuild, dpkg-deb and tsx. Option tables follow each tool's `--help`; an
+//! option not in the table, or a wrong number of operands, leaves the command unknown.
+
+use super::dev::{format, lint};
+use super::system::{help_op, version_op};
+use super::{Cx, OpExt, list, op, q};
+use crate::ir::{Category, Operation, Target, Word};
+
+pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    let tool = Tool::of(cx.name)?;
+    let before_dashdash = cx.args.iter().take_while(|w| w.text != "--");
+    let helps = tool.help_flags();
+    if before_dashdash
+        .clone()
+        .any(|w| helps.contains(&w.text.as_str()))
+    {
+        let sub = cx
+            .args
+            .first()
+            .filter(|w| tool.subcommands().contains(&w.text.as_str()));
+        let name = match sub {
+            Some(s) => format!("{} {}", cx.name, s.text),
+            None => cx.name.to_string(),
+        };
+        return Some(help_op(&name));
+    }
+    if let [w] = cx.args
+        && tool.version_flags().contains(&w.text.as_str())
+    {
+        return Some(version_op(cx.name));
+    }
+    match tool {
+        Tool::Copier => copier(cx),
+        Tool::Mkdocs => mkdocs(cx),
+        Tool::Mknodes => mknodes(cx),
+        Tool::Zensical => zensical(cx),
+        Tool::Tombi => tombi(cx),
+        Tool::Deptry => deptry(cx),
+        Tool::Knip => knip(cx),
+        Tool::Esbuild => esbuild(cx),
+        Tool::DpkgDeb => dpkg_deb(cx),
+        Tool::Tsx => tsx(cx),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Copier,
+    Mkdocs,
+    Mknodes,
+    Zensical,
+    Tombi,
+    Deptry,
+    Knip,
+    Esbuild,
+    DpkgDeb,
+    Tsx,
+}
+
+impl Tool {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "copier" => Self::Copier,
+            "mkdocs" => Self::Mkdocs,
+            "mknodes" | "mkdocs-mknodes" => Self::Mknodes,
+            "zensical" => Self::Zensical,
+            "tombi" => Self::Tombi,
+            "deptry" => Self::Deptry,
+            "knip" => Self::Knip,
+            "esbuild" => Self::Esbuild,
+            "dpkg-deb" => Self::DpkgDeb,
+            "tsx" => Self::Tsx,
+            _ => return None,
+        })
+    }
+
+    fn help_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Copier | Self::Mkdocs | Self::Tombi | Self::Knip | Self::Esbuild => {
+                &["--help", "-h"]
+            }
+            Self::DpkgDeb => &["--help", "-?"],
+            // `-h` is the script's after its name; before it, tsx's.
+            Self::Tsx => &[],
+            Self::Mknodes | Self::Zensical | Self::Deptry => &["--help"],
+        }
+    }
+
+    fn version_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Copier | Self::Tsx => &["--version", "-v"],
+            Self::Mkdocs | Self::Tombi | Self::Knip => &["--version", "-V"],
+            Self::Zensical | Self::Deptry | Self::Esbuild | Self::DpkgDeb => &["--version"],
+            Self::Mknodes => &[],
+        }
+    }
+
+    fn subcommands(self) -> &'static [&'static str] {
+        match self {
+            Self::Copier => &["copy", "update", "recopy", "check-update"],
+            Self::Mkdocs => &["build", "serve", "gh-deploy", "new", "get-deps"],
+            Self::Mknodes => &["build", "serve", "generate", "render", "render-folder"],
+            Self::Zensical => &["build", "serve", "new"],
+            Self::Tombi => &["format", "lint", "lsp", "cache", "completion"],
+            _ => &[],
+        }
+    }
+}
+
+/// Options and operands, the way click, plumbum and getopt read them: `--x=v`, `--x v`,
+/// `-x v`, `-xv`, clusters of switches (`-qv`), a whole word for multi-letter short
+/// options (`-ddg`), and everything after `--` as operands. `None` for an option not in
+/// `values` or `switches`, or a value option without its value.
+struct Opts<'a> {
+    flags: Vec<(&'static str, Option<Word>)>,
+    operands: Vec<&'a Word>,
+}
+
+impl<'a> Opts<'a> {
+    fn parse(
+        words: &'a [Word],
+        values: &[&'static str],
+        switches: &[&'static str],
+    ) -> Option<Self> {
+        let find = |name: &str, table: &[&'static str]| table.iter().copied().find(|t| *t == name);
+        let mut o = Opts {
+            flags: Vec::new(),
+            operands: Vec::new(),
+        };
+        let mut i = 0;
+        while let Some(w) = words.get(i) {
+            i += 1;
+            let t = w.text.as_str();
+            if t == "--" {
+                o.operands.extend(&words[i..]);
+                break;
+            }
+            if t == "-" || !t.starts_with('-') {
+                o.operands.push(w);
+                continue;
+            }
+            if t.starts_with("--") {
+                let (name, inline) = match t.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (t, None),
+                };
+                if let Some(v) = find(name, values) {
+                    let value = match inline {
+                        Some(text) => super::sub_word(w, text),
+                        None => {
+                            i += 1;
+                            words.get(i - 1)?.clone()
+                        }
+                    };
+                    o.flags.push((v, Some(value)));
+                } else {
+                    let s = find(name, switches)?;
+                    if inline.is_some() {
+                        return None;
+                    }
+                    o.flags.push((s, None));
+                }
+                continue;
+            }
+            // A multi-letter short option as a whole (`-ddg`).
+            if t.len() > 2 {
+                if let Some(v) = find(t, values) {
+                    i += 1;
+                    o.flags.push((v, Some(words.get(i - 1)?.clone())));
+                    continue;
+                }
+                if let Some(s) = find(t, switches) {
+                    o.flags.push((s, None));
+                    continue;
+                }
+            }
+            let chars: Vec<char> = t[1..].chars().collect();
+            for (j, c) in chars.iter().enumerate() {
+                let flag = format!("-{c}");
+                if let Some(v) = find(&flag, values) {
+                    let rest: String = chars[j + 1..].iter().collect();
+                    let rest = rest.strip_prefix('=').unwrap_or(&rest).to_string();
+                    let value = if rest.is_empty() {
+                        i += 1;
+                        words.get(i - 1)?.clone()
+                    } else {
+                        super::sub_word(w, &rest)
+                    };
+                    o.flags.push((v, Some(value)));
+                    break;
+                }
+                o.flags.push((find(&flag, switches)?, None));
+            }
+        }
+        Some(o)
+    }
+
+    fn has(&self, names: &[&str]) -> bool {
+        self.flags.iter().any(|(f, _)| names.contains(f))
+    }
+
+    fn value(&self, names: &[&str]) -> Option<&Word> {
+        self.flags
+            .iter()
+            .rev()
+            .find(|(f, _)| names.contains(f))
+            .and_then(|(_, v)| v.as_ref())
+    }
+
+    fn values(&self, names: &[&str]) -> Vec<&Word> {
+        self.flags
+            .iter()
+            .filter(|(f, _)| names.contains(f))
+            .filter_map(|(_, v)| v.as_ref())
+            .collect()
+    }
+}
+
+/// `" (a, b)"`, or nothing.
+fn notes(notes: &[String]) -> String {
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    }
+}
+
+// ------------------------------------------------------------------ copier
+
+const COPIER_COMMON_VALUE: &[&str] = &[
+    "-a",
+    "--answers-file",
+    "--ask",
+    "-d",
+    "--data",
+    "--data-file",
+    "-r",
+    "--vcs-ref",
+    "-s",
+    "--skip",
+    "-x",
+    "--exclude",
+];
+
+const COPIER_COMMON_SWITCHES: &[&str] = &[
+    "-T",
+    "--skip-tasks",
+    "--UNSAFE",
+    "--trust",
+    "-g",
+    "--prereleases",
+    "-l",
+    "--defaults",
+    "-n",
+    "--pretend",
+    "-q",
+    "--quiet",
+];
+
+/// A template given as a remote (`gh:org/repo`, a git URL) rather than a folder.
+fn is_remote(t: &str) -> bool {
+    t.contains("://") || t.starts_with("gh:") || t.starts_with("gl:") || t.starts_with("git@")
+}
+
+/// `copier copy SRC DEST`, `copier update [DEST]`, `copier recopy [DEST]`: they render a
+/// template into DEST. A trusted template (`--trust`) runs its own code (tasks,
+/// migrations, Jinja extensions); `--pretend` changes nothing.
+fn copier(cx: &Cx) -> Option<Operation> {
+    let sub = cx.args.first()?.text.as_str();
+    let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
+        "copy" => (
+            COPIER_COMMON_VALUE.to_vec(),
+            COPIER_COMMON_SWITCHES
+                .iter()
+                .copied()
+                .chain(["-C", "--no-cleanup", "-f", "--force", "-w", "--overwrite"])
+                .collect(),
+        ),
+        "update" => (
+            COPIER_COMMON_VALUE
+                .iter()
+                .copied()
+                .chain(["-c", "--context-lines", "-o", "--conflict"])
+                .collect(),
+            COPIER_COMMON_SWITCHES
+                .iter()
+                .copied()
+                .chain(["-A", "--skip-answered", "-f"])
+                .collect(),
+        ),
+        "recopy" => (
+            COPIER_COMMON_VALUE.to_vec(),
+            COPIER_COMMON_SWITCHES
+                .iter()
+                .copied()
+                .chain([
+                    "-A",
+                    "--skip-answered",
+                    "-f",
+                    "--force",
+                    "-w",
+                    "--overwrite",
+                ])
+                .collect(),
+        ),
+        _ => return None,
+    };
+    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    let mut inputs: Vec<Target> = o
+        .values(&["--data-file"])
+        .iter()
+        .map(|w| cx.target(w))
+        .collect();
+    let (phrase, dest) = match (sub, o.operands.as_slice()) {
+        ("copy", [src, dest]) => {
+            inputs.insert(
+                0,
+                if is_remote(&src.text) {
+                    Target::Url {
+                        url: src.text.clone(),
+                    }
+                } else {
+                    cx.target(src)
+                },
+            );
+            (
+                format!(
+                    "render the template {} into {}",
+                    cx.show(src),
+                    cx.show(dest)
+                ),
+                Some(*dest),
+            )
+        }
+        ("update", [dest]) => (
+            format!("update {} from its template", cx.show(dest)),
+            Some(*dest),
+        ),
+        ("update", []) => (format!("update {} from its template", cx.here()), None),
+        ("recopy", [dest]) => (
+            format!("render {} again from its template", cx.show(dest)),
+            Some(*dest),
+        ),
+        ("recopy", []) => (
+            format!("render {} again from its template", cx.here()),
+            None,
+        ),
+        _ => return None,
+    };
+    let short = format!("copier {sub}");
+    if o.has(&["-n", "--pretend"]) {
+        let (verb, rest) = phrase.split_once(' ').unwrap_or((&phrase, ""));
+        let gerund = match verb {
+            "render" => "rendering",
+            _ => "updating",
+        };
+        return Some(
+            op(
+                Category::Other,
+                &format!("check what {gerund} {rest} would do"),
+                &short,
+            )
+            .inputs(inputs),
+        );
+    }
+    let outputs: Vec<Target> = dest.map(|d| cx.target(d)).into_iter().collect();
+    let (category, phrase) = if o.has(&["--trust", "--UNSAFE"]) {
+        (Category::RunCode, format!("{phrase}, trusting its code"))
+    } else if sub == "copy" {
+        (Category::Write, phrase)
+    } else {
+        (Category::Edit, phrase)
+    };
+    Some(
+        op(category, &phrase, &short)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
+}
+
+// ------------------------------------------------------------------ docs builders
+
+const MKDOCS_COMMON_VALUE: &[&str] = &["-f", "--config-file", "-t", "--theme"];
+const MKDOCS_COMMON_SWITCHES: &[&str] = &[
+    "-s",
+    "--strict",
+    "--no-strict",
+    "--use-directory-urls",
+    "--no-directory-urls",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+];
+
+/// `mkdocs build|serve|gh-deploy|new` (`mkdocs SUB --help`). The site folder of `-d` is
+/// resolved against the folder of the config, so it is a target only without `-f`.
+fn mkdocs(cx: &Cx) -> Option<Operation> {
+    let sub = cx.args.first()?.text.as_str();
+    let rest = &cx.args[1..];
+    let short = format!("mkdocs {sub}");
+    let opts = |values: &[&'static str], switches: &[&'static str]| {
+        let v: Vec<&'static str> = MKDOCS_COMMON_VALUE.iter().chain(values).copied().collect();
+        let s: Vec<&'static str> = MKDOCS_COMMON_SWITCHES
+            .iter()
+            .chain(switches)
+            .copied()
+            .collect();
+        Opts::parse(rest, &v, &s).filter(|o| o.operands.is_empty())
+    };
+    let config = |o: &Opts| o.value(&["-f", "--config-file"]).cloned();
+    let strict = |o: &Opts| {
+        let on = o
+            .flags
+            .iter()
+            .rev()
+            .find(|(f, _)| matches!(*f, "-s" | "--strict" | "--no-strict"))
+            .is_some_and(|(f, _)| *f != "--no-strict");
+        if on {
+            vec!["strict".to_string()]
+        } else {
+            Vec::new()
+        }
+    };
+    let config_inputs = |c: &Option<Word>| -> Vec<Target> {
+        c.iter()
+            .filter(|w| w.text != "-")
+            .map(|w| cx.target(w))
+            .collect()
+    };
+    Some(match sub {
+        "build" | "gh-deploy" => {
+            let switches: &[&'static str] = &["-c", "--clean", "--dirty"];
+            let o = if sub == "build" {
+                opts(&["-d", "--site-dir"], switches)?
+            } else {
+                opts(
+                    &[
+                        "-d",
+                        "--site-dir",
+                        "-m",
+                        "--message",
+                        "-b",
+                        "--remote-branch",
+                        "-r",
+                        "--remote-name",
+                    ],
+                    &[
+                        "-c",
+                        "--clean",
+                        "--dirty",
+                        "--force",
+                        "--no-history",
+                        "--ignore-version",
+                        "--shell",
+                    ],
+                )?
+            };
+            let c = config(&o);
+            let of = c
+                .as_ref()
+                .map_or(String::new(), |w| format!(" of {}", cx.show(w)));
+            let site = o.value(&["-d", "--site-dir"]);
+            let mut n = strict(&o);
+            if sub == "gh-deploy" {
+                if o.has(&["--force"]) {
+                    n.push("force".into());
+                }
+                return Some(
+                    op(
+                        Category::Send,
+                        &format!(
+                            "build the MkDocs site{of} and push it to GitHub Pages{}",
+                            notes(&n)
+                        ),
+                        &short,
+                    )
+                    .inputs(config_inputs(&c)),
+                );
+            }
+            let into = site.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+            let outputs = match (site, &c) {
+                (Some(d), None) => vec![cx.target(d)],
+                _ => Vec::new(),
+            };
+            op(
+                Category::Write,
+                &format!("build the MkDocs site{of}{into}{}", notes(&n)),
+                &short,
+            )
+            .inputs(config_inputs(&c))
+            .outputs(outputs)
+        }
+        "serve" => {
+            let o = opts(
+                &["-a", "--dev-addr", "-w", "--watch"],
+                &[
+                    "-o",
+                    "--open",
+                    "--no-livereload",
+                    "--livereload",
+                    "--dirty",
+                    "-c",
+                    "--clean",
+                    "--watch-theme",
+                ],
+            )?;
+            let at = o
+                .value(&["-a", "--dev-addr"])
+                .map_or(String::new(), |a| format!(" at {}", a.text));
+            op(
+                Category::RunCode,
+                &format!("start the MkDocs development server{at}"),
+                &short,
+            )
+            .inputs(config_inputs(&config(&o)))
+        }
+        "new" => {
+            let o = Opts::parse(rest, &[], &["-q", "--quiet", "-v", "--verbose"])?;
+            let [dir] = o.operands[..] else { return None };
+            op(
+                Category::Write,
+                &format!("create a MkDocs project in {}", cx.show(dir)),
+                &short,
+            )
+            .outputs(vec![cx.target(dir)])
+        }
+        _ => return None,
+    })
+}
+
+/// `mknodes build|generate|serve` (also the former `mkdocs-mknodes`), from `mknodes SUB
+/// --help` (mknodes 4).
+fn mknodes(cx: &Cx) -> Option<Operation> {
+    let sub = cx.args.first()?.text.as_str();
+    let short = format!("{} {sub}", cx.name);
+    const VALUE: &[&str] = &[
+        "-r",
+        "--repo-url",
+        "-b",
+        "--build-fn",
+        "-c",
+        "--clone-depth",
+        "-p",
+        "--config-path",
+        "-e",
+        "--engine",
+        "--flavor",
+        "--jinja-engine",
+    ];
+    const SWITCHES: &[&str] = &[
+        "--offline",
+        "--refresh-inputs",
+        "-v",
+        "--verbose",
+        "-q",
+        "--quiet",
+    ];
+    let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
+        "build" => (
+            VALUE.iter().copied().chain(["-d", "--site-dir"]).collect(),
+            SWITCHES.iter().copied().chain(["-s", "--strict"]).collect(),
+        ),
+        "generate" => (
+            VALUE.iter().copied().chain(["--generated-dir"]).collect(),
+            SWITCHES
+                .iter()
+                .copied()
+                .chain(["-w", "--watch", "-s", "--strict"])
+                .collect(),
+        ),
+        "serve" => (VALUE.to_vec(), SWITCHES.to_vec()),
+        _ => return None,
+    };
+    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    if !o.operands.is_empty() {
+        return None;
+    }
+    let of = o
+        .value(&["-r", "--repo-url"])
+        .map_or(String::new(), |r| format!(" of {}", r.text));
+    let mut n = Vec::new();
+    if let Some(e) = o.value(&["-e", "--engine"]) {
+        n.push(format!("engine {}", q(&e.text)));
+    }
+    if o.has(&["-s", "--strict"]) {
+        n.push("strict".into());
+    }
+    let inputs: Vec<Target> = o
+        .value(&["-p", "--config-path"])
+        .map(|c| cx.target(c))
+        .into_iter()
+        .collect();
+    let folder = |names: &[&str]| -> (String, Vec<Target>) {
+        match o.value(names) {
+            Some(d) => (format!(" into {}", cx.show(d)), vec![cx.target(d)]),
+            None => (String::new(), Vec::new()),
+        }
+    };
+    Some(match sub {
+        "build" => {
+            let (into, outputs) = folder(&["-d", "--site-dir"]);
+            op(
+                Category::Write,
+                &format!("build the MkNodes site{of}{into}{}", notes(&n)),
+                &short,
+            )
+            .inputs(inputs)
+            .outputs(outputs)
+        }
+        "generate" => {
+            let (into, outputs) = folder(&["--generated-dir"]);
+            let watch = if o.has(&["-w", "--watch"]) {
+                ", regenerating them on changes"
+            } else {
+                ""
+            };
+            op(
+                Category::Write,
+                &format!("generate the MkNodes pages{of}{into}{}{watch}", notes(&n)),
+                &short,
+            )
+            .inputs(inputs)
+            .outputs(outputs)
+        }
+        _ => op(
+            Category::RunCode,
+            &format!("start the MkNodes development server{of}"),
+            &short,
+        )
+        .inputs(inputs),
+    })
+}
+
+/// `zensical build|serve|new` (`zensical SUB --help`).
+fn zensical(cx: &Cx) -> Option<Operation> {
+    let sub = cx.args.first()?.text.as_str();
+    let short = format!("zensical {sub}");
+    let rest = &cx.args[1..];
+    let config_inputs = |o: &Opts| -> Vec<Target> {
+        o.value(&["-f", "--config-file"])
+            .map(|c| cx.target(c))
+            .into_iter()
+            .collect()
+    };
+    Some(match sub {
+        "build" => {
+            let o = Opts::parse(
+                rest,
+                &["-f", "--config-file"],
+                &["-c", "--clean", "-s", "--strict"],
+            )?;
+            if !o.operands.is_empty() {
+                return None;
+            }
+            let n: Vec<String> = if o.has(&["-s", "--strict"]) {
+                vec!["strict".into()]
+            } else {
+                Vec::new()
+            };
+            op(
+                Category::Write,
+                &format!("build the Zensical site{}", notes(&n)),
+                &short,
+            )
+            .inputs(config_inputs(&o))
+        }
+        "serve" => {
+            let o = Opts::parse(
+                rest,
+                &[
+                    "-f",
+                    "--config-file",
+                    "-a",
+                    "--dev-addr",
+                    "--external-origin",
+                ],
+                &["-o", "--open", "-s", "--strict"],
+            )?;
+            if !o.operands.is_empty() {
+                return None;
+            }
+            let at = o
+                .value(&["-a", "--dev-addr"])
+                .map_or(String::new(), |a| format!(" at {}", a.text));
+            op(
+                Category::RunCode,
+                &format!("start the Zensical development server{at}"),
+                &short,
+            )
+            .inputs(config_inputs(&o))
+        }
+        "new" => {
+            let o = Opts::parse(rest, &[], &[])?;
+            match o.operands[..] {
+                [dir] => op(
+                    Category::Write,
+                    &format!("create a Zensical project in {}", cx.show(dir)),
+                    &short,
+                )
+                .outputs(vec![cx.target(dir)]),
+                [] => op(
+                    Category::Write,
+                    &format!("create a Zensical project in {}", cx.here()),
+                    &short,
+                ),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ checkers
+
+/// `tombi format|lint [FILES]` (`tombi SUB --help`, tombi 1.12). `format --diff` without
+/// `--check` is left unknown (its help doesn't say whether it still writes).
+fn tombi(cx: &Cx) -> Option<Operation> {
+    const GLOBAL: &[&str] = &["-v", "--verbose", "-q", "--quiet"];
+    let sub = cx.args.first()?.text.as_str();
+    const VALUE: &[&str] = &["--stdin-filename", "--diagnostics-format", "--cache-ttl"];
+    const SWITCHES: &[&str] = &["--error-on-warnings", "--offline", "--no-cache"];
+    let switches: Vec<&'static str> = match sub {
+        "format" => SWITCHES
+            .iter()
+            .chain(GLOBAL)
+            .copied()
+            .chain(["--check", "--diff"])
+            .collect(),
+        "lint" => SWITCHES.iter().chain(GLOBAL).copied().collect(),
+        _ => return None,
+    };
+    let o = Opts::parse(&cx.args[1..], VALUE, &switches)?;
+    let files: Vec<&Word> = match o.operands.as_slice() {
+        [w] if w.text == "-" => Vec::new(),
+        many => many.to_vec(),
+    };
+    let mut result = if sub == "format" {
+        let check = o.has(&["--check"]);
+        if o.has(&["--diff"]) && !check {
+            return None;
+        }
+        format(cx, "tombi", &files, check)
+    } else {
+        lint(cx, "tombi", &files, false)
+    };
+    if o.operands.len() == 1 && o.operands[0].text == "-" {
+        result.inputs = vec![cx.stdin_target()];
+        result.outputs = vec![Target::Stdout];
+    }
+    result.short = format!("tombi {sub}");
+    Some(result)
+}
+
+/// `deptry ROOT…`: checks the imports of the code against the declared dependencies.
+fn deptry(cx: &Cx) -> Option<Operation> {
+    let o = Opts::parse(
+        cx.args,
+        &[
+            "--config",
+            "-i",
+            "--ignore",
+            "-pri",
+            "--per-rule-ignores",
+            "-e",
+            "--exclude",
+            "-ee",
+            "--extend-exclude",
+            "-rf",
+            "--requirements-files",
+            "-rfd",
+            "--requirements-files-dev",
+            "-kf",
+            "--known-first-party",
+            "-o",
+            "--json-output",
+            "-gwe",
+            "--github-warning-errors",
+            "-pmnm",
+            "--package-module-name-map",
+            "-oddg",
+            "--optional-dependencies-dev-groups",
+            "-ddg",
+            "--pep621-dev-dependency-groups",
+            "-nddg",
+            "--non-dev-dependency-groups",
+        ],
+        &[
+            "-v",
+            "--verbose",
+            "--no-ansi",
+            "-nb",
+            "--ignore-notebooks",
+            "-go",
+            "--github-output",
+            "--experimental-namespace-package",
+        ],
+    )?;
+    if o.operands.is_empty() {
+        return None;
+    }
+    let roots = list(o.operands.iter().map(|w| cx.show(w)).collect());
+    let mut inputs = cx.targets(&o.operands);
+    inputs.extend(o.value(&["--config"]).map(|c| cx.target(c)));
+    let (to, outputs) = match o.value(&["-o", "--json-output"]) {
+        Some(f) => (
+            format!(", writing the report to {}", cx.show(f)),
+            vec![cx.target(f)],
+        ),
+        None => (String::new(), Vec::new()),
+    };
+    Some(
+        op(
+            Category::Other,
+            &format!("check the dependencies of {roots} with deptry{to}"),
+            "check dependencies",
+        )
+        .inputs(inputs)
+        .outputs(outputs),
+    )
+}
+
+/// `knip`: unused files, dependencies and exports of a JavaScript project; `--fix`
+/// changes the code, `--allow-remove-files` also deletes files.
+fn knip(cx: &Cx) -> Option<Operation> {
+    let o = Opts::parse(
+        cx.args,
+        &[
+            "-c",
+            "--config",
+            "-t",
+            "--tsConfig",
+            "--cache-location",
+            "-W",
+            "--workspace",
+            "-D",
+            "--directory",
+            "--include",
+            "--exclude",
+            "--tags",
+            "--fix-type",
+            "--suppressions-location",
+            "--preprocessor",
+            "--preprocessor-options",
+            "--reporter",
+            "--reporter-options",
+            "--max-issues",
+            "--max-show-issues",
+            "--performance-fn",
+            "--trace-dependency",
+            "--trace-export",
+            "--trace-file",
+        ],
+        &[
+            "-n",
+            "--no-progress",
+            "--use-tsconfig-files",
+            "--cache",
+            "--include-entry-exports",
+            "--include-subpath-exports",
+            "--no-gitignore",
+            "-p",
+            "--production",
+            "-s",
+            "--strict",
+            "--dependencies",
+            "--exports",
+            "--files",
+            "--cycles",
+            "-f",
+            "--fix",
+            "--allow-remove-files",
+            "-F",
+            "--format",
+            "--no-config-hints",
+            "--no-tag-hints",
+            "--treat-config-hints-as-errors",
+            "--treat-tag-hints-as-errors",
+            "--no-exit-code",
+            "-d",
+            "--debug",
+            "--memory",
+            "--memory-realtime",
+            "--performance",
+            "-u",
+            "--duration",
+            "--trace",
+        ],
+    )?;
+    // No operands; watch mode and the suppression files are left out.
+    if !o.operands.is_empty() {
+        return None;
+    }
+    let place = o
+        .value(&["-D", "--directory"])
+        .map_or(String::new(), |d| format!(" in {}", cx.show(d)));
+    let types: Vec<&Word> = if o.has(&["-f", "--fix"]) {
+        o.values(&["--fix-type"])
+    } else {
+        o.values(&["--include"])
+    };
+    let types = if types.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", list(types.iter().map(|w| q(&w.text)).collect()))
+    };
+    Some(if o.has(&["-f", "--fix"]) {
+        if o.has(&["--allow-remove-files"]) {
+            op(
+                Category::Delete,
+                &format!("remove unused code and files found by knip{place}{types}"),
+                "knip --fix",
+            )
+        } else {
+            op(
+                Category::Edit,
+                &format!("remove unused code found by knip{place}{types}"),
+                "knip --fix",
+            )
+        }
+    } else {
+        let what = if types.is_empty() {
+            "unused files, dependencies and exports"
+        } else {
+            "unused code"
+        };
+        op(
+            Category::Other,
+            &format!("find {what} with knip{place}{types}"),
+            "knip",
+        )
+    })
+}
+
+// ------------------------------------------------------------------ builds
+
+/// esbuild's options all take their value after `=` (or `:`); the rest are entry points.
+const ESBUILD_SWITCHES: &[&str] = &[
+    "--bundle",
+    "--minify",
+    "--sourcemap",
+    "--splitting",
+    "--watch",
+    "--allow-overwrite",
+    "--analyze",
+    "--charset",
+    "--drop",
+    "--ignore-annotations",
+    "--jsx-dev",
+    "--jsx-side-effects",
+    "--keep-names",
+    "--minify-whitespace",
+    "--minify-identifiers",
+    "--minify-syntax",
+    "--preserve-symlinks",
+    "--sources-content",
+    "--serve",
+];
+
+const ESBUILD_VALUE: &[&str] = &[
+    "--define",
+    "--external",
+    "--format",
+    "--loader",
+    "--outdir",
+    "--outfile",
+    "--packages",
+    "--platform",
+    "--serve",
+    "--sourcemap",
+    "--target",
+    "--watch",
+    "--abs-paths",
+    "--analyze",
+    "--asset-names",
+    "--banner",
+    "--certfile",
+    "--charset",
+    "--chunk-names",
+    "--color",
+    "--cors-origin",
+    "--drop",
+    "--drop-labels",
+    "--entry-names",
+    "--footer",
+    "--global-name",
+    "--inject",
+    "--jsx-factory",
+    "--jsx-fragment",
+    "--jsx-import-source",
+    "--jsx",
+    "--keyfile",
+    "--legal-comments",
+    "--line-limit",
+    "--log-level",
+    "--log-limit",
+    "--log-override",
+    "--main-fields",
+    "--mangle-cache",
+    "--mangle-props",
+    "--mangle-quoted",
+    "--metafile",
+    "--out-extension",
+    "--outbase",
+    "--public-path",
+    "--pure",
+    "--reserve-props",
+    "--resolve-extensions",
+    "--serve-fallback",
+    "--servedir",
+    "--source-root",
+    "--sourcefile",
+    "--supported",
+    "--tree-shaking",
+    "--tsconfig",
+    "--tsconfig-raw",
+    "--watch-delay",
+];
+
+/// `esbuild ENTRY… [--bundle] [--outfile=F | --outdir=D]` (`esbuild --help`).
+fn esbuild(cx: &Cx) -> Option<Operation> {
+    let mut entries: Vec<&Word> = Vec::new();
+    let mut opts: Vec<(&str, Option<Word>)> = Vec::new();
+    for w in cx.args {
+        let t = w.text.as_str();
+        if !t.starts_with("--") {
+            // `out=in` entry points name their output: not followed here.
+            if t.starts_with('-') || t.contains('=') {
+                return None;
+            }
+            entries.push(w);
+            continue;
+        }
+        let end = t.find(['=', ':']).unwrap_or(t.len());
+        let name = &t[..end];
+        if end == t.len() {
+            if !ESBUILD_SWITCHES.contains(&name) {
+                return None;
+            }
+            opts.push((name, None));
+        } else {
+            if !ESBUILD_VALUE.contains(&name) {
+                return None;
+            }
+            opts.push((name, Some(super::sub_word(w, &t[end + 1..]))));
+        }
+    }
+    let value = |n: &str| {
+        opts.iter()
+            .rev()
+            .find(|(k, v)| *k == n && v.is_some())
+            .and_then(|(_, v)| v.as_ref())
+    };
+    let has = |n: &str| opts.iter().any(|(k, _)| *k == n);
+    let bundle = has("--bundle");
+    let verb = if bundle { "bundle" } else { "transpile" };
+    let what = if entries.is_empty() {
+        "the input".to_string()
+    } else {
+        list(entries.iter().map(|w| cx.show(w)).collect())
+    };
+    let mut inputs: Vec<Target> = if entries.is_empty() {
+        vec![cx.stdin_target()]
+    } else {
+        cx.targets(&entries)
+    };
+    inputs.extend(value("--tsconfig").map(|w| cx.target(w)));
+    if has("--serve") {
+        let at = value("--serve").map_or(String::new(), |a| format!(" at {}", a.text));
+        let of = if bundle { "the bundle of " } else { "" };
+        return Some(
+            op(
+                Category::RunCode,
+                &format!("serve {of}{what}{at}"),
+                "esbuild --serve",
+            )
+            .inputs(inputs),
+        );
+    }
+    let mut n = Vec::new();
+    if has("--minify") {
+        n.push("minified".to_string());
+    }
+    if has("--watch") {
+        n.push("watch mode".to_string());
+    }
+    let mut outputs: Vec<Target> = Vec::new();
+    let out = value("--outfile").or_else(|| value("--outdir"));
+    outputs.extend(out.map(|w| cx.target(w)));
+    outputs.extend(value("--metafile").map(|w| cx.target(w)));
+    Some(match out {
+        Some(o) => op(
+            Category::Write,
+            &format!("{verb} {what} into {}{}", cx.show(o), notes(&n)),
+            "esbuild",
+        )
+        .inputs(inputs)
+        .outputs(outputs),
+        None => {
+            outputs.insert(0, Target::Stdout);
+            op(
+                Category::Transform,
+                &format!("{verb} {what} and print the result{}", notes(&n)),
+                "esbuild",
+            )
+            .inputs(inputs)
+            .outputs(outputs)
+        }
+    })
+}
+
+/// `dpkg-deb -b|-c|-I|-f|-W|-e|-x|-X|-R …` (`dpkg-deb --help`).
+fn dpkg_deb(cx: &Cx) -> Option<Operation> {
+    const COMMANDS: &[&str] = &[
+        "-b",
+        "--build",
+        "-c",
+        "--contents",
+        "-I",
+        "--info",
+        "-W",
+        "--show",
+        "-f",
+        "--field",
+        "-e",
+        "--control",
+        "-x",
+        "--extract",
+        "-X",
+        "--vextract",
+        "-R",
+        "--raw-extract",
+        "--ctrl-tarfile",
+        "--fsys-tarfile",
+    ];
+    let switches: Vec<&'static str> = COMMANDS
+        .iter()
+        .copied()
+        .chain([
+            "-v",
+            "--verbose",
+            "-D",
+            "--debug",
+            "--no-check",
+            "--nocheck",
+            "--root-owner-group",
+            "--uniform-compression",
+            "--no-uniform-compression",
+        ])
+        .collect();
+    let o = Opts::parse(
+        cx.args,
+        &[
+            "--showformat",
+            "--deb-format",
+            "--threads-max",
+            "-Z",
+            "--compression",
+            "-z",
+            "--compression-level",
+            "-S",
+            "--compression-strategy",
+        ],
+        &switches,
+    )?;
+    let commands: Vec<&str> = o
+        .flags
+        .iter()
+        .map(|(f, _)| *f)
+        .filter(|f| COMMANDS.contains(f))
+        .collect();
+    let [command] = commands[..] else {
+        return None;
+    };
+    let ops = &o.operands;
+    let deb = ops.first()?;
+    let name = cx.show(deb);
+    let short = format!("dpkg-deb {command}");
+    let read = |phrase: String| {
+        op(Category::Read, &phrase, &short)
+            .inputs(vec![cx.target(deb)])
+            .outputs(vec![Target::Stdout])
+    };
+    Some(match (command, ops.len()) {
+        ("-c" | "--contents", 1) => read(format!("list the contents of {name}")),
+        ("-I" | "--info", 1) => read(format!("show the package information of {name}")),
+        ("-I" | "--info", _) => read(format!(
+            "show the control files {} of {name}",
+            list(ops[1..].iter().map(|w| w.text.clone()).collect())
+        )),
+        ("-W" | "--show", 1) => read(format!("show the package of {name}")),
+        ("-f" | "--field", 1) => read(format!("show the control fields of {name}")),
+        ("-f" | "--field", _) => read(format!(
+            "show the fields {} of {name}",
+            list(ops[1..].iter().map(|w| w.text.clone()).collect())
+        )),
+        ("--ctrl-tarfile" | "--fsys-tarfile", 1) => {
+            let part = if command == "--ctrl-tarfile" {
+                "control"
+            } else {
+                "filesystem"
+            };
+            read(format!("print the {part} tar archive of {name}"))
+        }
+        ("-e" | "--control", 1 | 2) => {
+            let (into, outputs) = match ops.get(1) {
+                Some(d) => (cx.show(d), vec![cx.target(d)]),
+                None => ("DEBIAN".to_string(), Vec::new()),
+            };
+            op(
+                Category::Archive,
+                &format!("extract the control files of {name} into {into}"),
+                &short,
+            )
+            .inputs(vec![cx.target(deb)])
+            .outputs(outputs)
+        }
+        ("-x" | "--extract" | "-X" | "--vextract" | "-R" | "--raw-extract", 2) => {
+            let dir = ops[1];
+            let what = if matches!(command, "-R" | "--raw-extract") {
+                format!("the files and control files of {name}")
+            } else {
+                name.clone()
+            };
+            op(
+                Category::Archive,
+                &format!("extract {what} into {}", cx.show(dir)),
+                &short,
+            )
+            .inputs(vec![cx.target(deb)])
+            .outputs(vec![cx.target(dir)])
+        }
+        ("-b" | "--build", 1 | 2) => {
+            let (phrase, outputs) = match ops.get(1) {
+                Some(out) => (
+                    format!("build the package {} from {name}", cx.show(out)),
+                    vec![cx.target(out)],
+                ),
+                None => (format!("build a package from {name}"), Vec::new()),
+            };
+            op(Category::Archive, &phrase, &short)
+                .inputs(vec![cx.target(deb)])
+                .outputs(outputs)
+        }
+        _ => return None,
+    })
+}
+
+/// `tsx [--tsconfig F] [--no-cache] SCRIPT ARGS…`, `tsx watch SCRIPT`. Node's own options
+/// and inline code (`-e`, `-p`) are left unknown: inline code would need the parser to keep
+/// it as embedded code, as it does for `node -e`.
+fn tsx(cx: &Cx) -> Option<Operation> {
+    let mut words = cx.args;
+    if words
+        .first()
+        .is_some_and(|w| matches!(w.text.as_str(), "--help" | "-h"))
+    {
+        return Some(help_op("tsx"));
+    }
+    let watch = words.first().is_some_and(|w| w.text == "watch");
+    if watch {
+        words = &words[1..];
+    }
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        match w.text.as_str() {
+            "--no-cache" => i += 1,
+            "--tsconfig" => i += 2,
+            t if t.starts_with("--tsconfig=") => i += 1,
+            t if t.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    let script = words.get(i)?;
+    let args = words.get(i + 1..).unwrap_or_default();
+    let with = if args.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+        format!(" with {}", q(&joined.join(" ")))
+    };
+    let mode = if watch { " in watch mode" } else { "" };
+    let mut inputs = vec![cx.target(script)];
+    if let Some(pos) = words[..i].iter().position(|w| w.text == "--tsconfig") {
+        inputs.extend(words.get(pos + 1).map(|w| cx.target(w)));
+    }
+    Some(
+        op(
+            Category::RunCode,
+            &format!("run the TypeScript script {}{with}{mode}", cx.show(script)),
+            &format!("run {}", script.text),
+        )
+        .inputs(inputs)
+        .details(crate::ir::Details::Code {
+            language: "typescript".into(),
+            source: None,
+        }),
+    )
+}
