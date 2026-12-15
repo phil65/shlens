@@ -207,7 +207,9 @@ pub(crate) fn fd_runs(args: &[Word]) -> Option<FdRuns> {
     for (_, range) in &a.runs {
         let mut words = args.get(range.clone())?.to_vec();
         let program = words.first()?;
-        if program.dynamic || words.iter().any(may_split) {
+        // A value only known at runtime may hold a placeholder (fd then adds no path) or
+        // the `;` that ends the command; `{}` as the program runs the found file.
+        if words.iter().any(|w| w.dynamic || may_split(w)) || program.text.contains('{') {
             return None;
         }
         const PARTS: &[&str] = &["{/}", "{//}", "{.}", "{/.}", "{{", "}}"];

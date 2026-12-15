@@ -527,7 +527,11 @@ pub(crate) enum RunShell {
 /// The shell a `--shell` / `-S` value names: one that reads code as bash does (`sh`,
 /// `bash`, `dash`, `zsh`, also as a path), `none` (no shell); `None` for any other.
 fn shell_named(w: &Word) -> Option<RunShell> {
-    if w.dynamic {
+    // A command line (`ssh host /bin/sh`, `sudo bash`, `bash -e`) is no plain shell.
+    if w.dynamic
+        || w.text
+            .contains(|c: char| c.is_whitespace() || "'\"\\".contains(c))
+    {
         return None;
     }
     match w.text.rsplit('/').next()? {
@@ -553,13 +557,12 @@ pub(crate) fn hyperfine_runs(args: &[Word]) -> Option<HyperfineRuns> {
     if a.special("hyperfine").is_some() || !hyperfine_ok(&a) {
         return None;
     }
-    let shell = if a.has(&["-N"]) {
-        RunShell::Direct
-    } else {
-        match a.value("--shell") {
-            Some(sh) => shell_named(sh)?,
-            None => RunShell::Shell,
-        }
+    let shell = match (a.has(&["-N"]), a.value("--shell")) {
+        // hyperfine refuses both.
+        (true, Some(_)) => return None,
+        (true, None) => RunShell::Direct,
+        (false, Some(sh)) => shell_named(sh)?,
+        (false, None) => RunShell::Shell,
     };
     let mut codes: Vec<Word> = Vec::new();
     for name in ["--setup", "--reference", "--prepare"] {
@@ -569,13 +572,18 @@ pub(crate) fn hyperfine_runs(args: &[Word]) -> Option<HyperfineRuns> {
     for name in ["--conclude", "--cleanup"] {
         codes.extend(a.values(name).into_iter().cloned());
     }
-    let mut parameters = Vec::new();
+    let mut names: Vec<&Word> = Vec::new();
     for p in a.values("--parameter-scan").chunks(3) {
-        parameters.extend(p.first().map(|w| w.text.clone()));
+        names.extend(p.first());
     }
     for p in a.values("--parameter-list").chunks(2) {
-        parameters.extend(p.first().map(|w| w.text.clone()));
+        names.extend(p.first());
     }
+    // A name only known at runtime: any `{…}` may be it.
+    if names.iter().any(|w| w.dynamic) && codes.iter().any(|c| c.text.contains('{')) {
+        return None;
+    }
+    let parameters = names.into_iter().map(|w| w.text.clone()).collect();
     Some(HyperfineRuns {
         shell,
         codes,
@@ -620,9 +628,12 @@ pub(crate) fn watchexec_runs<'a>(
     })
 }
 
-/// Where `just -c` runs its command: the justfile's folder (checked with just 1.59).
+/// Where `just -c` runs its command: the justfile's folder (checked with just 1.59; a
+/// `set working-directory` of the justfile is for its recipes, not for `-c`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JustDir {
+    /// `-f -`: the justfile comes from stdin, the command runs where just runs.
+    Here,
     /// `-d DIR`, or the folder of `-f FILE`.
     Known(String),
     /// The folder just finds the justfile in: this one or one above.
@@ -653,12 +664,19 @@ pub(crate) fn just_runs(args: &[Word], env: &[Assignment]) -> Option<(Vec<Word>,
     let (_, range) = a.runs.iter().find(|(f, _)| *f == "--command")?;
     let words = args.get(range.clone())?.to_vec();
     let program = words.first()?;
-    if program.dynamic || program.text.contains(char::is_whitespace) || words.iter().any(may_split)
+    // `-c` takes every word after it, options too: `just -c -- rm x` runs a program
+    // named `--` (checked).
+    if program.dynamic
+        || program.text.contains(char::is_whitespace)
+        || program.text.starts_with('-')
+        || words.iter().any(may_split)
     {
         return None;
     }
     let dir = match (a.value("--working-directory"), a.value("--justfile")) {
+        (Some(d), _) | (None, Some(d)) if d.dynamic => JustDir::Unknown,
         (Some(d), _) => JustDir::Known(d.text.clone()),
+        (None, Some(f)) if f.text == "-" => JustDir::Here,
         (None, Some(f)) => JustDir::Known(match f.text.rsplit_once('/') {
             Some(("", _)) => "/".to_string(),
             Some((dir, _)) => dir.to_string(),

@@ -564,13 +564,16 @@ fn command(
 /// `find … -exec`, `fd -x`: the inner command runs once per found file (not the body of
 /// a function named `find`).
 pub(crate) fn runs_each(cmd: &Command) -> bool {
-    cmd.name() == Some("find")
+    let name = cmd.name().map(crate::parse::base_name);
+    name == Some("find")
         && cmd
             .argv
             .iter()
             .any(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
         // `fd -x` / `-X`, when its commands are its inner flow.
-        || matches!(cmd.name(), Some("fd" | "fdfind")) && cmd.inner.is_some()
+        || matches!(name, Some("fd" | "fdfind"))
+            && cmd.inner.is_some()
+            && crate::ops::modern::fd_runs(&cmd.argv[1..]).is_some()
 }
 
 /// The groups whose result decides whether `&&` / `||` after `node` runs.

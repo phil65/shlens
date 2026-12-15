@@ -4201,6 +4201,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             return;
         };
         let cwd = match dir {
+            crate::ops::modern::JustDir::Here => run_cwd(cmd),
             crate::ops::modern::JustDir::Known(d) => Some(path::join(run_cwd(cmd).as_deref(), &d)),
             crate::ops::modern::JustDir::Unknown => Some("$PWD".to_string()),
         };
@@ -4317,9 +4318,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.oldpwd = Some(self.cwd.replace("~".into()));
             }
             crate::ops::modern::Jump::Back => {
-                if let Some(prev) = self.oldpwd.clone() {
-                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
-                }
+                // As `cd -` (the function runs `cd "$OLDPWD"`).
+                let prev = self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()));
+                self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
+            }
+            // `z '~'`: quoted, no home folder for the function's `-d`, a keyword.
+            crate::ops::modern::Jump::To(w) if w.text.starts_with('~') && !self.unquoted(w) => {
+                self.dirs_unknown();
             }
             crate::ops::modern::Jump::To(w) => {
                 let new = Some(path::join(self.cwd.as_deref(), &w.text));
@@ -4328,6 +4333,16 @@ impl<'a, 'c> Lower<'a, 'c> {
             crate::ops::modern::Jump::Ranked => self.dirs_unknown(),
         }
         true
+    }
+
+    /// Whether `w` stands in the source as its text, unquoted and unescaped.
+    fn unquoted(&self, w: &Word) -> bool {
+        if self.fixed_span.is_some() {
+            return false;
+        }
+        self.orig
+            .get(w.span.start.saturating_sub(self.offset)..w.span.end.saturating_sub(self.offset))
+            == Some(w.text.as_str())
     }
 
     /// `cd`, `pushd`, `popd` change the directory of the following commands;
@@ -4352,11 +4367,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         match name {
             "cd" => {
                 let new = match operand {
-                    // Without a known previous directory, `cd -` leaves it unknown: keep it.
-                    Some(w) if w.text == "-" => match self.oldpwd.clone() {
-                        Some(prev) => prev,
-                        None => return,
-                    },
+                    // Without a known previous directory: wherever `$OLDPWD` is (inherited
+                    // from the shell that started this one).
+                    Some(w) if w.text == "-" => {
+                        self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()))
+                    }
                     Some(w) => Some(path::join(self.cwd.as_deref(), &w.text)),
                     None => Some("~".into()),
                 };

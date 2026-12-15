@@ -49,7 +49,9 @@ command unknown: the wrapper stays and nothing behind it is described.
 | `chroot` | unknown (the paths are inside another root) |
 
 A `cd` behind a wrapper that runs a program (`sudo cd /srv`, `env cd x`) does not move
-the shell; behind `builtin`, `command` and the `time` keyword it does. The files a
+the shell; behind `builtin`, `command` and the `time` keyword it does. `cd -` goes back to
+the folder before the last `cd`; before any, the folder is the inherited `$OLDPWD`, not
+known. The files a
 wrapper opens (`time -o`, `flock`, `xargs -a`, `sshpass -f`) are resolved where that
 wrapper runs, the redirects where the shell is. A word the shell makes several (`env {A=1,rm} …`, `flock lk -c *`) is no assignment,
 value or code of a wrapper: the command stays unknown. Runner options that run the
@@ -616,18 +618,20 @@ What the commands are, checked with each binary:
   views show it per found file: what it deletes or writes are the files fd finds there
   (`deleted_matching`), the same as `find`'s. `fd -x sh -c '…' _ {}` is read as with
   find. The other placeholders (`{/}`, `{//}`, `{.}`, `{/.}`), `{{` / `}}`, `-x` with
-  `-X` (fd refuses it), a program only known at runtime and a word the shell may split
-  leave the command in fd's phrase ("… and run `convert {} {.}.png` on each").
+  `-X` (fd refuses it), a word only known at runtime (its value may be a placeholder, so
+  fd adds no path, or the `;` that ends the command), the found file as the program
+  (`fd -x ./{}`) and a word the shell may split leave the command in fd's phrase ("… and run `convert {} {.}.png` on each").
 - hyperfine: each command, `--setup`, `--reference`, `--prepare`, `--conclude` and
   `--cleanup` is code for a shell of its own (`sh -c`: `echo $0` prints `sh`; a `cd` in
   `--prepare` doesn't reach the command), in the order hyperfine runs them; `-S` naming
-  `sh`, `bash`, `dash` or `zsh` reads alike, another shell (or one with arguments, `-S
-  'bash -e'`) leaves the code as text. `-N` / `--shell=none` splits the text into words
+  `sh`, `bash`, `dash` or `zsh` (a name or a path) reads alike; another shell, or a
+  command line (`-S 'bash -e'`, `-S 'ssh host /bin/sh'`), leaves the code as text, and so
+  does `-N` with `-S` (hyperfine refuses both). `-N` / `--shell=none` splits the text into words
   (quotes taken away, nothing expanded: `-N "printf '%s|' 'a b' \$HOME"` prints `a
   b|$HOME|`) and runs them directly: a step only when a shell would read the same words
   (no `$`, glob, operator, escape, reserved word or assignment: `-N 'A=1 env'` runs a
-  program named `A=1`). A command with a parameter (`{name}` of `-L` / `-P`) is only
-  known at runtime: all stay text.
+  program named `A=1`). A command with a parameter (`{name}` of `-L` / `-P`; with a name
+  only known at runtime, any `{…}`) is only known at runtime: all stay text.
 - watchexec joins its words with blanks (no quoting: `watchexec -- printf '%s|' 'a b'`
   runs `printf %s| a b`) and runs the text with `$SHELL`, or `sh` when it is not set; the
   flow reads it as `sh`'s (as for `script -c`), and a `SHELL` set for the command leaves
@@ -635,9 +639,13 @@ What the commands are, checked with each binary:
   they are (one word is the program's name, blanks and all: text). `--workdir` is where
   it runs.
 - `just -c CMD…` runs the words directly (no shell: `just -c 'echo $0'` fails to find a
-  program of that name), in the justfile's folder: `-d`, the folder of `-f`, else the one
-  just finds the justfile in (this one or one above): not known, the commands after it
-  are in `$PWD`. With `--shell-command` the first word is code for the shell the
+  program of that name). `-c` takes every word after it, options and `--` too (`just -c
+  -- rm x` runs a program named `--`): a first word starting with `-` stays text. It runs
+  in the justfile's folder: `-d`, the folder of `-f` (`-f -`, a justfile from stdin: the
+  current folder), else the one just finds the justfile in (this one or one above): not
+  known, the commands after it are in `$PWD`, as with a `-d` / `-f` only known at
+  runtime. A justfile's `set working-directory` is for its recipes, not for `-c`
+  (checked). With `--shell-command` the first word is code for the shell the
   justfile sets (`set shell`): text.
 
 The commands are not followed when `xargs` adds words, and they count against the same
@@ -648,9 +656,10 @@ complete.
 when the flow runs `zoxide init --cmd NAME`): after them the directory is one zoxide's
 database knows, so the later commands run in `$PWD` (as after a function the flow can't
 follow). What the function does without asking the database is a plain `cd` (checked in
-zoxide 0.9.7's bash function): `z` alone goes home, `z -` back, `z -- DIR` to DIR, and one
-word that is a folder wherever the shell is (`..`, `/`, `~`) there; any other word may be
-a keyword. Behind a wrapper (`sudo z`, `command z`) it is a program of that name and
+zoxide 0.9.7's bash function): `z` alone goes home, `z -` back (as `cd -`: to `$OLDPWD`
+when the flow doesn't know the previous folder), `z -- DIR` to DIR, and one word that is
+a folder wherever the shell is (`..`, `/`, an unquoted `~`) there; any other word, `'~'`
+too, may be a keyword. Behind a wrapper (`sudo z`, `command z`) it is a program of that name and
 changes nothing; `zoxide` itself never changes the directory.
 
 `zi` and `zoxide query -i` / `edit`

@@ -107,5 +107,5 @@ in src
 
 $ cd - && ls
 ① go back to the previous folder
-② then list the current folder
-  summary: list the current folder
+② then list $OLDPWD
+  summary: list $OLDPWD

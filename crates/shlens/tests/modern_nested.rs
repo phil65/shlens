@@ -257,3 +257,123 @@ fn z_leaves_the_directory_unknown() {
     );
     assert_eq!(files("j proj && rm x").deleted, ["/home/me/proj/x"]);
 }
+
+// ------------------------------------------------------------------ review findings
+
+/// The step's argv, for the steps of the inner flow.
+fn inner_argv(cmd: &str) -> Vec<Vec<String>> {
+    flow(cmd)
+        .steps()
+        .into_iter()
+        .filter(|s| {
+            s.blocks
+                .iter()
+                .any(|b| matches!(b, shlens::Block::Inner { .. }))
+        })
+        .map(|s| s.argv)
+        .collect()
+}
+
+#[test]
+fn just_c_takes_every_word_after_it() {
+    // just 1.59 runs `--` / `-d` / `--shell-command` as the program (and fails to find
+    // it): no program shlens can follow.
+    alone("just -c -- rm -rf x");
+    alone("just -c --shell-command 'rm -rf x'");
+    alone("just -c -d /other rm foo");
+    assert_eq!(
+        phrases("just -c -- rm -rf x")[0],
+        "run `-- rm -rf x` with the environment of the justfile"
+    );
+}
+
+#[test]
+fn a_shell_with_arguments_is_no_plain_shell() {
+    alone("hyperfine --shell 'ssh prod /bin/sh' 'rm -rf /data'");
+    alone("hyperfine -S '/usr/bin/env bash' 'rm x'");
+    alone("watchexec --shell 'sudo /bin/bash' rm x");
+    alone("watchexec --shell 'docker exec app /bin/sh' rm x");
+    assert_eq!(phrases("hyperfine -S /bin/bash 'rm x'")[1], "delete x");
+    // hyperfine refuses `-N` with `--shell`.
+    alone("hyperfine -N -S bash 'rm x'");
+}
+
+#[test]
+fn back_to_an_unknown_previous_folder() {
+    assert_eq!(files("z -; rm foo").deleted, ["$OLDPWD/foo"]);
+    assert_eq!(files("cd -; rm foo").deleted, ["$OLDPWD/foo"]);
+    // Known: back where it started.
+    assert_eq!(files("cd a; z -; rm foo").deleted, ["/home/me/proj/foo"]);
+    assert_eq!(files("cd a; cd -; rm foo").deleted, ["/home/me/proj/foo"]);
+}
+
+#[test]
+fn just_c_folder_only_known_as_written() {
+    assert_eq!(files("just -d \"$DIR\" -c rm foo").deleted, ["$PWD/foo"]);
+    assert_eq!(
+        files("just -f \"$JUSTFILE\" -c rm foo").deleted,
+        ["$PWD/foo"]
+    );
+    // A justfile from stdin: the current folder (checked).
+    assert_eq!(files("just -f - -c rm foo").deleted, ["/home/me/proj/foo"]);
+    assert_eq!(
+        files("just -f justfile -c rm foo").deleted,
+        ["/home/me/proj/foo"]
+    );
+    // `-d` alone works too (checked: no `-f` needed).
+    assert_eq!(
+        files("just -d sub -c rm foo").deleted,
+        ["/home/me/proj/sub/foo"]
+    );
+}
+
+#[test]
+fn fd_by_path_and_functions_named_fd() {
+    assert_eq!(
+        phrases("/usr/bin/fd -e log -x rm")[1],
+        "delete each found file"
+    );
+    assert!(files("/usr/bin/fd -e log -x rm").deleted.is_empty());
+    assert_eq!(
+        phrases("/usr/bin/find . -name '*.log' -exec rm {} \\;")[1],
+        "delete each found file"
+    );
+    let f = flow("fd() { echo \"$1\"; }; fd hello");
+    assert!(
+        !f.render().contains("for each found file"),
+        "{}",
+        f.render()
+    );
+}
+
+#[test]
+fn hyperfine_parameter_only_known_at_runtime() {
+    alone("hyperfine -L \"$P\" a,b 'rm {x}'");
+    alone("hyperfine -P \"$P\" 1 3 'rm {x}'");
+    // Without braces in the commands the name doesn't matter.
+    assert_eq!(phrases("hyperfine -L \"$P\" a,b 'rm x'").len(), 2);
+}
+
+#[test]
+fn fd_exec_words_only_known_at_runtime() {
+    // A value may hold a placeholder or `;`: fd adds the path or not.
+    alone("fd -x cp \"$SRC\" /backup");
+    // A known value is read as it is.
+    assert_eq!(
+        inner_argv("SRC='{}'; fd -x cp \"$SRC\" /backup"),
+        [["cp", "{}", "/backup"]]
+    );
+    // The found path as the program.
+    alone("fd -x {}");
+    alone("fd -x ./{}");
+}
+
+#[test]
+fn z_quoted_tilde_is_a_keyword() {
+    assert_eq!(files("z '~'; rm foo").deleted, ["$PWD/foo"]);
+    assert_eq!(files("z \"~/..\"; rm foo").deleted, ["$PWD/foo"]);
+    assert_eq!(files("z ~; rm foo").deleted, ["~/foo"]);
+    // An unknown folder stays unknown however `..` follows.
+    assert_eq!(files("z proj; z ..; rm foo").deleted, ["$PWD/../foo"]);
+    assert_eq!(files("z proj; cd ..; rm foo").deleted, ["$PWD/../foo"]);
+}
