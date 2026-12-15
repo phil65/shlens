@@ -61,6 +61,35 @@ unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
 
 <!-- --8<-- [end:views] -->
 
+## Variables
+
+<!-- --8<-- [start:variables] -->
+
+A variable the command sets itself is followed: in `P=.venv/bin/python; $P -m pytest`
+the second step is "run the Python module `pytest`", and in
+`OUT=build/out; rm -rf "$OUT"` the deleted folder is `build/out`. The value is used in
+`argv`, file targets, the phrase and the working directory (`cd "$DIR"`); `text` and
+`span` keep the command as written.
+
+A value is known after a plain assignment (also `export`, `local`, `declare`,
+`readonly`) whose value is literal or built from known values (`B=$A/lib`), and used in
+`$P`, `${P}`, `"$P/…"`, `${P:-x}`. shlens leaves a word dynamic when it is not sure:
+
+- the value comes from the environment, `$(…)`, arithmetic or an unknown variable;
+  special variables (`PATH`, `HOME`, `IFS`, `PWD`, `$1`, `$?`, …) are never followed;
+- `P=x cmd` sets `P` for `cmd` only; `read`, `unset`, `for P in`, `getopts`,
+  `mapfile`, `printf -v`, `((P++))`, `${P:=x}` and attributes (`declare -i`, `-n`)
+  change a value in ways shlens doesn't follow;
+- after a branch or loop that assigns it (`if`, `case`, `a && P=x`, `while`), after
+  `eval`, `source`, a function call or a command whose name is a variable;
+- inside a function body and in code run by another shell (`sh -c '…'`); a subshell,
+  pipeline stage, `$(…)` or background job sees the values, but what it sets stays
+  there;
+- unquoted, when the value would be split or globbed (`P='a b'; rm $P`) or `IFS` was
+  changed; other expansions (`${#P}`, `${P%x}`, `${!P}`) stay as written.
+
+<!-- --8<-- [end:variables] -->
+
 ## Python
 
 <!-- --8<-- [start:python] -->

@@ -35,3 +35,7 @@
 `graph()` has `nodes` (`id` of the step, `group`, `category`, `label`) and `edges` (`from`, `to`, `kind`,
 `label`). An edge's `kind` is `pipe`, `file` (the label is the file), `substitution` (`$(…)`) or `each`
 (`find -exec`, once for each result).
+
+## Variables
+
+--8<-- "README.md:variables"

@@ -103,6 +103,14 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Rust edition 2024, MSRV 1.95. Sync API (parsing takes microseconds).
 - `parse()` never fails or panics, also on every prefix of a command (streaming input);
   `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
+- Variables (`vars.rs`, used by `parse.rs`): `Lower` keeps a table of the variables
+  with a known literal value (`Lower::vars`, saved and restored with the working
+  directory around subshells, `$(…)`, background jobs; a pipeline, a branch, a loop and
+  a chain after `&&`/`||` forget what they set, `Vars::forget_since`) and puts a value
+  into `Word.text` where a later word expands it (`Lower::value_of`). Rule: when in
+  doubt, the word stays dynamic (a wrong value makes shlens state something false about
+  a command). Every rule has a test for the case where the value must not be used
+  (`tests/variables.rs`); values, names and substituted bytes are capped.
 - Phrases: English, lowercase, verb first, values in backticks, paths as written.
   Unknown commands get no operation (rendered as "run `cmd`"), unless a redirect names a
   file they read or write (`ops::unknown`). New commands: add a handler

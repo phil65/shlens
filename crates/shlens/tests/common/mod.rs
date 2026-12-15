@@ -96,6 +96,14 @@ pub fn deep_shapes() -> Vec<String> {
         format!("[[ {}x ]]", "! ".repeat(n)),
         format!("echo {}", nest("{a,", "}", n)),
         format!("echo {}", "\"a\"'b'".repeat(n)),
+        // Variables: values that double, a value used n times, values in nested blocks.
+        format!("A=aaaaaaaa; {}echo $A", "A=$A$A; ".repeat(n)),
+        format!("A={}; echo {}", "x".repeat(4000), "$A".repeat(n)),
+        format!("A={}; {}", "x".repeat(4000), "echo \"$A/$A\"; ".repeat(n)),
+        format!("{}echo $P", "P=x$P && ".repeat(n)),
+        nest("P=x; while a; do echo $P; ", "; P=y; done", n),
+        nest("P=x; if a; then echo $P; ", "; else P=y; fi", n),
+        nest("P=x; f() { echo $P; ", "; }; f", n),
         // Code handed to another command.
         requote(7, |code| format!("sh -c {code}")),
         requote(7, |code| format!("eval {code}")),

@@ -12,6 +12,7 @@ use crate::ir::{
     Word, Wrapper,
 };
 use crate::path;
+use crate::vars::{self, Mark, VarFlags, Vars};
 
 /// Counters shared by nested parses (ids and groups stay unique per flow).
 #[derive(Debug, Default)]
@@ -20,6 +21,9 @@ pub(crate) struct Counters {
     pub next_group: usize,
     /// A nested parse (`sh -c`, heredoc line) had syntax errors.
     pub error: bool,
+    /// Bytes of variable values put into words so far (see
+    /// [`vars::SUBSTITUTION_BUDGET`]).
+    pub substituted: std::cell::Cell<usize>,
 }
 
 pub(crate) struct Lower<'a, 'c> {
@@ -35,6 +39,17 @@ pub(crate) struct Lower<'a, 'c> {
     /// The directory before the last `cd` (for `cd -`).
     oldpwd: Option<Option<String>>,
     depth: usize,
+    /// Variables with a known value at this point (see [`crate::vars`]).
+    vars: Vars,
+    vflags: VarFlags,
+    /// Inside a function body (`local` works only there).
+    in_function: usize,
+    /// Names assigned by the prefix of the command being lowered: their old value is
+    /// not what the later assignments of that prefix see.
+    masked: Vec<String>,
+    /// The command being built is a declaration (`export`, `local`, …): its assignments
+    /// are applied already.
+    in_declaration: bool,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -79,6 +94,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             dir_stack: Vec::new(),
             oldpwd: None,
             depth: 0,
+            vars: Vars::default(),
+            vflags: VarFlags::default(),
+            in_function: 0,
+            masked: Vec::new(),
+            in_declaration: false,
         }
     }
 
@@ -136,7 +156,7 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     fn statement_items(&mut self, children: &[TsNode], skip: &[&str], span: Span) -> Node {
         let mut items: Vec<Node> = Vec::new();
-        for child in children {
+        for (i, child) in children.iter().enumerate() {
             let kind = child.kind();
             if kind == "&" {
                 if let Some(last) = items.pop() {
@@ -151,8 +171,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             if skip.contains(&kind) || !child.is_named() || kind == "comment" {
                 continue;
             }
+            // A background job runs in a subshell: its variables don't leak.
+            let background = children.get(i + 1).is_some_and(|k| k.kind() == "&");
+            let saved = background.then(|| self.vars.snapshot());
             if let Some(n) = self.statement(*child) {
                 items.push(n);
+            }
+            if let Some(s) = saved {
+                self.vars.restore(&s);
             }
         }
         match items.len() {
@@ -198,15 +224,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             "list" => self.list(n),
             "redirected_statement" => self.redirected(n),
-            "subshell" => {
-                let saved = self.cwd.clone();
-                let body = self.statements(n, &["(", ")"]);
-                self.cwd = saved;
-                Node::Subshell {
-                    body: Box::new(body),
-                    span,
-                }
-            }
+            "subshell" => self.subshell(n),
             "compound_statement" => Node::Group {
                 body: Box::new(self.statements(n, &["{", "}"])),
                 redirects: Vec::new(),
@@ -215,10 +233,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             "do_group" => self.statements(n, &["do", "done"]),
             "for_statement" => self.for_loop(n),
             "c_style_for_statement" => {
+                let mark = self.vars.mark();
+                let ifs = self.loop_start(n);
                 let body = n
                     .child_by_field_name("body")
                     .map(|b| self.body(b))
                     .unwrap_or_else(|| empty(span));
+                self.loop_end(mark, ifs);
                 Node::Loop {
                     kind: LoopKind::For,
                     variable: None,
@@ -232,30 +253,61 @@ impl<'a, 'c> Lower<'a, 'c> {
             "while_statement" => self.while_loop(n),
             "if_statement" => self.if_statement(n),
             "case_statement" => self.case_statement(n),
-            "function_definition" => {
-                let name = n
-                    .child_by_field_name("name")
-                    .map(|w| self.text(w).to_string())
-                    .unwrap_or_default();
-                let saved = self.cwd.clone();
-                let body = n
-                    .child_by_field_name("body")
-                    .map(|b| self.body(b))
-                    .unwrap_or_else(|| empty(span));
-                self.cwd = saved;
-                Node::FunctionDef {
-                    name,
-                    body: Box::new(body),
-                    span,
-                }
-            }
+            "function_definition" => self.function_definition(n),
             "variable_assignment" | "variable_assignments" => self.assignment_command(n),
             "declaration_command" | "unset_command" => self.declaration(n),
             "test_command" => self.test_command(n, None),
             "ERROR" => self.error(n),
             k if k.ends_with("_statement") || k == "program" => self.statements(n, &[]),
-            _ => self.opaque(n),
+            // `((P++))`: its expressions.
+            k if k.ends_with("_expression") || matches!(k, "number" | "variable_name") => {
+                self.arithmetic(self.text(n));
+                self.opaque(n)
+            }
+            _ => {
+                self.forget_all();
+                self.opaque(n)
+            }
         })
+    }
+
+    fn subshell(&mut self, n: TsNode) -> Node {
+        let saved = self.cwd.clone();
+        let vars = self.vars.snapshot();
+        let body = self.statements(n, &["(", ")"]);
+        self.cwd = saved;
+        self.vars.restore(&vars);
+        Node::Subshell {
+            body: Box::new(body),
+            span: self.span(n),
+        }
+    }
+
+    /// The body runs when the function is called, with the values of that time: it is
+    /// lowered without values, and a call forgets every value (see [`Lower::effects`]).
+    fn function_definition(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let name = n
+            .child_by_field_name("name")
+            .map(|w| self.text(w).to_string())
+            .unwrap_or_default();
+        let saved = self.cwd.clone();
+        let vars = self.vars.snapshot();
+        self.vars.empty_scope();
+        self.in_function += 1;
+        let body = n
+            .child_by_field_name("body")
+            .map(|b| self.body(b))
+            .unwrap_or_else(|| empty(span));
+        self.in_function -= 1;
+        self.cwd = saved;
+        self.vars.restore(&vars);
+        self.vflags.functions.insert(name.clone());
+        Node::FunctionDef {
+            name,
+            body: Box::new(body),
+            span,
+        }
     }
 
     fn body(&mut self, n: TsNode) -> Node {
@@ -275,6 +327,8 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// A part beyond [`MAX_DEPTH`]: kept as text, and the flow is not complete.
     fn too_deep(&mut self, n: TsNode) -> Node {
         self.counters.error = true;
+        // Unread code may set anything.
+        self.forget_all();
         self.opaque(n)
     }
 
@@ -289,6 +343,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                         items.push(s);
                     }
                 } else if k.kind() != "comment" {
+                    self.forget_all();
                     items.push(self.opaque(k));
                 }
             }
@@ -297,6 +352,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 span: self.span(n),
             };
         }
+        self.forget_all();
         self.opaque(n)
     }
 
@@ -311,27 +367,63 @@ impl<'a, 'c> Lower<'a, 'c> {
         // The list itself is counted already; every level below it adds one, and the
         // statements of the deepest level kept must still fit.
         let mut result: Option<Node> = None;
+        let mut chain = Chain {
+            start: self.vars.mark(),
+            cursor: None,
+            all_and: true,
+        };
         let room = (MAX_DEPTH + 1).saturating_sub(self.depth + STATEMENT);
         let over = spine.len().saturating_sub(room);
         if over > 0 {
             let keep = spine.len() - over;
             result = Some(self.too_deep(spine[keep]));
             spine.truncate(keep);
+            // The unread head is the link that always runs.
+            chain.cursor = Some(self.vars.mark());
         }
         let saved = self.depth;
         for (above, level) in spine.iter().enumerate().rev() {
             // The statements of a level are as deep as there are levels above it.
             self.depth = saved + above;
             // The level below (lowered already, or cut off) is this level's first child.
-            result = self.list_level(*level, result, left_list(*level));
+            result = self.list_level(*level, result, left_list(*level), &mut chain);
         }
         self.depth = saved;
+        if let Some(m) = &mut chain.cursor {
+            self.vars.forget_since(m);
+        }
         result.unwrap_or_else(|| empty(self.span(n)))
+    }
+
+    /// Before a link of a chain: what earlier links set may not have happened when this
+    /// one runs. In `a && P=x && $P` it did; after `||` or once the chain is over, not
+    /// for certain.
+    fn chain_link(&mut self, chain: &mut Chain, op: Option<&str>) {
+        match op {
+            Some("&&") if chain.all_and => return,
+            Some("&&") => {}
+            Some("||") => chain.all_and = false,
+            _ => {}
+        }
+        if let Some(m) = &mut chain.cursor {
+            self.vars.forget_since(m);
+        }
+        if !matches!(op, Some("&&" | "||")) {
+            // After `;` the next link always runs.
+            chain.cursor = None;
+            chain.all_and = true;
+        }
     }
 
     /// One level of a list: `left` (the level below, already lowered, whose node is
     /// `below`) joined with this level's own statements.
-    fn list_level(&mut self, n: TsNode, left: Option<Node>, below: Option<TsNode>) -> Option<Node> {
+    fn list_level(
+        &mut self,
+        n: TsNode,
+        left: Option<Node>,
+        below: Option<TsNode>,
+        chain: &mut Chain,
+    ) -> Option<Node> {
         // Operators are anonymous children.
         let mut result = left;
         let mut op: Option<&str> = None;
@@ -343,6 +435,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             match child.kind() {
                 "&&" | "||" | ";" | "\n" => op = Some(child.kind()),
                 "&" => {
+                    // In the background: what it set stays there.
+                    self.vars.forget_since(&mut chain.start.clone());
                     if let Some(prev) = result.take() {
                         let span = prev.span();
                         result = Some(Node::Background {
@@ -352,9 +446,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                 }
                 _ if child.is_named() && child.kind() != "comment" => {
+                    if result.is_some() {
+                        self.chain_link(chain, op);
+                    }
                     let Some(node) = self.statement(child) else {
                         continue;
                     };
+                    if chain.cursor.is_none() {
+                        chain.cursor = Some(self.vars.mark());
+                    }
                     result = Some(match (result.take(), op.take()) {
                         (None, _) => node,
                         (Some(left), o) => {
@@ -391,6 +491,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let group = self.next_group();
         let mut stages = Vec::new();
         let mut negated = negated;
+        let mut vars_mark = self.vars.mark();
         let mut c = n.walk();
         for child in n.children(&mut c) {
             match child.kind() {
@@ -398,6 +499,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ if child.is_named() && child.kind() != "comment" => {
                     // Every stage runs in its own subshell: `cd` doesn't leak.
                     let saved = self.cwd.clone();
+                    let saved_vars = self.vars.snapshot();
                     let stage = self.deeper(STAGE, |s| s.stage(child, group));
                     // A list here is a tree-sitter quirk fixed below: most of its commands
                     // are not part of the pipeline, their `cd` does count.
@@ -407,11 +509,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                     if !list {
                         self.cwd = saved;
+                        self.vars.restore_values(&saved_vars);
                     }
                 }
                 _ => {}
             }
         }
+        // With `lastpipe` the last stage runs in this shell: what a stage set is not
+        // known either way.
+        self.vars.forget_since(&mut vars_mark);
         let span = self.span(n);
         // `! a | b`: tree-sitter-bash negates the first stage, bash the whole pipeline.
         if stages.len() > 1
@@ -475,6 +581,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             self.command(body, group, redirects, subst)
         } else {
             let Some(mut node) = self.statement(body) else {
+                self.forget_all();
                 return self.opaque(n);
             };
             let substitutions = self.lower_substitutions(subst);
@@ -552,9 +659,17 @@ impl<'a, 'c> Lower<'a, 'c> {
             dir_stack: self.dir_stack.clone(),
             oldpwd: self.oldpwd.clone(),
             depth: self.depth + 1,
+            // The rest of the line runs in this shell: it shares the variables.
+            vars: std::mem::take(&mut self.vars),
+            vflags: std::mem::take(&mut self.vflags),
+            in_function: self.in_function,
+            masked: Vec::new(),
+            in_declaration: false,
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
+        self.vars = lower.vars;
+        self.vflags = lower.vflags;
         let Some(slot) = leftmost_command_mut(&mut rest_node) else {
             *leaf = Node::Command(cmd);
             return node;
@@ -583,6 +698,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut subst = Vec::new();
         let mut c = n.walk();
         for child in n.children_by_field_name("redirect", &mut c) {
+            self.risky(child);
             if let Some(r) = self.redirect(child) {
                 out.push(r);
             }
@@ -614,6 +730,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 n.children(&mut c).any(|k| k.kind() == "in")
             };
             if has_in {
+                values.iter().for_each(|v| self.risky(*v));
                 Some(values.into_iter().map(|v| self.word(v)).collect())
             } else {
                 Some(vec![Word {
@@ -624,10 +741,20 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }])
             }
         };
+        // The items are expanded once, before the first round.
+        let mark = self.vars.mark();
+        let ifs = self.loop_start(n);
+        if let Some(v) = &variable {
+            self.forget_var(v);
+        }
         let body = n
             .child_by_field_name("body")
             .map(|b| self.body(b))
             .unwrap_or_else(|| empty(span));
+        self.loop_end(mark, ifs);
+        if let Some(v) = &variable {
+            self.forget_var(v);
+        }
         Node::Loop {
             kind: LoopKind::For,
             variable,
@@ -653,11 +780,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             let mut c = n.walk();
             n.children_by_field_name("condition", &mut c).collect()
         };
+        let mark = self.vars.mark();
+        let ifs = self.loop_start(n);
         let condition = self.statement_list(&cond_nodes, &[], span);
         let body = n
             .child_by_field_name("body")
             .map(|b| self.body(b))
             .unwrap_or_else(|| empty(span));
+        self.loop_end(mark, ifs);
         Node::Loop {
             kind,
             variable: None,
@@ -677,6 +807,8 @@ impl<'a, 'c> Lower<'a, 'c> {
         let (cond, body, rest) = split_if(&children);
         // Only one branch runs: each starts from the directory before the `if`.
         let saved = self.cwd.clone();
+        // Values set in one branch are not known in the next one, nor after the `if`.
+        let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
         branches.push(IfBranch {
             condition: self.statement_list(&cond, &[], span),
@@ -687,6 +819,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             match clause.kind() {
                 "elif_clause" => {
                     self.cwd = saved.clone();
+                    self.vars.forget_since(&mut vars_mark);
                     let (c, b, _) = split_if(&kids);
                     branches.push(IfBranch {
                         condition: self.statement_list(&c, &[], span),
@@ -695,6 +828,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
                 "else_clause" => {
                     self.cwd = saved.clone();
+                    self.vars.forget_since(&mut vars_mark);
                     else_body = Some(Box::new(self.statement_list(
                         &kids,
                         &["else"],
@@ -707,6 +841,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.depth -= BRANCH;
         // Which branch ran is unknown: continue from the directory before the `if`.
         self.cwd = saved;
+        self.vars.forget_since(&mut vars_mark);
         Node::If {
             branches,
             else_body,
@@ -716,14 +851,19 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     fn case_statement(&mut self, n: TsNode) -> Node {
         let span = self.span(n);
+        if let Some(v) = n.child_by_field_name("value") {
+            self.risky(v);
+        }
         let subject = n
             .child_by_field_name("value")
             .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
         let mut arms = Vec::new();
         let saved = self.cwd.clone();
+        let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
         for item in named_children(n) {
             self.cwd = saved.clone();
+            self.vars.forget_since(&mut vars_mark);
             if item.kind() != "case_item" {
                 continue;
             }
@@ -754,6 +894,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         self.depth -= BRANCH;
         self.cwd = saved;
+        self.vars.forget_since(&mut vars_mark);
         Node::Case {
             subject,
             arms,
@@ -775,11 +916,29 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut argv = Vec::new();
         let mut redirects = Vec::new();
         let mut subst_nodes = Vec::new();
+        self.risky(n);
+        // tree-sitter-bash reads `P=y > f; echo $P` as one command with an error in it:
+        // what is in there is not certain.
+        let has_error = {
+            let mut c = n.walk();
+            n.children(&mut c).any(|k| k.is_error())
+        };
+        if has_error {
+            self.forget_all();
+        }
+        let masked = self.masked.len();
+        let mut prefix: Vec<String> = Vec::new();
         let mut c = n.walk();
         for child in n.children(&mut c) {
             match child.kind() {
                 "variable_assignment" => {
-                    env.push(self.assignment(child));
+                    // The assignments of a prefix see the ones before them, not the old
+                    // value; the command's words see the old value.
+                    self.masked.extend(prefix.iter().cloned());
+                    let a = self.assignment(child);
+                    self.masked.truncate(masked);
+                    prefix.push(a.name.clone());
+                    env.push(a);
                     collect_substitutions(child, &mut subst_nodes);
                 }
                 "command_name" => {
@@ -801,6 +960,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ => {}
             }
         }
+        // `P=x > f`: assignments without a command set the shell's variables (bash
+        // expands the redirect after them). Not followed: forgotten.
+        if argv.first().is_none_or(|w| w.text.is_empty()) {
+            for a in &env {
+                self.forget_var(&a.name);
+            }
+        }
         redirects.extend(extra_redirects);
         subst_nodes.extend(extra_subst);
         let group = group.unwrap_or_else(|| self.next_group());
@@ -816,6 +982,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         group: Option<usize>,
         span: Span,
     ) -> Node {
+        let declaration = std::mem::take(&mut self.in_declaration);
         let id = self.next_id();
         let group = group.unwrap_or_else(|| self.next_group());
         let substitutions = self.lower_substitutions(subst_nodes);
@@ -836,6 +1003,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         unwrap_wrappers(&mut cmd);
         self.specials(&mut cmd);
         self.track_cwd(&cmd);
+        if !declaration {
+            self.effects(&cmd);
+        }
         Node::Command(Box::new(cmd))
     }
 
@@ -845,10 +1015,12 @@ impl<'a, 'c> Lower<'a, 'c> {
         nodes
             .into_iter()
             .map(|s| {
+                let vars = self.vars.snapshot();
                 let body = self.deeper(SUBSTITUTION, |l| {
                     l.statements(s, &["$(", ")", "`", "<(", ">("])
                 });
                 self.cwd = saved.clone();
+                self.vars.restore(&vars);
                 // Keep the span of the whole `$(…)`.
                 Node::Seq {
                     items: vec![body],
@@ -876,9 +1048,13 @@ impl<'a, 'c> Lower<'a, 'c> {
         } else {
             named_children(n)
         };
+        self.risky(n);
         for a in assigns {
             if a.kind() == "variable_assignment" {
-                env.push(self.assignment(a));
+                // In order: `A=1 B=$A` sees the new A.
+                let asg = self.assignment(a);
+                self.assign_var(a, &asg);
+                env.push(asg);
                 collect_substitutions(a, &mut subst);
             }
         }
@@ -890,11 +1066,16 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut argv = Vec::new();
         let mut env = Vec::new();
         let mut subst = Vec::new();
+        let builtin = self.text(n).split_whitespace().next().unwrap_or("");
+        let mut decl = Declaration::new(builtin);
+        self.risky(n);
         let mut c = n.walk();
         for child in n.children(&mut c) {
             match child.kind() {
                 "variable_assignment" => {
-                    env.push(self.assignment(child));
+                    let a = self.assignment(child);
+                    self.declare_assignment(&decl, child, &a);
+                    env.push(a);
                     collect_substitutions(child, &mut subst);
                 }
                 "variable_name"
@@ -908,6 +1089,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                         argv.push(self.word_from_text("", self.span(child)));
                     }
                     let w = self.word(child);
+                    if w.dynamic {
+                        // `export $V`, `declare $FLAGS x`: could be any name or option
+                        // (`-n` makes a nameref).
+                        self.vflags.disabled = true;
+                    } else if w.text.starts_with(['-', '+']) {
+                        decl.option(&w.text);
+                    } else {
+                        self.declare_name(&decl, &w.text);
+                    }
                     if w.text.starts_with('-') {
                         argv.push(w);
                     } else {
@@ -926,20 +1116,19 @@ impl<'a, 'c> Lower<'a, 'c> {
         if let Some(first) = argv.first_mut()
             && first.text.is_empty()
         {
-            first.text = self
-                .text(n)
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
+            first.text = builtin.to_string();
         }
-        self.make_command(argv, env, Vec::new(), subst, None, self.span(n))
+        self.in_declaration = true;
+        let node = self.make_command(argv, env, Vec::new(), subst, None, self.span(n));
+        self.in_declaration = false;
+        node
     }
 
     /// `[ … ]` / `[[ … ]]` as a `test` command with the expression's words as argv.
     fn test_command(&mut self, n: TsNode, group: Option<usize>) -> Node {
         let span = self.span(n);
         let bracket = n.child(0).map(|c| self.text(c)).unwrap_or("[");
+        self.risky(n);
         let mut argv = vec![self.word_from_text(bracket, span)];
         let mut subst = Vec::new();
         let mut stack: Vec<TsNode> = named_children(n);
@@ -986,59 +1175,131 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     fn word_parts(&self, n: TsNode) -> (String, bool, bool) {
+        let mut text = String::new();
+        let (dynamic, glob) = self.word_into(n, &mut text);
+        (text, dynamic, glob)
+    }
+
+    /// Appends the text of a word to `out`; returns whether it is dynamic and a glob.
+    fn word_into(&self, n: TsNode, out: &mut String) -> (bool, bool) {
         let raw = self.text(n);
         match n.kind() {
             "word" | "number" | "test_operator" | "extglob_pattern" | "variable_name" => {
-                let glob = has_unescaped_glob(raw);
-                (unescape(raw), false, glob)
+                out.push_str(&unescape(raw));
+                (false, has_unescaped_glob(raw))
             }
-            "raw_string" => (strip(raw, "'", "'").to_string(), false, false),
-            "ansi_c_string" => (strip(raw, "$'", "'").to_string(), false, false),
+            "raw_string" => {
+                out.push_str(strip(raw, "'", "'"));
+                (false, false)
+            }
+            "ansi_c_string" => {
+                out.push_str(strip(raw, "$'", "'"));
+                (false, false)
+            }
             "string" | "translated_string" => {
-                let mut text = String::new();
                 let mut dynamic = false;
                 // Line breaks (and the blanks after them) lie between the children, not
                 // in them: what no child covers is part of the string too.
                 let mut pos = n.start_byte();
                 let mut c = n.walk();
                 for child in n.children(&mut c) {
-                    text.push_str(&unescape_dq(self.between(pos, child.start_byte())));
+                    out.push_str(&unescape_dq(self.between(pos, child.start_byte())));
                     pos = child.end_byte();
                     match child.kind() {
                         "\"" | "$\"" => {}
-                        "string_content" => text.push_str(&unescape_dq(self.text(child))),
-                        _ if child.is_named() => {
-                            dynamic = true;
-                            text.push_str(self.text(child));
-                        }
-                        _ => text.push_str(self.text(child)),
+                        "string_content" => out.push_str(&unescape_dq(self.text(child))),
+                        _ if child.is_named() => match self.value_of(child, true, out.is_empty()) {
+                            Some(v) => out.push_str(&v),
+                            None => {
+                                dynamic = true;
+                                out.push_str(self.text(child));
+                            }
+                        },
+                        _ => out.push_str(self.text(child)),
                     }
                 }
                 // An unfinished string has no closing quote.
-                text.push_str(&unescape_dq(self.between(pos, n.end_byte())));
-                (text, dynamic, false)
+                out.push_str(&unescape_dq(self.between(pos, n.end_byte())));
+                (dynamic, false)
             }
             "concatenation" => {
-                let mut text = String::new();
                 let (mut dynamic, mut glob) = (false, false);
                 let mut c = n.walk();
                 for child in n.children(&mut c) {
-                    let (t, d, g) = self.word_parts(child);
-                    text.push_str(&t);
+                    let (d, g) = self.word_into(child, out);
                     dynamic |= d;
                     glob |= g;
                 }
-                (text, dynamic, glob)
+                (dynamic, glob)
             }
-            "simple_expansion"
-            | "expansion"
-            | "command_substitution"
+            "simple_expansion" | "expansion" => match self.value_of(n, false, out.is_empty()) {
+                Some(v) => {
+                    out.push_str(&v);
+                    (false, false)
+                }
+                None => {
+                    out.push_str(raw);
+                    (true, false)
+                }
+            },
+            "command_substitution"
             | "process_substitution"
             | "arithmetic_expansion"
-            | "brace_expression" => (raw.to_string(), true, false),
-            _ if n.child_count() == 0 => (raw.to_string(), false, has_unescaped_glob(raw)),
-            _ => (raw.to_string(), true, false),
+            | "brace_expression" => {
+                out.push_str(raw);
+                (true, false)
+            }
+            _ if n.child_count() == 0 => {
+                out.push_str(raw);
+                (false, has_unescaped_glob(raw))
+            }
+            _ => {
+                out.push_str(raw);
+                (true, false)
+            }
         }
+    }
+
+    /// The known value of `$P` / `${P}` / `${P:-x}` (`quoted`: inside double quotes;
+    /// `at_start`: nothing comes before it in its word).
+    fn value_of(&self, n: TsNode, quoted: bool, at_start: bool) -> Option<std::rc::Rc<str>> {
+        if self.vflags.disabled || self.vars.is_empty() {
+            return None;
+        }
+        let name = expansion_name(n, self.src)?;
+        if self.masked.iter().any(|m| m == name) {
+            return None;
+        }
+        let value = self.vars.get(name)?;
+        if let Some(op) = n.child_by_field_name("operator") {
+            // `${P-x}` is the value when P is set, `${P:-x}` when it is not empty either.
+            let set = match self.text(op) {
+                "-" => true,
+                ":-" => !value.is_empty(),
+                _ => false,
+            };
+            if !set {
+                return None;
+            }
+        }
+        // Checked first: what follows reads the value.
+        let used = self.counters.substituted.get() + value.len();
+        if used > vars::SUBSTITUTION_BUDGET {
+            return None;
+        }
+        // Unquoted, bash splits and globs the value: kept as written unless it stays one
+        // word as it is.
+        if !quoted
+            && (self.vars.ifs_changed() || self.vflags.ifs_loops > 0 || !vars::safe_unquoted(value))
+        {
+            return None;
+        }
+        // `~` is the home folder at the start of a word only.
+        if value.starts_with('~') && !at_start {
+            return None;
+        }
+        self.counters.substituted.set(used);
+        Some(std::rc::Rc::clone(value))
     }
 
     fn redirect(&self, n: TsNode) -> Option<Redirect> {
@@ -1109,6 +1370,394 @@ impl<'a, 'c> Lower<'a, 'c> {
                 })
             }
             _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- variables
+
+    /// A statement-level `P=value` (not a command's prefix): from now on P has this
+    /// value, if it is known.
+    fn assign_var(&mut self, n: TsNode, a: &Assignment) {
+        let Some(name) = n.child_by_field_name("name") else {
+            return;
+        };
+        if name.kind() != "variable_name" {
+            // `A[0]=x`: an array element.
+            let base = name.child_by_field_name("name").unwrap_or(name);
+            let base = self.text(base).to_string();
+            self.forget_var(&base);
+            return;
+        }
+        let append = all_children(n).iter().any(|k| k.kind() == "+=");
+        let raw = n.child_by_field_name("value").map_or("", |v| self.text(v));
+        self.set_var(&a.name, a.value.as_ref(), raw, append);
+    }
+
+    /// Sets a variable to a word's value (`raw`: the word as written), or forgets it when
+    /// the value is not certain.
+    fn set_var(&mut self, name: &str, value: Option<&Word>, raw: &str, append: bool) {
+        if !vars::trackable(name)
+            || self.vflags.disabled
+            || self.vflags.poisoned.contains(name)
+            || self.vflags.readonly.contains(name)
+        {
+            self.forget_var(name);
+            return;
+        }
+        let text = match value {
+            None => "",
+            Some(w) if w.dynamic => {
+                self.forget_var(name);
+                return;
+            }
+            Some(w) => w.text.as_str(),
+        };
+        if !literal_value(text, raw) {
+            self.forget_var(name);
+            return;
+        }
+        let value = if append {
+            match self.vars.get(name) {
+                Some(old) => format!("{old}{text}"),
+                None => {
+                    self.forget_var(name);
+                    return;
+                }
+            }
+        } else {
+            text.to_string()
+        };
+        self.vars.set(name, value);
+    }
+
+    /// The value of `name` may have changed.
+    fn forget_var(&mut self, name: &str) {
+        if name == "IFS" {
+            self.vars.set_ifs_changed();
+        }
+        self.vars.forget(name);
+    }
+
+    /// Anything may have changed (`eval`, `source`, an unknown command name).
+    fn forget_all(&mut self) {
+        self.vars.clear();
+        // Including how unquoted values split.
+        self.vars.set_ifs_changed();
+    }
+
+    /// An assignment of `export`, `local`, `declare`, `typeset`, `readonly`.
+    fn declare_assignment(&mut self, decl: &Declaration, n: TsNode, a: &Assignment) {
+        if decl.nameref {
+            self.vflags.disabled = true;
+        }
+        let local_outside = decl.builtin == "local" && self.in_function == 0;
+        if decl.attributes || local_outside {
+            // `declare -i N=1+1` stores 2; `local` outside a function fails.
+            if decl.attributes {
+                self.vflags.poisoned.insert(a.name.clone());
+            }
+            self.forget_var(&a.name);
+            return;
+        }
+        if decl.builtin == "unset" {
+            self.forget_var(&a.name);
+            return;
+        }
+        self.assign_var(n, a);
+        if decl.readonly {
+            self.vflags.readonly.insert(a.name.clone());
+        }
+    }
+
+    /// A name without a value: `export P`, `local P`, `unset P`, `readonly P`.
+    fn declare_name(&mut self, decl: &Declaration, text: &str) {
+        if decl.nameref {
+            self.vflags.disabled = true;
+        }
+        // `export "P=x"`: forgotten rather than read.
+        let name = text.split(['=', '[']).next().unwrap_or(text);
+        if decl.attributes {
+            self.vflags.poisoned.insert(name.to_string());
+        }
+        if decl.readonly {
+            self.vflags.readonly.insert(name.to_string());
+        }
+        match decl.builtin {
+            // The value stays.
+            "export" | "readonly" if !decl.attributes && name.len() == text.len() => {}
+            _ => self.forget_var(name),
+        }
+    }
+
+    /// What a command does to the shell's variables.
+    fn effects(&mut self, cmd: &Command) {
+        let Some(first) = cmd.argv.first() else {
+            return;
+        };
+        if first.dynamic {
+            // Could be `eval`, `read`, a function, …
+            self.forget_all();
+            return;
+        }
+        let name = base_name(&first.text);
+        if matches!(name, "eval" | "source" | "." | "coproc")
+            || self.vflags.functions.contains(name)
+        {
+            self.forget_all();
+            return;
+        }
+        if SPECIAL_BUILTINS.contains(&name) {
+            // In POSIX mode their prefix assignments stay.
+            for a in &cmd.env {
+                self.forget_var(&a.name);
+            }
+        }
+        let args = &cmd.argv[1..];
+        // `exec {fd}>file` stores the new descriptor in `fd`.
+        for w in &cmd.argv {
+            if let Some(v) = w.text.strip_prefix('{').and_then(|t| t.strip_suffix('}'))
+                && vars::is_identifier(v)
+            {
+                self.forget_var(v);
+            }
+        }
+        match name {
+            "read" | "mapfile" | "readarray" | "getopts" | "unset" | "export" | "declare"
+            | "typeset" | "local" | "readonly" => {
+                for w in args {
+                    if w.dynamic {
+                        self.forget_all();
+                        return;
+                    }
+                    // Options with an attached value (`-aNAME`) count as a name too.
+                    let t = w.text.trim_start_matches(['-', '+']);
+                    let n = t.split(['=', '[']).next().unwrap_or(t);
+                    self.forget_var(n);
+                    if w.text.starts_with('-')
+                        && let Some(rest) = n.get(1..)
+                    {
+                        self.forget_var(rest);
+                    }
+                }
+                // Reached through `command` / `builtin`: options aren't read here.
+                if matches!(
+                    name,
+                    "export" | "declare" | "typeset" | "local" | "readonly"
+                ) {
+                    self.vflags.disabled |= args.iter().any(|w| w.text.starts_with(['-', '+']));
+                }
+            }
+            // `printf -v NAME`, `wait -p NAME`, `compgen -V NAME`.
+            "printf" | "wait" | "compgen" => {
+                let flag = match name {
+                    "printf" => "-v",
+                    "wait" => "-p",
+                    _ => "-V",
+                };
+                let mut it = args.iter();
+                while let Some(w) = it.next() {
+                    let target = if w.text == flag {
+                        it.next()
+                    } else if w.text.starts_with(flag) && w.text.len() > 2 {
+                        Some(w)
+                    } else {
+                        continue;
+                    };
+                    match target {
+                        Some(t) if !t.dynamic => {
+                            let t = t.text.strip_prefix(flag).unwrap_or(&t.text);
+                            self.forget_var(t.split('[').next().unwrap_or(t));
+                        }
+                        _ => self.forget_all(),
+                    }
+                }
+            }
+            "let" => {
+                for w in args {
+                    if w.dynamic {
+                        self.forget_all();
+                        return;
+                    }
+                    self.arithmetic(&w.text);
+                }
+            }
+            // A DEBUG, RETURN or ERR trap runs between the commands: nothing is certain
+            // anymore. The action (the first operand) runs later; the signals follow it.
+            "trap"
+                if args
+                    .iter()
+                    .skip_while(|w| w.text.starts_with('-') && !w.dynamic)
+                    .skip(1)
+                    .any(|w| {
+                        w.dynamic
+                            || matches!(
+                                w.text.to_ascii_uppercase().as_str(),
+                                "DEBUG" | "RETURN" | "ERR" | "SIGDEBUG" | "SIGRETURN" | "SIGERR"
+                            )
+                    }) =>
+            {
+                self.vflags.disabled = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Arithmetic text (`P++`, `$((P = 1))`, `${P:=x}`, `a[i=0]`): what it assigns is
+    /// forgotten; through `$N` or `!` it could be any variable.
+    fn arithmetic(&mut self, text: &str) {
+        if !vars::assigns(text) {
+            return;
+        }
+        let body = text.strip_prefix('$').unwrap_or(text);
+        if body.contains(['$', '!', '`']) {
+            self.forget_all();
+            return;
+        }
+        let names: Vec<String> = vars::identifiers(text)
+            .map(|(_, n)| n.to_string())
+            .collect();
+        for n in names {
+            self.forget_var(&n);
+        }
+    }
+
+    /// Forgets what the expansions in `n` may assign (`${P:=x}`, `$((P++))`, subscripts,
+    /// `[[ … -eq … ]]`), before its words are read. Not inside `$(…)`: a subshell.
+    fn risky(&mut self, n: TsNode) {
+        if self.vars.is_empty() {
+            return;
+        }
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            match k.kind() {
+                "command_substitution" | "process_substitution" => {}
+                "arithmetic_expansion" | "subscript" | "expansion" => self.arithmetic(self.text(k)),
+                "binary_expression"
+                    if k.child_by_field_name("operator").is_some_and(|op| {
+                        matches!(self.text(op), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")
+                    }) =>
+                {
+                    self.arithmetic(self.text(k));
+                }
+                _ => {
+                    let mut c = k.walk();
+                    stack.extend(k.named_children(&mut c));
+                }
+            }
+        }
+    }
+
+    /// Before a loop: the second round sees what the first one set at its end, so a
+    /// value is known inside only if nothing in the loop can change it. Returns whether
+    /// the loop mentions `IFS` (unquoted values may split differently in a later round).
+    fn loop_start(&mut self, n: TsNode) -> bool {
+        let text = self.text(n);
+        // A larger loop is not read: every value is forgotten, unquoted ones stay as written.
+        let big = text.len() > MAX_LOOP_TEXT;
+        let ifs = big || vars::identifiers(text).any(|(_, t)| t == "IFS");
+        if ifs {
+            self.vflags.ifs_loops += 1;
+        }
+        if self.vars.is_empty() {
+            return ifs;
+        }
+        if big {
+            self.forget_all();
+            return ifs;
+        }
+        let mut commands = Vec::new();
+        let mut risky = Vec::new();
+        let mut stack = vec![n];
+        let mut seen = 0;
+        while let Some(k) = stack.pop() {
+            seen += 1;
+            if seen > MAX_LOOP_NODES {
+                self.forget_all();
+                return ifs;
+            }
+            match k.kind() {
+                // Functions defined in the loop may be called in a later round.
+                "function_definition" => {
+                    if let Some(name) = k.child_by_field_name("name") {
+                        self.vflags.functions.insert(self.text(name).to_string());
+                    }
+                }
+                "command" => commands.push(k),
+                "arithmetic_expansion" | "subscript" | "expansion" | "binary_expression" => {
+                    risky.push(k);
+                }
+                _ => {}
+            }
+            let mut c = k.walk();
+            stack.extend(k.named_children(&mut c));
+        }
+        // A name written anywhere but in `$P` / `${P}` may be assigned (`P=`, `read P`,
+        // `((P++))`, `${P:=x}`, `for P`).
+        let b = text.as_bytes();
+        let mut forget = Vec::new();
+        for (pos, t) in vars::identifiers(text) {
+            if self.vars.get(t).is_none() {
+                continue;
+            }
+            let end = pos + t.len();
+            let plain = (pos >= 1 && b[pos - 1] == b'$')
+                || (pos >= 2 && &b[pos - 2..pos] == b"${" && b.get(end) == Some(&b'}'));
+            if !plain {
+                forget.push(t.to_string());
+            }
+        }
+        for t in forget {
+            self.forget_var(&t);
+        }
+        // What runs in the loop and could change anything: `eval`, `source`, a function,
+        // an unknown command name.
+        for k in commands {
+            if self.may_change_anything(k) {
+                self.forget_all();
+                return ifs;
+            }
+        }
+        for k in risky {
+            self.risky(k);
+        }
+        ifs
+    }
+
+    /// Whether a command (not lowered yet) may change any variable: `eval`, `source`,
+    /// `.`, `trap`, a function of the flow, a name only known at runtime; also behind
+    /// `command` / `builtin`.
+    fn may_change_anything(&self, n: TsNode) -> bool {
+        let mut words = all_children(n).into_iter().filter(|k| {
+            k.is_named() && !k.kind().ends_with("redirect") && k.kind() != "variable_assignment"
+        });
+        let Some(first) = words.next() else {
+            return false;
+        };
+        let mut name = self.word_parts(first.named_child(0).unwrap_or(first));
+        while !name.1 && matches!(name.0.as_str(), "command" | "builtin") {
+            let Some(next) = words
+                .by_ref()
+                .map(|w| self.word_parts(w))
+                .find(|w| w.1 || !w.0.starts_with('-'))
+            else {
+                return false;
+            };
+            name = next;
+        }
+        let (name, dynamic, _) = name;
+        dynamic
+            || matches!(
+                base_name(&name),
+                "eval" | "source" | "." | "trap" | "coproc"
+            )
+            || self.vflags.functions.contains(base_name(&name))
+    }
+
+    /// After a loop: what it set is not known (it may have run any number of times).
+    fn loop_end(&mut self, mut mark: Mark, ifs: bool) {
+        self.vars.forget_since(&mut mark);
+        if ifs {
+            self.vflags.ifs_loops -= 1;
         }
     }
 
@@ -1221,6 +1870,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             dir_stack: Vec::new(),
             oldpwd: None,
             depth: self.depth + 1,
+            // Another shell: it sees exported variables only. Simple and safe: none.
+            vars: Vars::default(),
+            vflags: VarFlags::default(),
+            in_function: 0,
+            masked: Vec::new(),
+            in_declaration: false,
         };
         lower.program(tree.root_node())
     }
@@ -1312,6 +1967,113 @@ impl<'a, 'c> Lower<'a, 'c> {
 }
 
 // -------------------------------------------------------------------- helpers
+
+/// The variable of `$P`, `${P}` or `${P-x}` / `${P:-x}`; `None` for other expansions
+/// (`${#P}`, `${P%x}`, `${!P}`, `$1`, …).
+fn expansion_name<'s>(n: TsNode, src: &'s str) -> Option<&'s str> {
+    let name = match n.kind() {
+        "simple_expansion" => {
+            if n.child_count() != 2 {
+                return None;
+            }
+            n.child(1)?
+        }
+        "expansion" => {
+            let name = n.child(1)?;
+            let plain = n.child_count() == 3;
+            let default = n.child_count() == 5
+                && n.child(2)
+                    .is_some_and(|op| matches!(src.get(op.byte_range()), Some("-" | ":-")));
+            if !plain && !default {
+                return None;
+            }
+            name
+        }
+        _ => return None,
+    };
+    if name.kind() != "variable_name" {
+        return None;
+    }
+    let text = src.get(name.byte_range())?;
+    vars::trackable(text).then_some(text)
+}
+
+/// Where a chain (`a && b || c; d`) is: values set since `cursor` (after the link that
+/// always runs) are certain while only `&&` came after it.
+struct Chain {
+    start: Mark,
+    cursor: Option<Mark>,
+    all_and: bool,
+}
+
+/// The size of a loop [`Lower::loop_start`] reads (bytes, syntax nodes); a larger loop
+/// forgets every value.
+const MAX_LOOP_TEXT: usize = 16 << 10;
+const MAX_LOOP_NODES: usize = 4096;
+
+/// Bash's special builtins: before them a prefix assignment stays in POSIX mode.
+const SPECIAL_BUILTINS: &[&str] = &[
+    ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set",
+    "shift", "times", "trap", "unset",
+];
+
+/// The options of a declaration builtin seen so far.
+struct Declaration<'s> {
+    builtin: &'s str,
+    /// `-r` or `readonly`: later assignments fail.
+    readonly: bool,
+    /// An attribute that changes what is stored (`-i`, `-l`, `-a`, …).
+    attributes: bool,
+    /// `-n`: a nameref, assignments to it set another variable.
+    nameref: bool,
+}
+
+impl<'s> Declaration<'s> {
+    fn new(builtin: &'s str) -> Self {
+        Self {
+            builtin,
+            readonly: builtin == "readonly",
+            attributes: false,
+            nameref: false,
+        }
+    }
+
+    fn option(&mut self, word: &str) {
+        // Options that change nothing about the value; for `export`, `-n` un-exports.
+        let harmless = match self.builtin {
+            "export" => "fnp",
+            "readonly" => "fp",
+            "unset" => "fvn",
+            _ => "xrgpfF",
+        };
+        for c in word.chars().skip(1) {
+            match c {
+                'r' if !matches!(self.builtin, "export" | "unset") => self.readonly = true,
+                'n' if matches!(self.builtin, "declare" | "typeset" | "local") => {
+                    self.nameref = true;
+                }
+                c if harmless.contains(c) => {}
+                _ => self.attributes = true,
+            }
+        }
+    }
+}
+
+/// Whether an assignment's value (text after shlens' unquoting, `raw` as written) is the
+/// value bash stores. Not for `$'…'` (escapes aren't decoded), `$"…"`, a quoted `~`
+/// (bash expands only an unquoted one) or `~` after `:` (bash expands it in assignments).
+fn literal_value(text: &str, raw: &str) -> bool {
+    if raw.contains("$'") || raw.contains("$\"") || text.contains(":~") {
+        return false;
+    }
+    !text.starts_with('~') || raw.starts_with('~') || raw.starts_with("${") || {
+        raw.strip_prefix('$')
+            .or_else(|| raw.strip_prefix("\"$"))
+            .is_some_and(|r| {
+                r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '{')
+            })
+    }
+}
 
 /// The command whose redirects a trailing redirect becomes (see [`attach_redirects`]).
 fn rightmost_command_mut(n: &mut Node) -> Option<&mut Node> {
