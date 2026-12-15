@@ -537,3 +537,37 @@ fn double_angle_brackets_in_the_words_of_let_and_declare() {
         assert_eq!(argvs(cmd).len(), 1, "{cmd:?}");
     }
 }
+
+#[test]
+fn a_heredoc_on_another_descriptor() {
+    let flow = shlens::parse("cat 3<<EOF\nx\nEOF");
+    let shlens::Node::Command(c) = &flow.root else {
+        panic!("{:?}", flow.root);
+    };
+    assert_eq!(c.redirects[0].fd, Some(3));
+    assert_eq!(phrases("cat 3<<EOF\nx\nEOF"), phrases("cat"));
+    let flow = shlens::parse("cat 3<<< x");
+    let shlens::Node::Command(c) = &flow.root else {
+        panic!("{:?}", flow.root);
+    };
+    assert_eq!(c.redirects[0].fd, Some(3));
+    // Not the script of `bash` or the program of `python3`: their input is elsewhere.
+    assert!(deleted("bash 3<<EOF\nrm x\nEOF").is_empty());
+    let s = &shlens::parse("python3 - 3<<EOF\nprint(1)\nEOF").steps()[0];
+    assert!(s.embedded.is_none());
+}
+
+/// bash opens the redirects of a command left to right: of two heredocs the last one
+/// is the input.
+#[test]
+fn of_two_heredocs_on_one_command_the_last_is_the_input() {
+    let cmd = "cat <<A <<B\nfirst\nA\nsecond one\nand more\nB";
+    assert_eq!(phrases(cmd), ["print 2 lines of text"]);
+    let cmd = "python3 - <<A <<B\nprint(1)\nA\nprint(2)\nB";
+    let s = &shlens::parse(cmd).steps()[0];
+    assert_eq!(s.embedded.as_ref().unwrap().source, "print(2)\n");
+    let cmd = "bash <<A <<B\nrm a\nA\nrm b\nB";
+    assert_eq!(deleted(cmd), ["b"]);
+    // A later file replaces it.
+    assert!(deleted("bash <<A < script.sh\nrm a\nA").is_empty());
+}

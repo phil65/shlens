@@ -1943,16 +1943,19 @@ impl<'a, 'c> Lower<'a, 'c> {
                     w
                 });
                 Some(Redirect {
-                    fd: None,
+                    fd: self.descriptor(n),
                     kind: RedirectKind::Heredoc,
                     target,
                     span,
                 })
             }
             "herestring_redirect" => {
-                let target = named_children(n).into_iter().next().map(|w| self.word(w));
+                let target = named_children(n)
+                    .into_iter()
+                    .find(|k| k.kind() != "file_descriptor")
+                    .map(|w| self.word(w));
                 Some(Redirect {
-                    fd: None,
+                    fd: self.descriptor(n),
                     kind: RedirectKind::Herestring,
                     target,
                     span,
@@ -1960,6 +1963,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             _ => None,
         }
+    }
+
+    /// The descriptor a redirect names (`3<<EOF`).
+    fn descriptor(&self, n: TsNode) -> Option<u32> {
+        n.child_by_field_name("descriptor")
+            .and_then(|d| self.text(d).parse().ok())
     }
 
     /// A heredoc found before parsing (see [`crate::heredoc`]); `n` is its opener.
@@ -1971,7 +1980,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             })
         };
         Redirect {
-            fd: None,
+            fd: self.descriptor(n),
             kind: RedirectKind::Heredoc,
             target: Some(Word {
                 text: h.text().into_owned(),
@@ -2631,11 +2640,8 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// Nested shell code and embedded code in other languages.
     fn specials(&mut self, cmd: &mut Command) {
-        let heredoc = cmd
-            .redirects
-            .iter()
-            .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
-            .and_then(|r| r.target.clone());
+        // The last redirect of stdin counts (`<<A <<B` reads B, `<<A < f` the file).
+        let heredoc = stdin_text(&cmd.redirects);
         self.specials_with(cmd, heredoc);
     }
 
@@ -2803,7 +2809,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // In nested code that doesn't map onto the source, a word's own text is not
         // there: decided by what the code may hold.
         let fixed = self.fixed_span.is_some();
-        if fixed && (self.src.contains("$'") || self.src.contains("$\"")) {
+        if fixed && (self.orig.contains("$'") || self.orig.contains("$\"")) {
             return None;
         }
         for w in words {
@@ -2817,10 +2823,14 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
                 continue;
             }
-            let raw = self.between(
-                w.span.start.saturating_sub(self.offset),
-                w.span.end.saturating_sub(self.offset),
-            );
+            // Spans are positions in `orig` (not in the parsed text, see `between`).
+            let raw = self
+                .orig
+                .get(
+                    w.span.start.saturating_sub(self.offset)
+                        ..w.span.end.saturating_sub(self.offset),
+                )
+                .unwrap_or("");
             if raw.contains("$'") || raw.contains("$\"") || expands_here(raw) {
                 return None;
             }

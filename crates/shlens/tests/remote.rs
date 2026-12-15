@@ -367,6 +367,11 @@ fn ansi_c_quoting_is_not_read() {
     // `$'…'` escapes are not decoded: the text there is not known.
     let s = steps("ssh web1 $'echo a\\nrm -rf /tmp/x'");
     assert_eq!(s.len(), 1);
+    // Also after a heredoc body (positions in the source past a body).
+    let s = steps("cat <<'A'\nsome text\nA\nssh web1 $'echo a\\nrm -rf /tmp/x'");
+    assert_eq!(s.len(), 2);
+    let s = steps("cat <<'A'\nsome text\nA\nssh web1 rm -rf /srv/{a,b}");
+    assert!(s.iter().all(|s| host(s).is_none()));
 }
 
 // ------------------------------------------------------------------ stdin and redirects
@@ -928,9 +933,19 @@ fn the_last_redirect_of_stdin_counts() {
         phrases(cmd).last().unwrap(),
         "delete /tmp/x (with everything inside), on `web1`"
     );
-    // Two heredocs on one line are a known limit of the parser: not complete.
+    // Of two heredocs the last one is stdin.
     let cmd = "ssh web1 <<'A' <<'B'\ncat /etc/hostname\nA\nrm -rf /tmp/x\nB";
-    assert!(!shlens::parse(cmd).complete);
+    assert!(shlens::parse(cmd).complete);
+    assert_eq!(
+        phrases(cmd).last().unwrap(),
+        "delete /tmp/x (with everything inside), on `web1`"
+    );
+    assert!(!phrases(cmd).iter().any(|p| p.contains("hostname")));
+    // A heredoc on another descriptor is no stdin.
+    let cmd = "ssh web1 3<<'A'\nrm -rf /tmp/x\nA";
+    assert!(steps(cmd).iter().all(|s| host(s).is_none()));
+    let cmd = "ssh web1 'bash -s' 3<<'A'\nrm -rf /tmp/x\nA";
+    assert!(!phrases(cmd).iter().any(|p| p.contains("/tmp/x")));
 }
 
 #[test]
