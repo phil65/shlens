@@ -503,6 +503,13 @@ fn set_switch(flags: &mut Vec<(String, Option<Word>)>, name: &str, value: &str) 
     Some(())
 }
 
+/// A switch given without a value: on, also after an earlier `--name=false`.
+fn set_on(flags: &mut Vec<(String, Option<Word>)>, name: &str) {
+    let negated = off(name);
+    flags.retain(|(f, _)| *f != negated);
+    flags.push((name.to_string(), None));
+}
+
 /// Reads options as docker, podman and Compose do (Go's pflag): `-abc` clusters,
 /// `-n5` / `-n=5` / `-n 5`, `--name=v` / `--name v`, `--force=false`, `--`. Every option
 /// must be in `tables`; flags are stored by their canonical (long) name. `interspersed`:
@@ -544,7 +551,7 @@ fn pflag<'a>(
             let (canonical, kind) = lookup(tables, &format!("--{name}"))?;
             match (kind, value) {
                 (Kind::Switch, Some(v)) => set_switch(&mut flags, canonical, v)?,
-                (Kind::Switch | Kind::Optional, None) => flags.push((canonical.into(), None)),
+                (Kind::Switch | Kind::Optional, None) => set_on(&mut flags, canonical),
                 (_, Some(v)) => flags.push((canonical.into(), Some(sub_word(w, v)))),
                 (Kind::Value, None) => {
                     flags.push((canonical.into(), Some(words.get(i)?.clone())));
@@ -564,7 +571,7 @@ fn pflag<'a>(
                     set_switch(&mut flags, canonical, v)?;
                     break;
                 }
-                (Kind::Switch | Kind::Optional, None) => flags.push((canonical.into(), None)),
+                (Kind::Switch | Kind::Optional, None) => set_on(&mut flags, canonical),
                 (_, Some(v)) => {
                     flags.push((canonical.into(), Some(sub_word(w, v))));
                     break;
@@ -1030,18 +1037,38 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             }
             delete(phrase)
         }
-        "rmi" if podman && a.has(&["--all"]) => delete("delete all images".into()),
-        "rmi" if !ops.is_empty() => delete(format!("delete {}", named("image", ops))),
-        "volume rm" if podman && a.has(&["--all"]) => delete("delete all Podman volumes".into()),
-        "network rm" | "volume rm" if !ops.is_empty() => {
-            let noun = sub.split(' ').next().unwrap_or(sub);
-            let mut phrase = format!("delete {}", named(&format!("{brand} {noun}"), ops));
-            // podman's `-f` deletes the containers that use them first (docker's only
-            // ignores missing ones).
+        // podman's `-f` of rmi, volume rm and network rm deletes the containers that use
+        // them first (docker's untags, or ignores missing ones).
+        "rmi" | "volume rm" | "network rm"
+            if !ops.is_empty() || (podman && sub != "network rm" && a.has(&["--all"])) =>
+        {
+            let every = podman && a.has(&["--all"]);
+            let mut phrase = match sub {
+                "rmi" if every => "delete all images".to_string(),
+                "rmi" => format!("delete {}", named("image", ops)),
+                _ if every => format!("delete all {brand} volumes"),
+                _ => {
+                    let noun = sub.split(' ').next().unwrap_or(sub);
+                    format!("delete {}", named(&format!("{brand} {noun}"), ops))
+                }
+            };
             if podman && a.has(&["--force"]) {
-                phrase.push_str(&format!(" and the containers that use {}", them()));
+                let them = if ops.len() == 1 && !every {
+                    "it"
+                } else {
+                    "them"
+                };
+                phrase.push_str(&format!(" and the containers that use {them}"));
             }
             delete(phrase)
+        }
+        // `--external` cleans up what storage holds without Podman knowing it, instead of
+        // the unused data (it can't be combined with `--all` and `--filter`).
+        "system prune" if podman && a.has(&["--external"]) => {
+            if a.has(&["--volumes", "--build"]) {
+                return None;
+            }
+            delete("delete the leftovers of containers and layers Podman no longer knows".into())
         }
         "system prune" if podman => {
             let mut what = vec![
@@ -1077,11 +1104,21 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
                 "delete unused {brand} data (stopped containers, unused networks, {images}, build cache{volumes})"
             ))
         }
-        "image prune" => delete(if a.has(&["-a", "--all"]) {
-            "delete all unused images".to_string()
-        } else {
-            "delete the dangling images".to_string()
-        }),
+        "image prune" => {
+            let mut phrase = if a.has(&["-a", "--all"]) {
+                "delete all unused images".to_string()
+            } else {
+                "delete the dangling images".to_string()
+            };
+            // podman's.
+            if a.has(&["--external"]) {
+                phrase.push_str(" (also those used by external containers)");
+            }
+            if a.has(&["--build-cache"]) {
+                phrase.push_str(" and the persistent build cache");
+            }
+            delete(phrase)
+        }
         "container prune" => delete("delete the stopped containers".into()),
         "network prune" => delete("delete the unused networks".into()),
         "volume prune" => delete(if a.has(&["-a", "--all"]) {
@@ -1207,6 +1244,26 @@ fn logs(a: &Args, of: &str) -> String {
     phrase
 }
 
+/// The files of this machine the options `names` name: podman's `--hosts-file` has the
+/// keywords `none` and `image`, its `--decryption-key` is `KEY[:PASSPHRASE]`.
+fn local_files(a: &Args, names: &[&str]) -> Vec<Word> {
+    a.flags
+        .iter()
+        .filter(|(f, _)| names.contains(&f.as_str()))
+        .filter_map(|(f, v)| {
+            let v = v.as_ref()?;
+            match f.as_str() {
+                "--hosts-file" if matches!(v.text.as_str(), "" | "none" | "image") => None,
+                "--decryption-key" => {
+                    let key = v.text.split(':').next().unwrap_or("");
+                    (!key.is_empty()).then(|| part(v, key))
+                }
+                _ => Some(v.clone()),
+            }
+        })
+        .collect()
+}
+
 /// The local files a new container uses: bind mounts (read, and written unless
 /// read-only; not with a remote daemon) and env and label files.
 fn container_files(
@@ -1215,9 +1272,8 @@ fn container_files(
     file_options: &[&str],
 ) -> (Vec<Target>, Vec<Target>, Vec<Word>) {
     let cx = d.cx;
-    let mut inputs: Vec<Target> = a
-        .values(file_options)
-        .into_iter()
+    let mut inputs: Vec<Target> = local_files(a, file_options)
+        .iter()
         .map(|w| cx.target(w))
         .collect();
     let mut outputs = Vec::new();
@@ -1345,14 +1401,17 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
         inputs.push(cx.target(f));
     }
     // podman's.
-    for f in a.values(&[
-        "--authfile",
-        "--build-arg-file",
-        "--cert-dir",
-        "--decryption-key",
-        "--ignorefile",
-    ]) {
-        inputs.push(cx.target(f));
+    for f in local_files(
+        a,
+        &[
+            "--authfile",
+            "--build-arg-file",
+            "--cert-dir",
+            "--decryption-key",
+            "--ignorefile",
+        ],
+    ) {
+        inputs.push(cx.target(&f));
     }
     let remote_context = context.text.contains("://") || context.text.starts_with("git@");
     let from = if context.text == "-" {
@@ -1566,7 +1625,16 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             } else {
                 "create"
             };
-            other(format!("{verb} the containers of {these}{orphans}"))
+            let category = if orphans.is_empty() {
+                Category::Other
+            } else {
+                Category::Delete
+            };
+            with(op(
+                category,
+                &format!("{verb} the containers of {these}{orphans}"),
+                &short,
+            ))
         }
         "up" => {
             let verb = if a.has(&["--build"]) {
@@ -1683,7 +1751,18 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             };
             with(op(category, &format!("{verb} {these}{orphans}"), &short))
         }
-        "create" => other(format!("create the containers of {these}{orphans}")),
+        "create" => {
+            let category = if orphans.is_empty() {
+                Category::Other
+            } else {
+                Category::Delete
+            };
+            with(op(
+                category,
+                &format!("create the containers of {these}{orphans}"),
+                &short,
+            ))
+        }
         "rm" => {
             let verb = if a.has(&["-s", "--stop"]) {
                 "stop and delete the containers"

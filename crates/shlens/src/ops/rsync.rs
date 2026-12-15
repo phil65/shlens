@@ -137,12 +137,12 @@ fn popt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
                 continue;
             }
             let rest = &cluster[pos + c.len_utf8()..];
-            // popt drops an `=` between a short option and its value.
-            let rest = rest.strip_prefix('=').unwrap_or(rest);
-            let v = if rest.is_empty() {
-                next(&mut i)?
-            } else {
-                sub_word(w, rest)
+            // popt drops an `=` between a short option and its value; `-e=` is an empty
+            // value, not the next word.
+            let v = match rest.strip_prefix('=') {
+                Some(v) => sub_word(w, v),
+                None if rest.is_empty() => next(&mut i)?,
+                None => sub_word(w, rest),
             };
             flags.push((canonical, Some(v)));
             break;
@@ -182,8 +182,10 @@ fn host(t: &str) -> &str {
 /// What the remote shell (`-e`, `RSYNC_RSH`) reads and writes here: `ssh` with options
 /// that change nothing about what runs where; `None` for anything else.
 fn remote_shell(w: &Word) -> Option<(Vec<Word>, Vec<Word>)> {
-    // rsync splits the command at spaces and honours quotes: not read here.
-    if w.dynamic || w.text.contains(['\'', '"', '\\']) {
+    // rsync splits the command at spaces and honours quotes (not read here). A tab or a
+    // line break stays inside a word (checked with rsync 3.5.2); ssh may read such a
+    // word differently than shlens does, so the command stays unknown.
+    if w.dynamic || w.text.contains(['\'', '"', '\\', '\t', '\n', '\r']) {
         return None;
     }
     let mut parts = w.text.split(' ').filter(|p| !p.is_empty());
@@ -260,16 +262,19 @@ fn rsync(cx: &Cx) -> Option<Operation> {
     if cx.cmd.env.iter().any(|a| a.name == "RSYNC_CONNECT_PROG") {
         return None;
     }
-    // Every operand must be one word whose side is known.
+    // Every operand must be one word whose side is known; the destination can't be a glob
+    // (it may be several words), nor can a single operand (`rsync dir/*` copies one match
+    // into the last) unless it is listed anyway.
     let (last, _) = operands.split_last()?;
+    let list_only = has("--list-only");
     if operands
         .iter()
         .any(|w| w.dynamic || w.text.contains(['\\', '{']))
-        || (operands.len() > 1 && last.glob)
+        || (last.glob && !list_only)
     {
         return None;
     }
-    let listing = operands.len() == 1 || has("--list-only");
+    let listing = operands.len() == 1 || list_only;
     let (sources, dst): (&[&Word], Option<&Word>) = match operands.split_last() {
         Some((d, s)) if operands.len() > 1 => (s, Some(*d)),
         _ => (&operands[..], None),
@@ -338,7 +343,7 @@ fn rsync(cx: &Cx) -> Option<Operation> {
             "--files-from" if is_remote(&v.text) => {}
             "--files-from" => reads.push(stdin_or(v)),
             "--early-input" => reads.push(cx.target(v)),
-            "--filter" => reads.extend(filter_file(v)?.map(|w| cx.target(&w))),
+            "--filter" => reads.extend(filter_file(v)?.map(|w| stdin_or(&w))),
             "--log-file" => writes.push(cx.target(v)),
             "--write-batch" if dry_run => return None,
             "--write-batch" => {
@@ -353,8 +358,9 @@ fn rsync(cx: &Cx) -> Option<Operation> {
                     continue;
                 }
                 if !v.text.starts_with(['/', '~']) {
-                    // Relative to the destination folder, or (`--partial-dir`) inside it.
-                    if name == "--partial-dir" {
+                    // Relative to the destination folder, or (`--partial-dir`, without
+                    // `..`) inside it.
+                    if name == "--partial-dir" && !v.text.split('/').any(|s| s == "..") {
                         continue;
                     }
                     return None;
@@ -515,8 +521,10 @@ fn rsync(cx: &Cx) -> Option<Operation> {
             if reads.iter().any(|t| matches!(t, Target::Path { .. })) {
                 return None;
             }
+            // The standard input stays an input.
+            reads.extend(sources_here);
             writes.extend(local_dst.map(|d| cx.target(d)));
-            (sources_here, writes)
+            (reads, writes)
         }
         _ => {
             reads.extend(sources_here);

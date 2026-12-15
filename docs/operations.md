@@ -201,8 +201,8 @@ options also after it). `--help`, or `-h` where the subcommand has no `-h` of it
 unknown, and so do podman's options that pick containers by a file, a filter or
 `--latest`, options that run another program, and `podman compose` / `podman-compose`
 (whose options depend on the provider). podman's `--all` ("delete all containers") and
-its `-f` of `volume rm` and `network rm` (which deletes the containers that use them) are
-in the phrase.
+its `-f` of `rmi`, `volume rm` and `network rm` (which deletes the containers that use
+them) are in the phrase.
 
 | Subcommands | Category | Example |
 |---|---|---|
@@ -326,7 +326,9 @@ absolute `--compare-dest`, `--copy-dest` and `--link-dest` read.
 - Unknown: an unknown option, a missing value, `-M` (an option for the other side only),
   `--only-write-batch`, `--read-batch`, daemon and server options, `RSYNC_CONNECT_PROG`, a
   dynamic operand (local or remote is not known), a brace list, `$'…'`, a glob as the
-  destination or as an option value of its own word, operands added by `xargs`, sources
+  destination (also a single glob without `--list-only`: `rsync dir/*` copies one match
+  into another) or as an option value of its own word, a tab or line break in `-e`,
+  a relative `--partial-dir` with `..`, operands added by `xargs`, sources
   on both sides or from two hosts, both sides remote, and what a step can't say: relative
   `--backup-dir`, `--temp-dir` and `--*-dest` with a local destination, files written
   besides a local `--delete` (`--log-file`), files read besides `--remove-source-files`.

@@ -454,3 +454,70 @@ fn incomplete_commands_never_fail() {
         let _ = shlens::parse(cmd).steps();
     }
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn a_single_glob_may_be_several_operands() {
+    // `dir/*` expanded to two paths copies one into the other: not a listing.
+    unknown("rsync --delete dir/*");
+    unknown("rsync *.txt");
+    // With `--list-only` it lists whatever it expands to.
+    assert_eq!(category("rsync --list-only *.txt"), Some(Category::Find));
+    // Sources may be globs.
+    assert_eq!(category("rsync *.txt web1:/srv/"), Some(Category::Send));
+}
+
+#[test]
+fn an_empty_attached_value_takes_no_word() {
+    // `-e=` is an empty remote shell; `ssh` is an operand then.
+    unknown("rsync -e= ssh src/ web1:/srv/");
+    // `-f=` is an empty rule (ignored): /etc/hosts stays a source.
+    assert_eq!(
+        phrase("rsync -f= /etc/hosts backup/"),
+        "copy /etc/hosts to backup/"
+    );
+    // `=` after a short option is dropped (`-e=ssh` is `-e ssh`).
+    assert_eq!(
+        category("rsync -e=ssh src/ web1:/srv/"),
+        Some(Category::Send)
+    );
+}
+
+#[test]
+fn partial_dir_outside_the_destination() {
+    unknown("rsync -a --partial-dir=../staging src/ dst/");
+    unknown("rsync -a --partial-dir=tmp/../../x src/ dst/");
+    assert_eq!(
+        category("rsync -a --partial-dir=.partial src/ dst/"),
+        Some(Category::Write)
+    );
+}
+
+#[test]
+fn stdin_of_options() {
+    // A merge file `-` is the input (rsync reads the rules from stdin).
+    assert_eq!(inputs("rsync -a -f 'merge -' src/ dst/")[0], Target::Stdin);
+    // `--write-batch=-` writes the files `-` and `-.sh` (checked with rsync 3.5.2).
+    assert_eq!(
+        files("rsync -a --write-batch=- src/ dst/").written,
+        [
+            "/home/me/proj/-",
+            "/home/me/proj/-.sh",
+            "/home/me/proj/dst/"
+        ]
+    );
+    // A move keeps the input as an input.
+    let i = inputs("rsync -a --remove-source-files --files-from=- src/ dst/");
+    assert!(i.contains(&Target::Stdin), "{i:?}");
+}
+
+#[test]
+fn remote_shell_with_other_whitespace() {
+    // rsync keeps a tab inside the word (`-p` gets `2222<TAB>-oX`): not read here.
+    unknown("rsync -e \"ssh -p 2222\t-oProxyCommand=sh\" src/ web1:/srv/");
+    unknown(
+        "rsync -e 'ssh -p 2222
+-oProxyCommand=sh' src/ web1:/srv/",
+    );
+}

@@ -1032,3 +1032,85 @@ fn legacy_builder() {
     );
     unknown("DOCKER_BUILDKIT=0 docker build --push -t app .");
 }
+
+// ------------------------------------------------------------------ review findings 2
+
+#[test]
+fn compose_orphans_are_deleted() {
+    assert_eq!(
+        category("docker compose create --remove-orphans"),
+        Some(Category::Delete)
+    );
+    assert_eq!(
+        category("docker compose up --no-start --remove-orphans"),
+        Some(Category::Delete)
+    );
+    assert_eq!(category("docker compose create"), Some(Category::Other));
+}
+
+#[test]
+fn podman_force_deletes_containers_too() {
+    assert_eq!(
+        phrase("podman volume rm -af"),
+        "delete all Podman volumes and the containers that use them"
+    );
+    assert_eq!(
+        phrase("podman rmi -f app"),
+        "delete the image `app` and the containers that use it"
+    );
+    assert_eq!(
+        phrase("podman rmi -af"),
+        "delete all images and the containers that use them"
+    );
+    // docker's `-f` untags; containers stay.
+    assert_eq!(phrase("docker rmi -f app"), "delete the image `app`");
+    // `--external` cleans up leftovers instead of the unused data.
+    assert_eq!(
+        phrase("podman system prune --external"),
+        "delete the leftovers of containers and layers Podman no longer knows"
+    );
+    unknown("podman system prune --external --volumes");
+    assert_eq!(
+        phrase("podman image prune --external --build-cache"),
+        "delete the dangling images (also those used by external containers) and the persistent build cache"
+    );
+}
+
+#[test]
+fn a_bare_switch_after_false_turns_it_on() {
+    assert_eq!(
+        files("docker compose exec --interactive=false -i db psql < dump.sql").read,
+        ["/srv/app/dump.sql"]
+    );
+    assert_eq!(
+        phrase("docker rm --force=false -f web"),
+        "delete the container `web` (even if running)"
+    );
+}
+
+#[test]
+fn podman_file_options() {
+    // `none` and `image` are keywords of `--hosts-file`.
+    assert_eq!(
+        files("podman run --rm --hosts-file none app").read,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        files("podman run --rm --hosts-file=image app").read,
+        Vec::<String>::new()
+    );
+    // `--decryption-key KEY:PASSPHRASE`: the key is the file.
+    assert_eq!(
+        files("podman run --rm --decryption-key key.pem:secret app").read,
+        ["/srv/app/key.pem"]
+    );
+    assert_eq!(
+        files("podman build --decryption-key=key.pem:secret .").read,
+        ["/srv/app/key.pem", "/srv/app"]
+    );
+    // `--chrootdirs` names folders inside the container.
+    assert_eq!(
+        files("podman run --rm --chrootdirs /srv/jail app").read,
+        Vec::<String>::new()
+    );
+}
