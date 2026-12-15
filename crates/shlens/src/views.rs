@@ -561,14 +561,16 @@ fn command(
     }
 }
 
-/// `find … -exec`: the inner command runs once per found file (not the body of a
-/// function named `find`).
+/// `find … -exec`, `fd -x`: the inner command runs once per found file (not the body of
+/// a function named `find`).
 pub(crate) fn runs_each(cmd: &Command) -> bool {
     cmd.name() == Some("find")
         && cmd
             .argv
             .iter()
             .any(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+        // `fd -x` / `-X`, when its commands are its inner flow.
+        || matches!(cmd.name(), Some("fd" | "fdfind")) && cmd.inner.is_some()
 }
 
 /// The groups whose result decides whether `&&` / `||` after `node` runs.

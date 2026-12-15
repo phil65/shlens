@@ -261,6 +261,8 @@ fn command(cmd: &mut Command, io: &Io) {
         .filter(|_| call.is_none())
         .and_then(|_| ops::find_each(cmd, &io));
     let ssh_io = (ssh && cmd.inner.is_some()).then(|| remote_io(cmd, &io));
+    // `fd -x`: as `find -exec`.
+    let runs_each = crate::views::runs_each(cmd);
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
         let inner_io = if call.is_some() {
@@ -272,7 +274,7 @@ fn command(cmd: &mut Command, io: &Io) {
                 stderr_to: io.stderr_to.clone(),
                 ..fresh(&io)
             }
-        } else if name == "find" {
+        } else if name == "find" || runs_each {
             Io {
                 placeholder: Some(("{}".into(), "each found file")),
                 found: each_found,
