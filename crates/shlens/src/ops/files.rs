@@ -1,6 +1,6 @@
 //! Finding, listing, creating, moving and packing files.
 
-use super::{Cx, OpExt, list, op, q, suffix};
+use super::{Cx, OpExt, Stdin, list, op, q, suffix};
 use crate::ir::{Category, Details, Matching, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -757,21 +757,44 @@ fn tar(cx: &Cx) -> Operation {
             "--exclude-from",
         ],
     );
-    let archive = a
+    // Without `-f`, or with `-f -`, the archive is stdin or stdout (GNU tar 1.35
+    // `--show-defaults`: `-f-`).
+    let file = a
         .value(&["-f", "--file"])
-        .map(|w| w.text.clone())
-        .unwrap_or_else(|| "stdin".into());
+        .filter(|w| !(w.text == "-" && !w.dynamic));
+    let archive = match file {
+        Some(w) => w.text.clone(),
+        None => match &cx.io.stdin {
+            Stdin::File(w) => w.text.clone(),
+            Stdin::Pipe => "the input".into(),
+            Stdin::Text(_) => "the given text".into(),
+            Stdin::Terminal => "stdin".into(),
+        },
+    };
     let dir = a.value(&["-C", "--directory"]).map(|w| w.text.clone());
     let files = list(a.operands.iter().map(|w| cx.show(w)).collect());
-    let archive_target = a.value(&["-f", "--file"]).map(|w| cx.target(w));
+    let archive_target = file.map(|w| cx.target(w));
+    // The archive read from stdin.
+    let archive_input = || match &archive_target {
+        Some(t) => vec![t.clone()],
+        None => vec![cx.stdin_target()],
+    };
     let (phrase, short, inputs, outputs) = if a.has(&["-c", "--create"]) {
         let ins = a.operands.iter().map(|w| cx.target(w)).collect();
-        (
-            format!("pack {files} into {archive}"),
-            format!("pack {archive}"),
-            ins,
-            archive_target.into_iter().collect(),
-        )
+        match archive_target {
+            Some(t) => (
+                format!("pack {files} into {archive}"),
+                format!("pack {archive}"),
+                ins,
+                vec![t],
+            ),
+            None => (
+                format!("pack {files} to stdout"),
+                "pack to stdout".into(),
+                ins,
+                vec![Target::Stdout],
+            ),
+        }
     } else if a.has(&["-x", "--extract", "--get"]) {
         let into = dir
             .as_deref()
@@ -785,7 +808,7 @@ fn tar(cx: &Cx) -> Operation {
         (
             format!("unpack {archive}{into}{only}"),
             format!("unpack {archive}"),
-            archive_target.into_iter().collect(),
+            archive_input(),
             dir.map(|d| {
                 vec![cx.target(&Word {
                     text: d,
@@ -800,7 +823,7 @@ fn tar(cx: &Cx) -> Operation {
         (
             format!("list the contents of {archive}"),
             format!("list {archive}"),
-            archive_target.into_iter().collect(),
+            archive_input(),
             vec![Target::Stdout],
         )
     } else if a.has(&["-r", "--append", "-u", "--update"]) {

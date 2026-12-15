@@ -73,7 +73,7 @@ Each entry of `inputs` and `outputs` has a `kind`:
 | `path` | a file or folder: `path` as written, `resolved` against the working directory, `glob`, and `dynamic` when the value is only known at runtime (`$x`) |
 | `matching` | the entries of a folder that match a filter (`find out -name '*.png'`, `rm build/*.log`): `path`, `resolved`, `patterns`, `file_type`, `recursive`, `conditions` |
 | `url` | `url` |
-| `stdin`, `stdout` | the pipeline, a heredoc or the terminal |
+| `stdin`, `stdout` | the pipeline, a heredoc or the terminal (also the archive of `tar` without `-f` or with `-f -`: "pack dir to stdout", "unpack the input") |
 
 ## git
 
