@@ -5,7 +5,7 @@
 //! `fetch`, like curl and `git push`: reading (view, list) and changing (create, merge,
 //! delete) alike; the phrase says which. Opening the browser (`--web`) is `other`.
 
-use super::git::{clone_dir, is_url, message, noted, printed, split};
+use super::git::{clone_dir, is_url, message, noted, printed};
 use super::{Args, Cx, OpExt, Stdin, list, op, q, trunc};
 use crate::ir::{Category, Operation, Target, Word};
 
@@ -23,7 +23,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 "gh version",
             ));
         }
-        "--help" => return Some(help("")),
+        "--help" | "-h" => return Some(help("")),
         "help" => {
             let topic: Vec<&str> = args[1..]
                 .iter()
@@ -39,78 +39,140 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "ext" | "extensions" => "extension",
         g => g,
     };
-    let rest = &args[1..];
-    let (sub, words): (&str, Vec<Word>) = if matches!(group, "api" | "browse" | "status") {
-        ("", rest.to_vec())
-    } else {
-        // The subcommand, after the options of the command (`gh pr -R o/r view 12`).
-        let mut i = 0;
-        loop {
-            let t = rest.get(i)?.text.as_str();
-            match t {
-                "--" => return None,
-                "--help" => return Some(help(group)),
-                "-R" | "--repo" => i += 2,
-                t if t.starts_with('-') => i += 1,
-                _ => break,
-            }
-        }
-        let mut words = rest.to_vec();
-        words.remove(i);
-        (canonical(group, &rest[i].text), words)
-    };
+    let mut words = args[1..].to_vec();
+    let mut sub = String::new();
+    if !matches!(group, "api" | "browse" | "status") {
+        let Ok(name) = take_sub(&mut words) else {
+            return Some(help(group));
+        };
+        sub = canonical(group, &name?).to_string();
+    }
+    if (group, sub.as_str()) == ("repo", "deploy-key") {
+        let Ok(action) = take_sub(&mut words) else {
+            return Some(help("repo deploy-key"));
+        };
+        sub = format!("deploy-key {}", canonical(group, &action?));
+    }
+    let sub = sub.as_str();
     let (table, handler) = lookup(group, sub)?;
-    let words = short_equals(words, table);
     let short = if sub.is_empty() {
         format!("gh {group}")
     } else {
         format!("gh {group} {sub}")
     };
-    if words
-        .iter()
-        .take_while(|w| w.text != "--")
-        .any(|w| w.text == "--help")
-    {
-        return Some(help(short.trim_start_matches("gh ")));
-    }
     let inner = Cx {
         cmd: cx.cmd,
         io: cx.io,
         name: cx.name,
         args: &words,
     };
-    let (a, after) = split(&words, table);
+    let (a, after) = read(&words, table);
+    if asks_help(&a, table) {
+        return Some(help(short.trim_start_matches("gh ")));
+    }
     let g = G {
         cx: &inner,
         a,
-        after: after.unwrap_or_default(),
+        after,
         short,
         repo_flag: table.contains(&"--repo"),
     };
     handler(&g)
 }
 
-/// `-L=5` is `-L 5` for gh (pflag), not `-L` with `=5`: split it before parsing.
-fn short_equals(words: Vec<Word>, table: &[&str]) -> Vec<Word> {
-    let mut out = Vec::with_capacity(words.len());
-    let mut options = true;
-    for w in words {
-        if w.text == "--" {
-            options = false;
+/// Options and arguments as gh reads them (cobra/pflag): the one place that decides
+/// whether a word is an option, its value or an argument. `values` lists the options
+/// that take a value; any other option is a switch (`--web`, `-sd`) or takes a value
+/// only after `=` (`-c=SHA`, `--draft=false`).
+///
+/// - `--name=value`; `--name value` when it takes one (the next word, whatever it is:
+///   `--body --help` is a body).
+/// - `-abc`: switches `-a`, `-b`, `-c` until one takes a value: the rest of the word, or
+///   the next word; `-c=value` gives any option its value.
+/// - `-` is an argument; after `--` everything is.
+fn read<'a>(words: &'a [Word], values: &[&str]) -> (Args<'a>, &'a [Word]) {
+    let mut flags = Vec::new();
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let t = w.text.as_str();
+        i += 1;
+        if t == "--" {
+            return (Args { flags, operands }, &words[i..]);
         }
-        let split = options
-            && !w.text.starts_with("--")
-            && w.text
-                .get(..2)
-                .is_some_and(|flag| table.contains(&flag) && w.text[2..].starts_with('='));
-        if split {
-            out.push(part(&w, &w.text[..2]));
-            out.push(part(&w, &w.text[3..]));
-        } else {
-            out.push(w);
+        if t.len() < 2 || !t.starts_with('-') {
+            operands.push(w);
+            continue;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            match long.split_once('=') {
+                Some((k, v)) => flags.push((format!("--{k}"), Some(part(w, v)))),
+                None if values.contains(&t) => {
+                    flags.push((t.to_string(), words.get(i).cloned()));
+                    i += 1;
+                }
+                None => flags.push((t.to_string(), None)),
+            }
+            continue;
+        }
+        let mut rest = &t[1..];
+        while let Some(c) = rest.chars().next() {
+            let name = format!("-{c}");
+            let after = &rest[c.len_utf8()..];
+            if after.len() > 1 && after.starts_with('=') {
+                flags.push((name, Some(part(w, &after[1..]))));
+                break;
+            }
+            if values.contains(&name.as_str()) {
+                if after.is_empty() {
+                    flags.push((name, words.get(i).cloned()));
+                    i += 1;
+                } else {
+                    flags.push((name, Some(part(w, after))));
+                }
+                break;
+            }
+            flags.push((name, None));
+            rest = after;
         }
     }
-    out
+    (Args { flags, operands }, &words[words.len()..])
+}
+
+/// `--help` (not `--help=false`), or `-h` where the subcommand has no `-h` of its own
+/// (pflag answers an unknown `-h` with the help).
+fn asks_help(a: &Args, values: &[&str]) -> bool {
+    a.flags.iter().any(|(f, v)| {
+        (f == "--help" && v.as_ref().is_none_or(|v| boolean(&v.text) == Some(true)))
+            || (f == "-h" && !values.contains(&"-h"))
+    })
+}
+
+/// A switch's value as pflag reads it (`strconv.ParseBool`); `None`: not a boolean (gh
+/// fails).
+fn boolean(t: &str) -> Option<bool> {
+    match t {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Takes the subcommand out of `words`: the first argument, after the options of the
+/// command (`gh pr -R o/r view 12`). `Err`: a help request for the command (`gh pr
+/// --help`, `gh pr -h`); `Ok(None)`: no subcommand.
+fn take_sub(words: &mut Vec<Word>) -> Result<Option<String>, ()> {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        match w.text.as_str() {
+            "--" => return Ok(None),
+            "--help" | "-h" => return Err(()),
+            "-R" | "--repo" => i += 2,
+            t if t.starts_with('-') && t.len() > 1 => i += 1,
+            _ => return Ok(Some(words.remove(i).text)),
+        }
+    }
+    Ok(None)
 }
 
 /// The name a subcommand goes by, for its aliases (`gh pr ls`, `gh pr co`).
@@ -193,7 +255,9 @@ fn lookup(group: &str, sub: &str) -> Option<(&'static [&'static str], Handler)> 
         ("repo", "sync") => (REPO_SYNC, repo_sync),
         ("repo", "read-file") => (REPO_READ_FILE, repo_read_file),
         ("repo", "read-dir") => (REPO_READ_DIR, repo_read_dir),
-        ("repo", "deploy-key") => (REPO_ONLY, repo_deploy_key),
+        ("repo", "deploy-key add") => (REPO_DEPLOY_KEY_ADD, deploy_key_add),
+        ("repo", "deploy-key list") => (REPO_DEPLOY_KEY_LIST, deploy_key_list),
+        ("repo", "deploy-key delete") => (REPO_ONLY, deploy_key_delete),
         ("workflow", "list") => (WORKFLOW_LIST, workflow_list),
         ("workflow", "view") => (WORKFLOW_VIEW, workflow_view),
         ("workflow", "run") => (WORKFLOW_RUN, workflow_run),
@@ -1032,16 +1096,17 @@ impl<'a> G<'_, 'a> {
             .collect()
     }
 
-    /// The last of the switches `names` is on (`--draft`, not `--draft=false`).
+    /// The last of the switches `names` is on (`--draft`, `--draft=true`; not
+    /// `--draft=0`).
     fn on(&self, names: &[&str]) -> bool {
         self.last(names)
-            .is_some_and(|v| v.is_none_or(|v| v.text != "false"))
+            .is_some_and(|v| v.is_none_or(|v| boolean(&v.text) == Some(true)))
     }
 
-    /// The last of the switches `names` is explicitly off (`--draft=false`).
+    /// The last of the switches `names` is explicitly off (`--draft=false`, `=0`, `=F`).
     fn off(&self, names: &[&str]) -> bool {
         self.last(names)
-            .is_some_and(|v| v.is_some_and(|v| v.text == "false"))
+            .is_some_and(|v| v.is_some_and(|v| boolean(&v.text) == Some(false)))
     }
 
     fn last(&self, names: &[&str]) -> Option<Option<&Word>> {
@@ -1224,6 +1289,18 @@ fn file_target(cx: &Cx, w: &Word) -> Target {
     } else {
         cx.target(w)
     }
+}
+
+/// The file an option names (`-F FILE`) as shown and as a target; `-`, or no value
+/// (tree-sitter-bash drops a `-` right before `<<EOF`), is stdin. `None`: no such option.
+fn file_option(g: &G, names: &[&str]) -> Option<(String, Target)> {
+    if !g.has(names) {
+        return None;
+    }
+    Some(match g.val(names).filter(|f| f.text != "-") {
+        Some(f) => (g.cx.show(f), g.cx.target(f)),
+        None => (stdin_name(g.cx), stdin_target(g.cx)),
+    })
 }
 
 /// The text a command posts (`-b TEXT`, `-F FILE`; `-` is stdin): the end of the
@@ -2049,13 +2126,9 @@ fn release_notes(g: &G, notes: &mut Vec<String>) -> Vec<Target> {
     if g.on(&["--generate-notes"]) {
         notes.push("generated notes".into());
     }
-    if let Some(f) = g.val(&["-F", "--notes-file"]) {
-        notes.push(if f.text == "-" {
-            format!("notes from {}", stdin_name(g.cx))
-        } else {
-            format!("notes from {}", g.cx.show(f))
-        });
-        inputs.push(file_target(g.cx, f));
+    if let Some((name, target)) = file_option(g, &["-F", "--notes-file"]) {
+        notes.push(format!("notes from {name}"));
+        inputs.push(target);
     } else if g.has(&["-n", "--notes"]) {
         notes.push("with notes".into());
     }
@@ -2396,10 +2469,10 @@ fn repo_edit(g: &G) -> Option<Operation> {
     }
     for (flag, value) in &g.a.flags {
         if let Some(feature) = flag.strip_prefix("--enable-") {
-            let verb = if value.as_ref().is_some_and(|v| v.text == "false") {
-                "disable"
-            } else {
-                "enable"
+            let verb = match value.as_ref().map(|v| boolean(&v.text)) {
+                None | Some(Some(true)) => "enable",
+                Some(Some(false)) => "disable",
+                Some(None) => continue,
             };
             notes.push(format!("{verb} {}", feature.replace('-', " ")));
         }
@@ -2519,58 +2592,36 @@ fn repo_read_dir(g: &G) -> Option<Operation> {
     Some(g.shows(phrase, &format_notes(g)))
 }
 
-/// `repo deploy-key add|list|delete`: the action is the first argument, with options of
-/// its own.
-fn repo_deploy_key(g: &G) -> Option<Operation> {
-    let action = g.a.operands.first()?;
-    let pos = g.cx.args.iter().position(|w| std::ptr::eq(w, *action))?;
-    let mut words = g.cx.args.to_vec();
-    words.remove(pos);
-    let table = match action.text.as_str() {
-        "add" => REPO_DEPLOY_KEY_ADD,
-        "list" | "ls" => REPO_DEPLOY_KEY_LIST,
-        "delete" => REPO_ONLY,
-        _ => return None,
-    };
-    let cx = Cx {
-        cmd: g.cx.cmd,
-        io: g.cx.io,
-        name: g.cx.name,
-        args: &words,
-    };
-    let (a, after) = split(&words, table);
-    let d = G {
-        cx: &cx,
-        a,
-        after: after.unwrap_or_default(),
-        short: g.short.clone(),
-        repo_flag: true,
-    };
-    let at = d.at(None);
-    Some(match action.text.as_str() {
-        "add" => {
-            let key = d.arg(0);
-            let mut notes = Vec::new();
-            if d.on(&["-w", "--allow-write"]) {
-                notes.push("with write access".to_string());
-            }
-            if let Some(t) = d.text(&["-t", "--title"]) {
-                notes.push(format!("title {}", q(&t)));
-            }
-            let what = key.map_or("a deploy key".to_string(), |k| {
-                format!("the deploy key {}", d.cx.show(k))
-            });
-            d.changes(format!("add {what}{at}"), &notes)
-                .inputs(key.map(|k| vec![file_target(d.cx, k)]).unwrap_or_default())
-        }
-        "delete" => {
-            let what = d.arg(0).map_or("a deploy key".to_string(), |k| {
-                format!("the deploy key {}", k.text)
-            });
-            d.changes(format!("delete {what}{at}"), &[])
-        }
-        _ => d.shows(format!("list the deploy keys{at}"), &format_notes(&d)),
-    })
+fn deploy_key_add(g: &G) -> Option<Operation> {
+    let key = g.arg(0);
+    let mut notes = Vec::new();
+    if g.on(&["-w", "--allow-write"]) {
+        notes.push("with write access".to_string());
+    }
+    if let Some(t) = g.text(&["-t", "--title"]) {
+        notes.push(format!("title {}", q(&t)));
+    }
+    let what = key.map_or("a deploy key".to_string(), |k| {
+        format!("the deploy key {}", g.cx.show(k))
+    });
+    Some(
+        g.changes(format!("add {what}{}", g.at(None)), &notes)
+            .inputs(key.map(|k| vec![file_target(g.cx, k)]).unwrap_or_default()),
+    )
+}
+
+fn deploy_key_list(g: &G) -> Option<Operation> {
+    Some(g.shows(
+        format!("list the deploy keys{}", g.at(None)),
+        &format_notes(g),
+    ))
+}
+
+fn deploy_key_delete(g: &G) -> Option<Operation> {
+    let what = g.arg(0).map_or("a deploy key".to_string(), |k| {
+        format!("the deploy key {}", k.text)
+    });
+    Some(g.changes(format!("delete {what}{}", g.at(None)), &[]))
 }
 
 // ------------------------------------------------------------------ gh api
@@ -2594,17 +2645,7 @@ fn api(g: &G) -> Option<Operation> {
     let mut notes = Vec::new();
     let graphql = endpoint.text == "graphql";
     let phrase = if graphql {
-        let query = fields
-            .iter()
-            .find_map(|w| w.text.strip_prefix("query="))
-            .map(str::trim);
-        match query {
-            Some(qy) if qy.starts_with("mutation") => {
-                format!("send a GraphQL mutation to the GitHub API: {}", q(qy))
-            }
-            Some(qy) => format!("query the GitHub GraphQL API: {}", q(qy)),
-            None => "query the GitHub GraphQL API".into(),
-        }
+        graphql_phrase(g, input, &mut notes)
     } else {
         format!(
             "call the GitHub API: {method} {}",
@@ -2639,12 +2680,7 @@ fn api(g: &G) -> Option<Operation> {
             }
         }
     }
-    for w in &fields {
-        if let Some((_, f)) = w.text.split_once("=@") {
-            let file = part(w, f);
-            inputs.push(file_target(g.cx, &file));
-        }
-    }
+    inputs.extend(field_files(g));
     notes.extend(format_notes(g));
     if g.on(&["-i", "--include"]) {
         notes.push("with the response headers".into());
@@ -2658,6 +2694,91 @@ fn api(g: &G) -> Option<Operation> {
         o
     } else {
         o.outputs(vec![Target::Stdout])
+    })
+}
+
+/// The file a typed field reads (`-F key=@file`, `@-`: stdin); `-f` fields and other
+/// values are sent as written.
+fn field_file(w: &Word) -> Option<Word> {
+    let (_, value) = w.text.split_once('=')?;
+    let path = value.strip_prefix('@').filter(|p| !p.is_empty())?;
+    Some(part(w, path))
+}
+
+/// What the typed fields (`-F/--field`) of `gh api` and `gh workflow run` read.
+fn field_files(g: &G) -> Vec<Target> {
+    g.a.values(&["-F", "--field"])
+        .iter()
+        .filter_map(|w| field_file(w))
+        .map(|f| file_target(g.cx, &f))
+        .collect()
+}
+
+/// `gh api graphql`: a query only when its text says so; a text from a file, stdin or a
+/// variable, or one that mentions `mutation` past its start, is just a request.
+fn graphql_phrase(g: &G, input: bool, notes: &mut Vec<String>) -> String {
+    // Raw fields are set first, typed ones after them; the last `query` wins.
+    let field =
+        g.a.values(&["-f", "--raw-field"])
+            .into_iter()
+            .map(|w| (false, w))
+            .chain(
+                g.a.values(&["-F", "--field"])
+                    .into_iter()
+                    .map(|w| (true, w)),
+            )
+            .rfind(|(_, w)| w.text.split_once('=').is_some_and(|(k, _)| k == "query"));
+    let mut text = None;
+    if let Some((typed, w)) = field {
+        match field_file(w).filter(|_| typed) {
+            Some(f) => notes.push(format!(
+                "query from {}",
+                if f.text == "-" {
+                    stdin_name(g.cx)
+                } else {
+                    g.cx.show(&f)
+                }
+            )),
+            None if !w.dynamic && !input => {
+                text = w.text.split_once('=').map(|(_, v)| v);
+            }
+            None => {}
+        }
+    }
+    let request = "send a GraphQL request to the GitHub API";
+    let Some(text) = text else {
+        return request.into();
+    };
+    let start = graphql_start(text);
+    if start.is_empty() {
+        return request.into();
+    }
+    if start.starts_with("mutation") && !start[8..].starts_with(is_name_char) {
+        format!("send a GraphQL mutation to the GitHub API: {}", q(start))
+    } else if mentions_mutation(text) || start.starts_with("subscription") {
+        format!("{request}: {}", q(start))
+    } else {
+        format!("query the GitHub GraphQL API: {}", q(start))
+    }
+}
+
+/// A GraphQL document past its leading whitespace and `#` comments.
+fn graphql_start(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while rest.starts_with('#') {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+    }
+    rest
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The word `mutation` anywhere in a document.
+fn mentions_mutation(text: &str) -> bool {
+    text.match_indices("mutation").any(|(i, _)| {
+        !text[..i].ends_with(is_name_char) && !text[i + 8..].starts_with(is_name_char)
     })
 }
 
@@ -2716,7 +2837,7 @@ fn workflow_run(g: &G) -> Option<Operation> {
             .collect();
         notes.push(format!("inputs {}", list(keys)));
     }
-    let mut inputs = Vec::new();
+    let mut inputs = field_files(g);
     if g.on(&["--json"]) {
         notes.push(format!("inputs as JSON from {}", stdin_name(g.cx)));
         inputs.push(stdin_target(g.cx));
@@ -2929,15 +3050,11 @@ fn variable_get(g: &G) -> Option<Operation> {
 /// `secret set` / `variable set`.
 fn set_value(g: &G, noun: &str) -> Operation {
     let scope = scope(g);
-    if let Some(f) = g.val(&["-f", "--env-file"]) {
-        let from = if f.text == "-" {
-            stdin_name(g.cx)
-        } else {
-            g.cx.show(f)
-        };
+    // `--env-file` and `--no-store` exclude each other: gh refuses the pair.
+    if let Some((from, target)) = file_option(g, &["-f", "--env-file"]) {
         return g
             .changes(format!("set the {noun}s from {from}{scope}"), &[])
-            .inputs(vec![file_target(g.cx, f)]);
+            .inputs(vec![target]);
     }
     let name = g
         .arg(0)
@@ -3102,17 +3219,30 @@ fn gist_create(g: &G) -> Option<Operation> {
     )
 }
 
+/// `gh gist edit ID [FILE]`: FILE (`-` stdin) is the new content of the file `-f`
+/// picks, or of the one `-a NAME` adds; without FILE, `-a NAME` reads NAME and an edit
+/// opens an editor.
 fn gist_edit(g: &G) -> Option<Operation> {
+    let mut phrase = format!("edit {}", gist_ref(g.arg(0)));
     let mut notes = Vec::new();
     let mut inputs = Vec::new();
-    if let Some(f) = g.arg(1) {
-        notes.push(format!("file {}", f.text));
-    } else if let Some(f) = g.text(&["-f", "--filename"]) {
+    let source = g.arg(1);
+    if let Some(src) = source {
+        if src.text == "-" {
+            phrase.push_str(&format!(" with the text of {}", stdin_name(g.cx)));
+        } else {
+            phrase.push_str(&format!(" with the text of {}", g.cx.show(src)));
+        }
+        inputs.push(file_target(g.cx, src));
+    }
+    if let Some(f) = g.text(&["-f", "--filename"]) {
         notes.push(format!("file {f}"));
     }
     if let Some(a) = g.val(&["-a", "--add"]) {
         notes.push(format!("add {}", g.cx.show(a)));
-        inputs.push(file_target(g.cx, a));
+        if source.is_none() {
+            inputs.push(g.cx.target(a));
+        }
     }
     if let Some(r) = g.text(&["-r", "--remove"]) {
         notes.push(format!("remove {r}"));
@@ -3120,10 +3250,7 @@ fn gist_edit(g: &G) -> Option<Operation> {
     if g.has(&["-d", "--desc"]) {
         notes.push("description".into());
     }
-    Some(
-        g.changes(format!("edit {}", gist_ref(g.arg(0))), &notes)
-            .inputs(inputs),
-    )
+    Some(g.changes(phrase, &notes).inputs(inputs))
 }
 
 fn gist_delete(g: &G) -> Option<Operation> {
@@ -3178,21 +3305,9 @@ fn browse(g: &G) -> Option<Operation> {
         (Some(p), _) => format!("{p} of {whole}"),
         (None, Some(w)) => match number(w) {
             Some(n) => format!("issue or pull request {n}{of}"),
-            None => {
-                let mut what = format!("{}{of}", w.text);
-                if let Some(b) = g.text(&["-b", "--branch"]) {
-                    what.push_str(&format!(" on branch {b}"));
-                }
-                // `-c` takes a value only after `=`; alone it is the last commit.
-                if let Some(c) = g.text(&["--commit", "-c"]) {
-                    what.push_str(&format!(" at commit {c}"));
-                } else if g.on(&["-c", "--commit"]) {
-                    what.push_str(" at the last commit");
-                }
-                what
-            }
+            None => format!("{}{of}{}", w.text, browse_at(g)),
         },
-        (None, None) => whole,
+        (None, None) => format!("{whole}{}", browse_at(g)),
     };
     if g.on(&["-n", "--no-browser"]) {
         return Some(printed(
@@ -3202,6 +3317,21 @@ fn browse(g: &G) -> Option<Operation> {
         ));
     }
     Some(g.web(&what))
+}
+
+/// " on branch b", " at commit c": `-c` takes a value only after `=` (`-c=SHA`);
+/// alone it is the last commit.
+fn browse_at(g: &G) -> String {
+    let mut at = String::new();
+    if let Some(b) = g.text(&["-b", "--branch"]) {
+        at.push_str(&format!(" on branch {b}"));
+    }
+    if let Some(c) = g.text(&["--commit", "-c"]) {
+        at.push_str(&format!(" at commit {c}"));
+    } else if g.on(&["-c", "--commit"]) {
+        at.push_str(" at the last commit");
+    }
+    at
 }
 
 fn status(g: &G) -> Option<Operation> {

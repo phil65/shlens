@@ -1131,3 +1131,199 @@ fn odd_argv_survives() {
         }
     }
 }
+
+/// Review findings (Gemini 4 Neon, 2026-12-15): options are read the way gh (pflag)
+/// reads them, once, before anything looks at them.
+#[test]
+fn help_only_where_gh_reads_the_flag() {
+    // The value of an option, not a help request.
+    assert_eq!(
+        phrase("gh pr comment 12 --body --help"),
+        "comment on pull request 12: `--help`"
+    );
+    assert_eq!(
+        category("gh pr comment 12 --body --help"),
+        Some(Category::Fetch)
+    );
+    assert_eq!(
+        phrase("gh issue create -t --help -b x"),
+        "create an issue: `--help`"
+    );
+    assert_eq!(
+        phrase("gh pr merge 12 --squash -b --help"),
+        "merge pull request 12 (squash)"
+    );
+    assert_eq!(phrase("gh secret set KEY -b --help"), "set the secret KEY");
+    assert_eq!(
+        phrase("gh api repos/o/r/issues -f x=--help"),
+        "call the GitHub API: POST repos/o/r/issues (fields x)"
+    );
+    // `-h` is help where the subcommand has no `-h` of its own (pflag), also in a cluster.
+    assert_eq!(phrase("gh pr view 12 -h"), "show help for gh pr view");
+    assert_eq!(phrase("gh pr merge 12 -sh"), "show help for gh pr merge");
+    assert_eq!(phrase("gh pr -h"), "show help for gh pr");
+    assert_eq!(phrase("gh pr view --help=false 12"), "show pull request 12");
+}
+
+#[test]
+fn graphql_is_a_query_only_when_the_text_says_so() {
+    assert_eq!(
+        phrase("gh api graphql --input q.json"),
+        "send a GraphQL request to the GitHub API (body from q.json)"
+    );
+    assert_eq!(
+        phrase("gh api graphql -F query=@m.graphql"),
+        "send a GraphQL request to the GitHub API (query from m.graphql)"
+    );
+    assert_eq!(
+        files("gh api graphql -F query=@m.graphql").read,
+        ["/repo/m.graphql"]
+    );
+    assert_eq!(
+        phrase("gh api graphql -f query='# close it\nmutation { x }'"),
+        "send a GraphQL mutation to the GitHub API: `mutation { x }`"
+    );
+    // The last `query` wins, and `-F` fields are applied after `-f` ones.
+    assert_eq!(
+        phrase("gh api graphql -f query='{ viewer { login } }' -f query='mutation { x }'"),
+        "send a GraphQL mutation to the GitHub API: `mutation { x }`"
+    );
+    assert_eq!(
+        phrase("gh api graphql -F query='mutation { x }' -f query='{ a }'"),
+        "send a GraphQL mutation to the GitHub API: `mutation { x }`"
+    );
+    assert_eq!(
+        phrase("gh api graphql -f query='# only a comment'"),
+        "send a GraphQL request to the GitHub API"
+    );
+    assert_eq!(
+        phrase("gh api graphql -f query=\"$Q\""),
+        "send a GraphQL request to the GitHub API"
+    );
+    assert_eq!(
+        phrase("gh api graphql -f query='{ a { mutation } }'"),
+        "send a GraphQL request to the GitHub API: `{ a { mutation } }`"
+    );
+    assert_eq!(
+        phrase("gh api graphql -f query='fragment f on User { login } query { viewer { ...f } }'"),
+        "query the GitHub GraphQL API: `fragment f on User { login } query { viewer { .…`"
+    );
+}
+
+#[test]
+fn switches_read_like_pflag_booleans() {
+    for off in ["0", "f", "F", "false", "False", "FALSE"] {
+        assert_eq!(
+            phrase(&format!("gh pr create --dry-run={off} -t Ship")),
+            "create a pull request: `Ship`"
+        );
+        assert_eq!(
+            phrase(&format!("gh release edit v1 --draft={off}")),
+            "publish release v1"
+        );
+    }
+    assert_eq!(
+        category("gh pr create --dry-run=0 -t Ship"),
+        Some(Category::Fetch)
+    );
+    assert_eq!(
+        phrase("gh pr create -w=false -t x"),
+        "create a pull request: `x`"
+    );
+    assert_eq!(
+        phrase("gh pr view 12 --web=T"),
+        "open pull request 12 in the browser"
+    );
+    assert_eq!(
+        phrase("gh secret set T -b v --no-store=0"),
+        "set the secret T"
+    );
+    assert_eq!(
+        phrase("gh issue develop 12 --list=0"),
+        "create a branch for issue 12"
+    );
+    assert_eq!(
+        phrase("gh pr merge 12 --disable-auto=0"),
+        "merge pull request 12"
+    );
+    assert_eq!(
+        phrase("gh repo edit --enable-wiki=0"),
+        "change the settings of the current repository (disable wiki)"
+    );
+}
+
+#[test]
+fn an_option_value_is_never_split() {
+    assert_eq!(
+        phrase("gh pr close -c -c=12 99"),
+        "close pull request 99 (comment `-c=12`)"
+    );
+    assert_eq!(phrase("gh secret set -b -b=FOO BAR"), "set the secret BAR");
+    assert_eq!(
+        phrase("gh repo deploy-key add -t=ci key.pub"),
+        "add the deploy key key.pub (title `ci`)"
+    );
+}
+
+#[test]
+fn files_read_by_fields() {
+    // `-f` sends the text as it is; only `-F` reads `@file` (`@-`: stdin).
+    assert!(
+        files("gh api repos/o/r/issues -f body=@octocat")
+            .read
+            .is_empty()
+    );
+    assert!(!inputs("echo x | gh api repos/o/r/issues -f body=@-").contains(&Target::Stdin));
+    assert!(
+        files("gh api repos/o/r/issues -F body='ref=@main'")
+            .read
+            .is_empty()
+    );
+    assert!(inputs("echo x | gh api repos/o/r/issues -F body=@-").contains(&Target::Stdin));
+    assert_eq!(
+        files("gh workflow run deploy.yml -F payload=@data.json").read,
+        ["/repo/data.json"]
+    );
+    // `gh gist edit ID [FILE]`: FILE is the new content (`-` stdin); `-f` picks the file
+    // in the gist; `-a NAME` reads NAME unless FILE is given.
+    assert_eq!(
+        phrase("gh gist edit abc -f config.json local.json"),
+        "edit gist abc with the text of local.json (file config.json)"
+    );
+    assert_eq!(
+        files("gh gist edit abc -f config.json local.json").read,
+        ["/repo/local.json"]
+    );
+    assert_eq!(files("gh gist edit abc -a new.txt").read, ["/repo/new.txt"]);
+    assert_eq!(
+        files("gh gist edit abc -a new.txt src.txt").read,
+        ["/repo/src.txt"]
+    );
+    assert!(inputs("echo x | gh gist edit abc -").contains(&Target::Stdin));
+}
+
+#[test]
+fn browse_commit_and_branch() {
+    assert_eq!(
+        phrase("gh browse src/main.rs -c=abc1234"),
+        "open src/main.rs at commit abc1234 in the browser"
+    );
+    assert_eq!(
+        phrase("gh browse -b main"),
+        "open the repository on branch main in the browser"
+    );
+    assert_eq!(
+        phrase("gh browse -c"),
+        "open the repository at the last commit in the browser"
+    );
+}
+
+#[test]
+fn stdin_before_a_heredoc() {
+    let notes = "gh release create v1 -F - <<'EOF'\nnotes\nEOF";
+    assert_eq!(phrase(notes), "publish release v1 (notes from the input)");
+    assert!(inputs(notes).contains(&Target::Stdin));
+    let env = "gh secret set -f - <<'EOF'\nA=1\nEOF";
+    assert_eq!(phrase(env), "set the secrets from the input");
+    assert!(inputs(env).contains(&Target::Stdin));
+}

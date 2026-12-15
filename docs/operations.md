@@ -82,8 +82,11 @@ remote given as one.
 
 `gh` (the GitHub CLI) is described per subcommand, with the options of each from
 `gh <command> <subcommand> --help`; an unknown command or subcommand (`gh codespace`,
-`gh project`, an extension) stays unknown. `--help` anywhere before `--` shows help and
-changes nothing. The repository of `-R/--repo` (also before the subcommand:
+`gh project`, an extension) stays unknown. Options are read the way gh (pflag) reads
+them: a value option takes the next word whatever it is (`--body --help` is a body),
+`-L5`, `-L=5`, `--limit=5` and clusters (`-sd`) work, and switches take pflag's booleans
+(`--draft=false`, `=0`, `=F` turn them off). `--help`, or `-h` where the subcommand has
+no `-h` of its own, shows help and changes nothing. The repository of `-R/--repo` (also before the subcommand:
 `gh pr -R o/r view 12`), of `GH_REPO` or of a URL argument
 (`https://github.com/o/r/pull/12`) is named in the phrase ("in o/r"). `--json`, `--jq` and
 `--template` are noted.
@@ -102,9 +105,12 @@ changes nothing. The repository of `-R/--repo` (also before the subcommand:
 Everything that talks to GitHub is `fetch`, like curl and `git push`: reading and changing
 alike, the phrase says which ("show", "list" or "merge", "delete", "publish"). `gh api`
 names the method (`GET`, `POST` once fields `-f/-F` or `--input` are given, or `-X`) and
-the endpoint as written (`{owner}/{repo}` placeholders stay); `gh api graphql` shows the
-query. Targets are only what is certain: the files gh reads (`--body-file`, `-F` of
+the endpoint as written (`{owner}/{repo}` placeholders stay). `gh api graphql` is "query"
+only when the text of the last `query` field is known and never says `mutation`; a
+mutation is named, and a text from a file, stdin or a variable is just a request.
+Targets are only what is certain: the files gh reads (`--body-file`, `-F` of
 `pr`/`issue` subcommands, `--notes-file`, release assets, `gh api --input` and
-`-F key=@file`, `secret set -f`, `repo create --source`, `gist create` files; `-` is
+`-F key=@file` (also of `workflow run`; `-f` sends `@file` as text), `secret set -f`,
+`gist edit ID FILE`, `repo create --source`, `gist create` files; `-` is
 stdin) and writes (`release download -D/-O`, `run download -D`, `repo read-file -o`, the
 folder `repo clone` and `gist clone` create), and the URL of `repo clone URL`.
