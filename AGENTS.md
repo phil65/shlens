@@ -75,6 +75,13 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Everything after `<<'EOF'` on its line (`> f`, `2>&1 | tail`, `&& x`) lands inside the
   heredoc node, sometimes as an ERROR: `heredoc_line` parses that rest again as `: <rest>`
   and puts the command in place of `:`. Errors there don't make the flow incomplete.
+- `a | b | c && d` parses as `a | ((b | c) && d)`: `splice_tail` moves the stages in
+  front of the list onto its first command. `! a | b` negates the first stage: the
+  pipeline is negated instead.
+- Lists nest left-associatively (`a && b && c` is two lists deep): `Lower::list` lowers a
+  chain in a loop. The flow tree is at most `MAX_DEPTH` (128) deep, chain links
+  included; what lies deeper stays unparsed and makes the flow incomplete
+  (`tests/robustness.rs` runs every view on a 1 MiB stack).
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
   `complete = false`).
 
@@ -84,8 +91,12 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - `parse()` never fails or panics, also on every prefix of a command (streaming input);
   `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
 - Phrases: English, lowercase, verb first, values in backticks, paths as written.
-  Unknown commands get no operation (rendered as "run `cmd`"). New commands: add a handler
+  Unknown commands get no operation (rendered as "run `cmd`"), unless a redirect names a
+  file they read or write (`ops::unknown`). New commands: add a handler
   in the matching `ops/*.rs` and a case in `tests/cases.rs`.
+- Public types are `#[non_exhaustive]` (new categories and fields are no breaking change).
+  Spans are UTF-8 bytes in Rust; the bindings get the JSON from `analyze_json`, which
+  converts them to what the host language indexes strings by (`Offsets`).
 - IR / view types derive `serde` + `schemars`; tagged enum variants carry
   `#[schemars(title = "…")]` so the Python models get readable class names.
 

@@ -4,24 +4,12 @@
 use pyo3::prelude::*;
 
 /// Parses `source` and returns the flow with all views as one JSON string:
-/// `{"flow", "steps", "graph", "files", "summary", "render", "mermaid"}`.
+/// `{"flow", "steps", "graph", "files", "summary", "render", "mermaid"}`. Span positions
+/// count code points, as a Python `str` does.
 #[pyfunction]
 #[pyo3(signature = (source, cwd = None))]
 fn analyze(py: Python<'_>, source: &str, cwd: Option<&str>) -> String {
-    py.detach(|| {
-        let flow = shlens::parse_with(source, cwd);
-        let steps = flow.steps();
-        let value = serde_json::json!({
-            "graph": flow.graph(),
-            "files": flow.files(),
-            "summary": flow.summary(),
-            "render": flow.render(),
-            "mermaid": flow.mermaid(),
-            "steps": steps,
-            "flow": flow,
-        });
-        value.to_string()
-    })
+    py.detach(|| shlens::analyze_json(source, cwd, shlens::Offsets::Chars))
 }
 
 /// The JSON Schema of the flow and its views, as a JSON string.

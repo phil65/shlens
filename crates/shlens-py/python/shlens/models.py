@@ -244,7 +244,9 @@ class RedirectKind(StrEnum):
 
 class Span(BaseModel):
     """
-    Byte range into the source command.
+    A range in the source command. Positions count in what the language indexes strings
+    by, so `source[start..end]` is the text: UTF-8 bytes in Rust and in the JSON of the
+    command line, code points in Python, UTF-16 code units in JavaScript.
     """
 
     end: int
@@ -315,6 +317,29 @@ class Word(BaseModel):
     text: str
     """
     The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
+    """
+
+
+class Wrapper(BaseModel):
+    """
+    A command that runs another one: `xargs`, `timeout 30`, `sudo -u www`, `env`, `nohup`,
+    `time`, `nice`, `exec`, `command`, `builtin`.
+    """
+
+    args: list[Word]
+    """
+    Its own options and arguments (`30` for `timeout 30`, `-u` and `www` for
+    `sudo -u www`).
+    """
+    name: str
+    """
+    `xargs`, `timeout`, `sudo`, …
+    """
+    note: str | None = None
+    """
+    What it changes about the command, as the phrases say it: "as root", "for at most
+    30 seconds". `None` when there is nothing to add (`command`, `env FOO=1`), and for
+    `xargs`, which the operation's own phrase covers ("each listed file").
     """
 
 
@@ -609,7 +634,7 @@ class Step(BaseModel):
     """
     The source text of the step.
     """
-    wrappers: list[str]
+    wrappers: list[Wrapper]
     """
     Wrappers removed from the front (`xargs`, `timeout`, …).
     """
@@ -714,9 +739,9 @@ class Command(BaseModel):
     """
     `$(…)` and `<(…)` inside the arguments, as nested flows.
     """
-    wrappers: list[str]
+    wrappers: list[Wrapper]
     """
-    Wrappers in front of the command, outermost first (e.g. `["xargs"]`).
+    Wrappers in front of the command, outermost first (`sudo`, `timeout 30`, `xargs`).
     """
 
 

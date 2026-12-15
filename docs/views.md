@@ -11,15 +11,15 @@
 | `id` | the command's number, in source order; 0 for a part that could not be parsed |
 | `group` | the numbered step it belongs to; the stages of a pipeline share it |
 | `phrase`, `short` | the text to show, and a compact form for summaries |
-| `op` | the [operation](operations.md); null for unknown commands and unparsed parts |
+| `op` | the [operation](operations.md); null for unparsed parts and for unknown commands (unless a redirect names a file they read or write) |
 | `condition` | how it is reached, see below |
 | `blocks` | enclosing blocks, outermost first: `loop`, `loop_condition`, `if_condition`, `if_body`, `else`, `case_arm`, `subshell`, `background`, `function`, `substitution` (`$(…)`), `inner` (`sh -c`, `find -exec`) |
-| `argv`, `wrappers` | name and arguments, and the wrappers removed in front of them (`xargs`, `timeout`, …) |
+| `argv`, `wrappers` | name and arguments, and the wrappers removed in front of them (`xargs`, `timeout 30`, `sudo`, …), each with its `name`, its `args` and the `note` it adds to the phrase ("as root") |
 | `cwd` | the directory it runs in, as far as known: starts at the `cwd` given to `parse()`; null without one until a `cd` |
 | `embedded` | code in a heredoc or `-c` argument: `language` and `source` |
 | `negated` | `! cmd`: the exit status is inverted |
 | `opaque` | true for a part that could not be parsed |
-| `text`, `span` | the source text and its byte range |
+| `text`, `span` | the source text and its range in the command: `source[span.start:span.end]` in Python, `source.slice(span.start, span.end)` in JavaScript, UTF-8 bytes in Rust and in the JSON of the command line |
 
 `condition.kind` is one of:
 

@@ -230,7 +230,9 @@ export interface SeqNode {
   type: "seq";
 }
 /**
- * Byte range into the source command.
+ * A range in the source command. Positions count in what the language indexes strings
+ * by, so `source[start..end]` is the text: UTF-8 bytes in Rust and in the JSON of the
+ * command line, code points in Python, UTF-16 code units in JavaScript.
  *
  * This interface was referenced by `Analysis`'s JSON-Schema
  * via the `definition` "Span".
@@ -313,9 +315,9 @@ export interface Command {
    */
   substitutions: Node[];
   /**
-   * Wrappers in front of the command, outermost first (e.g. `["xargs"]`).
+   * Wrappers in front of the command, outermost first (`sudo`, `timeout 30`, `xargs`).
    */
-  wrappers: string[];
+  wrappers: Wrapper[];
 }
 /**
  * A shell word.
@@ -456,6 +458,30 @@ export interface Redirect {
    * File name, fd number (for `>&`), or herestring value.
    */
   target?: Word | null;
+}
+/**
+ * A command that runs another one: `xargs`, `timeout 30`, `sudo -u www`, `env`, `nohup`,
+ * `time`, `nice`, `exec`, `command`, `builtin`.
+ *
+ * This interface was referenced by `Analysis`'s JSON-Schema
+ * via the `definition` "Wrapper".
+ */
+export interface Wrapper {
+  /**
+   * Its own options and arguments (`30` for `timeout 30`, `-u` and `www` for
+   * `sudo -u www`).
+   */
+  args: Word[];
+  /**
+   * `xargs`, `timeout`, `sudo`, …
+   */
+  name: string;
+  /**
+   * What it changes about the command, as the phrases say it: "as root", "for at most
+   * 30 seconds". `None` when there is nothing to add (`command`, `env FOO=1`), and for
+   * `xargs`, which the operation's own phrase covers ("each listed file").
+   */
+  note?: string | null;
 }
 /**
  * `( … )`: runs in a subshell, directory changes inside don't leak out.
@@ -646,7 +672,7 @@ export interface Step {
   /**
    * Wrappers removed from the front (`xargs`, `timeout`, …).
    */
-  wrappers: string[];
+  wrappers: Wrapper[];
 }
 /**
  * Body of a `for` / `while` / `until` loop.

@@ -1383,7 +1383,6 @@ name = "shlens-py"
 version = "0.2.1"
 dependencies = [
  "pyo3",
- "serde_json",
  "shlens",
  "shlens-cli",
 ]
@@ -1392,7 +1391,6 @@ dependencies = [
 name = "shlens-wasm"
 version = "0.2.1"
 dependencies = [
- "serde_json",
  "shlens",
  "wasm-bindgen",
 ]

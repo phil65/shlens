@@ -22,12 +22,31 @@ def test_parse_returns_flow_with_views() -> None:
     assert isinstance(steps[1].condition, models.OnSuccessCondition)
     assert isinstance(steps[2].condition, models.PipeCondition)
     assert steps[2].condition.from_ == steps[1].id
-    assert steps[2].wrappers == ["xargs"]
+    assert [w.name for w in steps[2].wrappers] == ["xargs"]
     op = steps[2].op
     assert op is not None
     assert op.category == shlens.Category.edit
     assert isinstance(op.details, models.ReplaceDetails)
     assert (op.details.pattern, op.details.replacement) == ("old_name", "new_name")
+
+
+def test_spans_index_the_python_string() -> None:
+    src = 'echo "Grüße 🎉" && rm -rf build && sh -c "ls ö"'
+    steps = shlens.parse(src).steps()
+    assert [s.argv[0] for s in steps] == ["echo", "rm", "sh", "ls"]
+    for step in steps:
+        assert src[step.span.start : step.span.end] == step.text
+
+
+def test_wrappers_and_redirects_of_unknown_commands() -> None:
+    flow = shlens.parse("sudo timeout 30 git log > out.txt")
+    step = flow.steps()[0]
+    assert [(w.name, w.note) for w in step.wrappers] == [
+        ("sudo", "as root"),
+        ("timeout", "for at most 30 seconds"),
+    ]
+    assert step.phrase == "run `git log`, save to out.txt, as root, for at most 30 seconds"
+    assert flow.files().written == ["out.txt"]
 
 
 def test_files_and_graph() -> None:

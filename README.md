@@ -142,11 +142,13 @@ details    per-category fields: pattern, replacement, query, language, …
 
 Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bash)
 (grep, rg, sed, awk, jq, yq, xan, sqlite3, find, xargs, tar, curl, python3, …), plus shell
-builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`, `env` and
-`time` are unwrapped and described by the command they run; `sh -c '…'`, `bash <<EOF`
-and `find -exec` are parsed as nested flows. Unknown commands keep their argv and no
-operation (shown as "run `git push`"). Code in heredocs and `python -c` is kept as
-embedded code with its language.
+builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`, `env`,
+`sudo` and `time` are unwrapped and described by the command they run; one that changes
+how it runs adds a note (`sudo rm -rf x`: "delete x (with everything inside), as root").
+`sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows. Unknown commands
+keep their argv and no operation (shown as "run `git push`"); when a redirect names a file
+(`git log > out.txt`), they get an operation with that file as output. Code in heredocs
+and `python -c` is kept as embedded code with its language.
 
 The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
 `files()` are resolved against where each command actually runs.

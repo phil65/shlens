@@ -3,7 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Byte range into the source command.
+/// A range in the source command. Positions count in what the language indexes strings
+/// by, so `source[start..end]` is the text: UTF-8 bytes in Rust and in the JSON of the
+/// command line, code points in Python, UTF-16 code units in JavaScript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Span {
     pub start: usize,

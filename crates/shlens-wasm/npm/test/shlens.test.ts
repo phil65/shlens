@@ -19,6 +19,22 @@ test("parse returns the flow with its views", () => {
   });
 });
 
+test("spans index the JavaScript string", () => {
+  const src = 'echo "Grüße 🎉" && rm -rf build && sh -c "ls ö"';
+  const steps = parse(src).steps();
+  expect(steps.map((s) => s.argv[0])).toEqual(["echo", "rm", "sh", "ls"]);
+  for (const step of steps) expect(src.slice(step.span.start, step.span.end)).toBe(step.text);
+});
+
+test("wrappers are structured", () => {
+  const step = parse("sudo timeout 30 git log > out.txt").steps()[0];
+  expect(step.wrappers.map((w) => [w.name, w.note])).toEqual([
+    ["sudo", "as root"],
+    ["timeout", "for at most 30 seconds"],
+  ]);
+  expect(step.phrase).toBe("run `git log`, save to out.txt, as root, for at most 30 seconds");
+});
+
 test("files and graph resolve against cwd", () => {
   const flow = parse("echo x > a.txt && sort a.txt > b.txt && rm a.txt", "/repo");
   expect(flow.files()).toEqual({
