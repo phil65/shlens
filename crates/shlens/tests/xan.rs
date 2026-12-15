@@ -123,6 +123,9 @@ fn partition_writes_one_file_per_value() {
     // A template with a folder writes elsewhere.
     unknown("xan partition -f '../{}.csv' country people.csv");
     unknown("xan split -f 'out/{}.csv' big.csv");
+    // xan refuses a template without exactly one `{}`.
+    unknown("xan partition -f fixed.csv country people.csv");
+    unknown("xan split -f 'a{}{}.csv' big.csv");
 }
 
 #[test]
@@ -139,9 +142,28 @@ fn parallel_map_writes_next_to_each_input() {
         files(cmd),
         io(&["data/a.csv", "b.csv"], &["data/a_freq.csv", "b_freq.csv"])
     );
-    let plain = "xan p map '{}.copy.csv' orders.csv";
-    assert_eq!(category(plain), Some(Category::Write));
-    assert_eq!(files(plain), io(&["orders.csv"], &["orders.copy.csv"]));
+    // `{}` is the name up to its first dot, also an empty one; `..` is followed.
+    assert_eq!(
+        files("xan p map '{}_m.csv' -H 'cat' data/.hidden.csv data/b.x.csv"),
+        io(
+            &["data/.hidden.csv", "data/b.x.csv"],
+            &["data/_m.csv", "data/b_m.csv"]
+        )
+    );
+    assert_eq!(
+        files("xan p map '../{}.up.csv' -P slice data/a.csv"),
+        io(&["data/a.csv"], &["a.up.csv"])
+    );
+    // An absolute template is the path itself.
+    let mut abs = io(&["data/a.csv"], &[]);
+    abs.written = vec!["/out/a.csv".to_string()];
+    assert_eq!(files("xan p map '/out/{}.csv' -P slice data/a.csv"), abs);
+    // xan refuses a template without exactly one `{}`, and `map` without preprocessing.
+    unknown("xan p map '{}-{}.csv' -P slice a.csv");
+    unknown("xan p map 'fixed.csv' -P slice a.csv");
+    unknown("xan p map '{}.copy.csv' orders.csv");
+    // A `~` is no home folder to xan: not described.
+    unknown("xan p map '~/{}.csv' -P slice a.csv");
 }
 
 #[test]
@@ -282,10 +304,73 @@ fn unknown_subcommands_and_options() {
 
 #[test]
 fn a_glob_may_shift_the_operands() {
-    unknown("xan join id *.csv id orders.csv");
-    // As the last operand it stays one file pattern.
+    // One more file would make it `<columns1> <input1> <columns2> <input2>`.
+    unknown("xan join id *.csv orders.csv");
+    // With more files no usage line fits (xan refuses): one file, a glob input.
+    assert_eq!(
+        category("xan join id *.csv id orders.csv"),
+        Some(Category::Query)
+    );
+    // The last operand too, when more words fit another slot or usage line.
+    unknown("xan select {name,secret.csv}");
+    unknown("xan pivot {country,'shell(\"id\")',data.csv}");
+    unknown("xan join id a.csv {id2,b.csv}");
+    unknown("xan search *.txt");
+    // Option values: the extra words become operands.
+    unknown("xan sort -o *.csv");
+    unknown("xan head -l {5,secret.csv}");
+    unknown("xan head -l{5,secret.csv}");
+    unknown("xan pivot -g {g,country,'shell(\"id\")',data.csv}");
+    // Where more words would only make xan refuse, or stay files of `[<inputs>...]`.
     assert_eq!(category("xan count data/*.csv"), Some(Category::Query));
     assert_eq!(category("xan cat rows parts/*.csv"), Some(Category::Query));
+    assert_eq!(
+        files("xan sort -o sorted_*.csv people.csv"),
+        io(&["people.csv"], &["sorted_*.csv"])
+    );
+    assert_eq!(
+        category("xan map '{a: 1, b: 2} as m' people.csv"),
+        Some(Category::Query)
+    );
+    unknown("xan map '{a: 1, b: 2} as m'");
+}
+
+#[test]
+fn bare_names_are_columns_calls_are_calls() {
+    // `x | shell` reads the column `shell` (xan: cannot find column "shell"); a call
+    // needs parentheses, also through the pipe or as a method.
+    for cmd in [
+        "xan eval '\"echo hi\" | shell(_)'",
+        "xan eval '\"echo hi\".shell()'",
+        "xan map 'cmd_col | Shell (_) as out' jobs.csv",
+        "xan map 'map(cmds, c => shell(c)) as out' jobs.csv",
+        "xan scrape -e 'h1 {t: text; u: attr(\"x\") | shell(_)}' page.html",
+    ] {
+        assert_eq!(category(cmd), Some(Category::RunCode), "{cmd}");
+    }
+    assert_eq!(
+        category("xan map 'path | read(_) as txt' files.csv"),
+        Some(Category::Query)
+    );
+    assert!(phrase("xan map 'path | read(_) as txt' files.csv").contains("reads files"));
+}
+
+#[test]
+fn scrape_builtin_comes_first() {
+    // docopt takes the first usage line: `urls` is the scraper (xan prints `path,url`),
+    // the `-e` expression is still checked (`article` evaluates it).
+    query(
+        "xan scrape -e 'h1 {t: text}' urls page.html",
+        "scrape `urls` from page.html",
+        &["page.html"],
+    );
+    assert_eq!(
+        category("xan scrape article -e 'h1 {t: attr(\"x\") | shell(_)}' page.html"),
+        Some(Category::RunCode)
+    );
+    // Quoting is not known: `{…,…}` may be a brace list, whose words would be more
+    // documents here.
+    unknown("xan scrape -e 'h1 {t: text, shell(_)}' page.html");
 }
 
 #[test]

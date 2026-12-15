@@ -19,7 +19,7 @@
 
 use super::system::{help_op, version_op};
 use super::{Cx, OpExt, Stdin, list, op, q, suffix};
-use crate::ir::{Category, Details, Operation, Target, Word};
+use crate::ir::{Category, Details, Operation, Span, Target, Word};
 use crate::path;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -48,11 +48,11 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     if name == "help" && rest.is_empty() {
         return Some(help_op("xan"));
     }
-    let (flags, operands) = parse(rest, &spec)?;
+    let (flags, operands, split_values) = parse(rest, &spec)?;
     if flags.iter().any(|(f, _)| f == "-h" || f == "--help") {
         return Some(help_op(&format!("xan {}", first.text)));
     }
-    let pos = assign(spec.usage, &operands, &flags)?;
+    let pos = assign(spec.usage, &operands, &flags, &split_values, cx.cmd.span)?;
     let x = X {
         cx,
         name,
@@ -641,8 +641,10 @@ type Flags = Vec<(String, Option<Word>)>;
 /// options anywhere, `--` ends them, `-` is an operand. `None` for an option the
 /// subcommand doesn't have (also one only known at runtime), a switch given a value, a
 /// value missing.
-fn parse<'a>(words: &'a [Word], spec: &Spec) -> Option<(Flags, Vec<&'a Word>)> {
+fn parse<'a>(words: &'a [Word], spec: &Spec) -> Option<(Flags, Vec<&'a Word>, Vec<usize>)> {
     let mut flags: Flags = Vec::new();
+    // Where the extra words of an option value that may split would stand.
+    let mut split_values = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;
     let mut only_operands = false;
@@ -663,9 +665,18 @@ fn parse<'a>(words: &'a [Word], spec: &Spec) -> Option<(Flags, Vec<&'a Word>)> {
                 None => (t.to_string(), None),
             };
             match (spec.takes_value(&name)?, attached) {
-                (true, Some(v)) => flags.push((name, Some(v))),
+                (true, Some(v)) => {
+                    if may_split(&v) {
+                        split_values.push(operands.len());
+                    }
+                    flags.push((name, Some(v)));
+                }
                 (true, None) => {
-                    flags.push((name, Some(words.get(i)?.clone())));
+                    let v = words.get(i)?;
+                    if may_split(v) {
+                        split_values.push(operands.len());
+                    }
+                    flags.push((name, Some(v.clone())));
                     i += 1;
                 }
                 (false, Some(_)) => return None,
@@ -678,18 +689,22 @@ fn parse<'a>(words: &'a [Word], spec: &Spec) -> Option<(Flags, Vec<&'a Word>)> {
             let name = format!("-{c}");
             if spec.takes_value(&name)? {
                 let attached = &rest[at + c.len_utf8()..];
-                if attached.is_empty() {
-                    flags.push((name, Some(words.get(i)?.clone())));
+                let v = if attached.is_empty() {
                     i += 1;
+                    words.get(i - 1)?.clone()
                 } else {
-                    flags.push((name, Some(part(w, attached))));
+                    part(w, attached)
+                };
+                if may_split(&v) {
+                    split_values.push(operands.len());
                 }
+                flags.push((name, Some(v)));
                 break;
             }
             flags.push((name, None));
         }
     }
-    Some((flags, operands))
+    Some((flags, operands, split_values))
 }
 
 /// A value attached to its option's word.
@@ -702,21 +717,42 @@ fn part(w: &Word, text: &str) -> Word {
     }
 }
 
-/// A word the shell may turn into several (or none): a glob, a brace list.
+/// A word the shell may turn into several: a glob, a brace list. (A variable is one
+/// word, as everywhere in shlens.)
+/// Quoting is not known (`'{a,b}'` reads like `{a,b}`): any `{…}` with a `,` or `..`
+/// inside counts.
 fn may_split(w: &Word) -> bool {
-    w.glob || (w.text.contains('{') && (w.text.contains(',') || w.text.contains("..")))
+    if w.glob {
+        return true;
+    }
+    let mut opens = Vec::new();
+    for (i, c) in w.text.char_indices() {
+        match c {
+            '{' => opens.push(i),
+            '}' => {
+                if let Some(start) = opens.pop() {
+                    let inside = &w.text[start + 1..i];
+                    if inside.contains(',') || inside.contains("..") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
+
+/// Stands for an extra word in [`assign`]: it fits any slot, also a literal.
+const EXTRA: &str = "\0";
 
 /// The operands by name, from the first usage line they fit (docopt's rule): its
 /// literals match, the options it requires are given (and, for a `!` line, no others),
-/// and the count fits. A word that may become several (`*.csv`) may only stand last, or
-/// among the operands of a `[<x>...]`: elsewhere it would shift the ones after it.
-fn assign<'a>(
-    usage: &[&'static str],
-    operands: &[&'a Word],
-    flags: &Flags,
-) -> Option<Vec<(&'static str, &'a Word)>> {
-    'lines: for line in usage {
+/// and the count fits. Also: the line's index, and where its `[<x>...]` starts.
+type Fit<'a> = (usize, Vec<(&'static str, &'a Word)>, Option<usize>);
+
+fn fit<'a>(usage: &[&'static str], operands: &[&'a Word], flags: &Flags) -> Option<Fit<'a>> {
+    'lines: for (index, line) in usage.iter().enumerate() {
         let (strict, line) = match line.strip_prefix('!') {
             Some(l) => (true, l),
             None => (false, *line),
@@ -724,7 +760,7 @@ fn assign<'a>(
         let mut out = Vec::new();
         let mut rest = operands.iter().copied();
         let mut required: Vec<&str> = Vec::new();
-        let mut many_from = operands.len().saturating_sub(1);
+        let mut many_from = None;
         for el in line.split_whitespace() {
             if el.starts_with('-') {
                 let names: Vec<&str> = el.split('|').collect();
@@ -733,7 +769,7 @@ fn assign<'a>(
                 }
                 required.extend(names);
             } else if let Some(name) = el.strip_prefix("[<").and_then(|e| e.strip_suffix(">...]")) {
-                many_from = out.len();
+                many_from = Some(out.len());
                 out.extend(rest.by_ref().map(|w| (name, w)));
             } else if let Some(name) = el.strip_prefix("[<").and_then(|e| e.strip_suffix(">]")) {
                 if let Some(w) = rest.next() {
@@ -747,7 +783,10 @@ fn assign<'a>(
             } else {
                 let alts = el.trim_start_matches('(').trim_end_matches(')');
                 match rest.next() {
-                    Some(w) if !w.dynamic && alts.split('|').any(|a| a == w.text) => {
+                    Some(w)
+                        if w.text == EXTRA
+                            || (!w.dynamic && alts.split('|').any(|a| a == w.text)) =>
+                    {
                         out.push(("", w));
                     }
                     _ => continue 'lines,
@@ -759,16 +798,49 @@ fn assign<'a>(
         {
             continue;
         }
-        if operands
-            .iter()
-            .enumerate()
-            .any(|(i, w)| i < many_from && may_split(w))
-        {
-            return None;
-        }
-        return Some(out);
+        return Some((index, out, many_from));
     }
     None
+}
+
+/// The operands by name ([`fit`]). A word the shell may turn into several — an operand,
+/// or an option's value, whose extra words become operands where it stands — must not
+/// change what xan does: with one to five more words there, no usage line may fit, or
+/// they stay among the files of the same line's `[<x>...]`. Otherwise `None`.
+fn assign<'a>(
+    usage: &[&'static str],
+    operands: &[&'a Word],
+    flags: &Flags,
+    split_values: &[usize],
+    span: Span,
+) -> Option<Vec<(&'static str, &'a Word)>> {
+    let (line, out, many_from) = fit(usage, operands, flags)?;
+    let extra = Word {
+        text: EXTRA.into(),
+        dynamic: false,
+        glob: false,
+        span,
+    };
+    // (where the extra words go, whether they stay files of the `[<x>...]`)
+    let mut splits: Vec<(usize, bool)> = operands
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| may_split(w))
+        .map(|(i, _)| (i + 1, many_from.is_some_and(|m| i >= m)))
+        .collect();
+    splits.extend(split_values.iter().map(|&at| (at, false)));
+    for (at, in_many) in splits {
+        for n in 1..=5 {
+            let mut more: Vec<&Word> = operands.to_vec();
+            more.splice(at..at, std::iter::repeat_n(&extra, n));
+            if let Some((other, _, _)) = fit(usage, &more, flags)
+                && !(in_many && other == line)
+            {
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 // ------------------------------------------------------------------ describing
@@ -1581,10 +1653,11 @@ fn scrape(x: &X) -> Option<D> {
 }
 
 /// The folder `split` and `partition` write into (`-O`, else the current one), as shown
-/// and as a target. `None` when the file name template has a folder of its own.
+/// and as a target. `None` when the file name template has a folder of its own, or not
+/// exactly one `{}` (xan refuses it).
 fn folder(x: &X) -> Option<(String, Target)> {
     if x.value(&["-f", "--filename"])
-        .is_some_and(|t| t.dynamic || t.text.contains('/'))
+        .is_some_and(|t| t.dynamic || t.text.contains('/') || t.text.matches("{}").count() != 1)
     {
         return None;
     }
@@ -1665,8 +1738,16 @@ fn parallel(x: &X) -> Option<D> {
             x.q("column")
         ),
         _ => {
-            // `map`: a file next to each input, named by the template.
+            // `map`: a file next to each input, named by the template. xan refuses a
+            // template without exactly one `{}`, and `map` without preprocessing.
             let t = x.one("template")?;
+            if t.dynamic
+                || t.text.matches("{}").count() != 1
+                || t.text.starts_with('~')
+                || !x.has(&["-P", "--preprocess", "-H", "--shell-preprocess", "--run"])
+            {
+                return None;
+            }
             let mut d = D::new(
                 Category::Write,
                 format!("write {} next to each of {files}", q(&t.text)),
@@ -1682,33 +1763,34 @@ fn parallel(x: &X) -> Option<D> {
     Some(preprocessed(x, d))
 }
 
-/// The files `parallel map` writes, for the inputs whose names are known: in the
-/// input's folder, named by the template with `{}` as the input's name up to its first
-/// dot.
+/// The files `parallel map` writes, for the inputs whose names are known: the template
+/// (exactly one `{}`, which stands for the input's name up to its first dot, also an
+/// empty one) joined to the input's folder, so an absolute template stays as it is.
+/// xan resolves the input's links first: a linked file writes next to its target, which
+/// shlens can't see.
 fn mapped(x: &X, template: &Word, inputs: &[&Word]) -> Vec<Target> {
-    if template.dynamic || !template.text.contains("{}") {
-        return Vec::new();
-    }
     inputs
         .iter()
         .filter(|w| !w.dynamic && !w.glob && !is_dash(w))
-        .filter_map(|w| {
+        .map(|w| {
             let (dir, file) = match w.text.rsplit_once('/') {
+                Some(("", f)) => (Some("/"), f),
                 Some((d, f)) => (Some(d), f),
                 None => (None, w.text.as_str()),
             };
-            let stem = file.split('.').next().filter(|s| !s.is_empty())?;
+            let stem = file.split('.').next().unwrap_or_default();
             let name = template.text.replacen("{}", stem, 1);
             let text = match dir {
-                Some(d) => format!("{d}/{name}"),
+                _ if name.starts_with('/') => name,
+                Some(d) => format!("{}/{name}", d.trim_end_matches('/')),
                 None => name,
             };
-            Some(x.cx.target(&Word {
+            x.cx.target(&Word {
                 text,
                 dynamic: false,
                 glob: false,
                 span: template.span,
-            }))
+            })
         })
         .collect()
 }

@@ -399,8 +399,9 @@ and `--profile` (read and written), `route --body-file`. A screenshot or PDF wit
 `xan` (the CSV toolkit) is described per subcommand, with the options and usage lines of
 `xan <command> --help` (0.61.0): options anywhere, no abbreviations, the first usage line
 that fits the operands decides which one is a table. An option or subcommand not in them,
-a glob that could shift the operands after it, operands added by `xargs` and an
-expression only known at runtime leave it unknown.
+a glob or brace list (also as an option's value) whose extra words would fit another slot
+or usage line, operands added by `xargs` and an expression only known at runtime leave it
+unknown.
 
 | Subcommands | Category | Example |
 |---|---|---|
