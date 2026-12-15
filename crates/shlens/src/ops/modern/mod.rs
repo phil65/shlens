@@ -12,6 +12,7 @@ mod data;
 mod files;
 mod run;
 mod search;
+mod trash;
 
 use super::search::{attached_value, next_value};
 use super::system::{help_op, version_op};
@@ -41,6 +42,11 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "hyperfine" => run::hyperfine(cx),
         "watchexec" => run::watchexec(cx),
         "just" => run::just(cx),
+        "zoxide" => trash::zoxide(cx),
+        "z" | "zi" => trash::z(cx),
+        "trash" | "trash-put" => trash::trash(cx),
+        "rip" => trash::rip(cx),
+        "ouch" => trash::ouch(cx),
         _ => None,
     }
 }

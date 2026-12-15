@@ -233,7 +233,7 @@ with `playwright-cli` ("click the element `e12` in the browser"; see
 [Operations](https://phil65.github.io/shlens/operations/#browser)).
 The modern replacements of the classic tools are described like them: fd, eza / exa,
 lsd, bat, dust, dua, duf, procs, tokei, sd, choose, jaq, hexyl, delta, difft, rga,
-ast-grep, xh, hyperfine, watchexec and just ("find
+ast-grep, xh, hyperfine, watchexec, just, zoxide (`z`), trash, rip and ouch ("find
 `.rs` files under src", "replace `foo` with `bar` in src/main.rs"; see
 [Operations](https://phil65.github.io/shlens/operations/#modern-tools)).
 

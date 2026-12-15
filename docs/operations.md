@@ -500,6 +500,9 @@ commands, leave the command unknown.
 | `hyperfine` (1.19.0) | `run_code` | `hyperfine -p 'make clean' make`: "benchmark `make`, running `make clean` before each run" |
 | `watchexec` (2.9.1) | `run_code` | `watchexec -w src -e rs cargo test`: "run `cargo test` each time a `.rs` file under src changes" |
 | `just` (1.59.0) | `run_code` (recipes, `-c`, `--choose`, `--evaluate`, which runs the backticks); `print` / `read` for `--list`, `--summary`, `--show`, `--dump`, `--variables`; `edit` for `--fmt` and `--edit`, `write` for `--init`; `other` for `-n` and `--fmt --check` | `just test`: "run the recipe `test` of the justfile" |
+| `zoxide` (0.9.7), `z` / `zi` | `navigate` (`z`, `zi`); `find` (`query`); `write` (`add`, `remove`, `import`, `edit`: the database); `print` (`init`) | `z proj`: "go to the folder zoxide finds for `proj`" |
+| `trash` / `trash-put`, `rip` | `delete` (the files moved to the trash); `rip -d`: `delete`; `rip -u`: `write` | `trash old.log`: "move old.log to the trash" |
+| `ouch` (0.8.3) | `archive`; `delete` with `decompress -r` (the archive) | `ouch c src out.zip`: "pack src into out.zip"; `ouch d a.zip`: "unpack a.zip into the current folder" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
@@ -540,6 +543,16 @@ takes the next word when it is no option: `watchexec -c make` is an invalid `--c
 mode, unknown. just takes the words from the first argument on as recipes and their
 arguments (`NAME=VALUE` before them are overrides); `--dotenv-command` runs a command, `-f`
 and `--dotenv-path` are read. `WATCHEXEC_*` and `JUST_*` variables leave the command
-unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
+unknown.
+
+`z` changes to a folder only zoxide's database knows; `zi` and `zoxide query -i` / `edit`
+run fzf, and `_ZO_FZF_OPTS` / `FZF_DEFAULT_OPTS` (fzf options can run commands) leave them
+unknown. `trash` is several tools (trash-cli, trashy, macOS, the npm package): files and
+the `rm`-style switches they all take are described; a first operand that is a trashy
+subcommand (`put`, `list`, `empty`, `restore`, …) and any other option leave it unknown.
+`rip` reads the options rm-improved 0.13 and rip2 share; rip2's subcommands
+(`graveyard`, `completions`) are files for rip: unknown. `ouch compress` packs every
+operand but the last into the last; `decompress` writes into `--dir` or the current
+folder. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
 instead when there is one), `eza --color-scale` (any number of values), `tokei -i`, `dua`
 `diff` / `stacks` / `flamegraph` / `completions` / `config`, `fd --gen-completions`.
