@@ -76,17 +76,23 @@ A value is known after a plain assignment (also `export`, `local`, `declare`,
 `$P`, `${P}`, `"$P/…"`, `${P:-x}`. shlens leaves a word dynamic when it is not sure:
 
 - the value comes from the environment, `$(…)`, arithmetic or an unknown variable;
-  special variables (`PATH`, `HOME`, `IFS`, `PWD`, `$1`, `$?`, …) are never followed;
+  special variables (`PATH`, `HOME`, `IFS`, `PWD`, `$?`, …) are never followed, and the
+  arguments (`$1`, `"$@"`) only in a function call, after `set --` and in
+  `sh -c '…' NAME ARGS…` (see
+  [Functions](https://phil65.github.io/shlens/views/#functions));
 - `P=x cmd` sets `P` for `cmd` only; `read`, `unset`, `for P in`, `getopts`,
   `mapfile`, `printf -v`, `((P++))`, `${P:=x}` and attributes (`declare -i`, `-n`)
   change a value in ways shlens doesn't follow;
-- after a branch or loop that assigns it (`if`, `case`, `a && P=x`, `while`), after
-  `eval`, `source`, a function call or a command whose name is a variable; arithmetic
+- after a branch or loop that assigns it (`if`, `case`, `a && P=x`, `while`; not
+  `cd DIR && P=x`: the flow counts on the `cd`, as for the directory), after `eval`,
+  `source`, a function call that is not followed or a command whose name is a variable
+  only known at runtime; arithmetic
   naming a variable whose value may be an expression (`A=$(…); ((A))`: bash evaluates
   it, and it may assign);
 - inside a loop that may change how a later round reads values (it defines a function,
-  sets an attribute, uses `trap`, `eval` or `read "$V"`), inside a function body (it
-  runs when called) and in code run by another shell (`sh -c '…'`, `ssh host '…'`,
+  sets an attribute, uses `trap`, `eval` or `read "$V"`), in the steps of a function's
+  definition (they run when called; a call runs them with the values of that time) and
+  in code run by another shell (`sh -c '…'`, `ssh host '…'`,
   where a value set outside is not known and one set inside stays there); a subshell,
   pipeline stage, `$(…)` or background job sees the values, but what it sets stays
   there;
@@ -94,6 +100,31 @@ A value is known after a plain assignment (also `export`, `local`, `declare`,
   changed; other expansions (`${#P}`, `${P%x}`, `${!P}`) stay as written.
 
 <!-- --8<-- [end:variables] -->
+
+## Functions
+
+<!-- --8<-- [start:functions] -->
+
+A function the command defines is shown with its steps under "define the function f:".
+A call runs the body again, as the call's inner flow, with the variables and working
+directory of that moment and the call's arguments as `$1`, `$2`, … (`"$@"` is one word
+per argument): `chk() { curl -s "$1" | jq . > out.json; }; chk a; chk b` is "call the
+function `chk` with `a`:" followed by "fetch a" and "pretty-print JSON, save to
+out.json", then the same for `b`. The body runs in the calling shell: a `cd` or an
+assignment in it stays after the call (not a `local` or `declare` one, and not when the
+call runs in a subshell: `f | cat`, `f &`, `$(f)`, `( f )`, a body in `( … )`).
+`return` ends the body. A function shadows a command of the same name (`echo() { …; }`);
+`command f`, `builtin f` and wrappers that run a program (`sudo f`, `env f`, `xargs f`)
+don't call it, `time f` and `! f` do. `sh -c '…' NAME ARGS…` gets NAME as `$0` and ARGS as
+`$1`, …; a nested shell (`sh -c`, `bash <<EOF`, `ssh host '…'`) doesn't see the
+functions defined outside.
+
+A call is not followed, and afterwards no variable and no working directory is known,
+when the function is not certain at that point (defined or unset under a condition, in a
+loop, in a subshell, by `eval` or `source`; a command name only known at runtime), and
+past the limits for recursion and for the work calls may add in one command.
+
+<!-- --8<-- [end:functions] -->
 
 ## Python
 
@@ -209,7 +240,8 @@ Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exe
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python
 version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").
-`sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows, and so is
+`sh -c '…'`, `bash <<EOF`, `find -exec` and calls of the command's own functions (see
+[Functions](https://phil65.github.io/shlens/views/#functions)) are parsed as nested flows, and so is
 `ssh host '…'`: the text the shell there parses, with each step marked as running there
 ("delete cache (with everything inside), on `web1`"; a wrapper named `ssh`). Its paths are
 not files of this machine: `files()` leaves them out; `scp` uploads (`send`, the local

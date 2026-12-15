@@ -155,15 +155,30 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Variables (`vars.rs`, used by `parse.rs`): `Lower` keeps a table of the variables
   with a known literal value (`Lower::vars`, saved and restored with the working
   directory around subshells, `$(…)`, background jobs; a pipeline, a branch, a loop and
-  a chain after `&&`/`||` forget what they set, `Vars::forget_since`) and puts a value
+  a chain after `&&`/`||` forget what they set, `Vars::forget_since`, except a chain of
+  links the flow counts on, `cd DIR && P=x`, `Lower::premise`) and puts a value
   into `Word.text` where a later word expands it (`Lower::value_of`). Rule: when in
   doubt, the word stays dynamic (a wrong value makes shlens state something false about
   a command). Every rule has a test for the case where the value must not be used
   (`tests/variables.rs`); values, names and substituted bytes are capped. Function
-  bodies and loops that may change how a later round reads values use none
-  (`in_function`, `VarFlags::suspended`). Accepted gap: arithmetic naming a variable
-  this flow never set, whose value from the environment is an assignment expression
-  (`((A))` with `A='P=2'` exported).
+  bodies lowered for their definition and loops that may change how a later round reads
+  values use none (`in_function`, `VarFlags::suspended`). Accepted gap: arithmetic naming
+  a variable this flow never set, whose value from the environment is an assignment
+  expression (`((A))` with `A='P=2'` exported).
+- Functions (`Lower::call`, `tests/functions.rs`): `Vars` also holds the functions
+  defined so far (`Defined::Known` with the definition's text, or `Uncertain`, logged
+  like variables so that branches, loops and `&&` / `||` make theirs uncertain) and the
+  positional parameters (`Params`: `$1`…, `$#`, `"$@"` as one word per argument
+  (`Lower::all_args`), `$0`, `$FUNCNAME`). A call parses the definition's text again and
+  lowers its body in a `Lower` sharing the shell state (variables, directory, functions;
+  its own `Frame`: locals, `return`), as the call's `inner`; the steps' spans point into
+  the definition (several calls share them: never key anything by span alone). The call
+  ids go to `annotate` through `Io::calls` (the phrase, and no handler of that name). A
+  call that is not followed (uncertain, past `CALL_BUDGET` / `MAX_CALLS` / the depth
+  budget, or a body that hits the depth budget, which is undone) forgets every variable
+  and function and sets the directory to `$PWD` (`Lower::unknown_call`). `sh -c CODE
+  NAME ARGS…` and `bash -s ARGS…` pass their parameters to the nested flow
+  (`Lower::shell_params`).
 - Phrases: English, lowercase, verb first, values in backticks, paths as written.
   Unknown commands get no operation (rendered as "run `cmd`"), unless a redirect names a
   file they read or write (`ops::unknown`). New commands: add a handler
