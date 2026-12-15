@@ -284,7 +284,7 @@ impl Builder<'_> {
                 }
                 for s in &cmd.substitutions {
                     let f = self.node(s);
-                    let span = crate::parse::node_span(s);
+                    let span = s.span();
                     let text = self.flow.source.get(span.start..span.end).unwrap_or("");
                     let label = if text.starts_with("<(") {
                         "<(…)"

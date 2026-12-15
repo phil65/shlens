@@ -12,6 +12,7 @@ use crate::ops::{self, trunc};
 
 /// One command of the flow, flattened.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Step {
     /// The command id (unique, source order); 0 for unparsed parts.
     pub id: usize,
@@ -80,6 +81,7 @@ pub(crate) fn opaque_phrase(text: &str) -> String {
 /// How a step is reached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Condition {
     /// The first step of its block.
     #[schemars(title = "StartCondition")]
@@ -101,6 +103,7 @@ pub enum Condition {
 /// A block enclosing steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Block {
     /// Body of a `for` / `while` / `until` loop.
     #[schemars(title = "LoopBlock")]
@@ -443,7 +446,7 @@ fn command(
             Condition::Start,
             Block::Substitution {
                 of: cmd.id,
-                span: crate::parse::node_span(s),
+                span: s.span(),
             },
             blocks,
             out,
@@ -539,6 +542,7 @@ fn last_id(node: &Node) -> Option<usize> {
 
 /// Paths touched by the flow, resolved against each command's working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Files {
     pub read: Vec<String>,
     pub written: Vec<String>,
@@ -602,12 +606,14 @@ fn in_function(s: &Step) -> bool {
 
 /// Data flow between steps.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Graph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<Edge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct GraphNode {
     /// The step id.
     pub id: usize,
@@ -617,6 +623,7 @@ pub struct GraphNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Edge {
     pub from: usize,
     pub to: usize,
@@ -627,6 +634,7 @@ pub struct Edge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum EdgeKind {
     /// stdout → stdin (`|`).
     Pipe,

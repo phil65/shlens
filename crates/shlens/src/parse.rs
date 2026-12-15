@@ -111,7 +111,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             let kind = child.kind();
             if kind == "&" {
                 if let Some(last) = items.pop() {
-                    let span = node_span(&last);
+                    let span = last.span();
                     items.push(Node::Background {
                         body: Box::new(last),
                         span,
@@ -309,7 +309,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 "&&" | "||" | ";" | "\n" => op = Some(child.kind()),
                 "&" => {
                     if let Some(prev) = result.take() {
-                        let span = node_span(&prev);
+                        let span = prev.span();
                         result = Some(Node::Background {
                             body: Box::new(prev),
                             span,
@@ -324,8 +324,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                         (None, _) => node,
                         (Some(left), o) => {
                             let span = Span {
-                                start: node_span(&left).start,
-                                end: node_span(&node).end,
+                                start: left.span().start,
+                                end: node.span().end,
                             };
                             match o {
                                 Some("||") => Node::Or {
@@ -1383,9 +1383,7 @@ fn splice_pipeline(mut stages: Vec<Node>, group: usize, negated: bool, span: Spa
         }
     }
     new_stages.extend(stages);
-    let start = new_stages
-        .first()
-        .map_or(span.start, |n| node_span(n).start);
+    let start = new_stages.first().map_or(span.start, |n| n.span().start);
     *leaf = Node::Pipeline {
         group: new_group,
         stages: new_stages,
@@ -1404,7 +1402,7 @@ fn splice_tail(mut stages: Vec<Node>, group: usize, negated: bool, span: Span) -
     let mut list = stages.pop().expect("a list as the last stage");
     let leaf = leftmost_mut(&mut list);
     let leaf_node = std::mem::replace(leaf, empty(span));
-    let end = node_span(&leaf_node).end;
+    let end = leaf_node.span().end;
     let (new_group, tail) = match leaf_node {
         Node::Pipeline {
             group: g,
@@ -1539,24 +1537,6 @@ fn collect_substitutions<'t>(n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
     }
 }
 
-pub(crate) fn node_span(n: &Node) -> Span {
-    match n {
-        Node::Seq { span, .. }
-        | Node::And { span, .. }
-        | Node::Or { span, .. }
-        | Node::Pipeline { span, .. }
-        | Node::Subshell { span, .. }
-        | Node::Group { span, .. }
-        | Node::Loop { span, .. }
-        | Node::If { span, .. }
-        | Node::Case { span, .. }
-        | Node::FunctionDef { span, .. }
-        | Node::Background { span, .. }
-        | Node::Opaque { span, .. } => *span,
-        Node::Command(c) => c.span,
-    }
-}
-
 /// Puts the redirects of `{ …; } > f`, `a && b > f`, `while …; done < f` where bash
 /// applies them.
 fn attach_redirects(node: &mut Node, redirects: Vec<Redirect>) {
@@ -1577,7 +1557,7 @@ fn attach_redirects(node: &mut Node, redirects: Vec<Redirect>) {
         }
         Node::Background { body, .. } => attach_redirects(body, redirects),
         _ => {
-            let span = node_span(node);
+            let span = node.span();
             let inner = std::mem::replace(
                 node,
                 Node::Seq {

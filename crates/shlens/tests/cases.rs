@@ -286,73 +286,12 @@ fn review_cwd_cases() {
 #[test]
 fn spans_slice_on_char_boundaries() {
     fn check(n: &shlens::Node, src: &str) {
-        use shlens::Node;
-        let span = match n {
-            Node::Command(c) => {
-                c.substitutions.iter().for_each(|s| check(s, src));
-                if let Some(i) = &c.inner {
-                    check(i, src);
-                }
-                c.span
-            }
-            Node::Seq { items, span } => {
-                items.iter().for_each(|i| check(i, src));
-                *span
-            }
-            Node::And { left, right, span } | Node::Or { left, right, span } => {
-                check(left, src);
-                check(right, src);
-                *span
-            }
-            Node::Pipeline { stages, span, .. } => {
-                stages.iter().for_each(|s| check(s, src));
-                *span
-            }
-            Node::Subshell { body, span }
-            | Node::Group { body, span, .. }
-            | Node::Background { body, span }
-            | Node::FunctionDef { body, span, .. } => {
-                check(body, src);
-                *span
-            }
-            Node::Loop {
-                body,
-                condition,
-                span,
-                ..
-            } => {
-                check(body, src);
-                if let Some(c) = condition {
-                    check(c, src);
-                }
-                *span
-            }
-            Node::If {
-                branches,
-                else_body,
-                span,
-            } => {
-                for b in branches {
-                    check(&b.condition, src);
-                    check(&b.body, src);
-                }
-                if let Some(e) = else_body {
-                    check(e, src);
-                }
-                *span
-            }
-            Node::Case { arms, span, .. } => {
-                arms.iter()
-                    .filter_map(|a| a.body.as_ref())
-                    .for_each(|b| check(b, src));
-                *span
-            }
-            Node::Opaque { span, .. } => *span,
-        };
+        let span = n.span();
         assert!(
             src.get(span.start..span.end).is_some(),
             "bad span {span:?} in {src:?}"
         );
+        n.children().into_iter().for_each(|c| check(c, src));
     }
     for c in [
         "cat <<ä && echo hi\nhello\nä",

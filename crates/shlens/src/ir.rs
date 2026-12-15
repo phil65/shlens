@@ -18,6 +18,7 @@ impl Span {
 
 /// The result of [`crate::parse`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Flow {
     /// The command as given.
     pub source: String,
@@ -32,6 +33,7 @@ pub struct Flow {
 /// One node of the flow tree.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Node {
     /// Runs one after the other, regardless of success (`a; b`, newlines).
     #[schemars(title = "SeqNode")]
@@ -110,8 +112,65 @@ pub enum Node {
     Opaque { text: String, span: Span },
 }
 
+impl Node {
+    /// The source range of the node.
+    pub fn span(&self) -> Span {
+        match self {
+            Node::Seq { span, .. }
+            | Node::And { span, .. }
+            | Node::Or { span, .. }
+            | Node::Pipeline { span, .. }
+            | Node::Subshell { span, .. }
+            | Node::Group { span, .. }
+            | Node::Loop { span, .. }
+            | Node::If { span, .. }
+            | Node::Case { span, .. }
+            | Node::FunctionDef { span, .. }
+            | Node::Background { span, .. }
+            | Node::Opaque { span, .. } => *span,
+            Node::Command(c) => c.span,
+        }
+    }
+
+    /// The nodes directly inside this one, in source order: the parts of a list or
+    /// pipeline, the condition and body of a loop or branch, and for a command its
+    /// nested flow (`sh -c`, `find -exec`) and its substitutions (`$(…)`).
+    pub fn children(&self) -> Vec<&Node> {
+        match self {
+            Node::Seq { items, .. } => items.iter().collect(),
+            Node::Pipeline { stages, .. } => stages.iter().collect(),
+            Node::And { left, right, .. } | Node::Or { left, right, .. } => vec![left, right],
+            Node::Subshell { body, .. }
+            | Node::Group { body, .. }
+            | Node::FunctionDef { body, .. }
+            | Node::Background { body, .. } => vec![body],
+            Node::Loop {
+                condition, body, ..
+            } => condition.iter().map(|c| &**c).chain([&**body]).collect(),
+            Node::If {
+                branches,
+                else_body,
+                ..
+            } => branches
+                .iter()
+                .flat_map(|b| [&b.condition, &b.body])
+                .chain(else_body.iter().map(|e| &**e))
+                .collect(),
+            Node::Case { arms, .. } => arms.iter().filter_map(|a| a.body.as_ref()).collect(),
+            Node::Command(c) => c
+                .inner
+                .iter()
+                .map(|i| &**i)
+                .chain(&c.substitutions)
+                .collect(),
+            Node::Opaque { .. } => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LoopKind {
     For,
     While,
@@ -119,12 +178,14 @@ pub enum LoopKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct IfBranch {
     pub condition: Node,
     pub body: Node,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct CaseArm {
     pub patterns: Vec<String>,
     pub body: Option<Node>,
@@ -132,6 +193,7 @@ pub struct CaseArm {
 
 /// A simple command, with what it does.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Command {
     /// Unique per flow, in source order (the step id).
     pub id: usize,
@@ -209,6 +271,7 @@ impl Wrapper {
 
 /// A shell word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Word {
     /// The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
     pub text: String,
@@ -220,12 +283,14 @@ pub struct Word {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Assignment {
     pub name: String,
     pub value: Option<Word>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Redirect {
     /// File descriptor if given (`2>`).
     pub fd: Option<u32>,
@@ -237,6 +302,7 @@ pub struct Redirect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RedirectKind {
     /// `<`
     Read,
@@ -255,6 +321,7 @@ pub enum RedirectKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Embedded {
     /// `python`, `javascript`, `bash`, `jq`, `awk`, `sql`, or `text`.
     pub language: String,
@@ -264,6 +331,7 @@ pub struct Embedded {
 
 /// What a command does, in plain terms.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Operation {
     pub category: Category,
     /// Full description: "replace `a` with `b` in main.rs".
@@ -277,6 +345,7 @@ pub struct Operation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Category {
     /// Show file contents (cat, head, tail, …).
     Read,
@@ -312,6 +381,7 @@ pub enum Category {
 /// Something an operation reads or writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Target {
     /// A file or directory path (possibly a glob or dynamic), resolved against the
     /// command's working directory when that is known.
@@ -337,6 +407,7 @@ pub enum Target {
 
 /// Entries inside a folder, selected by name, type or other conditions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
 pub struct Matching {
     /// The folder as written.
     pub path: String,
@@ -387,6 +458,7 @@ impl Matching {
 /// Per-category details of an operation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Details {
     #[schemars(title = "SearchDetails")]
     Search {
