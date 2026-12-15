@@ -128,8 +128,11 @@ fn declarations_with_a_value() {
     resolved("typeset P=x; echo $P", "x");
     resolved("readonly P=x; echo $P", "x");
     resolved("declare -x P=x; echo $P", "x");
-    resolved("export A=1 B=$A; echo $B", "1");
-    resolved("f() { local P=x; echo $P; }", "x");
+    // A declaration expands all its words before it assigns.
+    resolved("A=0; export A=1 B=$A; echo $B", "0");
+    resolved("A=0; declare A=1 B=$A; echo $B", "0");
+    unresolved("export A=1 B=$A; echo $B", "$B");
+    resolved("export A=1 B=2; echo $A", "1");
     // `export P` keeps the value.
     resolved("P=x; export P; echo $P", "x");
 }
@@ -582,4 +585,147 @@ fn substituted_text_is_capped() {
         .sum();
     assert!(len < 4 << 20, "{len}");
     assert!(start.elapsed().as_secs() < 2);
+}
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn declaration_arguments_shlens_does_not_read() {
+    for cmd in [
+        "unset $'P'",
+        "unset {P,Q}",
+        "unset P[0]",
+        "unset 'P'",
+        "unset \"P\"",
+        "unset $(echo P)",
+        "declare $'P=y'",
+        "export {P,Q}=y",
+    ] {
+        unresolved(&format!("P=x; {cmd}; echo $P"), "$P");
+    }
+}
+
+#[test]
+fn substitutions_see_the_values_before_later_assignments() {
+    // `$(…)` of an assignment runs before the assignments after it.
+    let flow = shlens::parse("A=old; B=$(rm -rf \"$A\") A=new");
+    assert_eq!(flow.files().deleted, ["old"]);
+    let flow = shlens::parse("A=old; export B=$(rm -rf \"$A\") A=new");
+    assert_eq!(flow.files().deleted, ["old"]);
+    // A redirect after a list is opened for its last command, after the others ran.
+    let flow = shlens::parse("A=old; A=new && cat < <(rm -rf \"$A\")");
+    assert_eq!(flow.files().deleted, ["new"]);
+}
+
+#[test]
+fn loops_that_change_how_values_are_read() {
+    for (cmd, last) in [
+        ("for i in 1 2; do P=x; f; echo $P; f() { P=y; }; done", "$P"),
+        ("for i in 1 2; do P=1+1; echo $P; declare -i P; done", "$P"),
+        (
+            "for i in 1 2; do P=x; R=y; echo $P; declare -n R=P; done",
+            "$P",
+        ),
+        ("P=x; for i in 1 2; do echo $P; unset \"$V\"; done", "$P"),
+        ("P=x; for i in 1 2; do echo $P; read \"$V\"; done", "$P"),
+        ("for i in 1 2; do P=x; echo $P; readonly P; done", "$P"),
+        (
+            "for i in 1 2; do P=x; echo $P; trap 'P=y' DEBUG; done",
+            "$P",
+        ),
+        ("P=x; for i in 1 2; do echo $P; (( $V = 2 )); done", "$P"),
+    ] {
+        let flow = shlens::parse(cmd);
+        let echo = flow
+            .steps()
+            .into_iter()
+            .find(|s| s.argv.first().is_some_and(|a| a == "echo"))
+            .unwrap();
+        let w = command(&flow, echo.id).argv[1].clone();
+        assert_eq!(w.text, last, "{cmd}");
+        assert!(w.dynamic, "{cmd}");
+    }
+    // The header of `for ((…))` runs in this shell.
+    unresolved(
+        "for (( IFS=0; IFS<1; IFS++ )); do :; done; P=a1b; rm $P",
+        "$P",
+    );
+}
+
+#[test]
+fn function_bodies_use_no_values() {
+    // The body runs when called: IFS, attributes and other functions may differ then.
+    unresolved("f() { local P=a/b; rm $P; }; IFS=/; f", "$P");
+    unresolved("f() { local P=x; g; echo $P; }; g() { P=y; }; f", "$P");
+    let flow = shlens::parse("f() { P=1+1; echo $P; }; declare -i P; f");
+    let echo = flow
+        .steps()
+        .into_iter()
+        .find(|s| s.argv.first().is_some_and(|a| a == "echo"))
+        .unwrap();
+    assert_eq!(echo.argv[1], "$P");
+    unresolved("f() { local P=x; echo \"$P\"; }", "$P");
+}
+
+#[test]
+fn arithmetic_evaluates_the_values_it_names() {
+    for cmd in [
+        "A='P=2'; (( A ))",
+        "A='P=2'; echo $(( A ))",
+        "A='P=2'; let A",
+        "A='P=2'; [[ A -eq 2 ]]",
+        "A=$(cat f); (( A ))",
+        "A=$(cat f); : $(( A + 1 ))",
+        "A='P=2'; echo ${X[A]}",
+    ] {
+        unresolved(&format!("P=1; {cmd}; echo $P"), "$P");
+    }
+    // A plain number or a value only from arithmetic can't assign.
+    resolved("P=1; N=3; (( N + 1 )); echo $P", "1");
+    resolved("P=1; N=$((N + 1)); echo $(( N * 2 )); echo $P", "1");
+}
+
+#[test]
+fn declaration_options_that_dont_assign() {
+    for cmd in [
+        "declare -p P=new",
+        "export -f P=new",
+        "declare -f P=new",
+        "declare -F P=new",
+        "readonly -p P=new",
+    ] {
+        let src = format!("P=old; {cmd}; echo $P");
+        assert_ne!(last_word(&src).text, "new", "{src}");
+    }
+}
+
+#[test]
+fn ifs_set_in_arithmetic_and_case_patterns() {
+    unresolved(": $((IFS=1)); P=a1b; rm $P", "$P");
+    unresolved("P=1; case 99 in $((P=2))) : ;; 99) echo $P ;; esac", "$P");
+    unresolved("P=1; case 99 in $((P=2))) : ;; esac; echo $P", "$P");
+}
+
+#[test]
+fn more_builtins_that_assign() {
+    for cmd in [
+        "wait -np P",
+        "wait -n -p P",
+        "compgen -cV P",
+        "read -raP",
+        "read -ra P",
+        "printf \"$OPT\" P %s y",
+        "wait $PID",
+    ] {
+        unresolved(&format!("P=old; {cmd}; echo $P"), "$P");
+    }
+    // `readonly` behind `builtin`: the next assignment fails.
+    unresolved("builtin readonly P=x; P=y; echo $P", "$P");
+    // A function name is matched as written.
+    unresolved("foo/bar() { P=y; }; P=x; foo/bar; echo $P", "$P");
+    // `+=` with a `~`: bash expands it.
+    unresolved("P=a; P+=~/b; echo $P", "$P");
+    // Assignments without a command are made before the redirect is opened.
+    let flow = shlens::parse("P=old; P=new > \"$P\"");
+    assert!(!flow.files().written.contains(&"old".to_string()));
 }

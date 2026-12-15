@@ -81,8 +81,12 @@ A value is known after a plain assignment (also `export`, `local`, `declare`,
   `mapfile`, `printf -v`, `((P++))`, `${P:=x}` and attributes (`declare -i`, `-n`)
   change a value in ways shlens doesn't follow;
 - after a branch or loop that assigns it (`if`, `case`, `a && P=x`, `while`), after
-  `eval`, `source`, a function call or a command whose name is a variable;
-- inside a function body and in code run by another shell (`sh -c '…'`); a subshell,
+  `eval`, `source`, a function call or a command whose name is a variable; arithmetic
+  naming a variable whose value may be an expression (`A=$(…); ((A))`: bash evaluates
+  it, and it may assign);
+- inside a loop that may change how a later round reads values (it defines a function,
+  sets an attribute, uses `trap`, `eval` or `read "$V"`), inside a function body (it
+  runs when called) and in code run by another shell (`sh -c '…'`); a subshell,
   pipeline stage, `$(…)` or background job sees the values, but what it sets stays
   there;
 - unquoted, when the value would be split or globbed (`P='a b'; rm $P`) or `IFS` was

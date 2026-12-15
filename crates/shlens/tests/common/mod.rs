@@ -104,6 +104,8 @@ pub fn deep_shapes() -> Vec<String> {
         nest("P=x; while a; do echo $P; ", "; P=y; done", n),
         nest("P=x; if a; then echo $P; ", "; else P=y; fi", n),
         nest("P=x; f() { echo $P; ", "; }; f", n),
+        format!("{}cmd $a", "a=$a ".repeat(n * 8)),
+        format!("{}cmd", "a=1 b=$a ".repeat(n * 4)),
         // Code handed to another command.
         requote(7, |code| format!("sh -c {code}")),
         requote(7, |code| format!("eval {code}")),

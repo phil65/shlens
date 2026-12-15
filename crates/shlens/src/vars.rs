@@ -161,6 +161,15 @@ pub(crate) struct VarFlags {
     /// Loops being lowered whose text mentions `IFS` (a later round may split
     /// differently).
     pub ifs_loops: usize,
+    /// Loops being lowered that may change how a later round reads a value (a function
+    /// defined in them, an attribute, `trap`, a builtin assigning a name only known at
+    /// runtime, …): no value is used inside.
+    pub suspended: usize,
+    /// Variables that may hold an arithmetic expression (set from something dynamic, by
+    /// `read`, a loop, …): arithmetic naming one evaluates it, and it may assign.
+    pub expressions: HashSet<String>,
+    /// After `eval`, `source` and the like, any variable may hold an expression.
+    pub all_expressions: bool,
     /// Functions defined in the flow: a call may change any variable.
     pub functions: HashSet<String>,
     /// Variables with an attribute that changes what an assignment stores (`-i`, `-l`,
@@ -298,6 +307,12 @@ pub(crate) fn identifiers(text: &str) -> impl Iterator<Item = (usize, &str)> {
 /// empty (an empty unquoted expansion removes the word).
 pub(crate) fn safe_unquoted(value: &str) -> bool {
     !value.is_empty() && !value.contains([' ', '\t', '\n', '*', '?', '['])
+}
+
+/// A plain decimal number: arithmetic reads it as that number, nothing else.
+pub(crate) fn is_integer(value: &str) -> bool {
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]

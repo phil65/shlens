@@ -110,7 +110,11 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   into `Word.text` where a later word expands it (`Lower::value_of`). Rule: when in
   doubt, the word stays dynamic (a wrong value makes shlens state something false about
   a command). Every rule has a test for the case where the value must not be used
-  (`tests/variables.rs`); values, names and substituted bytes are capped.
+  (`tests/variables.rs`); values, names and substituted bytes are capped. Function
+  bodies and loops that may change how a later round reads values use none
+  (`in_function`, `VarFlags::suspended`). Accepted gap: arithmetic naming a variable
+  this flow never set, whose value from the environment is an assignment expression
+  (`((A))` with `A='P=2'` exported).
 - Phrases: English, lowercase, verb first, values in backticks, paths as written.
   Unknown commands get no operation (rendered as "run `cmd`"), unless a redirect names a
   file they read or write (`ops::unknown`). New commands: add a handler
