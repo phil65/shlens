@@ -52,6 +52,9 @@ pub(crate) struct Lower<'a, 'c> {
     /// The command being built is a declaration (`export`, `local`, …): its assignments
     /// are applied already.
     in_declaration: bool,
+    /// Commands that get the words after a redirect's target (see
+    /// [`Lower::trailing_words`]), by syntax node id.
+    trailing: Vec<usize>,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -102,6 +105,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masked: Default::default(),
             masking: false,
             in_declaration: false,
+            trailing: Vec::new(),
         }
     }
 
@@ -738,6 +742,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masked: Default::default(),
             masking: false,
             in_declaration: false,
+            trailing: Vec::new(),
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
@@ -765,12 +770,25 @@ impl<'a, 'c> Lower<'a, 'c> {
         node
     }
 
-    /// Trailing redirects and the `$(…)` / `<(…)` inside them.
+    /// Trailing redirects and the `$(…)` / `<(…)` inside them. Words after a target
+    /// (`> f more`) are not read here (see [`Lower::trailing_words`]): the
+    /// flow is not complete when `n` has no command for them.
     fn redirects_of<'t>(&mut self, n: TsNode<'t>) -> (Vec<Redirect>, Vec<TsNode<'t>>) {
         let mut out = Vec::new();
         let mut subst = Vec::new();
         let mut c = n.walk();
         for child in n.children_by_field_name("redirect", &mut c) {
+            if child.kind() == "file_redirect" && destinations(child).len() > 1 {
+                let target = n
+                    .child_by_field_name("body")
+                    .filter(|_| n.kind() == "redirected_statement")
+                    .and_then(trailing_target);
+                match target {
+                    Some(t) if !self.trailing.contains(&t.id()) => self.trailing.push(t.id()),
+                    Some(_) => {}
+                    None => self.counters.error = true,
+                }
+            }
             self.risky(child);
             if let Some(r) = self.redirect(child) {
                 out.push(r);
@@ -804,7 +822,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
             if has_in {
                 values.iter().for_each(|v| self.risky(*v));
-                Some(values.into_iter().map(|v| self.word(v)).collect())
+                Some(
+                    glued(&values)
+                        .into_iter()
+                        .map(|(v, rest)| self.glued_word(v, &rest))
+                        .collect(),
+                )
             } else {
                 Some(vec![Word {
                     text: "\"$@\"".into(),
@@ -993,34 +1016,63 @@ impl<'a, 'c> Lower<'a, 'c> {
         extra_subst: Vec<TsNode<'t>>,
     ) -> Node {
         let span = self.span(n);
+        self.risky(n);
+        let children = all_children(n);
+        self.simple_command(
+            &children,
+            span,
+            group,
+            extra_redirects,
+            extra_subst,
+            Some(n),
+        )
+    }
+
+    /// A command from `children`, the children of the command node `tail`: what
+    /// tree-sitter-bash left after `tail` (a dash, words after a redirect) belongs to it.
+    #[allow(clippy::too_many_arguments)]
+    fn simple_command<'t>(
+        &mut self,
+        children: &[TsNode<'t>],
+        span: Span,
+        group: Option<usize>,
+        extra_redirects: Vec<Redirect>,
+        extra_subst: Vec<TsNode<'t>>,
+        tail: Option<TsNode<'t>>,
+    ) -> Node {
         let mut env = Vec::new();
         let mut argv = Vec::new();
         let mut redirects = Vec::new();
         let mut subst_nodes = Vec::new();
-        self.risky(n);
         // tree-sitter-bash reads `P=y > f; echo $P` as one command with an error in it:
         // what is in there is not certain.
-        let has_error = {
-            let mut c = n.walk();
-            n.children(&mut c).any(|k| k.is_error())
-        };
-        if has_error {
+        if children.iter().any(|k| k.is_error()) {
             self.forget_all();
         }
+        let words = glued(children);
         // `P=x > f`: assignments without a command set the shell's variables, before
         // the redirect is opened. Not followed: forgotten.
-        let named = n
-            .child_by_field_name("name")
-            .is_some_and(|c| !self.text(c).is_empty());
+        let named = words
+            .iter()
+            .any(|(head, _)| is_word_node(*head) && !self.text(*head).is_empty());
+        // `X=$a-$b.c cmd`: the grammar's command name is the end of the value.
+        let mut name_in_value = false;
         let outer = std::mem::take(&mut self.masked);
-        let mut c = n.walk();
-        for child in n.children(&mut c) {
+        for (child, rest) in &words {
+            let child = *child;
             match child.kind() {
                 "variable_assignment" => {
                     // The assignments of a prefix see the ones before them, not the old
                     // value; the command's words see the old value.
                     self.masking = true;
-                    let a = self.assignment(child);
+                    let mut a = self.assignment(child);
+                    if let Some((first, more)) = rest.split_first() {
+                        name_in_value |= rest.iter().any(|k| k.kind() == "command_name");
+                        match &mut a.value {
+                            Some(v) => rest.iter().for_each(|k| self.glue(v, *k)),
+                            None => a.value = Some(self.glued_word(*first, more)),
+                        }
+                    }
                     self.masking = false;
                     if named {
                         self.masked.insert(a.name.clone());
@@ -1028,32 +1080,44 @@ impl<'a, 'c> Lower<'a, 'c> {
                         self.forget_var(&a.name);
                     }
                     env.push(a);
-                    collect_substitutions(child, &mut subst_nodes);
-                }
-                "command_name" => {
-                    let w = child.named_child(0).unwrap_or(child);
-                    argv.push(self.word(w));
-                    collect_substitutions(child, &mut subst_nodes);
                 }
                 k if k.ends_with("redirect") => {
-                    if let Some(r) = self.redirect(child) {
-                        redirects.push(r);
+                    let mut redirect = self.redirect(child);
+                    let mut words = self.redirect_words(child);
+                    if let Some((first, more)) = rest.split_first() {
+                        let target = redirect.as_mut().map(|r| &mut r.target);
+                        match (words.last_mut(), target) {
+                            (Some(w), _) | (None, Some(Some(w))) => {
+                                rest.iter().for_each(|k| self.glue(w, *k));
+                            }
+                            (None, Some(t @ None)) => *t = Some(self.glued_word(*first, more)),
+                            (None, None) => argv.push(self.glued_word(*first, more)),
+                        }
                     }
-                    collect_substitutions(child, &mut subst_nodes);
+                    redirects.extend(redirect);
+                    argv.extend(words);
                 }
-                "comment" => {}
-                _ if child.is_named() => {
-                    argv.push(self.word(child));
-                    collect_substitutions(child, &mut subst_nodes);
-                }
-                _ => {}
+                "comment" => continue,
+                _ if child.is_named() => argv.push(self.glued_word(child, rest)),
+                _ => continue,
+            }
+            collect_substitutions(child, &mut subst_nodes);
+            for k in rest {
+                collect_substitutions(*k, &mut subst_nodes);
             }
         }
         self.masked = outer;
-        if !argv.is_empty()
-            && let Some(dash) = self.dropped_dash(n)
-        {
-            argv.push(dash);
+        // `X=$a-$b.c Y=1 cmd`: `Y=1` is an assignment, not the command.
+        if name_in_value && argv.first().is_some_and(|w| looks_like_assignment(&w.text)) {
+            self.counters.error = true;
+        }
+        if let Some(n) = tail {
+            if !argv.is_empty()
+                && let Some(dash) = self.dropped_dash(n)
+            {
+                argv.push(dash);
+            }
+            argv.extend(self.trailing_words(n));
         }
         redirects.extend(extra_redirects);
         subst_nodes.extend(extra_subst);
@@ -1224,12 +1288,21 @@ impl<'a, 'c> Lower<'a, 'c> {
         // before it assigns anything. Its effects are applied after the command is built.
         let mut effects: Vec<DeclArg> = Vec::new();
         self.risky(n);
-        let mut c = n.walk();
-        for child in n.children(&mut c) {
+        for (child, rest) in glued(&all_children(n)) {
             let kind = child.kind();
+            for k in &rest {
+                collect_substitutions(*k, &mut subst);
+            }
             match kind {
                 "variable_assignment" => {
-                    let a = self.assignment(child);
+                    let mut a = self.assignment(child);
+                    // `export X=$a-$b.c`: the grammar ends the value at the `$`.
+                    if let Some((first, more)) = rest.split_first() {
+                        match &mut a.value {
+                            Some(v) => rest.iter().for_each(|k| self.glue(v, *k)),
+                            None => a.value = Some(self.glued_word(*first, more)),
+                        }
+                    }
                     effects.push(DeclArg::Assign(child, a.clone()));
                     env.push(a);
                     collect_substitutions(child, &mut subst);
@@ -1243,7 +1316,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 | "raw_string"
                 | "expansion" => {
                     collect_substitutions(child, &mut subst);
-                    let w = self.word(child);
+                    let w = self.glued_word(child, &rest);
                     effects.push(if w.dynamic {
                         DeclArg::Unknown
                     } else if w.text.starts_with(['-', '+']) {
@@ -1277,7 +1350,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     collect_substitutions(child, &mut subst);
                     effects.push(DeclArg::Unknown);
                     env.push(Assignment {
-                        name: self.word(child).text,
+                        name: self.glued_word(child, &rest).text,
                         value: None,
                     });
                 }
@@ -1510,11 +1583,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                     ">&" | "<&" | ">&-" | "<&-" => RedirectKind::Dup,
                     _ => RedirectKind::Write,
                 };
-                let target = n.child_by_field_name("destination").map(|d| {
-                    let mut w = self.word(d);
+                // Only the first word is the target (see `redirect_words`).
+                let target = destinations(n).into_iter().next().map(|(d, rest)| {
+                    let mut w = self.glued_word(d, &rest);
                     // A quoted name that looks like a process substitution is a file:
                     // written so that nothing takes it for one.
-                    if d.kind() != "process_substitution"
+                    if (d.kind() != "process_substitution" || !rest.is_empty())
                         && (w.text.starts_with("<(") || w.text.starts_with(">("))
                     {
                         w.text.insert_str(0, "./");
@@ -1570,6 +1644,78 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             _ => None,
         }
+    }
+
+    /// tree-sitter-bash takes every word after a redirect's target as a further target
+    /// (`echo hi > f more`); for bash they are arguments of the command (`echo hi more
+    /// > f`). The words after the target of `n`.
+    fn redirect_words(&self, n: TsNode) -> Vec<Word> {
+        if n.kind() != "file_redirect" {
+            return Vec::new();
+        }
+        destinations(n)
+            .into_iter()
+            .skip(1)
+            .map(|(d, rest)| self.glued_word(d, &rest))
+            .collect()
+    }
+
+    /// The words after redirect targets that tree-sitter-bash put on the statements
+    /// around command `n`, in source order: `n` is the body of a statement with
+    /// redirects (`cat a 2>&1 b`), or the last command of a list or pipeline that is
+    /// (`a && b > f more`). bash passes them to `n`.
+    fn trailing_words(&mut self, n: TsNode) -> Vec<Word> {
+        let mut out = Vec::new();
+        // Walking up costs (tree-sitter finds a parent from the root): only where needed.
+        let Some(pos) = self.trailing.iter().position(|id| *id == n.id()) else {
+            return out;
+        };
+        self.trailing.swap_remove(pos);
+        let mut cur = n;
+        while let Some(p) = cur.parent() {
+            match p.kind() {
+                "redirected_statement"
+                    if p.child_by_field_name("body")
+                        .is_some_and(|b| b.id() == cur.id()) =>
+                {
+                    let mut c = p.walk();
+                    for r in p.children_by_field_name("redirect", &mut c) {
+                        out.extend(self.redirect_words(r));
+                    }
+                }
+                "list" | "pipeline" | "negated_command"
+                    if last_statement(p).is_some_and(|l| l.id() == cur.id()) => {}
+                _ => break,
+            }
+            cur = p;
+        }
+        out
+    }
+
+    /// One word from `head` and the siblings the grammar split off it (see [`glued`]).
+    fn glued_word(&self, head: TsNode, rest: &[TsNode]) -> Word {
+        let mut w = self.word(
+            head.named_child(0)
+                .filter(|_| head.kind() == "command_name")
+                .unwrap_or(head),
+        );
+        for k in rest {
+            self.glue(&mut w, *k);
+        }
+        w
+    }
+
+    /// Appends `k`, split off by the grammar, to `w`. What the grammar read as plain text
+    /// after a lone `$` is an expansion (`$b.c`): the word is dynamic.
+    fn glue(&self, w: &mut Word, k: TsNode) {
+        let k = k
+            .named_child(0)
+            .filter(|_| k.kind() == "command_name")
+            .unwrap_or(k);
+        let (_, glob) = self.word_into(k, &mut w.text);
+        w.dynamic = true;
+        w.glob |= glob;
+        w.span.end = w.span.end.max(self.span(k).end);
     }
 
     // ---------------------------------------------------------------- variables
@@ -2214,6 +2360,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masked: Default::default(),
             masking: false,
             in_declaration: false,
+            trailing: Vec::new(),
         };
         lower.program(tree.root_node())
     }
@@ -2531,6 +2678,76 @@ pub(crate) fn has_real_error(root: TsNode) -> bool {
         stack.extend(n.children(&mut c));
     }
     false
+}
+
+/// Whether `k` can be (part of) a word: an argument or a command name.
+fn is_word_node(k: TsNode) -> bool {
+    k.is_named()
+        && !k.kind().ends_with("redirect")
+        && !matches!(k.kind(), "variable_assignment" | "comment" | "ERROR")
+}
+
+/// tree-sitter-bash ends a word at a `$` no name follows right away (`$a-$b.c` reads as
+/// `$a-$` and `b.c`) and before a `<(…)` (`a<(x)`); bash ends a word only at a blank or
+/// an operator. `children` (siblings) grouped into words: each with the siblings that
+/// touch it (no byte between them) glued onto it. A word glues onto a word, an
+/// assignment's value and a redirect's last word.
+fn glued<'t>(children: &[TsNode<'t>]) -> Vec<(TsNode<'t>, Vec<TsNode<'t>>)> {
+    let mut out: Vec<(TsNode<'t>, Vec<TsNode<'t>>)> = Vec::new();
+    for &k in children {
+        if let Some((head, rest)) = out.last_mut()
+            && is_word_node(k)
+            && (is_word_node(*head)
+                || matches!(
+                    head.kind(),
+                    "variable_assignment" | "file_redirect" | "herestring_redirect"
+                ))
+            && rest.last().unwrap_or(head).end_byte() == k.start_byte()
+        {
+            rest.push(k);
+            continue;
+        }
+        out.push((k, Vec::new()));
+    }
+    out
+}
+
+/// The words of a file redirect: the target, then the words tree-sitter-bash adds to it.
+fn destinations<'t>(n: TsNode<'t>) -> Vec<(TsNode<'t>, Vec<TsNode<'t>>)> {
+    let mut c = n.walk();
+    let kids: Vec<TsNode> = n.children_by_field_name("destination", &mut c).collect();
+    glued(&kids)
+}
+
+/// The last statement of a list or pipeline (the command of `! cmd`).
+fn last_statement(n: TsNode) -> Option<TsNode> {
+    let mut c = n.walk();
+    n.named_children(&mut c)
+        .filter(|k| k.kind() != "comment")
+        .last()
+}
+
+/// The command that gets the words after a redirect's target on `n` (see
+/// [`Lower::trailing_words`]). After a block, a loop or a function bash reports a
+/// syntax error: none.
+fn trailing_target(n: TsNode) -> Option<TsNode> {
+    let mut cur = n;
+    loop {
+        cur = match cur.kind() {
+            "command" => return Some(cur),
+            "list" | "pipeline" | "negated_command" => last_statement(cur)?,
+            "redirected_statement" => cur.child_by_field_name("body")?,
+            _ => return None,
+        };
+    }
+}
+
+/// `NAME=…`, `NAME+=…`, `NAME[i]=…`.
+fn looks_like_assignment(text: &str) -> bool {
+    text.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        vars::is_identifier(name.split('[').next().unwrap_or(name))
+    })
 }
 
 /// The list a list starts with (`(a && b) || c`), if it does.

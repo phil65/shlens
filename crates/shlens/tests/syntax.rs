@@ -295,3 +295,229 @@ fn a_dash_is_a_file_where_the_tool_says_so() {
         assert_eq!(shlens::parse(cmd).files().read, ["-"], "{cmd}");
     }
 }
+
+fn all_commands(n: &shlens::Node, out: &mut Vec<shlens::Command>) {
+    if let shlens::Node::Command(c) = n {
+        out.push((**c).clone());
+    }
+    for c in n.children() {
+        all_commands(c, out);
+    }
+}
+
+/// The command of the step with the given argv[0] (after wrappers).
+fn command_named(flow: &shlens::Flow, name: &str) -> shlens::Command {
+    let step = flow
+        .steps()
+        .into_iter()
+        .find(|s| s.argv.first().is_some_and(|a| a == name))
+        .unwrap_or_else(|| panic!("a step `{name}` in {:?}", flow.source));
+    let mut all = Vec::new();
+    all_commands(&flow.root, &mut all);
+    all.into_iter()
+        .find(|c| c.id == step.id)
+        .expect("a command")
+}
+
+fn argvs(cmd: &str) -> Vec<Vec<String>> {
+    steps(cmd).into_iter().map(|s| s.argv).collect()
+}
+
+/// tree-sitter-bash takes every word after a redirect's target as a further target
+/// (`echo hi > f more`); bash passes them to the command, in source order.
+#[test]
+fn words_after_a_redirect_are_arguments() {
+    assert_eq!(argvs("cat a 2>&1 b"), [["cat", "a", "b"]]);
+    assert_eq!(argvs("echo hi > f more"), [["echo", "hi", "more"]]);
+    assert_eq!(phrases("echo hi > f more"), ["write `hi more` to f"]);
+    let files = shlens::parse("rm -rf a 2>/dev/null b").files();
+    assert_eq!(files.deleted, ["a", "b"]);
+    // Several redirects with words after each.
+    assert_eq!(
+        argvs("echo a > f b 2>&1 c d"),
+        [["echo", "a", "b", "c", "d"]]
+    );
+    // Leading redirects were read right already.
+    assert_eq!(argvs("> out.txt echo hi more"), [["echo", "hi", "more"]]);
+    assert_eq!(argvs("2>&1 cat a b"), [["cat", "a", "b"]]);
+    assert_eq!(argvs("cat <<< x more"), [["cat", "more"]]);
+    // The span is the word's.
+    let flow = shlens::parse("cat a 2>&1 b");
+    let b = &command_named(&flow, "cat").argv[2];
+    assert_eq!(&flow.source[b.span.start..b.span.end], "b");
+}
+
+/// On a list or pipeline the redirect belongs to the last command, and so do the words.
+#[test]
+fn words_after_a_redirect_of_a_list_go_to_its_last_command() {
+    assert_eq!(argvs("a && b > f more"), [vec!["a"], vec!["b", "more"]]);
+    assert_eq!(argvs("a && b > g 2>&1 c"), [vec!["a"], vec!["b", "c"]]);
+    assert_eq!(
+        argvs("a | b 2>&1 c | d"),
+        [vec!["a"], vec!["b", "c"], vec!["d"]]
+    );
+    assert_eq!(
+        argvs("a && b 2>&1 c | d"),
+        [vec!["a"], vec!["b", "c"], vec!["d"]]
+    );
+    // The command is read with all its words: a wrapper, a directory change.
+    let all = steps("true && sudo 2>/dev/null rm x");
+    assert_eq!(all[1].argv, ["rm", "x"]);
+    assert_eq!(
+        shlens::parse("true && sudo 2>/dev/null rm x")
+            .files()
+            .deleted,
+        ["x"]
+    );
+    let all = steps("true && cd 2>/dev/null src && ls");
+    assert_eq!(all[2].cwd.as_deref(), Some("src"));
+    let all = steps("cd 2>/dev/null src; ls");
+    assert_eq!(all[1].cwd.as_deref(), Some("src"));
+}
+
+/// The words get what any argument gets: values, `$(…)`, globs.
+#[test]
+fn words_after_a_redirect_are_read_like_arguments() {
+    // The value at the time the command runs.
+    assert_eq!(
+        argvs("D=x; D=y && rm z 2>/dev/null $D")[2],
+        ["rm", "z", "y"]
+    );
+    assert_eq!(argvs("D=x; rm z 2>/dev/null $D")[1], ["rm", "z", "x"]);
+    let flow = shlens::parse("echo a 2>&1 $(rm -v old.txt)");
+    assert_eq!(flow.files().deleted, ["old.txt"]);
+    let echo = command_named(&flow, "echo");
+    assert_eq!(echo.substitutions.len(), 1);
+    assert!(echo.argv[2].dynamic);
+    let flow = shlens::parse("true && echo a 2>&1 $(rm -v old.txt)");
+    assert_eq!(flow.files().deleted, ["old.txt"]);
+    let rm = command_named(&shlens::parse("rm a 2>/dev/null *.log"), "rm");
+    assert!(rm.argv[2].glob);
+}
+
+/// Heredocs and the dash the grammar drops keep their place.
+#[test]
+fn words_after_a_redirect_keep_heredocs_and_dashes() {
+    assert_eq!(argvs("cat <<EOF more\nx\nEOF"), [["cat", "more"]]);
+    assert_eq!(argvs("cat <<EOF 2>&1 more\nx\nEOF"), [["cat", "more"]]);
+    assert_eq!(argvs("cat a - 2>&1 b"), [["cat", "a", "-", "b"]]);
+}
+
+/// After a block, loop or function bash reports a syntax error: nothing is made up.
+#[test]
+fn words_after_a_redirect_of_a_block_make_the_flow_incomplete() {
+    for cmd in [
+        "{ a; } > f more",
+        "(a) > f more",
+        "while a; do b; done < f more",
+        "f() { a; } > f more",
+        "if a; then b; fi 2>&1 more",
+    ] {
+        assert!(!shlens::parse(cmd).complete, "{cmd}");
+    }
+    // Without words they are fine.
+    assert!(shlens::parse("{ a; } > f").complete);
+    assert!(shlens::parse("a && b > f").complete);
+}
+
+/// tree-sitter-bash ends a word at a `$` no name follows right away: `$a-$b.c` reads
+/// as `$a-$` and `b.c`. Words that touch are one word.
+#[test]
+fn a_word_is_not_split_after_a_bare_dollar() {
+    for word in [
+        "$a-$b.c",
+        "$a.$b.c",
+        "$a-$b/c",
+        "${a}-$b.c",
+        "x$a-$b.c",
+        "$a/$b.c/$d.e",
+    ] {
+        assert_eq!(
+            argvs(&format!("echo {word} d")),
+            [["echo", word, "d"]],
+            "{word}"
+        );
+    }
+    assert_eq!(argvs("echo \"$a\"-$b.c d"), [["echo", "$a-$b.c", "d"]]);
+    let flow = shlens::parse("rm $D-$N.txt");
+    assert_eq!(flow.files().deleted, ["$D-$N.txt"]);
+    let w = &command_named(&flow, "rm").argv[1];
+    assert!(w.dynamic);
+    assert_eq!(&flow.source[w.span.start..w.span.end], "$D-$N.txt");
+    assert_eq!(argvs("cp $a-$b.c $c-$d.e")[0].len(), 3);
+    // The command name.
+    assert_eq!(argvs("$D-$N.sh arg"), [["$D-$N.sh", "arg"]]);
+    // Inside `$(…)`.
+    let files = shlens::parse("echo $(rm $D-$N.txt)").files();
+    assert_eq!(files.deleted, ["$D-$N.txt"]);
+    // Shapes the grammar reads right stay as they are.
+    assert_eq!(argvs("echo $a-$b d"), [["echo", "$a-$b", "d"]]);
+    assert_eq!(argvs("echo a>f b"), [["echo", "a", "b"]]);
+}
+
+/// The glued word is dynamic even when the first part has a known value.
+#[test]
+fn a_glued_word_is_dynamic() {
+    let flow = shlens::parse("a=1; echo $a-$b.c");
+    let w = &command_named(&flow, "echo").argv[1];
+    assert_eq!(w.text, "1-$b.c");
+    assert!(w.dynamic);
+}
+
+#[test]
+fn an_assignment_is_not_split_after_a_bare_dollar() {
+    // Not a command `b.c`: an assignment alone.
+    let flow = shlens::parse("X=$a-$b.c");
+    let all = flow.steps();
+    assert_eq!(all.len(), 1);
+    assert!(all[0].argv.is_empty(), "{:?}", all[0].argv);
+    // A prefix of `cmd`.
+    let flow = shlens::parse("X=$a-$b.c cmd arg");
+    assert_eq!(argvs("X=$a-$b.c cmd arg"), [["cmd", "arg"]]);
+    let cmd = command_named(&flow, "cmd");
+    assert_eq!(cmd.env[0].value.as_ref().unwrap().text, "$a-$b.c");
+    // The value is not known.
+    let flow = shlens::parse("a=1; X=$a-$b.c; echo $X");
+    let w = &command_named(&flow, "echo").argv[1];
+    assert_eq!(w.text, "$X");
+    assert!(w.dynamic);
+    for cmd in ["export", "local", "declare", "readonly"] {
+        let flow = shlens::parse(&format!("a=1; {cmd} X=$a-$b.c; echo $X"));
+        let w = &command_named(&flow, "echo").argv[1];
+        assert_eq!(w.text, "$X", "{cmd}");
+        assert_eq!(phrases(&format!("{cmd} X=$a-$b.c")).len(), 1);
+    }
+    assert_eq!(phrases("export X=$a-$b.c"), phrases("export X=$a-${b}.c"));
+    // A further assignment after the glued one: not read as a command.
+    assert!(!shlens::parse("X=$a-$b.c Y=1 cmd").complete);
+}
+
+#[test]
+fn a_redirect_target_is_not_split_after_a_bare_dollar() {
+    let flow = shlens::parse("echo hi > $D-$N.log x");
+    assert_eq!(flow.files().written, ["$D-$N.log"]);
+    assert_eq!(argvs("echo hi > $D-$N.log x"), [["echo", "hi", "x"]]);
+    let flow = shlens::parse(">$D-$N.log echo hi");
+    assert_eq!(flow.files().written, ["$D-$N.log"]);
+    assert_eq!(argvs(">$D-$N.log echo hi"), [["echo", "hi"]]);
+    // A herestring.
+    let flow = shlens::parse("cat <<< $a-$b.c d");
+    assert_eq!(argvs("cat <<< $a-$b.c d"), [["cat", "d"]]);
+    let cat = command_named(&flow, "cat");
+    assert_eq!(cat.redirects[0].target.as_ref().unwrap().text, "$a-$b.c");
+}
+
+#[test]
+fn loop_items_are_not_split_after_a_bare_dollar() {
+    let flow = shlens::parse("for f in $a-$b.c d; do echo $f; done");
+    let shlens::Node::Loop { items, .. } = &flow.root else {
+        panic!("a loop: {:?}", flow.root);
+    };
+    let items: Vec<&str> = items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
+    assert_eq!(items, ["$a-$b.c", "d"]);
+}

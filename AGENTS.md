@@ -97,6 +97,14 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   temporaries.
 - Line breaks inside a double-quoted string lie between its `string_content` children:
   `word_parts` adds the text no child covers.
+- Words after a redirect's target are further `destination`s (`echo hi > f more`, `a &&
+  b 2>&1 c`): they are arguments of the command the redirect belongs to
+  (`trailing_words`, `redirect_words`); after a block, loop or function (a syntax error
+  in bash) the flow is incomplete.
+- A word ends at a `$` no name follows (`$a-$b.c` is `$a-$` and `b.c`) and before a
+  `<(…)`: siblings that touch are one word (`glued`), dynamic. Done for arguments, the
+  command name, assignment values (also of `export`/`local`), redirect targets,
+  herestrings and `for` items; `case`, `[ ]`/`[[ ]]` and arrays are read right.
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
   `complete = false`).
 
