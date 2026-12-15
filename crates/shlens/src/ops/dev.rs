@@ -60,9 +60,20 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             Some(type_check(cx, cx.name, &a.operands, None))
         }
         "tsc" | "tsgo" | "vue-tsc" => Some(tsc(cx)),
-        "cargo" => cargo(cx),
-        "npm" | "pnpm" | "yarn" | "bun" => package_manager(cx),
-        "uv" => uv(cx),
+        "cargo" => {
+            let subs = ["add", "update", "install", "remove"];
+            cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, &subs, o))
+        }
+        "npm" | "bun" => {
+            let subs: &[&str] = if cx.name == "npm" {
+                &["install", "i", "add", "ci", "update", "upgrade"]
+            } else {
+                &["install", "i", "add", "remove", "rm", "update"]
+            };
+            package_manager(cx).map(|o| dry_run(cx, package_manager_value(cx.name), subs, o))
+        }
+        "pnpm" | "yarn" => package_manager(cx),
+        "uv" => uv(cx).map(|o| dry_run(cx, UV_GLOBAL_VALUE, &["sync", "lock", "pip"], o)),
         "duty" => duty(cx),
         "prek" | "pre-commit" => prek(cx),
         "next" => next(cx),
@@ -663,21 +674,51 @@ fn next(cx: &Cx) -> Option<Operation> {
     })
 }
 
-/// Publishing, or with a dry-run flag only checking what it would do: nothing is sent
-/// then. `--dry-run=false`, a value known only at runtime, a later `--no-dry-run` and
-/// npm's `--dry-run false` publish.
-fn publish(a: &Args, dry_run: &[&str], what: &str) -> Operation {
-    let dry = a
-        .flags
+/// A dry-run flag is on: not `--dry-run=false`, a value known only at runtime, a later
+/// `--no-dry-run` or npm's `--dry-run false`.
+fn is_dry_run(a: &Args, names: &[&str]) -> bool {
+    a.flags
         .iter()
         .rev()
-        .find(|(f, _)| f == "--no-dry-run" || dry_run.contains(&f.as_str()))
+        .find(|(f, _)| f == "--no-dry-run" || names.contains(&f.as_str()))
         .is_some_and(|(f, v)| {
             f != "--no-dry-run"
                 && v.as_ref()
                     .is_none_or(|v| !v.dynamic && matches!(v.text.as_str(), "true" | "1"))
         })
-        && !a.operands.iter().any(|w| w.dynamic || w.text == "false");
+        && !a.operands.iter().any(|w| w.dynamic || w.text == "false")
+}
+
+/// `--dry-run` on one of the subcommands `subs` (they install or change dependencies):
+/// nothing happens, "check what installing `zod` would do".
+fn dry_run(cx: &Cx, global: &[&str], subs: &[&str], o: Operation) -> Operation {
+    let Some(i) = subcommand(cx.args, global) else {
+        return o;
+    };
+    if !cx
+        .args
+        .get(i)
+        .is_some_and(|w| subs.contains(&w.text.as_str()))
+    {
+        return o;
+    }
+    let (own, _) = after_dashdash(cx.args.get(i + 1..).unwrap_or_default());
+    if !is_dry_run(&Args::parse(own, &[]), &["--dry-run"]) {
+        return o;
+    }
+    let (verb, rest) = o.phrase.split_once(' ').unwrap_or((&o.phrase, ""));
+    let gerund = format!("{}ing", verb.strip_suffix('e').unwrap_or(verb));
+    op(
+        Category::Other,
+        &format!("check what {gerund} {rest} would do"),
+        &format!("{} (dry run)", o.short),
+    )
+}
+
+/// Publishing, or with a dry-run flag only checking what it would do: nothing is sent
+/// then.
+fn publish(a: &Args, dry_run: &[&str], what: &str) -> Operation {
+    let dry = is_dry_run(a, dry_run);
     if dry {
         op(
             Category::Other,

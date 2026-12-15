@@ -133,3 +133,73 @@ fn python_module_attached_to_its_option() {
         None
     );
 }
+
+#[test]
+fn read_options_that_take_a_value_are_not_variables() {
+    assert_eq!(phrase("read -r line"), "read a line into line");
+    assert_eq!(
+        phrase("read -u 3 line"),
+        "read a line from file descriptor 3 into line"
+    );
+    assert_eq!(
+        phrase("read -r -p 'Name: ' -t 5 first last"),
+        "read a line into first and last"
+    );
+    assert_eq!(phrase("read -rn1 key"), "read a line into key");
+    assert_eq!(phrase("read -d '' -r text"), "read a line into text");
+    assert_eq!(phrase("read -ra parts"), "read a line into the array parts");
+    assert_eq!(phrase("read -r"), "read a line");
+    assert_eq!(
+        phrase("read -r a b < notes.txt"),
+        "read a line from notes.txt into a and b"
+    );
+}
+
+#[test]
+fn a_dry_run_of_an_install_installs_nothing() {
+    for cmd in [
+        "npm install --dry-run",
+        "npm install left-pad --dry-run",
+        "bun install --dry-run",
+        "bun add zod --dry-run",
+        "uv sync --dry-run",
+        "uv lock --dry-run",
+        "uv pip sync requirements.txt --dry-run",
+        "uv pip install httpx --dry-run",
+        "cargo add serde --dry-run",
+        "cargo update --dry-run",
+        "cargo install ripgrep --dry-run",
+    ] {
+        let step = shlens::parse(cmd).steps()[0].clone();
+        let op = step.op.unwrap_or_else(|| panic!("{cmd}: no description"));
+        assert_eq!(
+            op.category,
+            shlens::Category::Other,
+            "{cmd}: {}",
+            step.phrase
+        );
+        assert!(
+            step.phrase.starts_with("check what "),
+            "{cmd}: {}",
+            step.phrase
+        );
+        assert!(step.phrase.ends_with(" would do"), "{cmd}: {}", step.phrase);
+    }
+    assert_eq!(
+        phrase("npm install left-pad --dry-run"),
+        "check what installing `left-pad` would do"
+    );
+    assert_eq!(
+        phrase("uv sync --dry-run"),
+        "check what installing the project's dependencies would do"
+    );
+    // Switched off again, it installs.
+    assert_eq!(
+        shlens::parse("npm install --dry-run --no-dry-run").steps()[0]
+            .op
+            .as_ref()
+            .unwrap()
+            .category,
+        shlens::Category::Fetch
+    );
+}

@@ -183,15 +183,18 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             .outputs(vec![Target::Stdout])
         }
         "read" => {
-            let vars: Vec<String> = cx
-                .args
-                .iter()
-                .filter(|w| !w.text.starts_with('-'))
-                .map(|w| w.text.clone())
+            // `help read`: the options that take a value.
+            let a = cx.parse(&["-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"]);
+            let mut vars: Vec<String> = a
+                .value(&["-a"])
+                .map(|w| format!("the array {}", w.text))
+                .into_iter()
                 .collect();
-            let src = match &cx.io.stdin {
-                Stdin::File(f) => format!(" from {}", f.text),
-                Stdin::Pipe => " from the input".into(),
+            vars.extend(a.operands.iter().map(|w| w.text.clone()));
+            let src = match (a.value(&["-u"]), &cx.io.stdin) {
+                (Some(fd), _) => format!(" from file descriptor {}", fd.text),
+                (None, Stdin::File(f)) => format!(" from {}", f.text),
+                (None, Stdin::Pipe) => " from the input".into(),
                 _ => String::new(),
             };
             let into = if vars.is_empty() {
