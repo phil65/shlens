@@ -1,9 +1,13 @@
 //! Plain-text tree rendering of the steps.
 
-use crate::ir::{Category, Flow, LoopKind};
+use std::collections::HashMap;
+
+use crate::ir::{Category, Flow, LoopKind, Span};
 use crate::views::{Block, Condition, Step};
 
 const INDENT: &str = "   ";
+/// The width of the pipe arrow ("  → ").
+const PIPE_INDENT: &str = "    ";
 
 pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
     let mut out = String::new();
@@ -29,23 +33,14 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
         hoisted = Some(first.group);
         steps = &steps[1..];
     }
-    // Display numbers in order of appearance (the hoisted `cd` takes none).
-    let mut numbers: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for s in steps {
-        let next = numbers.len() + 1;
-        if s.group != 0 {
-            numbers.entry(s.group).or_insert(next);
-        }
-    }
-    // The hoisted `cd` has no number: conditions name it.
-    let num = |g: &usize| -> String {
-        if Some(*g) == hoisted {
-            return "the `cd`".into();
-        }
-        circled(numbers.get(g).copied().unwrap_or(*g))
-    };
-    let mut prev: Vec<Block> = Vec::new();
+    // Lay the lines out first: which steps carry a number is known only then.
+    let mut lines: Vec<Line> = Vec::new();
+    // Blocks that are a stage of a pipeline (`a | while …; done`, `a | (b; c)`), as
+    // (depth, span): what is inside them is indented past the pipe arrow.
+    let mut piped: Vec<(usize, Span)> = Vec::new();
+    let mut prev: &[Block] = &[];
     for (i, step) in steps.iter().enumerate() {
+        piped.retain(|(d, span)| step.blocks.get(*d).is_some_and(|b| b.span() == *span));
         let common = prev
             .iter()
             .zip(&step.blocks)
@@ -60,40 +55,82 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
             let Some(header) = header(block, &flow.source) else {
                 continue;
             };
-            let prefix = if matches!(cond, Condition::Pipe { .. }) {
-                format!("{}→ ", "  ")
-            } else {
-                cond_word(&cond, &num)
-            };
-            out.push_str(&format!("{}{prefix}{header}\n", INDENT.repeat(depth)));
-            if !matches!(cond, Condition::Pipe { .. }) {
-                cond = Condition::Start;
+            let shift = piped.iter().filter(|(d, _)| *d <= depth).count();
+            let pipe = matches!(cond, Condition::Pipe { .. });
+            lines.push(Line {
+                indent: indent(depth, shift),
+                cond: std::mem::replace(&mut cond, Condition::Start),
+                group: None,
+                text: header,
+            });
+            // The block takes the pipe; its first step starts the block.
+            if pipe {
+                piped.push((depth, block.span()));
             }
         }
-        let depth = step.blocks.len();
         let phrase = if step.negated {
             format!("{} (success and failure swapped)", step.phrase)
         } else {
             step.phrase.clone()
         };
-        let line = match &cond {
-            Condition::Pipe { .. } => format!("  → {phrase}"),
-            c => {
-                let n = if step.group == 0 {
-                    "·".to_string()
-                } else {
-                    num(&step.group)
-                };
-                format!("{n} {}{phrase}", cond_word(c, &num))
-            }
+        lines.push(Line {
+            indent: indent(step.blocks.len(), piped.len()),
+            cond,
+            group: Some(step.group),
+            text: phrase,
+        });
+        prev = &step.blocks;
+    }
+    // Numbers in the order shown: a pipeline has one, on its first stage (the hoisted
+    // `cd` takes none).
+    let mut numbers: HashMap<usize, usize> = HashMap::new();
+    for line in &lines {
+        if let Some(g) = line.group
+            && g != 0
+            && !matches!(line.cond, Condition::Pipe { .. })
+        {
+            let next = numbers.len() + 1;
+            numbers.entry(g).or_insert(next);
+        }
+    }
+    let num = |g: &usize| -> String {
+        if Some(*g) == hoisted {
+            return "the `cd`".into();
+        }
+        match numbers.get(g) {
+            Some(n) => circled(*n),
+            // A group without a line of its own (only ever a pipeline stage).
+            None => "the step before".into(),
+        }
+    };
+    for line in &lines {
+        let text = &line.text;
+        let body = match (&line.cond, line.group) {
+            (Condition::Pipe { .. }, _) => format!("  → {text}"),
+            (c, None) => format!("{}{text}", cond_word(c, &num)),
+            (c, Some(0)) => format!("· {}{text}", cond_word(c, &num)),
+            (c, Some(g)) => format!("{} {}{text}", num(&g), cond_word(c, &num)),
         };
-        out.push_str(&format!("{}{line}\n", INDENT.repeat(depth)));
-        prev = step.blocks.clone();
+        out.push_str(&format!("{}{body}\n", line.indent));
     }
     if !flow.complete {
         out.push_str("(incomplete)\n");
     }
     out
+}
+
+/// A line of the tree: a block header (`group` is `None`) or a step.
+struct Line {
+    indent: String,
+    /// How it is reached: a condition word, or the pipe arrow.
+    cond: Condition,
+    group: Option<usize>,
+    text: String,
+}
+
+/// Indentation at `depth` blocks, `piped` of them being a stage of a pipeline.
+fn indent(depth: usize, piped: usize) -> String {
+    format!("{}{}", INDENT.repeat(depth), PIPE_INDENT.repeat(piped))
 }
 
 fn cond_word(c: &Condition, num: &dyn Fn(&usize) -> String) -> String {

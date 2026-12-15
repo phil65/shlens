@@ -145,6 +145,26 @@ pub enum Block {
     },
 }
 
+impl Block {
+    /// The source range of the statement the block belongs to (a loop's condition and
+    /// body share it, as do the branches of an `if` and the arms of a `case`).
+    pub fn span(&self) -> Span {
+        match self {
+            Block::Loop { span, .. }
+            | Block::LoopCondition { span, .. }
+            | Block::IfCondition { span, .. }
+            | Block::IfBody { span, .. }
+            | Block::Else { span }
+            | Block::CaseArm { span, .. }
+            | Block::Subshell { span }
+            | Block::Background { span }
+            | Block::Function { span, .. }
+            | Block::Substitution { span, .. }
+            | Block::Inner { span, .. } => *span,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ steps
 
 pub(crate) fn steps(flow: &Flow) -> Vec<Step> {
