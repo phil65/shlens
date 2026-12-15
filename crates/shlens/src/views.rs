@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{Category, Command, Flow, LoopKind, Matching, Node, Operation, Span, Target};
-use crate::ops::trunc;
+use crate::ops::{self, trunc};
 
 /// One command of the flow, flattened.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -53,7 +53,7 @@ impl Step {
         match &self.op {
             Some(op) => op.phrase.clone(),
             None if self.opaque => opaque_phrase(&self.text),
-            None => format!("run `{}`", trunc(&self.argv.join(" "), 60)),
+            None => ops::unknown_phrase(&self.argv_refs()),
         }
     }
 
@@ -61,16 +61,12 @@ impl Step {
         match &self.op {
             Some(op) => op.short.clone(),
             None if self.opaque => "…".into(),
-            None => {
-                let mut parts = self.argv.iter().take(2).cloned().collect::<Vec<_>>();
-                if parts.len() == 2
-                    && (parts[1].starts_with('-') || parts[1].contains(['/', '.', '$']))
-                {
-                    parts.pop();
-                }
-                parts.join(" ")
-            }
+            None => ops::unknown_short(&self.argv_refs()),
         }
+    }
+
+    fn argv_refs(&self) -> Vec<&str> {
+        self.argv.iter().map(String::as_str).collect()
     }
 }
 

@@ -24,6 +24,7 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
                     },
                     piped_out: i < last || io.piped_out,
                     stdout_to: if i < last { None } else { io.stdout_to.clone() },
+                    stderr_to: io.stderr_to.clone(),
                     found: found.take(),
                     ..fresh(io)
                 };
@@ -93,6 +94,9 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
             RedirectKind::Append if r.fd.is_none_or(|fd| fd == 1) => {
                 inner.stdout_to = Some((t.clone(), true));
             }
+            RedirectKind::Write | RedirectKind::Append if r.fd == Some(2) => {
+                inner.stderr_to = Some(t.clone());
+            }
             _ => {}
         }
     }
@@ -108,7 +112,7 @@ fn command(cmd: &mut Command, io: &Io) {
             io.args_from_stdin = true;
         }
     }
-    let mut op = ops::describe(cmd, &io);
+    let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
     if let Some(op) = op.as_mut() {
         apply_output(cmd, &io, op);
     }
@@ -141,6 +145,7 @@ fn command(cmd: &mut Command, io: &Io) {
                 },
                 piped_out: io.piped_out,
                 stdout_to: io.stdout_to.clone(),
+                stderr_to: io.stderr_to.clone(),
                 ..fresh(&io)
             }
         };
@@ -160,26 +165,47 @@ fn is_null(w: &Word) -> bool {
     w.text == "/dev/null"
 }
 
-/// Folds `> file` / `>> file` into the operation.
+fn file_target(cmd: &Command, w: &Word) -> Target {
+    Target::Path {
+        path: w.text.clone(),
+        resolved: path::join(cmd.cwd.as_deref(), &w.text),
+        glob: false,
+        dynamic: w.dynamic,
+    }
+}
+
+/// Folds the redirects of stdout and stderr into the operation.
 fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
+    apply_stdout(cmd, io, op);
+    // `2> file`; `2>&1` and `&> file` go where stdout goes.
+    if let Some(err) = &io.stderr_to
+        && !ops::is_device(err)
+    {
+        let target = file_target(cmd, err);
+        if !op.outputs.contains(&target) {
+            op.outputs.push(target);
+            op.phrase.push_str(&format!(", errors to {}", err.text));
+        }
+    }
+}
+
+/// Folds `> file` / `>> file` into the operation.
+fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
     let Some((target, append)) = io.stdout_to.clone() else {
         return;
     };
-    // A redirect on a dup (`2>&1`) or stderr-only doesn't count; with_redirects already
-    // filtered those.
     if is_null(&target) {
         op.phrase.push_str(" (output discarded)");
         op.outputs.retain(|t| *t != Target::Stdout);
         return;
     }
+    // `> /dev/stderr`, `> /dev/tty`: still printed, no file.
+    if ops::is_device(&target) {
+        return;
+    }
     let file = target.text.clone();
     op.outputs.retain(|t| *t != Target::Stdout);
-    op.outputs.push(Target::Path {
-        path: file.clone(),
-        resolved: path::join(cmd.cwd.as_deref(), &file),
-        glob: false,
-        dynamic: target.dynamic,
-    });
+    op.outputs.push(file_target(cmd, &target));
     if op.category == Category::Print {
         op.category = Category::Write;
         let verb = if append { "append" } else { "write" };

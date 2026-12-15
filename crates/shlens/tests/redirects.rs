@@ -1,0 +1,105 @@
+//! Redirects count for every command, also for one shlens has no description for.
+
+use shlens::{Category, EdgeKind};
+
+fn phrases(cmd: &str) -> Vec<String> {
+    shlens::parse(cmd)
+        .steps()
+        .iter()
+        .map(|s| s.phrase.clone())
+        .collect()
+}
+
+#[test]
+fn output_of_an_unknown_command_is_a_written_file() {
+    let flow = shlens::parse("git log --oneline > out.txt && wc -l out.txt");
+    assert_eq!(
+        phrases(&flow.source),
+        [
+            "run `git log --oneline`, save to out.txt",
+            "count lines in out.txt"
+        ]
+    );
+    assert_eq!(flow.files().written, ["out.txt"]);
+    assert_eq!(flow.summary(), "git log, count lines");
+    let graph = flow.graph();
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::File && e.label.as_deref() == Some("out.txt")),
+        "{:?}",
+        graph.edges
+    );
+}
+
+#[test]
+fn appended_output_of_an_unknown_command() {
+    let flow = shlens::parse_with("cd ci && make >> build.log 2>&1", Some("/repo"));
+    assert_eq!(flow.steps()[1].phrase, "run `make`, append to build.log");
+    assert_eq!(flow.files().written, ["/repo/ci/build.log"]);
+}
+
+#[test]
+fn input_file_of_an_unknown_command() {
+    let flow = shlens::parse("mysql app < dump.sql");
+    assert_eq!(
+        phrases(&flow.source),
+        ["run `mysql app`, input from dump.sql"]
+    );
+    assert_eq!(flow.files().read, ["dump.sql"]);
+}
+
+#[test]
+fn errors_sent_to_a_file() {
+    let flow = shlens::parse("pytest -q 2> err.log; grep -rn foo src > out.txt 2>> warn.txt");
+    assert_eq!(
+        phrases(&flow.source),
+        [
+            "run `pytest -q`, errors to err.log",
+            "search src for `foo`, save to out.txt, errors to warn.txt"
+        ]
+    );
+    assert_eq!(flow.files().written, ["err.log", "out.txt", "warn.txt"]);
+}
+
+#[test]
+fn errors_of_a_block_sent_to_a_file() {
+    let flow = shlens::parse("{ make; ls src | sort; } 2> err.log");
+    assert_eq!(flow.files().written, ["err.log"]);
+    assert!(
+        phrases(&flow.source)
+            .iter()
+            .all(|p| p.ends_with("errors to err.log"))
+    );
+}
+
+#[test]
+fn an_unknown_command_without_a_file_has_no_operation() {
+    for cmd in [
+        "git status",
+        "git status > /dev/null 2>&1",
+        "cargo build 2>/dev/null",
+        "make >&2",
+        "make > /dev/stderr",
+    ] {
+        let flow = shlens::parse(cmd);
+        let steps = flow.steps();
+        assert!(steps[0].op.is_none(), "{cmd}: {:?}", steps[0].op);
+        assert_eq!(flow.files(), shlens::Files::default(), "{cmd}");
+    }
+}
+
+#[test]
+fn output_to_the_terminal_is_not_a_file() {
+    let flow = shlens::parse("echo oops > /dev/stderr; echo hi > /dev/tty; ls 2> /dev/null");
+    assert_eq!(flow.files().written, Vec::<String>::new());
+    assert_eq!(
+        phrases(&flow.source),
+        ["print `oops`", "print `hi`", "list the current folder"]
+    );
+    assert_eq!(
+        flow.steps()[0].op.as_ref().unwrap().category,
+        Category::Print
+    );
+}

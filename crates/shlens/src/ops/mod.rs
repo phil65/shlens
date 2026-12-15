@@ -16,6 +16,8 @@ pub(crate) struct Io {
     pub piped_out: bool,
     /// stdout redirected to a file (`> f`: false, `>> f`: true).
     pub stdout_to: Option<(Word, bool)>,
+    /// stderr redirected to a file of its own (`2> f`, `2>> f`).
+    pub stderr_to: Option<Word>,
     /// Run by `xargs` without `-I`: the inputs become extra arguments.
     pub args_from_stdin: bool,
     /// A word that stands for each input (`{}` in `find -exec`, `xargs -I R`) and how to
@@ -85,6 +87,61 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
     text::describe(&cx)
         .or_else(|| files::describe(&cx))
         .or_else(|| misc::describe(&cx))
+}
+
+/// A command shlens has no description for, when its redirects name files: what it reads
+/// and writes is known even if what it does is not. `None` without such a redirect.
+pub(crate) fn unknown(cmd: &Command, io: &Io) -> Option<Operation> {
+    let first = cmd.argv.first()?;
+    let file = |w: &Word| !is_device(w);
+    let input = match &io.stdin {
+        Stdin::File(f) if file(f) => Some(f),
+        _ => None,
+    };
+    let writes = io.stdout_to.as_ref().is_some_and(|(w, _)| file(w))
+        || io.stderr_to.as_ref().is_some_and(file);
+    if input.is_none() && !writes {
+        return None;
+    }
+    let argv: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
+    let cx = Cx {
+        cmd,
+        io,
+        name: base_name(&first.text),
+        args: &cmd.argv[1..],
+    };
+    let mut phrase = unknown_phrase(&argv);
+    let mut o = op(Category::Other, "", &unknown_short(&argv));
+    if let Some(f) = input {
+        phrase.push_str(&format!(", input from {}", f.text));
+        o.inputs.push(cx.target(f));
+    }
+    o.phrase = phrase;
+    Some(o)
+}
+
+/// "run `git push`": the phrase of a command without a description.
+pub(crate) fn unknown_phrase(argv: &[&str]) -> String {
+    format!("run `{}`", trunc(&argv.join(" "), 60))
+}
+
+/// The name and, if it reads like one, the subcommand: "git push", "make".
+pub(crate) fn unknown_short(argv: &[&str]) -> String {
+    match argv {
+        [name, sub, ..] if !sub.starts_with('-') && !sub.contains(['/', '.', '$']) => {
+            format!("{name} {sub}")
+        }
+        [name, ..] => (*name).to_string(),
+        [] => String::new(),
+    }
+}
+
+/// `/dev/null`, `/dev/stderr`, `/dev/tty`, …: a redirect there writes no file.
+pub(crate) fn is_device(w: &Word) -> bool {
+    matches!(
+        w.text.as_str(),
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin" | "/dev/tty"
+    ) || w.text.starts_with("/dev/fd/")
 }
 
 /// What a handler sees.
