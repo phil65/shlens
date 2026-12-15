@@ -152,6 +152,14 @@ pub(crate) struct Mark {
 }
 
 impl Vars {
+    /// A new shell with these parameters.
+    pub(crate) fn with_params(params: Params) -> Self {
+        Self {
+            params: Rc::new(params),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn ifs_changed(&self) -> bool {
         self.ifs_changed
     }

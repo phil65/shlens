@@ -562,3 +562,39 @@ fn a_call_beyond_the_limits_is_not_followed() {
     let cmd = "f() { f; }; f; P=1; cd /srv; rm data \"$P\"";
     assert_eq!(deleted(cmd), v(&["/srv/data", "/srv/1"]));
 }
+
+// ------------------------------------------------------------------ `sh -c` and its arguments
+
+#[test]
+fn a_nested_shell_gets_its_arguments() {
+    // `sh -c CODE NAME ARGS…`: NAME is `$0`, ARGS are `$1`, `$2`, …
+    assert_eq!(
+        deleted("sh -c 'rm -rf \"$1\"' _ build"),
+        v(&["/work/build"])
+    );
+    assert_eq!(
+        last("bash -c 'echo \"$0\" \"$#\" \"$@\"' me a b"),
+        v(&["echo", "me", "2", "a", "b"])
+    );
+    assert_eq!(last("sh -c 'echo \"$#\"'"), v(&["echo", "0"]));
+    assert_eq!(last("bash -ec 'ls \"$2\"' x a b"), v(&["ls", "b"]));
+    // `bash -s ARGS…`: the code comes from stdin.
+    assert_eq!(last("bash -s a b <<'EOF'\nrm \"$2\"\nEOF"), v(&["rm", "b"]));
+    // Arguments only known at runtime.
+    assert_eq!(last("sh -c 'rm \"$1\"' _ \"$X\""), v(&["rm", "$1"]));
+    // `xargs` adds the arguments; `find -exec` passes each found file.
+    assert_eq!(last("ls | xargs sh -c 'rm \"$1\"' _"), v(&["rm", "$1"]));
+    let s = run("find . -name '*.log' -exec sh -c 'rm \"$1\"' _ {} \\;");
+    let rm = s.iter().find(|s| s.argv[0] == "rm").unwrap();
+    assert_eq!(rm.argv, v(&["rm", "{}"]));
+    assert!(rm.phrase.contains("each found file"), "{}", rm.phrase);
+    // The placeholder in the code itself is replaced too.
+    let f = files("find . -name '*.log' -exec sh -c 'rm {}' \\;");
+    assert!(f.deleted.is_empty(), "{f:?}");
+    assert_eq!(f.deleted_matching.len(), 1);
+    let s = run("ls | xargs -I{} sh -c 'rm {}'");
+    assert_eq!(s.last().unwrap().phrase, "delete each input");
+    // `ssh host CMD` runs a login shell there: no arguments.
+    let s = run("ssh web1 'rm \"$1\"'");
+    assert_eq!(s.last().unwrap().argv, v(&["rm", "$1"]));
+}

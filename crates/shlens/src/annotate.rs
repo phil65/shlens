@@ -241,6 +241,10 @@ fn command(cmd: &mut Command, io: &Io) {
                 piped_out: io.piped_out,
                 stdout_to: io.stdout_to.clone(),
                 stderr_to: io.stderr_to.clone(),
+                // `find -exec sh -c 'rm {}'`, `xargs -I{} sh -c '… {}'`: the code gets
+                // the placeholder replaced too (and `sh -c '…' _ {}` passes it on).
+                placeholder: io.placeholder.clone(),
+                found: io.found.clone(),
                 ..fresh(&io)
             }
         };

@@ -3386,7 +3386,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if let Some(code) = code
                     && !code.dynamic
                 {
-                    cmd.inner = Some(Box::new(self.nested(&code, run_cwd(cmd))));
+                    let params = self.shell_params(cmd, &args);
+                    let cwd = run_cwd(cmd);
+                    cmd.inner = Some(Box::new(self.nested(&code, cwd, params)));
                 }
             }
             "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
@@ -3465,7 +3467,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         let stdin = stdin_text(&cmd.redirects).filter(|_| !s.no_stdin);
         let mut inner = if !s.has_command() {
             match stdin {
-                Some(code) if !s.no_command && !code.dynamic => self.nested(&code, None),
+                Some(code) if !s.no_command && !code.dynamic => {
+                    self.nested(&code, None, Params::default())
+                }
                 _ => return,
             }
         } else {
@@ -3476,7 +3480,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 return;
             }
             self.counters.remote += code.text.len();
-            let mut node = self.nested(&code, None);
+            let mut node = self.nested(&code, None, Params::default());
             // One command there reads the heredoc: `ssh host 'bash -s' <<EOF`,
             // `ssh host python3 - <<EOF`.
             if let (Some(text), Node::Command(c)) = (stdin, &mut node)
@@ -3573,8 +3577,37 @@ impl<'a, 'c> Lower<'a, 'c> {
         })
     }
 
-    /// Parses shell code found inside a word or heredoc as a nested flow.
-    fn nested(&mut self, code: &Word, cwd: Option<String>) -> Node {
+    /// `sh -c CODE NAME ARGS…` (NAME is `$0`), `bash -s ARGS…`: what the shell's code
+    /// sees as `$0` and its arguments.
+    fn shell_params(&self, cmd: &Command, args: &ShellArgs) -> Params {
+        let (mut words, mut exact) = self.call_args(args.rest);
+        // `xargs` adds words at the end.
+        if cmd
+            .wrappers
+            .iter()
+            .any(|w| w.name == "xargs" && w.placeholder().is_none())
+        {
+            exact = false;
+        }
+        // Without a NAME after the code, `$0` is the shell's name as called.
+        let zero = if args.code.is_some() && !words.is_empty() {
+            words.remove(0)
+        } else if args.code.is_none() || exact {
+            cmd.name().map(Into::into)
+        } else {
+            None
+        };
+        Params {
+            zero,
+            function: None,
+            args: words,
+            exact,
+        }
+    }
+
+    /// Parses shell code found inside a word or heredoc as a nested flow, `params` its
+    /// `$0` and arguments.
+    fn nested(&mut self, code: &Word, cwd: Option<String>, params: Params) -> Node {
         let prepared = heredoc::prepare(&code.text);
         let Some(tree) = parse_tree(&prepared.text) else {
             return Node::Opaque {
@@ -3610,7 +3643,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             oldpwd: None,
             depth: self.depth + 1,
             // Another shell: it sees exported variables only. Simple and safe: none.
-            vars: Vars::default(),
+            vars: Vars::with_params(params),
             vflags: VarFlags::default(),
             in_function: 0,
             frame: Frame::default(),
@@ -4901,6 +4934,9 @@ fn part_of(w: &Word, text: &str) -> Word {
 pub(crate) struct ShellArgs<'a> {
     pub code: Option<&'a Word>,
     pub script: Option<&'a Word>,
+    /// The words after the code (`$0`, `$1`, …) or, reading the commands from stdin,
+    /// after the options (`$1`, …).
+    pub rest: &'a [Word],
 }
 
 pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
@@ -4945,11 +4981,14 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
         ShellArgs {
             code: first,
             script: None,
+            rest: args.get(i + 1..).unwrap_or(&[]),
         }
     } else {
+        let script = first.filter(|_| !s_mode);
         ShellArgs {
             code: None,
-            script: first.filter(|_| !s_mode),
+            script,
+            rest: if script.is_some() { &[] } else { &args[i..] },
         }
     }
 }
