@@ -522,7 +522,7 @@ commands, leave the command unknown.
 
 | Tool | Category | Example |
 |---|---|---|
-| `fd` / `fdfind` (10.5.2) | `find`; `run_code` with `-x` / `-X` | `fd -e rs . src`: "find `.rs` files under src"; `fd -e tmp -x rm`: "find `.tmp` files under the current folder and run `rm` on each" |
+| `fd` / `fdfind` (10.5.2) | `find` (with `-x` / `-X` as `find -exec`: the commands are steps of their own); `run_code` with `-x` / `-X` commands shlens can't follow | `fd -e rs . src`: "find `.rs` files under src"; `fd -e tmp -x rm`: "find `.tmp` files under the current folder", then "delete each found file" |
 | `eza` (0.23.5), `exa` (0.10.1, its own table), `lsd` (1.2.0) | `find`; `transform` for `eza --code` | `eza -la src`: "list src (with details, including hidden files)"; `eza -T -L 2`: "show the folder tree of the current folder (2 levels deep)" |
 | `bat` / `batcat` (0.27) | `read`; `run_code` with a `--pager` that runs (paging `always`, or `auto` on a terminal); `write` / `delete` for `bat cache --build` / `--clear` and `--generate-config-file` | `bat -r 30:40 src/main.rs`: "show lines 30–40 of src/main.rs" |
 | `dust` (1.2.8), `dua` (3.2.0) | `find`; `delete` for `dua interactive` / `clean` (the view can delete what it shows: everything inside the folders) | `dust -d 2 target`: "show the disk usage of target (2 levels deep)" |
@@ -538,10 +538,10 @@ commands, leave the command unknown.
 | `rga` (ripgrep-all 0.10.10) | as ripgrep (`search`, …) | `rga invoice docs`: "search docs for `invoice`, also inside documents and archives" |
 | `ast-grep` / `sg` (0.51.4) | `search`; `edit` with `-r … -U` or `-i`; `scan`: `other`, `edit` with `-U` / `-i`; `test`: `other`, `write` with `-U` / `-i`; `new`: `write`; `run_code` with `--custom-languages allow` / `trust` | `ast-grep -p 'foo($A)' -r 'bar($A)' -U src`: "rewrite the code pattern `foo($A)` to `bar($A)` in src" |
 | `xh` / `xhs` (0.26.3) | `fetch` for GET and HEAD without a body and with `-I`; `send` otherwise; `print` with `--offline`, `--curl` | `xh -I api.example.com/users name=ann`: "send a POST request to api.example.com/users" |
-| `hyperfine` (1.19.0) | `run_code` | `hyperfine -p 'make clean' make`: "benchmark `make`, running `make clean` before each run" |
-| `watchexec` (2.9.1) | `run_code` | `watchexec -w src -e rs cargo test`: "run `cargo test` each time a `.rs` file under src changes" |
+| `hyperfine` (1.19.0) | `run_code` (each command and hook a step of its own) | `hyperfine -p 'make clean' make`: "benchmark `make`, running `make clean` before each run", then "run `make clean`", "run `make`" |
+| `watchexec` (2.9.1) | `run_code` (its command a step of its own) | `watchexec -w src -e rs cargo test`: "run `cargo test` each time a `.rs` file under src changes", then "run the tests" |
 | `just` (1.59.0) | `run_code` (recipes, `-c`, `--choose`, `--evaluate`, which runs the backticks); `print` / `read` for `--list`, `--summary`, `--show`, `--dump`, `--variables`; `edit` for `--fmt` and `--edit`, `write` for `--init`; `other` for `-n` and `--fmt --check` | `just test`: "run the recipe `test` of the justfile" |
-| `zoxide` (0.9.7), `z` / `zi` | `navigate` (`z`, `zi`); `find` (`query`); `write` (`add`, `remove`, `import`, `edit`: the database); `print` (`init`) | `z proj`: "go to the folder zoxide finds for `proj`" |
+| `zoxide` (0.9.7), `z` / `zi` | `navigate` (`z`, `zi`: later commands run in a folder not known); `find` (`query`); `write` (`add`, `remove`, `import`, `edit`: the database); `print` (`init`) | `z proj`: "go to the folder zoxide finds for `proj`"; `z ..`: "go to .." |
 | `trash` / `trash-put`, `rip` | `delete` (the files moved to the trash); `rip -d`: `delete`; `rip -u`: `write` | `trash old.log`: "move old.log to the trash" |
 | `ouch` (0.8.3) | `archive`; `delete` with `decompress -r` (the archive) | `ouch c src out.zip`: "pack src into out.zip"; `ouch d a.zip`: "unpack a.zip into the current folder" |
 
@@ -593,8 +593,9 @@ after the URL or the response: the folder is the output), a `--session` path is 
 written. A first word only known at runtime before another may be the method: unknown. `XH_CONFIG_DIR` (its config can add options) leaves
 the command unknown.
 
-hyperfine, watchexec and just run commands the flow doesn't parse yet: they are
-`run_code` and name the command text. hyperfine's `--setup`, `--prepare`, `--conclude`,
+hyperfine, watchexec and `just -c` run commands: they are `run_code`, name the command
+text, and the commands are steps of their own (an inner flow, as for `sh -c`), unless
+shlens can't know them (below). hyperfine's `--setup`, `--prepare`, `--conclude`,
 `--cleanup` and `--reference` run commands too; `--export-*` and `--output` (a path with a
 `/`) are written, `--input` read; `--prepare`, `--conclude` and `--output` may be given
 once per command, and each is read. watchexec takes every word from the first operand on as
@@ -606,7 +607,53 @@ and `--dotenv-path` are read. A dry run (`-n`) evaluates nothing (checked: no ba
 `shell()` runs); `--evaluate` runs the backticks. `WATCHEXEC_*` and `JUST_*` variables leave the command
 unknown.
 
-`z` changes to a folder only zoxide's database knows; `zi` and `zoxide query -i` / `edit`
+What the commands are, checked with each binary:
+
+- `fd -x CMD… \;` / `-X`: the words up to `;` (or the end) run directly, no shell, for
+  each found file (`-x`) or once with all of them (`-X`); several `-x` each run. They run
+  where fd runs (`-C`: its base folder). `{}` is the found path; without it fd adds the
+  path at the end. The step reads as `find -exec`'s ("delete each found file") and the
+  views show it per found file: what it deletes or writes are the files fd finds there
+  (`deleted_matching`), the same as `find`'s. `fd -x sh -c '…' _ {}` is read as with
+  find. The other placeholders (`{/}`, `{//}`, `{.}`, `{/.}`), `{{` / `}}`, `-x` with
+  `-X` (fd refuses it), a program only known at runtime and a word the shell may split
+  leave the command in fd's phrase ("… and run `convert {} {.}.png` on each").
+- hyperfine: each command, `--setup`, `--reference`, `--prepare`, `--conclude` and
+  `--cleanup` is code for a shell of its own (`sh -c`: `echo $0` prints `sh`; a `cd` in
+  `--prepare` doesn't reach the command), in the order hyperfine runs them; `-S` naming
+  `sh`, `bash`, `dash` or `zsh` reads alike, another shell (or one with arguments, `-S
+  'bash -e'`) leaves the code as text. `-N` / `--shell=none` splits the text into words
+  (quotes taken away, nothing expanded: `-N "printf '%s|' 'a b' \$HOME"` prints `a
+  b|$HOME|`) and runs them directly: a step only when a shell would read the same words
+  (no `$`, glob, operator, escape, reserved word or assignment: `-N 'A=1 env'` runs a
+  program named `A=1`). A command with a parameter (`{name}` of `-L` / `-P`) is only
+  known at runtime: all stay text.
+- watchexec joins its words with blanks (no quoting: `watchexec -- printf '%s|' 'a b'`
+  runs `printf %s| a b`) and runs the text with `$SHELL`, or `sh` when it is not set; the
+  flow reads it as `sh`'s (as for `script -c`), and a `SHELL` set for the command leaves
+  it text. `--shell` reads as hyperfine's `-S`; `-n` / `--shell=none` run the words as
+  they are (one word is the program's name, blanks and all: text). `--workdir` is where
+  it runs.
+- `just -c CMD…` runs the words directly (no shell: `just -c 'echo $0'` fails to find a
+  program of that name), in the justfile's folder: `-d`, the folder of `-f`, else the one
+  just finds the justfile in (this one or one above): not known, the commands after it
+  are in `$PWD`. With `--shell-command` the first word is code for the shell the
+  justfile sets (`set shell`): text.
+
+The commands are not followed when `xargs` adds words, and they count against the same
+budgets as `ssh`'s text and nested shells: past them they stay text and the flow is not
+complete.
+
+`z` / `zi` are shell functions `zoxide init` defines (also under the names of `--cmd`,
+when the flow runs `zoxide init --cmd NAME`): after them the directory is one zoxide's
+database knows, so the later commands run in `$PWD` (as after a function the flow can't
+follow). What the function does without asking the database is a plain `cd` (checked in
+zoxide 0.9.7's bash function): `z` alone goes home, `z -` back, `z -- DIR` to DIR, and one
+word that is a folder wherever the shell is (`..`, `/`, `~`) there; any other word may be
+a keyword. Behind a wrapper (`sudo z`, `command z`) it is a program of that name and
+changes nothing; `zoxide` itself never changes the directory.
+
+`zi` and `zoxide query -i` / `edit`
 run fzf, and `_ZO_FZF_OPTS` / `FZF_DEFAULT_OPTS` (fzf options can run commands) leave them
 unknown. `trash` is several tools (trash-cli, trashy, macOS, the npm package): files and
 the `rm`-style switches they all take are described; a first operand that is a trashy
