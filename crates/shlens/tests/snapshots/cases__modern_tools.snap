@@ -57,8 +57,8 @@ $ just test
 
 $ z proj && ls
 ① go to the folder zoxide finds for `proj`
-② then list the current folder
-  summary: list the current folder
+② then list $PWD
+  summary: list $PWD
 
 $ trash old.log
 ① move old.log to the trash

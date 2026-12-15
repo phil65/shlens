@@ -156,13 +156,70 @@ pub(super) fn z(cx: &Cx) -> Option<Operation> {
             ),
         }
     } else {
-        match words.as_slice() {
-            [] => "go to the home folder".to_string(),
-            ["-"] => "go back to the previous folder".to_string(),
-            _ => format!("go to the folder zoxide finds for {}", q(&words.join(" "))),
+        match z_jump(cx.args) {
+            Jump::Home => "go to the home folder".to_string(),
+            Jump::Back => "go back to the previous folder".to_string(),
+            Jump::To(d) => format!("go to {}", d.text),
+            Jump::Ranked => format!("go to the folder zoxide finds for {}", q(&words.join(" "))),
         }
     };
     Some(op(Category::Navigate, &phrase, &phrase))
+}
+
+/// Where `z` goes, as the function of `zoxide init` (0.9.7) decides: no words, home;
+/// `-`, back (`$OLDPWD`); one word naming a folder (`-d`), or `-- DIR`, there; else the
+/// folder `zoxide query` ranks highest for the words. A folder is only certain for paths
+/// that exist wherever the shell is (`..`, `/`, `~`): others may be keywords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Jump<'a> {
+    Home,
+    Back,
+    To(&'a Word),
+    Ranked,
+}
+
+pub(crate) fn z_jump(args: &[Word]) -> Jump<'_> {
+    match args {
+        [] => Jump::Home,
+        [w] if !w.dynamic && w.text == "-" => Jump::Back,
+        [w] if !w.dynamic && always_a_folder(&w.text) => Jump::To(w),
+        // `cd -- -` goes back too: not as a path.
+        [dd, w]
+            if !dd.dynamic
+                && dd.text == "--"
+                && !w.dynamic
+                && !matches!(w.text.as_str(), "" | "-") =>
+        {
+            Jump::To(w)
+        }
+        _ => Jump::Ranked,
+    }
+}
+
+/// `..`, `.`, `/`, `../..`, `~`, `~/..`: folders wherever the shell is.
+fn always_a_folder(path: &str) -> bool {
+    let rest = match path.strip_prefix('~') {
+        Some(r) if r.is_empty() || r.starts_with('/') => r,
+        Some(_) => return false,
+        None => path,
+    };
+    !path.is_empty() && rest.split('/').all(|s| matches!(s, "" | "." | ".."))
+}
+
+/// The names `zoxide init` defines for `z` and `zi` with `--cmd NAME` (`NAME`,
+/// `NAMEi`); `None` for any other command, `--no-cmd` or a name not known as written.
+pub(crate) fn zoxide_cmd(args: &[Word]) -> Option<String> {
+    let (first, rest) = args.split_first()?;
+    if first.dynamic || first.text != "init" {
+        return None;
+    }
+    let a = clap(rest, ZOXIDE_INIT)?;
+    if a.special("zoxide init").is_some() || a.has(&["--no-cmd"]) {
+        return None;
+    }
+    a.value("--cmd")
+        .filter(|w| !w.dynamic && !w.text.is_empty())
+        .map(|w| w.text.clone())
 }
 
 // ------------------------------------------------------------------ trash

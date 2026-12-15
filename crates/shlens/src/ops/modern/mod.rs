@@ -16,6 +16,7 @@ mod trash;
 
 pub(crate) use files::{fd_each, fd_runs};
 pub(crate) use run::{JustDir, RunShell, direct_words, hyperfine_runs, just_runs, watchexec_runs};
+pub(crate) use trash::{Jump, z_jump, zoxide_cmd};
 
 use super::search::{attached_value, next_value};
 use super::system::{help_op, version_op};

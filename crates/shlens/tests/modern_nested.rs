@@ -221,3 +221,39 @@ fn just_command_runs_directly() {
     alone("just --shell-command -c 'rm x'");
 }
 
+// ------------------------------------------------------------------ z, zi
+
+#[test]
+fn z_leaves_the_directory_unknown() {
+    assert_eq!(files("z proj && rm -rf build").deleted, ["$PWD/build"]);
+    assert_eq!(files("zi && rm -rf build").deleted, ["$PWD/build"]);
+    assert_eq!(files("z foo bar && rm x").deleted, ["$PWD/x"]);
+    // What zoxide's function does without asking the database: a plain `cd`.
+    assert_eq!(files("z && rm x").deleted, ["~/x"]);
+    assert_eq!(files("z .. && rm x").deleted, ["/home/me/x"]);
+    assert_eq!(files("z -- sub && rm x").deleted, ["/home/me/proj/sub/x"]);
+    assert_eq!(files("cd a && z - && rm x").deleted, ["/home/me/proj/x"]);
+    assert_eq!(phrases("z -- sub")[0], "go to sub");
+    assert_eq!(phrases("z ..")[0], "go to ..");
+    // `zoxide` itself changes nothing; a subshell keeps its directory.
+    assert_eq!(
+        files("zoxide query proj && rm x").deleted,
+        ["/home/me/proj/x"]
+    );
+    assert_eq!(files("(z proj); rm x").deleted, ["/home/me/proj/x"]);
+    // Behind a wrapper it is a program of that name, not the function.
+    assert_eq!(files("sudo z proj && rm x").deleted, ["/home/me/proj/x"]);
+    assert_eq!(files("command z proj && rm x").deleted, ["/home/me/proj/x"]);
+    // `cd -- -` goes back too: not to a folder named `-`.
+    assert_eq!(files("z -- - && rm x").deleted, ["$PWD/x"]);
+    // The names of `--cmd`, once the flow sets them up.
+    assert_eq!(
+        files("eval \"$(zoxide init --cmd j bash)\" && j proj && rm x").deleted,
+        ["$PWD/x"]
+    );
+    assert_eq!(
+        files("eval \"$(zoxide init --cmd j bash)\" && ji && rm x").deleted,
+        ["$PWD/x"]
+    );
+    assert_eq!(files("j proj && rm x").deleted, ["/home/me/proj/x"]);
+}

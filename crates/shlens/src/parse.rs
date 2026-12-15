@@ -33,6 +33,8 @@ pub(crate) struct Counters {
     pub calls_followed: usize,
     /// The commands that call a function of the flow, by id.
     pub calls: std::collections::HashMap<usize, Call>,
+    /// The names `zoxide init --cmd NAME` gives `z` (and `NAMEi` to `zi`) in the flow.
+    pub jump_names: Vec<String>,
 }
 
 /// How a command calls a function the flow defines.
@@ -4275,6 +4277,59 @@ impl<'a, 'c> Lower<'a, 'c> {
         Some(Node::Command(Box::new(inner)))
     }
 
+    /// `z` / `zi`, the functions of `zoxide init` (or the names of its `--cmd`): after
+    /// them the directory is one zoxide's database knows, unless `z` goes home, back, or
+    /// to a folder that exists wherever the shell is. Whether it handled `cmd`.
+    fn zoxide_jump(&mut self, cmd: &Command, name: &str) -> bool {
+        if name == "zoxide" {
+            if let Some(n) = crate::ops::modern::zoxide_cmd(&cmd.argv[1..])
+                && !self.counters.jump_names.contains(&n)
+            {
+                self.counters.jump_names.push(n);
+            }
+            return false;
+        }
+        // `command z`, `builtin z`: a program or builtin of that name.
+        if cmd
+            .wrappers
+            .iter()
+            .any(|w| matches!(w.name.as_str(), "builtin" | "command"))
+        {
+            return false;
+        }
+        let interactive = |base: &str| name.strip_suffix('i') == Some(base);
+        let is = |base: &str| name == base;
+        let names = std::iter::once("z").chain(self.counters.jump_names.iter().map(String::as_str));
+        let (mut jump, mut choose) = (false, false);
+        for n in names {
+            jump |= is(n);
+            choose |= interactive(n);
+        }
+        if choose {
+            self.dirs_unknown();
+            return true;
+        }
+        if !jump {
+            return false;
+        }
+        match crate::ops::modern::z_jump(&cmd.argv[1..]) {
+            crate::ops::modern::Jump::Home => {
+                self.oldpwd = Some(self.cwd.replace("~".into()));
+            }
+            crate::ops::modern::Jump::Back => {
+                if let Some(prev) = self.oldpwd.clone() {
+                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
+                }
+            }
+            crate::ops::modern::Jump::To(w) => {
+                let new = Some(path::join(self.cwd.as_deref(), &w.text));
+                self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
+            }
+            crate::ops::modern::Jump::Ranked => self.dirs_unknown(),
+        }
+        true
+    }
+
     /// `cd`, `pushd`, `popd` change the directory of the following commands;
     /// `git -C`, `make -C`, `uv --directory` only their own.
     fn track_cwd(&mut self, cmd: &Command) {
@@ -4286,6 +4341,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             wrappers.next();
         }
         if !wrappers.all(|w| matches!(w.name.as_str(), "builtin" | "command")) {
+            return;
+        }
+        if self.zoxide_jump(cmd, name) {
             return;
         }
         let operand = cmd.argv[1..]
