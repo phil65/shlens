@@ -73,6 +73,21 @@ test("incomplete input", () => {
   expect(flow.steps()[0].phrase).toBe("search src for `foo`");
 });
 
+test("deep input is cut off", () => {
+  const n = 3000;
+  for (const command of [
+    Array.from({ length: n }, (_, i) => `c${i}`).join(" && "),
+    `echo ${"$(a; echo ".repeat(n)}x${")".repeat(n)}`,
+    `${"if a; then b; ".repeat(n)}x${"; fi".repeat(n)}`,
+    `${"( a | ".repeat(n)}x${" )".repeat(n)}`,
+  ]) {
+    const flow = parse(command);
+    expect(flow.complete).toBe(false);
+    expect(flow.steps().some((step) => step.opaque)).toBe(true);
+    expect(flow.render().length).toBeGreaterThan(0);
+  }
+});
+
 test("mermaid flowchart", () => {
   const chart = parse("cat a.txt | wc -l && echo 'done | \"ok\"'").mermaid();
   expect(chart.split("\n")).toEqual([

@@ -1,0 +1,118 @@
+//! What the tests of long and deeply nested commands share.
+#![allow(dead_code)]
+
+/// Every view and the JSON of a flow (all of them walk the tree).
+pub fn exercise(flow: &shlens::Flow) {
+    let _ = (
+        flow.steps(),
+        flow.render(),
+        flow.summary(),
+        flow.files(),
+        flow.graph(),
+        flow.mermaid(),
+    );
+    serde_json::to_string(flow).expect("serialisable");
+}
+
+pub fn chain(n: usize, op: &str) -> String {
+    (1..=n)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(op)
+}
+
+/// `open` n times, `x`, `close` n times.
+pub fn nest(open: &str, close: &str, n: usize) -> String {
+    format!("{}x{}", open.repeat(n), close.repeat(n))
+}
+
+/// `wrap` around `x`, n times, each level quoted for the one outside it (the length grows
+/// ninefold per level).
+pub fn requote(n: usize, wrap: impl Fn(&str) -> String) -> String {
+    let mut code = "x".to_string();
+    for _ in 0..n {
+        code = wrap(&format!("'{}'", code.replace('\'', "'\\''")));
+    }
+    code
+}
+
+/// Far deeper than any limit, in every way a command can nest.
+pub fn deep_shapes() -> Vec<String> {
+    let n = 3000;
+    vec![
+        // Chains and lists.
+        chain(n, " && "),
+        chain(n, " || "),
+        chain(n, " && true || "),
+        chain(n, " | "),
+        chain(n, "; "),
+        format!("({}) && ({})", chain(200, " && "), chain(200, " || ")),
+        nest("( a && ", " )", n),
+        nest("( a | ", " )", n),
+        nest("{ a; b | ", "; }", n),
+        // Blocks, with one statement and with several.
+        nest("( ", " )", n),
+        nest("(", ")", n),
+        nest("( a; ", " )", n),
+        nest("{ ", "; }", n),
+        nest("{ a; ", "; }", n),
+        nest("{ ", " & }", n),
+        nest("{ ", "; } > f", n),
+        nest("! ( ", " )", n),
+        nest("( a; ", " ) 2>&1 | tee f", n),
+        nest("f() { a; ", "; }", n),
+        nest("if a; then ", "; fi", n),
+        nest("if a; then b; ", "; fi", n),
+        nest("if ", "; then b; fi", n),
+        nest("if a; then b; elif ", "; then c; fi", n),
+        nest("if a; then b; else c; ", "; fi", n),
+        nest("for i in 1; do a; ", "; done", n),
+        nest("while ", "; do b; done", n),
+        nest("while a; do b; ", "; done", n),
+        nest("case x in a) ", ";; esac", n),
+        nest("case x in a) b; ", ";; esac", n),
+        // Substitutions, wherever a word can stand.
+        format!("echo {}", nest("$(echo ", ")", n)),
+        format!("echo {}", nest("$(a; echo ", ")", n)),
+        format!("echo {}", nest("\"$(echo ", ")\"", n)),
+        format!("cat {}", nest("<(cat ", ")", n)),
+        nest("A=$(", ")", n),
+        format!("{} cmd", nest("A=$(B=1 ", ")", n)),
+        nest("echo > $(echo ", ")", n),
+        nest("cat <<< $(cat ", ")", n),
+        nest("for i in $(", "); do a; done", n),
+        nest("case $(", ") in a) b;; esac", n),
+        nest("[[ -n $(", ") ]]", n),
+        nest("echo $(( 1 + $(", ") ))", n),
+        nest("echo ${a:-$(", ")}", n),
+        nest("a=($(", "))", n),
+        format!("cat <<EOF\n{}\nEOF", nest("$(echo ", ")", n)),
+        nest("if a && b; then c; echo $(d && ", "); fi", n),
+        nest("a | echo $(b; c | echo ", ")", n),
+        // Words and expressions.
+        format!("echo {}", nest("${a:-", "}", n)),
+        format!("echo $(( {} ))", nest("(", ")", n)),
+        format!("[[ {} ]]", nest("( ", " )", n)),
+        format!("[[ {}x ]]", "! ".repeat(n)),
+        format!("echo {}", nest("{a,", "}", n)),
+        format!("echo {}", "\"a\"'b'".repeat(n)),
+        // Code handed to another command.
+        requote(7, |code| format!("sh -c {code}")),
+        requote(7, |code| format!("eval {code}")),
+        requote(7, |code| format!("a | xargs -I{{}} sh -c {code}")),
+        requote(7, |code| format!("find . -exec sh -c {code} \\;")),
+        requote(7, |code| format!("ssh host {code}")),
+        requote(7, |code| format!("echo $(sh -c {code}; b)")),
+        format!("{}x", "sudo env timeout 5 nice ".repeat(n)),
+        format!("{}a", "time ".repeat(n)),
+        format!("{}a", "! ".repeat(n)),
+        // Unfinished input.
+        format!("{}x", "(".repeat(n)),
+        format!("{}x", "( ".repeat(n)),
+        format!("echo {}x", "$(echo ".repeat(n)),
+        format!("echo {}x", "\"$(echo ".repeat(n)),
+        format!("{}x", "if a; then ".repeat(n)),
+        format!("{} (", chain(n, " && ")),
+        format!("( {}", chain(n, " && ")),
+    ]
+}

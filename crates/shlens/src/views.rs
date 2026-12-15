@@ -184,6 +184,9 @@ pub(crate) fn steps(flow: &Flow) -> Vec<Step> {
     out
 }
 
+/// Appends the steps of `node`. It calls itself once per level of nesting, and in an
+/// unoptimised build its frame holds the temporaries of every arm: each kind with more
+/// than a call has its own function.
 fn walk(node: &Node, src: &str, cond: Condition, blocks: &mut Vec<Block>, out: &mut Vec<Step>) {
     match node {
         Node::Seq { items, .. } => {
@@ -193,184 +196,262 @@ fn walk(node: &Node, src: &str, cond: Condition, blocks: &mut Vec<Block>, out: &
                 c = Condition::Next;
             }
         }
-        Node::And { left, right, .. } => {
-            walk(left, src, cond, blocks, out);
-            let after = last_groups(left);
-            walk(right, src, Condition::OnSuccess { after }, blocks, out);
-        }
-        Node::Or { left, right, .. } => {
-            walk(left, src, cond, blocks, out);
-            let after = fail_groups(left);
-            walk(right, src, Condition::OnFailure { after }, blocks, out);
-        }
-        Node::Pipeline {
-            stages, negated, ..
-        } => {
-            let start = out.len();
-            let depth = blocks.len();
-            let mut c = cond;
-            for stage in stages {
-                walk(stage, src, c, blocks, out);
-                c = Condition::Pipe {
-                    from: last_id(stage).unwrap_or(0),
-                };
-            }
-            // Substitutions of the stages come after the whole pipeline, so the stages
-            // stay together.
-            let (mut main, subst): (Vec<Step>, Vec<Step>) = out
-                .drain(start..)
-                .partition(|s| !matches!(s.blocks.get(depth), Some(Block::Substitution { .. })));
-            if *negated && let Some(last) = main.iter_mut().rev().find(|s| s.blocks.len() == depth)
-            {
-                last.negated = true;
-            }
-            out.append(&mut main);
-            out.extend(subst);
-        }
+        Node::And { .. } | Node::Or { .. } => chain_steps(node, src, cond, blocks, out),
+        Node::Pipeline { .. } => pipeline_steps(node, src, cond, blocks, out),
         Node::Command(cmd) => command(cmd, src, cond, blocks, out),
-        Node::Subshell { body, span } => nested(
-            body,
-            src,
-            cond,
-            Block::Subshell { span: *span },
-            blocks,
-            out,
-        ),
-        Node::Background { body, span } => nested(
-            body,
-            src,
-            cond,
-            Block::Background { span: *span },
-            blocks,
-            out,
-        ),
+        Node::Subshell { body, span } => {
+            nested(
+                body,
+                src,
+                cond,
+                Block::Subshell { span: *span },
+                blocks,
+                out,
+            );
+        }
+        Node::Background { body, span } => {
+            nested(
+                body,
+                src,
+                cond,
+                Block::Background { span: *span },
+                blocks,
+                out,
+            );
+        }
         Node::Group { body, .. } => walk(body, src, cond, blocks, out),
-        Node::FunctionDef { name, body, span } => nested(
-            body,
+        Node::FunctionDef { .. } => function_steps(node, src, cond, blocks, out),
+        Node::Loop { .. } => loop_steps(node, src, cond, blocks, out),
+        Node::If { .. } => if_steps(node, src, cond, blocks, out),
+        Node::Case { .. } => case_steps(node, src, cond, blocks, out),
+        Node::Opaque { text, span } => opaque_step(text, *span, cond, blocks, out),
+    }
+}
+
+/// `a && b || c`. A chain is a left-nested tree: walked in a loop, a long one costs no
+/// stack.
+fn chain_steps(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    let (first, links) = chain(node);
+    walk(first, src, cond, blocks, out);
+    for link in links.into_iter().rev() {
+        let (right, cond) = match link {
+            Node::And { left, right, .. } => {
+                let after = last_groups(left);
+                (right, Condition::OnSuccess { after })
+            }
+            Node::Or { left, right, .. } => {
+                let after = fail_groups(left);
+                (right, Condition::OnFailure { after })
+            }
+            _ => continue,
+        };
+        walk(right, src, cond, blocks, out);
+    }
+}
+
+/// The stages of a pipeline, then the steps of their substitutions.
+fn pipeline_steps(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    let Node::Pipeline {
+        stages, negated, ..
+    } = node
+    else {
+        return;
+    };
+    let start = out.len();
+    let depth = blocks.len();
+    let mut c = cond;
+    for stage in stages {
+        walk(stage, src, c, blocks, out);
+        c = Condition::Pipe {
+            from: last_id(stage).unwrap_or(0),
+        };
+    }
+    // Substitutions of the stages come after the whole pipeline, so the stages
+    // stay together.
+    let (mut main, subst): (Vec<Step>, Vec<Step>) = out
+        .drain(start..)
+        .partition(|s| !matches!(s.blocks.get(depth), Some(Block::Substitution { .. })));
+    if *negated && let Some(last) = main.iter_mut().rev().find(|s| s.blocks.len() == depth) {
+        last.negated = true;
+    }
+    out.append(&mut main);
+    out.extend(subst);
+}
+
+fn function_steps(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    let Node::FunctionDef { name, body, span } = node else {
+        return;
+    };
+    let block = Block::Function {
+        name: name.clone(),
+        span: *span,
+    };
+    nested(body, src, cond, block, blocks, out);
+}
+
+/// The condition of a loop, then its body.
+fn loop_steps(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    let Node::Loop {
+        kind,
+        variable,
+        items,
+        condition,
+        body,
+        span,
+        ..
+    } = node
+    else {
+        return;
+    };
+    let mut c = cond;
+    if let Some(cn) = condition {
+        nested(
+            cn,
             src,
-            cond,
-            Block::Function {
-                name: name.clone(),
+            c,
+            Block::LoopCondition {
+                loop_kind: *kind,
                 span: *span,
             },
             blocks,
             out,
-        ),
-        Node::Loop {
-            kind,
-            variable,
-            items,
-            condition,
-            body,
-            span,
-            ..
-        } => {
-            let mut c = cond;
-            if let Some(cn) = condition {
-                nested(
-                    cn,
-                    src,
-                    c,
-                    Block::LoopCondition {
-                        loop_kind: *kind,
-                        span: *span,
-                    },
-                    blocks,
-                    out,
-                );
-                c = Condition::Next;
-            }
-            let block = Block::Loop {
-                loop_kind: *kind,
-                variable: variable.clone(),
-                items: items
-                    .as_ref()
-                    .map(|ws| ws.iter().map(|w| w.text.clone()).collect()),
+        );
+        c = Condition::Next;
+    }
+    let block = Block::Loop {
+        loop_kind: *kind,
+        variable: variable.clone(),
+        items: items
+            .as_ref()
+            .map(|ws| ws.iter().map(|w| w.text.clone()).collect()),
+        span: *span,
+    };
+    nested(body, src, c, block, blocks, out);
+}
+
+/// Condition and body of every branch, then the `else` part.
+fn if_steps(node: &Node, src: &str, cond: Condition, blocks: &mut Vec<Block>, out: &mut Vec<Step>) {
+    let Node::If {
+        branches,
+        else_body,
+        span,
+    } = node
+    else {
+        return;
+    };
+    let mut c = cond;
+    for (i, b) in branches.iter().enumerate() {
+        nested(
+            &b.condition,
+            src,
+            c,
+            Block::IfCondition {
+                branch: i,
+                span: *span,
+            },
+            blocks,
+            out,
+        );
+        nested(
+            &b.body,
+            src,
+            Condition::Start,
+            Block::IfBody {
+                branch: i,
+                span: *span,
+            },
+            blocks,
+            out,
+        );
+        c = Condition::Next;
+    }
+    if let Some(e) = else_body {
+        nested(
+            e,
+            src,
+            Condition::Start,
+            Block::Else { span: *span },
+            blocks,
+            out,
+        );
+    }
+}
+
+/// The arms of a `case` that have a body.
+fn case_steps(
+    node: &Node,
+    src: &str,
+    cond: Condition,
+    blocks: &mut Vec<Block>,
+    out: &mut Vec<Step>,
+) {
+    let Node::Case {
+        subject,
+        arms,
+        span,
+    } = node
+    else {
+        return;
+    };
+    let mut c = cond;
+    for arm in arms {
+        if let Some(body) = &arm.body {
+            let block = Block::CaseArm {
+                subject: subject.text.clone(),
+                patterns: arm.patterns.clone(),
                 span: *span,
             };
             nested(body, src, c, block, blocks, out);
+            c = Condition::Start;
         }
-        Node::If {
-            branches,
-            else_body,
-            span,
-        } => {
-            let mut c = cond;
-            for (i, b) in branches.iter().enumerate() {
-                nested(
-                    &b.condition,
-                    src,
-                    c,
-                    Block::IfCondition {
-                        branch: i,
-                        span: *span,
-                    },
-                    blocks,
-                    out,
-                );
-                nested(
-                    &b.body,
-                    src,
-                    Condition::Start,
-                    Block::IfBody {
-                        branch: i,
-                        span: *span,
-                    },
-                    blocks,
-                    out,
-                );
-                c = Condition::Next;
-            }
-            if let Some(e) = else_body {
-                nested(
-                    e,
-                    src,
-                    Condition::Start,
-                    Block::Else { span: *span },
-                    blocks,
-                    out,
-                );
-            }
-        }
-        Node::Case {
-            subject,
-            arms,
-            span,
-        } => {
-            let mut c = cond;
-            for arm in arms {
-                if let Some(body) = &arm.body {
-                    let block = Block::CaseArm {
-                        subject: subject.text.clone(),
-                        patterns: arm.patterns.clone(),
-                        span: *span,
-                    };
-                    nested(body, src, c, block, blocks, out);
-                    c = Condition::Start;
-                }
-            }
-        }
-        Node::Opaque { text, span } => out.push(
-            Step {
-                id: 0,
-                group: 0,
-                condition: cond,
-                blocks: blocks.clone(),
-                argv: Vec::new(),
-                wrappers: Vec::new(),
-                cwd: None,
-                op: None,
-                phrase: String::new(),
-                short: String::new(),
-                embedded: None,
-                opaque: true,
-                negated: false,
-                text: text.clone(),
-                span: *span,
-            }
-            .with_phrases(),
-        ),
     }
+}
+
+fn opaque_step(text: &str, span: Span, cond: Condition, blocks: &[Block], out: &mut Vec<Step>) {
+    out.push(
+        Step {
+            id: 0,
+            group: 0,
+            condition: cond,
+            blocks: blocks.to_vec(),
+            argv: Vec::new(),
+            wrappers: Vec::new(),
+            cwd: None,
+            op: None,
+            phrase: String::new(),
+            short: String::new(),
+            embedded: None,
+            opaque: true,
+            negated: false,
+            text: text.to_string(),
+            span,
+        }
+        .with_phrases(),
+    );
 }
 
 fn nested(
@@ -459,9 +540,15 @@ fn last_groups(node: &Node) -> Vec<usize> {
     match node {
         Node::Seq { items, .. } => items.last().map(last_groups).unwrap_or_default(),
         Node::And { right, .. } => last_groups(right),
-        Node::Or { left, right, .. } => {
-            let mut g = last_groups(left);
-            g.extend(last_groups(right));
+        Node::Or { .. } => {
+            // Either side can be the last to run; a run of `||` is read in a loop.
+            let mut g = Vec::new();
+            let mut link = node;
+            while let Node::Or { left, right, .. } = link {
+                g.extend(last_groups(right));
+                link = left;
+            }
+            g.extend(last_groups(link));
             g.sort_unstable();
             g.dedup();
             g
@@ -496,9 +583,15 @@ fn last_groups(node: &Node) -> Vec<usize> {
 /// either `a` or `b` failing runs `c`.
 fn fail_groups(node: &Node) -> Vec<usize> {
     let mut g = match node {
-        Node::And { left, right, .. } => {
-            let mut g = fail_groups(left);
-            g.extend(fail_groups(right));
+        Node::And { .. } => {
+            // Any command of a run of `&&` can be the one that fails.
+            let mut g = Vec::new();
+            let mut link = node;
+            while let Node::And { left, right, .. } = link {
+                g.extend(fail_groups(right));
+                link = left;
+            }
+            g.extend(fail_groups(link));
             g
         }
         Node::Or { right, .. } => fail_groups(right),
@@ -509,6 +602,17 @@ fn fail_groups(node: &Node) -> Vec<usize> {
     g.sort_unstable();
     g.dedup();
     g
+}
+
+/// The first command of an `&&` / `||` chain and its links, outermost (last) first.
+pub(crate) fn chain(node: &Node) -> (&Node, Vec<&Node>) {
+    let mut links = Vec::new();
+    let mut first = node;
+    while let Node::And { left, .. } | Node::Or { left, .. } = first {
+        links.push(first);
+        first = left;
+    }
+    (first, links)
 }
 
 /// The id of the command whose output leaves `node` (for pipes).

@@ -175,246 +175,296 @@ impl Builder<'_> {
         }
     }
 
+    /// `l && right` / `l || right`: `l` is what stands left of the link, drawn already.
+    fn link(&mut self, link: &Node, l: Frag) -> Frag {
+        let (right, and) = match link {
+            Node::And { right, .. } => (right, true),
+            Node::Or { right, .. } => (right, false),
+            _ => return l,
+        };
+        let r = self.node(right);
+        if r.entry.is_none() {
+            return l;
+        }
+        if and {
+            self.connect(&l.exits, &r, |o| match o {
+                Out::Any | Out::Ok => Some("then"),
+                Out::Skip => Some("otherwise"),
+                Out::Fail => None,
+            });
+        } else {
+            self.connect(&l.exits, &r, |o| match o {
+                Out::Any | Out::Fail => Some("if it fails"),
+                _ => None,
+            });
+        }
+        // What leaves the left side without running the right one.
+        let mut exits = r.exits;
+        exits.extend(l.exits.into_iter().filter_map(|(id, o)| match (and, o) {
+            (true, Out::Any | Out::Fail) => Some((id, Out::Fail)),
+            (false, Out::Any | Out::Ok | Out::Skip) => Some((id, Out::Ok)),
+            _ => None,
+        }));
+        Frag {
+            entry: l.entry.or(r.entry),
+            exits,
+        }
+    }
+
+    /// Draws `node`. It calls itself once per level of nesting, and in an unoptimised
+    /// build its frame holds the temporaries of every arm: each kind has its own function.
     fn node(&mut self, node: &Node) -> Frag {
         match node {
-            Node::Seq { items, .. } => {
-                let mut frag = Frag::default();
-                for item in items {
-                    let f = self.node(item);
-                    if f.entry.is_none() {
-                        continue;
-                    }
-                    // `;` runs the next part whatever happened; failure paths of `&&` are
-                    // left implicit (see the module docs).
-                    self.connect(&frag.exits, &f, |o| match o {
-                        Out::Any | Out::Ok => Some(""),
-                        Out::Skip => Some("otherwise"),
-                        Out::Fail => None,
-                    });
-                    if frag.entry.is_none() {
-                        frag.entry = f.entry;
-                    }
-                    frag.exits = f.exits;
+            Node::Seq { .. } => self.sequence(node),
+            Node::And { .. } | Node::Or { .. } => {
+                // A chain is a left-nested tree: drawn in a loop, a long one costs no stack.
+                let (first, links) = views::chain(node);
+                let mut frag = self.node(first);
+                for link in links.into_iter().rev() {
+                    frag = self.link(link, frag);
                 }
                 frag
             }
-            Node::And { left, right, .. } => {
-                let l = self.node(left);
-                let r = self.node(right);
-                if r.entry.is_none() {
-                    return l;
-                }
-                self.connect(&l.exits, &r, |o| match o {
-                    Out::Any | Out::Ok => Some("then"),
-                    Out::Skip => Some("otherwise"),
-                    Out::Fail => None,
-                });
-                let mut exits = r.exits;
-                exits.extend(l.exits.into_iter().filter_map(|(id, o)| match o {
-                    Out::Any | Out::Fail => Some((id, Out::Fail)),
-                    _ => None,
-                }));
-                Frag {
-                    entry: l.entry.or(r.entry),
-                    exits,
-                }
-            }
-            Node::Or { left, right, .. } => {
-                let l = self.node(left);
-                let r = self.node(right);
-                if r.entry.is_none() {
-                    return l;
-                }
-                self.connect(&l.exits, &r, |o| match o {
-                    Out::Any | Out::Fail => Some("if it fails"),
-                    _ => None,
-                });
-                let mut exits = r.exits;
-                exits.extend(l.exits.into_iter().filter_map(|(id, o)| match o {
-                    Out::Any | Out::Ok | Out::Skip => Some((id, Out::Ok)),
-                    Out::Fail => None,
-                }));
-                Frag {
-                    entry: l.entry.or(r.entry),
-                    exits,
-                }
-            }
-            Node::Pipeline { stages, .. } => {
-                let mut frag = Frag::default();
-                for stage in stages {
-                    let f = self.node(stage);
-                    let Some(entry) = f.entry.clone() else {
-                        continue;
-                    };
-                    let from: Vec<String> = frag
-                        .exits
-                        .iter()
-                        .filter(|(_, o)| *o != Out::Fail)
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for id in from {
-                        self.edge(&id, &entry, Arrow::Thick, None);
-                    }
-                    if frag.entry.is_none() {
-                        frag.entry = f.entry;
-                    }
-                    frag.exits = f.exits;
-                }
-                frag
-            }
-            Node::Command(cmd) => {
-                let id = format!("s{}", cmd.id);
-                let label = match self.steps.get(&cmd.id) {
-                    Some(s) if s.negated => format!("{} (success and failure swapped)", s.phrase),
-                    Some(s) => s.phrase.clone(),
-                    None => trunc(cmd.span.slice(&self.flow.source), 60),
-                };
-                let line = format!("{}{id}[\"{}\"]", self.indent(), esc(&label));
-                self.declare(&id, line);
-                if let Some(inner) = &cmd.inner {
-                    let f = self.node(inner);
-                    let label = if cmd.name() == Some("find") {
-                        "for each found file"
-                    } else {
-                        "runs"
-                    };
-                    if let Some(entry) = &f.entry {
-                        self.edge(&id, entry, Arrow::Normal, Some(label));
-                    }
-                }
-                for s in &cmd.substitutions {
-                    let f = self.node(s);
-                    let span = s.span();
-                    let text = self.flow.source.get(span.start..span.end).unwrap_or("");
-                    let label = if text.starts_with("<(") {
-                        "<(…)"
-                    } else if text.starts_with(">(") {
-                        ">(…)"
-                    } else {
-                        "$(…)"
-                    };
-                    for (from, o) in &f.exits {
-                        if *o != Out::Fail {
-                            self.edge(from, &id, Arrow::Thick, Some(label));
-                        }
-                    }
-                }
-                Frag::single(id)
-            }
+            Node::Pipeline { .. } => self.pipeline(node),
+            Node::Command(_) => self.command(node),
             Node::Group { body, .. } => self.node(body),
             Node::Subshell { body, .. } => self.block("in a subshell", |b| b.node(body)),
             Node::Background { body, .. } => self.block("in the background", |b| b.node(body)),
             Node::FunctionDef { name, body, .. } => {
                 self.block(&format!("define the function {name}"), |b| b.node(body))
             }
-            Node::Loop {
-                kind,
-                variable,
-                items,
-                condition,
-                body,
-                ..
-            } => {
-                let title = match (kind, variable, items) {
-                    (LoopKind::For, Some(v), Some(items)) => {
-                        let items: Vec<&str> = items.iter().map(|w| w.text.as_str()).collect();
-                        format!("for each {v} in {}", trunc(&items.join(" "), 60))
-                    }
-                    (LoopKind::For, ..) => "repeat".into(),
-                    (LoopKind::While, ..) => "repeat while".into(),
-                    (LoopKind::Until, ..) => "repeat until".into(),
-                };
-                self.block(&title, |b| {
-                    let c = condition.as_ref().map(|c| b.node(c));
-                    let body = b.node(body);
-                    let Some(c) = c else {
-                        return body;
-                    };
-                    let until = *kind == LoopKind::Until;
-                    b.connect(&c.exits, &body, |o| match (o, until) {
-                        (Out::Any | Out::Ok | Out::Skip, false) => Some("then"),
-                        (Out::Any | Out::Fail, true) => Some("if it fails"),
-                        _ => None,
-                    });
-                    Frag {
-                        entry: c.entry.or(body.entry),
-                        exits: body.exits,
-                    }
-                })
+            Node::Loop { .. } => self.repeat(node),
+            Node::If { .. } => self.branches(node),
+            Node::Case { .. } => self.case(node),
+            Node::Opaque { .. } => self.unparsed(node),
+        }
+    }
+
+    /// `a; b`: one part after the other.
+    fn sequence(&mut self, node: &Node) -> Frag {
+        let Node::Seq { items, .. } = node else {
+            return Frag::default();
+        };
+        let mut frag = Frag::default();
+        for item in items {
+            let f = self.node(item);
+            if f.entry.is_none() {
+                continue;
             }
-            Node::If {
-                branches,
-                else_body,
-                ..
-            } => {
-                let mut entry = None;
-                let mut exits = Vec::new();
-                // Exits of the previous condition, waiting for the next `elif` / `else`.
-                let mut pending: Vec<(String, Out)> = Vec::new();
-                for br in branches {
-                    let c = self.node(&br.condition);
-                    let body = self.node(&br.body);
-                    self.connect(&pending, &c, |o| (o != Out::Ok).then_some("else"));
-                    self.connect(&c.exits, &body, |o| (o != Out::Fail).then_some("then"));
-                    if entry.is_none() {
-                        entry = c.entry.clone();
-                    }
-                    exits.extend(body.exits);
-                    pending = c.exits;
-                }
-                let e = else_body.as_ref().map(|e| self.node(e)).unwrap_or_default();
-                if e.entry.is_some() {
-                    self.connect(&pending, &e, |o| (o != Out::Ok).then_some("else"));
-                    exits.extend(e.exits);
-                } else {
-                    exits.extend(
-                        pending
-                            .into_iter()
-                            .filter(|(_, o)| *o != Out::Ok)
-                            .map(|(id, _)| (id, Out::Skip)),
-                    );
-                }
-                Frag { entry, exits }
+            // `;` runs the next part whatever happened; failure paths of `&&` are
+            // left implicit (see the module docs).
+            self.connect(&frag.exits, &f, |o| match o {
+                Out::Any | Out::Ok => Some(""),
+                Out::Skip => Some("otherwise"),
+                Out::Fail => None,
+            });
+            if frag.entry.is_none() {
+                frag.entry = f.entry;
             }
-            Node::Case { subject, arms, .. } => {
-                self.decisions += 1;
-                let id = format!("k{}", self.decisions);
-                let label = format!("match `{}`", trunc(&subject.text, 40));
-                let line = format!("{}{id}{{\"{}\"}}", self.indent(), esc(&label));
-                self.declare(&id, line);
-                let mut exits = Vec::new();
-                let mut catch_all = false;
-                for arm in arms {
-                    let Some(body) = &arm.body else { continue };
-                    let f = self.node(body);
-                    let label = if arm.patterns.iter().any(|p| p == "*") {
-                        catch_all = true;
-                        "otherwise".to_string()
-                    } else {
-                        format!("if {}", arm.patterns.join(" or "))
-                    };
-                    if let Some(entry) = &f.entry {
-                        self.edge(&id, entry, Arrow::Normal, Some(&trunc(&label, 40)));
-                    }
-                    exits.extend(f.exits);
-                }
-                if !catch_all {
-                    exits.push((id.clone(), Out::Skip));
-                }
-                Frag {
-                    entry: Some(id),
-                    exits,
-                }
+            frag.exits = f.exits;
+        }
+        frag
+    }
+
+    /// `a | b`: thick arrows from stage to stage.
+    fn pipeline(&mut self, node: &Node) -> Frag {
+        let Node::Pipeline { stages, .. } = node else {
+            return Frag::default();
+        };
+        let mut frag = Frag::default();
+        for stage in stages {
+            let f = self.node(stage);
+            let Some(entry) = f.entry.clone() else {
+                continue;
+            };
+            let from: Vec<String> = frag
+                .exits
+                .iter()
+                .filter(|(_, o)| *o != Out::Fail)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in from {
+                self.edge(&id, &entry, Arrow::Thick, None);
             }
-            Node::Opaque { text, .. } => {
-                let id = format!("u{}", self.opaque.len() + 1);
-                let label = views::opaque_phrase(text);
-                let line = format!("{}{id}[\"{}\"]", self.indent(), esc(&label));
-                self.declare(&id, line);
-                self.opaque.push(id.clone());
-                Frag::single(id)
+            if frag.entry.is_none() {
+                frag.entry = f.entry;
+            }
+            frag.exits = f.exits;
+        }
+        frag
+    }
+
+    /// A command, the code it runs and its `$(…)`.
+    fn command(&mut self, node: &Node) -> Frag {
+        let Node::Command(cmd) = node else {
+            return Frag::default();
+        };
+        let id = format!("s{}", cmd.id);
+        let label = match self.steps.get(&cmd.id) {
+            Some(s) if s.negated => format!("{} (success and failure swapped)", s.phrase),
+            Some(s) => s.phrase.clone(),
+            None => trunc(cmd.span.slice(&self.flow.source), 60),
+        };
+        let line = format!("{}{id}[\"{}\"]", self.indent(), esc(&label));
+        self.declare(&id, line);
+        if let Some(inner) = &cmd.inner {
+            let f = self.node(inner);
+            let label = if cmd.name() == Some("find") {
+                "for each found file"
+            } else {
+                "runs"
+            };
+            if let Some(entry) = &f.entry {
+                self.edge(&id, entry, Arrow::Normal, Some(label));
             }
         }
+        for s in &cmd.substitutions {
+            let f = self.node(s);
+            let span = s.span();
+            let text = self.flow.source.get(span.start..span.end).unwrap_or("");
+            let label = if text.starts_with("<(") {
+                "<(…)"
+            } else if text.starts_with(">(") {
+                ">(…)"
+            } else {
+                "$(…)"
+            };
+            for (from, o) in &f.exits {
+                if *o != Out::Fail {
+                    self.edge(from, &id, Arrow::Thick, Some(label));
+                }
+            }
+        }
+        Frag::single(id)
+    }
+
+    /// A loop: its condition and its body in one box.
+    fn repeat(&mut self, node: &Node) -> Frag {
+        let Node::Loop {
+            kind,
+            variable,
+            items,
+            condition,
+            body,
+            ..
+        } = node
+        else {
+            return Frag::default();
+        };
+        let title = match (kind, variable, items) {
+            (LoopKind::For, Some(v), Some(items)) => {
+                let items: Vec<&str> = items.iter().map(|w| w.text.as_str()).collect();
+                format!("for each {v} in {}", trunc(&items.join(" "), 60))
+            }
+            (LoopKind::For, ..) => "repeat".into(),
+            (LoopKind::While, ..) => "repeat while".into(),
+            (LoopKind::Until, ..) => "repeat until".into(),
+        };
+        self.block(&title, |b| {
+            let c = condition.as_ref().map(|c| b.node(c));
+            let body = b.node(body);
+            let Some(c) = c else {
+                return body;
+            };
+            let until = *kind == LoopKind::Until;
+            b.connect(&c.exits, &body, |o| match (o, until) {
+                (Out::Any | Out::Ok | Out::Skip, false) => Some("then"),
+                (Out::Any | Out::Fail, true) => Some("if it fails"),
+                _ => None,
+            });
+            Frag {
+                entry: c.entry.or(body.entry),
+                exits: body.exits,
+            }
+        })
+    }
+
+    /// `if` / `elif` / `else`.
+    fn branches(&mut self, node: &Node) -> Frag {
+        let Node::If {
+            branches,
+            else_body,
+            ..
+        } = node
+        else {
+            return Frag::default();
+        };
+        let mut entry = None;
+        let mut exits = Vec::new();
+        // Exits of the previous condition, waiting for the next `elif` / `else`.
+        let mut pending: Vec<(String, Out)> = Vec::new();
+        for br in branches {
+            let c = self.node(&br.condition);
+            let body = self.node(&br.body);
+            self.connect(&pending, &c, |o| (o != Out::Ok).then_some("else"));
+            self.connect(&c.exits, &body, |o| (o != Out::Fail).then_some("then"));
+            if entry.is_none() {
+                entry = c.entry.clone();
+            }
+            exits.extend(body.exits);
+            pending = c.exits;
+        }
+        let e = else_body.as_ref().map(|e| self.node(e)).unwrap_or_default();
+        if e.entry.is_some() {
+            self.connect(&pending, &e, |o| (o != Out::Ok).then_some("else"));
+            exits.extend(e.exits);
+        } else {
+            exits.extend(
+                pending
+                    .into_iter()
+                    .filter(|(_, o)| *o != Out::Ok)
+                    .map(|(id, _)| (id, Out::Skip)),
+            );
+        }
+        Frag { entry, exits }
+    }
+
+    /// `case`: a decision with an arrow per arm.
+    fn case(&mut self, node: &Node) -> Frag {
+        let Node::Case { subject, arms, .. } = node else {
+            return Frag::default();
+        };
+        self.decisions += 1;
+        let id = format!("k{}", self.decisions);
+        let label = format!("match `{}`", trunc(&subject.text, 40));
+        let line = format!("{}{id}{{\"{}\"}}", self.indent(), esc(&label));
+        self.declare(&id, line);
+        let mut exits = Vec::new();
+        let mut catch_all = false;
+        for arm in arms {
+            let Some(body) = &arm.body else { continue };
+            let f = self.node(body);
+            let label = if arm.patterns.iter().any(|p| p == "*") {
+                catch_all = true;
+                "otherwise".to_string()
+            } else {
+                format!("if {}", arm.patterns.join(" or "))
+            };
+            if let Some(entry) = &f.entry {
+                self.edge(&id, entry, Arrow::Normal, Some(&trunc(&label, 40)));
+            }
+            exits.extend(f.exits);
+        }
+        if !catch_all {
+            exits.push((id.clone(), Out::Skip));
+        }
+        Frag {
+            entry: Some(id),
+            exits,
+        }
+    }
+
+    /// A part shlens could not parse.
+    fn unparsed(&mut self, node: &Node) -> Frag {
+        let Node::Opaque { text, .. } = node else {
+            return Frag::default();
+        };
+        let id = format!("u{}", self.opaque.len() + 1);
+        let label = views::opaque_phrase(text);
+        let line = format!("{}{id}[\"{}\"]", self.indent(), esc(&label));
+        self.declare(&id, line);
+        self.opaque.push(id.clone());
+        Frag::single(id)
     }
 
     /// A subgraph around what `body` emits; from outside, the subgraph is one unit.

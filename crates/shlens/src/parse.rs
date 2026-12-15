@@ -37,10 +37,28 @@ pub(crate) struct Lower<'a, 'c> {
     depth: usize,
 }
 
-/// How deep the flow tree may get. Nested blocks and each link of an `&&` / `||` chain
-/// count (a chain is a left-nested tree); what lies deeper stays unparsed. Bounds the
-/// recursion of everything that walks the tree, also on a small stack.
-const MAX_DEPTH: usize = 128;
+/// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
+/// unparsed. A link of an `&&` / `||` chain is one level (a chain is a left-nested tree),
+/// a statement [`STATEMENT`], and what puts more between a statement and the ones inside
+/// it adds that (`Lower::deeper`). Keeps the JSON readable for parsers with a depth limit
+/// (the strictest, serde_json, stops at 128 levels; a few lie around and below the tree)
+/// and bounds the recursion of everything that walks the tree, also on a small stack: a
+/// link costs none, so at most `MAX_DEPTH / STATEMENT` statements are ever nested.
+const MAX_DEPTH: usize = 112;
+
+/// The levels of a statement: its node, and the sequence it may be an item of (the
+/// sequence's node and its `items`).
+const STATEMENT: usize = 3;
+
+/// `stages` of a pipeline and a stage that is a plain command (not counted as a statement).
+const STAGE: usize = 2;
+
+/// `branches` / `arms` and the branch or arm in it.
+const BRANCH: usize = 2;
+
+/// `substitutions` of a command and the sequence that keeps the span of each `$(…)`
+/// (its node and its `items`).
+const SUBSTITUTION: usize = 3;
 
 pub(crate) fn parse_tree(src: &str) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
@@ -111,6 +129,12 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     fn statement_list(&mut self, children: &[TsNode], skip: &[&str], span: Span) -> Node {
+        // `a &` puts a node around `a`.
+        let background = usize::from(children.iter().any(|c| c.kind() == "&"));
+        self.deeper(background, |s| s.statement_items(children, skip, span))
+    }
+
+    fn statement_items(&mut self, children: &[TsNode], skip: &[&str], span: Span) -> Node {
         let mut items: Vec<Node> = Vec::new();
         for child in children {
             let kind = child.kind();
@@ -138,12 +162,17 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     fn statement(&mut self, n: TsNode) -> Option<Node> {
-        if self.depth >= MAX_DEPTH {
+        if self.depth + STATEMENT > MAX_DEPTH {
             return Some(self.too_deep(n));
         }
-        self.depth += 1;
-        let out = self.statement_inner(n);
-        self.depth -= 1;
+        self.deeper(STATEMENT, |s| s.statement_inner(n))
+    }
+
+    /// Lowers what lies `levels` deeper in the tree than the statement around it.
+    fn deeper<T>(&mut self, levels: usize, lower: impl FnOnce(&mut Self) -> T) -> T {
+        self.depth += levels;
+        let out = lower(self);
+        self.depth -= levels;
         out
     }
 
@@ -158,7 +187,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     self.pipeline(inner, true)
                 } else {
                     let group = self.next_group();
-                    let stage = self.stage(inner, group)?;
+                    let stage = self.deeper(STAGE, |s| s.stage(inner, group))?;
                     Node::Pipeline {
                         group,
                         stages: vec![stage],
@@ -279,11 +308,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         while let Some(inner) = left_list(spine[spine.len() - 1]) {
             spine.push(inner);
         }
-        // The list itself is counted already; every level below it adds one.
+        // The list itself is counted already; every level below it adds one, and the
+        // statements of the deepest level kept must still fit.
         let mut result: Option<Node> = None;
-        let over = spine
-            .len()
-            .saturating_sub(MAX_DEPTH.saturating_sub(self.depth));
+        let room = (MAX_DEPTH + 1).saturating_sub(self.depth + STATEMENT);
+        let over = spine.len().saturating_sub(room);
         if over > 0 {
             let keep = spine.len() - over;
             result = Some(self.too_deep(spine[keep]));
@@ -369,7 +398,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ if child.is_named() && child.kind() != "comment" => {
                     // Every stage runs in its own subshell: `cd` doesn't leak.
                     let saved = self.cwd.clone();
-                    let stage = self.stage(child, group);
+                    let stage = self.deeper(STAGE, |s| s.stage(child, group));
                     // A list here is a tree-sitter quirk fixed below: most of its commands
                     // are not part of the pipeline, their `cd` does count.
                     let list = stage.as_ref().is_some_and(is_list);
@@ -648,6 +677,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let (cond, body, rest) = split_if(&children);
         // Only one branch runs: each starts from the directory before the `if`.
         let saved = self.cwd.clone();
+        self.depth += BRANCH;
         branches.push(IfBranch {
             condition: self.statement_list(&cond, &[], span),
             body: self.statement_list(&body, &[], span),
@@ -674,6 +704,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ => {}
             }
         }
+        self.depth -= BRANCH;
         // Which branch ran is unknown: continue from the directory before the `if`.
         self.cwd = saved;
         Node::If {
@@ -690,6 +721,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
         let mut arms = Vec::new();
         let saved = self.cwd.clone();
+        self.depth += BRANCH;
         for item in named_children(n) {
             self.cwd = saved.clone();
             if item.kind() != "case_item" {
@@ -720,6 +752,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
             arms.push(CaseArm { patterns, body });
         }
+        self.depth -= BRANCH;
         self.cwd = saved;
         Node::Case {
             subject,
@@ -812,7 +845,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         nodes
             .into_iter()
             .map(|s| {
-                let body = self.statements(s, &["$(", ")", "`", "<(", ">("]);
+                let body = self.deeper(SUBSTITUTION, |l| {
+                    l.statements(s, &["$(", ")", "`", "<(", ">("])
+                });
                 self.cwd = saved.clone();
                 // Keep the span of the whole `$(…)`.
                 Node::Seq {
@@ -1539,14 +1574,19 @@ fn split_if<'t>(children: &[TsNode<'t>]) -> (Vec<TsNode<'t>>, Vec<TsNode<'t>>, V
     (cond, body, rest)
 }
 
+/// The `$(…)` / `<(…)` in `n` (not the ones inside them), in source order. A loop with
+/// its own stack: a word nests as deep as the input likes (`${a:-${b:-…}}`).
 fn collect_substitutions<'t>(n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
-    if matches!(n.kind(), "command_substitution" | "process_substitution") {
-        out.push(n);
-        return;
-    }
-    let mut c = n.walk();
-    for child in n.named_children(&mut c) {
-        collect_substitutions(child, out);
+    let mut todo = vec![n];
+    while let Some(n) = todo.pop() {
+        if matches!(n.kind(), "command_substitution" | "process_substitution") {
+            out.push(n);
+            continue;
+        }
+        let first = todo.len();
+        let mut c = n.walk();
+        todo.extend(n.named_children(&mut c));
+        todo[first..].reverse();
     }
 }
 

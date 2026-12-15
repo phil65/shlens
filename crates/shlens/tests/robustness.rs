@@ -1,30 +1,15 @@
 //! Long and deeply nested commands: every command is kept up to the depth limit, and what
-//! lies beyond it is reported as unparsed, never dropped silently and never a crash.
+//! lies beyond it is reported as unparsed, never dropped silently and never a crash
+//! (`stack.rs` has the test of the stack this needs).
 
-/// Every view and the JSON of a flow (all of them walk the tree recursively).
-fn exercise(flow: &shlens::Flow) {
-    let _ = (
-        flow.steps(),
-        flow.render(),
-        flow.summary(),
-        flow.files(),
-        flow.graph(),
-        flow.mermaid(),
-    );
-    serde_json::to_string(flow).expect("serialisable");
-}
+mod common;
 
-fn chain(n: usize, op: &str) -> String {
-    (1..=n)
-        .map(|i| format!("c{i}"))
-        .collect::<Vec<_>>()
-        .join(op)
-}
+use common::{chain, deep_shapes, exercise, nest};
 
 #[test]
 fn long_chains_keep_every_command() {
-    for op in [" && ", " || ", " && true || "] {
-        let flow = shlens::parse(&chain(60, op));
+    for (n, op) in [(100, " && "), (100, " || "), (50, " && true || ")] {
+        let flow = shlens::parse(&chain(n, op));
         let steps = flow.steps();
         let opaque: Vec<&str> = steps
             .iter()
@@ -34,7 +19,7 @@ fn long_chains_keep_every_command() {
         assert!(opaque.is_empty(), "unparsed with {op:?}: {opaque:?}");
         assert!(flow.complete);
         assert_eq!(steps.first().unwrap().argv, ["c1"]);
-        assert!(steps.iter().any(|s| s.argv == ["c60"]));
+        assert_eq!(steps.last().unwrap().argv, [format!("c{n}")]);
     }
 }
 
@@ -47,7 +32,7 @@ fn the_end_of_a_long_chain_has_its_full_depth() {
         &format!("({})", chain(60, " || ")),
         "{ a && (b; c); }",
     ] {
-        let cmd = format!("{} && {tail}", chain(120, " && "));
+        let cmd = format!("{} && {tail}", chain(90, " && "));
         let flow = shlens::parse(&cmd);
         let opaque: Vec<String> = flow
             .steps()
@@ -82,39 +67,35 @@ fn nesting_beyond_the_limit_is_reported_as_incomplete() {
     exercise(&flow);
 }
 
-/// The limits hold on a small stack (wasm has 1 MiB, threads of some hosts less than the
-/// main thread); this runs unoptimised, where frames are larger than in a release build.
 #[test]
-fn deep_input_fits_a_small_stack() {
-    let cases = [
-        chain(5000, " && "),
-        chain(5000, " | "),
-        chain(5000, "; "),
-        format!("{}x{}", "(".repeat(5000), ")".repeat(5000)),
-        format!("{}x", "(".repeat(5000)),
-        format!("{}x{}", "{ ".repeat(5000), "; }".repeat(5000)),
-        format!("echo {}x{}", "$(echo ".repeat(5000), ")".repeat(5000)),
-        format!("echo {}x{}", "\"$(echo ".repeat(2000), ")\"".repeat(2000)),
-        format!("{}x{}", "if a; then ".repeat(2000), "; fi".repeat(2000)),
-        format!(
-            "{}x{}",
-            "for i in 1; do ".repeat(2000),
-            "; done".repeat(2000)
+fn nesting_of_real_commands_is_kept_in_full() {
+    for cmd in [
+        format!("echo {}", nest("$(echo ", ")", 16)),
+        format!("echo {}", nest("\"$(a; echo ", ")\"", 16)),
+        nest("if a; then b; ", "; fi", 16),
+        nest("for i in 1; do a; ", "; done", 16),
+        nest("( a; ", " )", 16),
+        nest("case x in a) b; ", ";; esac", 16),
+        nest(
+            "for f in *; do if a; then ( b && c | while read l; do echo $(",
+            "); done ); fi; done",
+            3,
         ),
-        format!("{} (", chain(5000, " && ")),
-        format!("( {}", chain(5000, " && ")),
-        format!("{}a", "! ".repeat(5000)),
-        // Chains inside blocks inside chains.
-        format!("({}) && ({})", chain(100, " && "), chain(100, " || ")),
-    ];
-    std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(move || {
-            for c in &cases {
-                exercise(&shlens::parse(c));
-            }
-        })
-        .unwrap()
-        .join()
-        .expect("no panic");
+    ] {
+        let flow = shlens::parse(&cmd);
+        assert!(flow.complete, "{cmd}");
+        assert!(!flow.steps().iter().any(|s| s.opaque), "{cmd}");
+    }
+}
+
+/// The JSON of a flow nests at most 127 levels, however deep the command: the limit of
+/// serde_json, the strictest of the common parsers (pydantic's allows 200).
+#[test]
+fn the_json_of_deep_input_is_shallow_enough_for_every_parser() {
+    for c in deep_shapes() {
+        let json = shlens::analyze_json(&c, None, shlens::Offsets::Bytes);
+        let parsed = serde_json::from_str::<serde_json::Value>(&json);
+        let start: String = c.chars().take(40).collect();
+        assert!(parsed.is_ok(), "{start}…: {:?}", parsed.err());
+    }
 }

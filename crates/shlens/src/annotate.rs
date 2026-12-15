@@ -8,9 +8,14 @@ use crate::path;
 pub(crate) fn annotate(node: &mut Node, io: &Io) {
     match node {
         Node::Seq { items, .. } => items.iter_mut().for_each(|n| annotate(n, io)),
-        Node::And { left, right, .. } | Node::Or { left, right, .. } => {
-            annotate(left, io);
-            annotate(right, io);
+        Node::And { .. } | Node::Or { .. } => {
+            // A chain is a left-nested tree: walked in a loop, a long one costs no stack.
+            let mut link = node;
+            while let Node::And { left, right, .. } | Node::Or { left, right, .. } = link {
+                annotate(right, io);
+                link = &mut **left;
+            }
+            annotate(link, io);
         }
         Node::Pipeline { stages, .. } => {
             let last = stages.len().saturating_sub(1);

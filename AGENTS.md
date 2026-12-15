@@ -31,7 +31,8 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   the Python package runs the same CLI.
 - `crates/shlens-py/` — PyO3 + maturin, PyPI `shlens`, import `shlens`. `analyze()` returns
   the flow and all views as JSON; `python/shlens/models.py` holds pydantic models
-  **generated** from `shlens::schema()` (`scripts/generate_models.py`, never edit by hand).
+  **generated** from `shlens::schema()` (`scripts/generate_models.py`, never edit by hand;
+  unions are tagged, or pydantic tries every variant at every level).
 - `crates/shlens-wasm/` — wasm-bindgen crate (`analyze`, `schema`, `version`) and the npm
   package `shlens` in `npm/`: `src/index.ts` (sync `parse()`; the wasm is embedded as
   base64), `src/types.ts` **generated** from the schema by `scripts/build.ts`.
@@ -79,9 +80,19 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   front of the list onto its first command. `! a | b` negates the first stage: the
   pipeline is negated instead.
 - Lists nest left-associatively (`a && b && c` is two lists deep): `Lower::list` lowers a
-  chain in a loop. The flow tree is at most `MAX_DEPTH` (128) deep, chain links
-  included; what lies deeper stays unparsed and makes the flow incomplete
-  (`tests/robustness.rs` runs every view on a 1 MiB stack).
+  chain in a loop, and what walks the tree follows a chain in a loop too (`views::chain`),
+  so a link costs no stack.
+- Depth budget (`MAX_DEPTH` in `parse.rs`, in levels of the flow's JSON): a chain link is
+  1, a statement 3, branches, pipeline stages and `$(…)` add theirs (`Lower::deeper`).
+  What lies deeper stays unparsed and makes the flow incomplete. It keeps the JSON under
+  the 128 levels serde_json reads (pydantic: 200) and the recursion bounded: about 100
+  chained commands or 18 to 36 nested statements fit. Anything that walks the syntax
+  tree or a word must loop, not recurse (words nest without limit: `${a:-${b:-…}}`).
+  `tests/robustness.rs` has the shapes; `tests/stack.rs` runs them on a 768 KiB stack
+  (alone in its file: glibc reuses the larger stacks of finished test threads). A
+  function that recurses per nesting level keeps its arms in functions of their own
+  (`views::walk`, `mermaid::Builder::node`): unoptimised, a frame holds every arm's
+  temporaries.
 - Line breaks inside a double-quoted string lie between its `string_content` children:
   `word_parts` adds the text no child covers.
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,

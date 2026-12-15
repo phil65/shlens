@@ -208,26 +208,38 @@ impl Flow {
 /// The raw tree-sitter syntax tree (for debugging).
 #[doc(hidden)]
 pub fn dump_tree(src: &str) -> String {
-    fn walk(n: tree_sitter::Node, src: &str, field: Option<&str>, depth: usize, out: &mut String) {
+    let mut out = String::new();
+    let Some(tree) = parse::parse_tree(src) else {
+        return out;
+    };
+    // With a cursor, not by recursion: the syntax tree is as deep as the input likes.
+    let mut cursor = tree.walk();
+    let mut depth = 0;
+    loop {
+        let n = cursor.node();
         let text = if n.child_count() == 0 {
             format!(" {:?}", &src[n.byte_range()])
         } else {
             String::new()
         };
-        let field = field.map(|f| format!("{f}: ")).unwrap_or_default();
+        let field = cursor
+            .field_name()
+            .map(|f| format!("{f}: "))
+            .unwrap_or_default();
         out.push_str(&format!(
             "{}{field}{}{text}\n",
             "  ".repeat(depth),
             n.kind()
         ));
-        let mut c = n.walk();
-        for (i, ch) in n.children(&mut c).enumerate() {
-            walk(ch, src, n.field_name_for_child(i as u32), depth + 1, out);
+        if cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return out;
+            }
+            depth -= 1;
         }
     }
-    let mut out = String::new();
-    if let Some(t) = parse::parse_tree(src) {
-        walk(t.root_node(), src, None, 0, &mut out);
-    }
-    out
 }
