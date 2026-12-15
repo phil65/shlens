@@ -203,3 +203,74 @@ fn a_dry_run_of_an_install_installs_nothing() {
         shlens::Category::Fetch
     );
 }
+
+/// npm and bun let an option take the `--dry-run` after it as its value.
+#[test]
+fn a_dry_run_flag_taken_as_a_value_is_no_dry_run() {
+    let category = |cmd: &str| {
+        let step = shlens::parse(cmd).steps()[0].clone();
+        step.op
+            .unwrap_or_else(|| panic!("{cmd}: no description"))
+            .category
+    };
+    for cmd in [
+        "npm install --prefix --dry-run left-pad",
+        "npm install --cache --dry-run left-pad",
+        "npm install --some-option --dry-run left-pad",
+        "npm install $OPTS --dry-run left-pad",
+        "bun add --cwd --dry-run zod",
+        "bun install --registry --dry-run",
+    ] {
+        assert_eq!(category(cmd), shlens::Category::Fetch, "{cmd}");
+    }
+    for cmd in [
+        "npm publish --tag --dry-run",
+        "npm publish --otp --dry-run",
+        "bun publish --tag --dry-run",
+        "pnpm publish --some-option --dry-run",
+    ] {
+        assert_eq!(category(cmd), shlens::Category::Send, "{cmd}");
+    }
+    // After a switch or an option with its value attached it is a dry run.
+    for cmd in [
+        "npm install -D --dry-run left-pad",
+        "npm install --save-dev --dry-run left-pad",
+        "npm install --prefix=web --dry-run",
+        "npm install --prefix web --dry-run",
+        "bun add -d --dry-run zod",
+        "npm publish --access public --dry-run",
+    ] {
+        assert_eq!(category(cmd), shlens::Category::Other, "{cmd}");
+    }
+}
+
+/// The second operand of uniq and xxd is the file they write.
+#[test]
+fn a_second_operand_can_be_the_output() {
+    let flow = shlens::parse("uniq a.txt out.txt");
+    assert_eq!(flow.files().read, ["a.txt"]);
+    assert_eq!(flow.files().written, ["out.txt"]);
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "remove repeated lines of a.txt, save to out.txt"
+    );
+    let flow = shlens::parse("sort a.txt | uniq -c - counts.txt");
+    assert_eq!(flow.files().written, ["counts.txt"]);
+    assert_eq!(flow.files().read, ["a.txt"]);
+    assert_eq!(phrase("uniq a.txt"), "remove repeated lines of a.txt");
+
+    let flow = shlens::parse("xxd a.bin out.hex");
+    assert_eq!(flow.files().read, ["a.bin"]);
+    assert_eq!(flow.files().written, ["out.hex"]);
+    let flow = shlens::parse("xxd -r dump.hex out.bin");
+    assert_eq!(flow.files().read, ["dump.hex"]);
+    assert_eq!(flow.files().written, ["out.bin"]);
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "turn the hex dump dump.hex back into bytes, save to out.bin"
+    );
+    let flow = shlens::parse("cat dump.hex | xxd -r - out.bin");
+    assert_eq!(flow.files().written, ["out.bin"]);
+    assert_eq!(phrase("xxd a.bin"), "dump the bytes of a.bin");
+    assert_eq!(phrase("xxd -l 16 -s 4 a.bin"), "dump the bytes of a.bin");
+}

@@ -264,13 +264,15 @@ impl<'a, 'c> Lower<'a, 'c> {
         let span = self.span(n);
         let inner = strip(self.text(n), "((", "))").trim();
         self.risky(n);
-        self.arithmetic(inner, false);
         let mut subst = Vec::new();
         collect_substitutions(n, &mut subst);
         let mut expression = self.word_from_text(inner, span);
         expression.dynamic = inner.contains(['$', '`']);
         let argv = vec![self.word_from_text("((", span), expression];
-        self.make_command(argv, Vec::new(), Vec::new(), subst, None, span)
+        // bash expands the `$(…)` in the expression before it assigns.
+        let node = self.make_command(argv, Vec::new(), Vec::new(), subst, None, span);
+        self.arithmetic(inner, false);
+        node
     }
 
     /// `for (( … ))`: the header is arithmetic run in this shell, the first part once.
@@ -315,23 +317,49 @@ impl<'a, 'c> Lower<'a, 'c> {
             .child_by_field_name("name")
             .map(|w| self.text(w).to_string())
             .unwrap_or_default();
-        let saved = self.cwd.clone();
-        let vars = self.vars.snapshot();
-        self.vars.empty_scope();
-        self.in_function += 1;
-        let body = n
-            .child_by_field_name("body")
-            .map(|b| self.body(b))
-            .unwrap_or_else(|| empty(span));
-        self.in_function -= 1;
-        self.cwd = saved;
-        self.vars.restore(&vars);
+        // `f() { …; } > file`: the redirect is opened on each call, around the body.
+        let (redirects, subst) = self.redirects_of(n);
+        let extra = if redirects.is_empty() { 0 } else { 3 };
+        let body = self.when_called(|s| {
+            let jobs = s.deeper(2, |s| s.lower_substitutions(subst));
+            let mut body = s.deeper(extra, |s| {
+                n.child_by_field_name("body")
+                    .map(|b| s.body(b))
+                    .unwrap_or_else(|| empty(span))
+            });
+            if !redirects.is_empty() {
+                body = Node::Group {
+                    body: Box::new(body),
+                    redirects,
+                    span,
+                };
+            }
+            if jobs.is_empty() {
+                body
+            } else {
+                s.behind_jobs(jobs, body, n)
+            }
+        });
         self.vflags.functions.insert(name.clone());
         Node::FunctionDef {
             name,
             body: Box::new(body),
             span,
         }
+    }
+
+    /// Lowers what runs when a function is called: where, and with which values, is
+    /// not known here.
+    fn when_called<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.cwd.clone();
+        let vars = self.vars.snapshot();
+        self.vars.empty_scope();
+        self.in_function += 1;
+        let out = lower(self);
+        self.in_function -= 1;
+        self.cwd = saved;
+        self.vars.restore(&vars);
+        out
     }
 
     fn body(&mut self, n: TsNode) -> Node {
@@ -614,26 +642,16 @@ impl<'a, 'c> Lower<'a, 'c> {
                 return self.opaque(n);
             };
             attach_redirects(&mut node, redirects);
-            let mut items: Vec<Node> = jobs
-                .into_iter()
-                .map(|job| Node::Background {
-                    span: job.span(),
-                    body: Box::new(job),
-                })
-                .collect();
-            items.push(node);
-            Node::Seq {
-                items,
-                span: self.span(n),
-            }
+            self.behind_jobs(jobs, node, n)
         } else {
             // tree-sitter-bash puts a list's trailing redirect on the whole list; bash
             // opens it for the last command, after the ones before it ran.
-            let Some(mut node) = self.statement(body) else {
+            let extra = if subst.is_empty() { 0 } else { 2 };
+            let Some(mut node) = self.deeper(extra, |s| s.statement(body)) else {
                 self.forget_all();
                 return self.opaque(n);
             };
-            let substitutions = self.lower_substitutions(subst);
+            let substitutions = self.deeper(extra, |s| s.lower_substitutions(subst));
             attach_redirects(&mut node, redirects);
             // The redirects (a heredoc among them) arrived after the command was built.
             if let Some(Node::Command(cmd)) = rightmost_command_mut(&mut node) {
@@ -641,8 +659,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if cmd.inner.is_none() && cmd.embedded.is_none() {
                     self.specials(cmd);
                 }
+                node
+            } else if substitutions.is_empty() {
+                node
+            } else {
+                // No command to hold them: they stay visible as jobs in front.
+                self.behind_jobs(substitutions, node, n)
             }
-            node
         };
         self.heredoc_line(n, node)
     }
@@ -1038,14 +1061,36 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
     }
 
-    /// tree-sitter-bash leaves a lone `-` right before a heredoc out of the tree
-    /// (`python3 - <<EOF`): the word after the command `n`, if it is one.
+    /// `node` with the commands feeding its redirect as background jobs in front of it.
+    fn behind_jobs(&self, jobs: Vec<Node>, node: Node, n: TsNode) -> Node {
+        let mut items: Vec<Node> = jobs
+            .into_iter()
+            .map(|job| Node::Background {
+                span: job.span(),
+                body: Box::new(job),
+            })
+            .collect();
+        items.push(node);
+        Node::Seq {
+            items,
+            span: self.span(n),
+        }
+    }
+
+    /// tree-sitter-bash leaves a lone `-` right before a heredoc or a redirect with a
+    /// descriptor out of the tree (`python3 - <<EOF`, `cat - 2>&1`): the word after the
+    /// command `n`, if it is one.
     fn dropped_dash(&self, n: TsNode) -> Option<Word> {
         let rest = self.src.get(n.end_byte()..)?;
         let after = rest.trim_start_matches([' ', '\t']);
         let gap = rest.len() - after.len();
         let tail = after.strip_prefix('-')?;
-        if gap == 0 || !tail.trim_start_matches([' ', '\t']).starts_with("<<") {
+        let next = tail.trim_start_matches([' ', '\t']);
+        let numbered = next
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with(['<', '>'])
+            && next.starts_with(|c: char| c.is_ascii_digit());
+        if gap == 0 || next.len() == tail.len() || !(next.starts_with("<<") || numbered) {
             return None;
         }
         let start = n.end_byte() + gap + self.offset;
@@ -1465,7 +1510,17 @@ impl<'a, 'c> Lower<'a, 'c> {
                     ">&" | "<&" | ">&-" | "<&-" => RedirectKind::Dup,
                     _ => RedirectKind::Write,
                 };
-                let target = n.child_by_field_name("destination").map(|d| self.word(d));
+                let target = n.child_by_field_name("destination").map(|d| {
+                    let mut w = self.word(d);
+                    // A quoted name that looks like a process substitution is a file:
+                    // written so that nothing takes it for one.
+                    if d.kind() != "process_substitution"
+                        && (w.text.starts_with("<(") || w.text.starts_with(">("))
+                    {
+                        w.text.insert_str(0, "./");
+                    }
+                    w
+                });
                 // `> &2` style or `>&file`: `>&` with a non-number target writes a file.
                 let kind = match (&kind, &target) {
                     (RedirectKind::Dup, Some(t))

@@ -164,3 +164,134 @@ fn unset_names_what_it_unsets() {
     assert_eq!(phrases("unset $'A'"), ["unset A"]);
     assert_eq!(phrases("unset -f helper"), ["unset helper"]);
 }
+
+/// The grammar also leaves the dash out before a redirect with a descriptor (`2>&1`).
+#[test]
+fn a_dash_before_a_numbered_redirect_is_an_argument() {
+    assert_eq!(steps("cat - 2>&1")[0].argv, ["cat", "-"]);
+    assert_eq!(steps("cat a - 2>/dev/null")[0].argv, ["cat", "a", "-"]);
+    assert_eq!(
+        steps("tool --input - 3< data.bin")[0].argv,
+        ["tool", "--input", "-"]
+    );
+    assert_eq!(
+        steps("ls | sort - 2>> err.log | wc -l")[1].argv,
+        ["sort", "-"]
+    );
+    // No dash: nothing is added.
+    assert_eq!(steps("cat a 2>&1")[0].argv, ["cat", "a"]);
+    assert_eq!(steps("cat -n 2>&1")[0].argv, ["cat", "-n"]);
+}
+
+/// Whatever carries the redirect, the command in its `<(…)` is a step.
+#[test]
+fn a_process_substitution_is_kept_on_any_statement() {
+    // The redirect of a function is opened when it is called: a step of its body.
+    for cmd in [
+        "f() { cat; } < <(rm -v old.txt)",
+        "function f { cat; } < <(rm -v old.txt)",
+    ] {
+        let all = steps(cmd);
+        assert!(
+            all.iter().any(|s| s.argv == ["rm", "-v", "old.txt"]),
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        phrases("f() { echo hi; } > out.txt"),
+        ["write `hi` to out.txt"]
+    );
+    for cmd in [
+        "true && cat < <(rm -v old.txt)",
+        "[[ -t 0 ]] < <(rm -v old.txt)",
+        "export A=1 > >(rm -v old.txt)",
+        "! cat < <(rm -v old.txt)",
+        "ls | cat < <(rm -v old.txt)",
+        "(( 1 )) < <(rm -v old.txt)",
+    ] {
+        let flow = shlens::parse(cmd);
+        assert_eq!(flow.files().deleted, ["old.txt"], "{cmd}");
+    }
+}
+
+/// A quoted name that looks like a process substitution is a file.
+#[test]
+fn a_quoted_name_is_no_process_substitution() {
+    let files = shlens::parse("echo payload > '>(target)'").files();
+    assert_eq!(files.written, [">(target)"]);
+    let files = shlens::parse("cat < '<(notes)'").files();
+    assert_eq!(files.read, ["<(notes)"]);
+    let files = shlens::parse("cat < \"<($name)\"").files();
+    assert_eq!(files.read, ["<($name)"]);
+    let files = shlens::parse("{ cat; } < '<(notes)'").files();
+    assert_eq!(files.read, ["<(notes)"]);
+    // As an operand too.
+    let files = shlens::parse("cat '<(notes)'").files();
+    assert_eq!(files.read, ["<(notes)"]);
+    assert_eq!(phrases("cat '<(notes)'"), ["show <(notes)"]);
+    // The real thing stays a pipe.
+    assert!(shlens::parse("cat <(ls src)").files().read == ["src"]);
+}
+
+/// bash runs the `$(…)` of an arithmetic command before it assigns.
+#[test]
+fn an_arithmetic_command_expands_before_it_assigns() {
+    let files = shlens::parse("F=count.txt; (( F = $(cat $F) ))").files();
+    assert_eq!(files.read, ["count.txt"]);
+}
+
+/// A dash next to other files: the input is read as well.
+#[test]
+fn a_dash_among_files_adds_the_input() {
+    let flow = shlens::parse("cat a.txt - < more.txt");
+    assert_eq!(flow.files().read, ["a.txt", "more.txt"]);
+    assert_eq!(flow.steps()[0].phrase, "show a.txt and more.txt");
+
+    assert_eq!(
+        phrases("ls | cat head.txt -")[1],
+        "show head.txt and the input"
+    );
+    assert_eq!(
+        phrases("cat a.txt - <<EOF\nx\nEOF"),
+        ["show a.txt and the given text"]
+    );
+    for cmd in [
+        "sed 's/a/b/' a.txt - < more.txt",
+        "awk '{print}' a.txt - < more.txt",
+        "grep foo a.txt - < more.txt",
+        "sort a.txt - < more.txt",
+        "wc -l - a.txt < more.txt",
+    ] {
+        let mut read = shlens::parse(cmd).files().read;
+        read.sort();
+        assert_eq!(read, ["a.txt", "more.txt"], "{cmd}");
+    }
+    // Editing in place has no input to edit.
+    let files = shlens::parse("sed -i 's/a/b/' a.txt -").files();
+    assert_eq!(files.written, ["a.txt"]);
+}
+
+/// With `-e` or `-f` every operand of grep is a file.
+#[test]
+fn a_dash_after_a_pattern_option_is_the_input() {
+    for (dash, plain) in [
+        ("grep -e foo - < log.txt", "grep -e foo < log.txt"),
+        (
+            "grep -f words.txt - < log.txt",
+            "grep -f words.txt < log.txt",
+        ),
+        ("ls | rg -e foo -", "ls | rg -e foo"),
+    ] {
+        assert_eq!(phrases(dash), phrases(plain), "{dash}");
+        let files = |c: &str| format!("{:?}", shlens::parse(c).files());
+        assert_eq!(files(dash), files(plain), "{dash}");
+    }
+}
+
+/// Tools that take `-` as a file name keep it as one.
+#[test]
+fn a_dash_is_a_file_where_the_tool_says_so() {
+    for cmd in ["rev -", "hexdump -", "column -", "more -"] {
+        assert_eq!(shlens::parse(cmd).files().read, ["-"], "{cmd}");
+    }
+}

@@ -224,7 +224,8 @@ pub(crate) fn is_device(w: &Word) -> bool {
     ) || w.text.starts_with("/dev/fd/")
 }
 
-/// Text tools whose file operands may be `-` for the standard input.
+/// Text tools whose file operands may be `-` for the standard input (checked with each
+/// tool: hexdump, rev, column, more and strings open a file of that name).
 const DASH_IS_STDIN: &[&str] = &[
     "cat",
     "head",
@@ -233,15 +234,11 @@ const DASH_IS_STDIN: &[&str] = &[
     "nl",
     "od",
     "xxd",
-    "hexdump",
-    "strings",
     "zcat",
     "less",
-    "more",
     "sort",
     "uniq",
     "cut",
-    "rev",
     "fold",
     "wc",
     "base64",
@@ -250,16 +247,41 @@ const DASH_IS_STDIN: &[&str] = &[
     "sha256sum",
     "sha512sum",
     "cksum",
-    "column",
     "expand",
     "unexpand",
     "fmt",
     "shuf",
 ];
 
-/// The same, after a first operand that is the pattern (sed and awk take the `-` out
-/// themselves).
+/// The same, after a first operand that is the pattern.
 const FILES_AFTER_SCRIPT: &[&str] = &["grep", "egrep", "fgrep", "rg"];
+
+/// The same; they find their files themselves and call [`dash_files`].
+const DASH_BY_HANDLER: &[&str] = &["sed", "gsed", "awk", "gawk", "mawk", "nawk"];
+
+/// `-` among the files (the operands from `from` on) is the standard input. On its own
+/// it goes, as if no file was named; next to other files it stays and stands for the
+/// input ([`Cx::inputs`], [`Cx::files_phrase`]).
+pub(crate) fn dash_files(operands: &mut Vec<&Word>, from: usize) {
+    if operands.iter().skip(from).all(|w| is_dash(w)) {
+        operands.truncate(from);
+    }
+}
+
+fn is_dash(w: &Word) -> bool {
+    w.text == "-" && !w.dynamic
+}
+
+/// What is inside a `<(…)` or `>(…)` word. A quoted name that looks like one is not
+/// dynamic: it is a file.
+fn process_substitution(w: &Word) -> Option<&str> {
+    if !w.dynamic {
+        return None;
+    }
+    w.text
+        .strip_prefix("<(")
+        .or_else(|| w.text.strip_prefix(">("))
+}
 
 /// What a handler sees.
 pub(crate) struct Cx<'a> {
@@ -276,21 +298,30 @@ impl Cx<'_> {
 
     fn parse(&self, value_flags: &[&str]) -> Args<'_> {
         let mut a = Args::parse(self.args, value_flags);
-        // `-` among the files of a text tool is the standard input: as if no file was
-        // named. The first operand of grep is the pattern.
-        let from = if FILES_AFTER_SCRIPT.contains(&self.name) {
-            1
+        // The first operand of grep is the pattern, unless an option gave it.
+        if FILES_AFTER_SCRIPT.contains(&self.name) {
+            let from = usize::from(!a.has(&["-e", "--regexp", "-f", "--file"]));
+            dash_files(&mut a.operands, from);
         } else if DASH_IS_STDIN.contains(&self.name) {
-            0
-        } else {
-            return a;
-        };
-        let mut i = 0;
-        a.operands.retain(|w| {
-            i += 1;
-            i <= from || w.text != "-" || w.dynamic
-        });
+            dash_files(&mut a.operands, 0);
+        }
         a
+    }
+
+    /// Whether `w` among the files of this command stands for the standard input.
+    fn dash_input(&self, w: &Word) -> bool {
+        is_dash(w)
+            && (DASH_IS_STDIN.contains(&self.name)
+                || FILES_AFTER_SCRIPT.contains(&self.name)
+                || DASH_BY_HANDLER.contains(&self.name))
+    }
+
+    /// The standard input as a target: the `< file`, else the stream.
+    fn stdin_target(&self) -> Target {
+        match &self.io.stdin {
+            Stdin::File(w) => self.redirect_target(w),
+            _ => Target::Stdin,
+        }
     }
 
     /// A word as shown in a phrase (the placeholder becomes "each input").
@@ -306,11 +337,7 @@ impl Cx<'_> {
         if w.text == "." || w.text == "./" {
             return self.here();
         }
-        if let Some(inner) = w
-            .text
-            .strip_prefix("<(")
-            .or_else(|| w.text.strip_prefix(">("))
-        {
+        if let Some(inner) = process_substitution(w) {
             return format!("the output of {}", q(inner.trim_end_matches(')')));
         }
         w.text.clone()
@@ -336,7 +363,21 @@ impl Cx<'_> {
             }
             return None;
         }
-        Some(list(operands.iter().map(|w| self.show(w)).collect()))
+        Some(list(
+            operands
+                .iter()
+                .map(|w| {
+                    if !self.dash_input(w) {
+                        return self.show(w);
+                    }
+                    match &self.io.stdin {
+                        Stdin::File(f) => f.text.clone(),
+                        Stdin::Text(_) => "the given text".into(),
+                        Stdin::Pipe | Stdin::Terminal => "the input".into(),
+                    }
+                })
+                .collect(),
+        ))
     }
 
     /// Files, or where stdin comes from; `None` when the input is the previous stage.
@@ -356,7 +397,7 @@ impl Cx<'_> {
         {
             return Target::Stdin;
         }
-        if w.text.starts_with("<(") || w.text.starts_with(">(") {
+        if process_substitution(w).is_some() {
             return Target::Stdin;
         }
         Target::Path {
@@ -431,13 +472,19 @@ impl Cx<'_> {
 
     /// Input targets: the operands, else stdin (or the `< file`).
     fn inputs(&self, operands: &[&Word]) -> Vec<Target> {
-        if !operands.is_empty() {
-            return self.targets(operands);
+        if operands.is_empty() {
+            return vec![self.stdin_target()];
         }
-        match &self.io.stdin {
-            Stdin::File(w) => vec![self.redirect_target(w)],
-            _ => vec![Target::Stdin],
-        }
+        operands
+            .iter()
+            .map(|w| {
+                if self.dash_input(w) {
+                    self.stdin_target()
+                } else {
+                    self.target(w)
+                }
+            })
+            .collect()
     }
 
     fn in_pipe(&self) -> bool {

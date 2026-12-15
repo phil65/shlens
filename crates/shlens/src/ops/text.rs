@@ -1,6 +1,6 @@
 //! Reading, searching, transforming and querying text.
 
-use super::{Cx, OpExt, Stdin, line_count, list, op, plural, q, suffix};
+use super::{Cx, OpExt, Stdin, dash_files, line_count, list, op, plural, q, suffix};
 use crate::ir::{Category, Details, Operation, Target, Word};
 use crate::parse::awk_script;
 
@@ -22,7 +22,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             "number the lines",
             "number lines",
         ),
-        "od" | "xxd" | "hexdump" => simple_read(
+        "xxd" => xxd(cx),
+        "od" | "hexdump" => simple_read(
             cx,
             &["-t", "-N", "-j", "-A", "-w"],
             "dump the bytes of {}",
@@ -604,8 +605,12 @@ fn sed(cx: &Cx) -> Operation {
     } else {
         None
     };
-    // `-` among the files is the standard input.
-    operands.retain(|w| w.text != "-" || w.dynamic);
+    // `-` among the files is the standard input; nothing of it is edited in place.
+    if in_place {
+        operands.retain(|w| w.text != "-" || w.dynamic);
+    } else {
+        dash_files(&mut operands, 0);
+    }
     let files = cx.files_phrase(&operands);
     let inputs = cx.inputs(&operands);
     let outputs = if in_place {
@@ -1008,15 +1013,15 @@ fn awk(cx: &Cx) -> Operation {
     let script = awk_script(cx.args).map(|w| w.text.clone());
     let script_pos =
         awk_script(cx.args).and_then(|s| cx.args.iter().position(|w| std::ptr::eq(w, s)));
-    let operands: Vec<&Word> = match script_pos {
+    let mut operands: Vec<&Word> = match script_pos {
         Some(p) => cx.args[p + 1..]
             .iter()
             .filter(|w| !w.text.contains('=') || w.text.starts_with('/'))
-            // `-` among the files is the standard input.
-            .filter(|w| w.text != "-" || w.dynamic)
             .collect(),
         None => Vec::new(),
     };
+    // `-` among the files is the standard input.
+    dash_files(&mut operands, 0);
     let sep = cx.args.iter().enumerate().find_map(|(i, w)| {
         if w.text == "-F" {
             cx.args.get(i + 1).map(|v| v.text.clone())
@@ -1160,13 +1165,78 @@ fn uniq(cx: &Cx) -> Operation {
     } else {
         ("remove repeated lines", "deduplicate")
     };
-    op(
-        Category::Transform,
-        &format!("{phrase}{}", suffix("of", cx.files_phrase(&a.operands))),
-        short,
-    )
-    .inputs(cx.inputs(&a.operands))
-    .outputs(vec![Target::Stdout])
+    // `uniq [INPUT [OUTPUT]]`: the second operand is written.
+    let mut input: Vec<&Word> = a.operands.iter().take(1).copied().collect();
+    dash_files(&mut input, 0);
+    let mut phrase = format!("{phrase}{}", suffix("of", cx.files_phrase(&input)));
+    let mut outputs = vec![Target::Stdout];
+    if let Some(o) = a.operands.get(1) {
+        phrase.push_str(&format!(", save to {}", cx.show(o)));
+        outputs = vec![cx.target(o)];
+    }
+    op(Category::Transform, &phrase, short)
+        .inputs(cx.inputs(&input))
+        .outputs(outputs)
+}
+
+/// `xxd [options] [infile [outfile]]`; its long options have one dash (`-len 16`).
+fn xxd(cx: &Cx) -> Operation {
+    const VALUE: &[&str] = &[
+        "-c",
+        "-cols",
+        "-g",
+        "-groupsize",
+        "-l",
+        "-len",
+        "-n",
+        "-name",
+        "-o",
+        "-s",
+        "-seek",
+        "-R",
+    ];
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut revert = false;
+    let mut words = cx.args.iter();
+    while let Some(w) = words.next() {
+        if w.text == "--" {
+            operands.extend(words.by_ref());
+        } else if w.text.len() > 1 && w.text.starts_with('-') {
+            revert |= w.text.starts_with("-r");
+            if VALUE.contains(&w.text.as_str()) {
+                words.next();
+            }
+        } else {
+            operands.push(w);
+        }
+    }
+    let mut input: Vec<&Word> = operands.iter().take(1).copied().collect();
+    dash_files(&mut input, 0);
+    let source = cx.source_phrase(&input);
+    let (mut phrase, short) = if revert {
+        (
+            format!("turn the hex dump{} back into bytes", suffix("", source)),
+            "undo a hex dump",
+        )
+    } else {
+        (
+            format!("dump the bytes{}", suffix("of", source)),
+            "dump bytes",
+        )
+    };
+    let mut outputs = vec![Target::Stdout];
+    if let Some(o) = operands.get(1) {
+        phrase.push_str(&format!(", save to {}", cx.show(o)));
+        outputs = vec![cx.target(o)];
+    }
+    let category = if revert || operands.len() > 1 {
+        Category::Transform
+    } else {
+        Category::Read
+    };
+    op(category, &phrase, short)
+        .inputs(cx.inputs(&input))
+        .outputs(outputs)
 }
 
 fn cut(cx: &Cx) -> Operation {

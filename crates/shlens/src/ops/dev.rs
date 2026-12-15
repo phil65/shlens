@@ -62,7 +62,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "tsc" | "tsgo" | "vue-tsc" => Some(tsc(cx)),
         "cargo" => {
             let subs = ["add", "update", "install", "remove"];
-            cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, &subs, o))
+            cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, CARGO_VALUE, &subs, o))
         }
         "npm" | "bun" => {
             let subs: &[&str] = if cx.name == "npm" {
@@ -70,10 +70,16 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             } else {
                 &["install", "i", "add", "remove", "rm", "update"]
             };
-            package_manager(cx).map(|o| dry_run(cx, package_manager_value(cx.name), subs, o))
+            let global = package_manager_value(cx.name);
+            let own = if cx.name == "bun" {
+                BUN_INSTALL_OPTIONS
+            } else {
+                global
+            };
+            package_manager(cx).map(|o| dry_run(cx, global, own, subs, o))
         }
         "pnpm" | "yarn" => package_manager(cx),
-        "uv" => uv(cx).map(|o| dry_run(cx, UV_GLOBAL_VALUE, &["sync", "lock", "pip"], o)),
+        "uv" => uv(cx).map(|o| dry_run(cx, UV_GLOBAL_VALUE, &[], &["sync", "lock", "pip"], o)),
         "duty" => duty(cx),
         "prek" | "pre-commit" => prek(cx),
         "next" => next(cx),
@@ -691,7 +697,65 @@ fn is_dry_run(a: &Args, names: &[&str]) -> bool {
 
 /// `--dry-run` on one of the subcommands `subs` (they install or change dependencies):
 /// nothing happens, "check what installing `zod` would do".
-fn dry_run(cx: &Cx, global: &[&str], subs: &[&str], o: Operation) -> Operation {
+/// Switches of the JavaScript package managers that stand alone.
+const STANDS_ALONE: &[&str] = &[
+    "-D",
+    "--save-dev",
+    "--dev",
+    "-d",
+    "-g",
+    "--global",
+    "-E",
+    "--save-exact",
+    "--exact",
+    "-f",
+    "--force",
+    "-S",
+    "--save",
+    "--no-save",
+    "-O",
+    "--save-optional",
+    "--optional",
+    "--peer",
+    "--production",
+    "--ignore-scripts",
+    "--frozen-lockfile",
+    "--legacy-peer-deps",
+    "--no-audit",
+    "--no-fund",
+    "--no-package-lock",
+    "--package-lock-only",
+    "--prefer-offline",
+    "--offline",
+    "--no-cache",
+    "--verbose",
+    "--silent",
+    "--quiet",
+    "-q",
+    "--json",
+    "--latest",
+    "--trust",
+];
+
+/// Whether a dry-run flag in `words` may be the value of the option before it: npm and
+/// bun let an option take the next word whatever it looks like
+/// (`npm install --prefix --dry-run x` installs, into a folder of that name). Only
+/// after a switch known to stand alone is it surely the flag.
+fn dry_run_taken(words: &[Word], names: &[&str]) -> bool {
+    words.windows(2).any(|w| {
+        let flag = w[1].text.split('=').next().unwrap_or_default();
+        let before = w[0].text.as_str();
+        names.contains(&flag)
+            && (w[0].dynamic
+                || (before.starts_with('-')
+                    && !before.contains('=')
+                    && !STANDS_ALONE.contains(&before)
+                    && !names.contains(&before)
+                    && before != "--no-dry-run"))
+    })
+}
+
+fn dry_run(cx: &Cx, global: &[&str], value: &[&str], subs: &[&str], o: Operation) -> Operation {
     let Some(i) = subcommand(cx.args, global) else {
         return o;
     };
@@ -703,7 +767,9 @@ fn dry_run(cx: &Cx, global: &[&str], subs: &[&str], o: Operation) -> Operation {
         return o;
     }
     let (own, _) = after_dashdash(cx.args.get(i + 1..).unwrap_or_default());
-    if !is_dry_run(&Args::parse(own, &[]), &["--dry-run"]) {
+    if !is_dry_run(&Args::parse(own, value), &["--dry-run"])
+        || (matches!(cx.name, "npm" | "bun") && dry_run_taken(own, &["--dry-run"]))
+    {
         return o;
     }
     let (verb, rest) = o.phrase.split_once(' ').unwrap_or((&o.phrase, ""));
@@ -995,6 +1061,9 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
                 &phrase,
                 &format!("look up {}", q(&pkg.text)),
             )
+        }
+        "publish" if dry_run_taken(rest, &["--dry-run"]) => {
+            op(Category::Send, "publish the package", "publish")
         }
         "publish" => publish(&Args::parse(rest, value), &["--dry-run"], "the package"),
         "pack" => op(Category::Archive, "pack the package", "pack"),
