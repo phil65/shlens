@@ -36,7 +36,10 @@ pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
             let root = tree.root_node();
             let mut lower = parse::Lower::new(source, &mut counters, cwd_owned.clone());
             let node = lower.program(root);
-            (node, !parse::has_real_error(root) && !counters.error)
+            (
+                node,
+                !parse::has_real_error(root, source) && !counters.error,
+            )
         }
         None => (
             Node::Opaque {

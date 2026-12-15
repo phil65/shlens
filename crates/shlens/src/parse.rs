@@ -1018,18 +1018,61 @@ impl<'a, 'c> Lower<'a, 'c> {
         let span = self.span(n);
         self.risky(n);
         let children = all_children(n);
-        self.simple_command(
-            &children,
-            span,
-            group,
-            extra_redirects,
-            extra_subst,
-            Some(n),
-        )
+        let Some(parts) = assignment_parts(&children, self.src) else {
+            return self.simple_command(
+                &children,
+                span,
+                group,
+                extra_redirects,
+                extra_subst,
+                Some(n),
+            );
+        };
+        if parts.len() == 1 {
+            // `P=new > out.txt` alone: the grammar adds a missing command name.
+            let kids = &children[parts[0].clone()];
+            return self.simple_command(kids, span, group, extra_redirects, extra_subst, Some(n));
+        }
+        if self.depth + 2 > MAX_DEPTH {
+            // The sequence doesn't fit: read as the grammar has it, and not complete.
+            self.counters.error = true;
+            return self.simple_command(
+                &children,
+                span,
+                group,
+                extra_redirects,
+                extra_subst,
+                Some(n),
+            );
+        }
+        // The commands are a sequence: two levels more when it is an item of another.
+        self.deeper(2, |s| {
+            let last = parts.len() - 1;
+            let mut extra = Some((group, extra_redirects, extra_subst));
+            let mut items = Vec::new();
+            for (i, range) in parts.into_iter().enumerate() {
+                let kids = &children[range];
+                let (Some(first), Some(end)) = (kids.first(), kids.last()) else {
+                    continue;
+                };
+                let part_span = match s.fixed_span {
+                    Some(f) => f,
+                    None => Span {
+                        start: first.start_byte() + s.offset,
+                        end: end.end_byte() + s.offset,
+                    },
+                };
+                let (g, r, x) = extra.take_if(|_| i == last).unwrap_or_default();
+                let tail = (i == last).then_some(n);
+                items.push(s.simple_command(kids, part_span, g, r, x, tail));
+            }
+            Node::Seq { items, span }
+        })
     }
 
-    /// A command from `children`, the children of the command node `tail`: what
-    /// tree-sitter-bash left after `tail` (a dash, words after a redirect) belongs to it.
+    /// A command from `children` (all children of a command node, or a part of them
+    /// [`assignment_parts`] found). `tail`: the command node, when this is its last
+    /// part: what tree-sitter-bash left after it belongs to this command.
     #[allow(clippy::too_many_arguments)]
     fn simple_command<'t>(
         &mut self,
@@ -1044,7 +1087,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut argv = Vec::new();
         let mut redirects = Vec::new();
         let mut subst_nodes = Vec::new();
-        // tree-sitter-bash reads `P=y > f; echo $P` as one command with an error in it:
+        // tree-sitter-bash reads `P=y > f && echo $P` as one command with an error in it:
         // what is in there is not certain.
         if children.iter().any(|k| k.is_error()) {
             self.forget_all();
@@ -2660,8 +2703,9 @@ fn leftmost_command_mut(n: &mut Node) -> Option<&mut Node> {
     }
 }
 
-/// Syntax errors outside heredoc lines (those are parsed again, see `heredoc_line`).
-pub(crate) fn has_real_error(root: TsNode) -> bool {
+/// Syntax errors outside heredoc lines (those are parsed again, see `heredoc_line`) and
+/// outside the commands [`assignment_parts`] puts right.
+pub(crate) fn has_real_error(root: TsNode, src: &str) -> bool {
     // A stack of our own: the syntax tree can be as deep as the input is long.
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
@@ -2674,10 +2718,77 @@ pub(crate) fn has_real_error(root: TsNode) -> bool {
         if n.kind() == "heredoc_redirect" {
             continue;
         }
-        let mut c = n.walk();
-        stack.extend(n.children(&mut c));
+        let kids = all_children(n);
+        match (n.kind() == "command")
+            .then(|| assignment_parts(&kids, src))
+            .flatten()
+        {
+            Some(parts) => stack.extend(parts.into_iter().flat_map(|r| kids[r].to_vec())),
+            None => stack.extend(kids),
+        }
     }
     false
+}
+
+/// tree-sitter-bash doesn't end a command of assignments and redirects only
+/// (`P=new > out.txt`): it reads what follows into it, the next command after a `;`
+/// (as an error) or on the next line, and alone it gets a missing command name. When
+/// `kids` (the children of a command) are such a command: the ranges of them that are
+/// commands of their own (the `;` and the missing name left out). Other operators (`&&`,
+/// `|`, `&`) are not put right: the error stays.
+fn assignment_parts(kids: &[TsNode], src: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    if !kids
+        .first()
+        .is_some_and(|k| k.kind() == "variable_assignment" || k.kind().ends_with("redirect"))
+    {
+        return None;
+    }
+    let line_break = |a: TsNode, b: TsNode| {
+        src.get(a.end_byte()..b.start_byte())
+            .is_some_and(|gap| gap.replace("\\\n", "").contains('\n'))
+    };
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < kids.len() {
+        let (mut assigned, mut redirected) = (false, false);
+        let mut end = start;
+        let mut next = None;
+        while let Some(k) = kids.get(end) {
+            if end > start && line_break(kids[end - 1], *k) {
+                next = Some(end);
+                break;
+            }
+            match k.kind() {
+                "variable_assignment" => assigned = true,
+                "file_redirect" | "herestring_redirect" => redirected = true,
+                "comment" => {}
+                "ERROR" if all_children(*k).iter().map(|t| t.kind()).eq([";"]) => {
+                    next = Some(end + 1);
+                    break;
+                }
+                "command_name" if k.byte_range().is_empty() && end + 1 == kids.len() => {
+                    next = Some(kids.len());
+                    break;
+                }
+                _ => break,
+            }
+            end += 1;
+        }
+        match next {
+            Some(next) if assigned && redirected => {
+                parts.push(start..end);
+                start = next;
+            }
+            _ => break,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if start < kids.len() {
+        parts.push(start..kids.len());
+    }
+    Some(parts)
 }
 
 /// Whether `k` can be (part of) a word: an argument or a command name.

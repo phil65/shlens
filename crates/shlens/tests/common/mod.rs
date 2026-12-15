@@ -79,6 +79,10 @@ pub fn deep_shapes() -> Vec<String> {
         nest("while a; do b; ", "; done", n),
         nest("case x in a) ", ";; esac", n),
         nest("case x in a) b; ", ";; esac", n),
+        // `P=x > f; a` is one command in the grammar, two in the flow.
+        nest("{ P=x > f; ", "; }", n),
+        nest("( P=x > f\n", " )", n),
+        format!("echo {}", nest("$(a; P=x > f; echo ", ")", n)),
         // Substitutions, wherever a word can stand.
         format!("echo {}", nest("$(echo ", ")", n)),
         format!("echo {}", nest("$(a; echo ", ")", n)),

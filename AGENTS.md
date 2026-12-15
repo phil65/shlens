@@ -105,6 +105,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   `<(…)`: siblings that touch are one word (`glued`), dynamic. Done for arguments, the
   command name, assignment values (also of `export`/`local`), redirect targets,
   herestrings and `for` items; `case`, `[ ]`/`[[ ]]` and arrays are read right.
+- `P=new > out.txt` (assignments and redirects, no command) swallows what follows: the
+  next command after `;` (an error node) or on the next line, a missing command name
+  when alone. `assignment_parts` splits it into commands; after `&&`, `||`, `|`, `&`
+  the error stays.
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
   `complete = false`).
 

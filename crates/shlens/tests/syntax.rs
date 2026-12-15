@@ -521,3 +521,40 @@ fn loop_items_are_not_split_after_a_bare_dollar() {
         .collect();
     assert_eq!(items, ["$a-$b.c", "d"]);
 }
+
+/// tree-sitter-bash reads `P=new > out.txt` (assignments and a redirect, no command)
+/// with whatever follows as one command.
+#[test]
+fn an_assignment_with_a_redirect_is_a_statement_of_its_own() {
+    for (cmd, rest) in [
+        ("P=new > out.txt; echo $P", "echo"),
+        ("P=new > out.txt\necho $P", "echo"),
+        ("P=new > out.txt # note\necho $P", "echo"),
+        ("P=new < in.txt; cat", "cat"),
+        ("P=new > out.txt; Q=1 > g.txt; echo $P", "echo"),
+        ("P=new > out.txt\nQ=1 > g.txt\necho $P", "echo"),
+    ] {
+        let flow = shlens::parse(cmd);
+        assert!(flow.complete, "{cmd}");
+        let all = flow.steps();
+        let last = all.last().unwrap();
+        assert_eq!(last.argv[0], rest, "{cmd}");
+        assert!(all[0].argv.is_empty(), "{cmd}: {:?}", all[0].argv);
+        if rest == "echo" {
+            // The output goes to the terminal, not to a file of the assignment.
+            assert_eq!(last.phrase, "print `$P`", "{cmd}");
+        }
+    }
+    let flow = shlens::parse("P=new > out.txt");
+    assert!(flow.complete);
+    assert_eq!(flow.files().written, ["out.txt"]);
+    assert!(flow.steps()[0].argv.is_empty());
+    // The value is not followed: unknown afterwards.
+    let flow = shlens::parse("P=old; P=new > out.txt; echo $P");
+    let w = &command_named(&flow, "echo").argv[1];
+    assert_eq!(w.text, "$P");
+    // The redirect of a list still goes to the last command.
+    let flow = shlens::parse("echo; P=new > out.txt; ls > x.txt");
+    assert!(flow.complete);
+    assert_eq!(flow.files().written, ["out.txt", "x.txt"]);
+}
