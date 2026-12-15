@@ -497,6 +497,9 @@ commands, leave the command unknown.
 | `rga` (ripgrep-all 0.10.10) | as ripgrep (`search`, …) | `rga invoice docs`: "search docs for `invoice`, also inside documents and archives" |
 | `ast-grep` / `sg` (0.51.4) | `search`; `edit` with `-r … -U` or `-i`; `scan`: `other`, `edit` with `-U` / `-i`; `test`: `other`, `write` with `-U` / `-i`; `new`: `write`; `run_code` with `--custom-languages allow` / `trust` | `ast-grep -p 'foo($A)' -r 'bar($A)' -U src`: "rewrite the code pattern `foo($A)` to `bar($A)` in src" |
 | `xh` / `xhs` (0.26.3) | `fetch` for GET and HEAD without a body and with `-I`; `send` otherwise; `print` with `--offline`, `--curl` | `xh -I api.example.com/users name=ann`: "send a POST request to api.example.com/users" |
+| `hyperfine` (1.19.0) | `run_code` | `hyperfine -p 'make clean' make`: "benchmark `make`, running `make clean` before each run" |
+| `watchexec` (2.9.1) | `run_code` | `watchexec -w src -e rs cargo test`: "run `cargo test` each time a `.rs` file under src changes" |
+| `just` (1.59.0) | `run_code` (recipes, `-c`, `--choose`, `--evaluate`, which runs the backticks); `print` / `read` for `--list`, `--summary`, `--show`, `--dump`, `--variables`; `edit` for `--fmt` and `--edit`, `write` for `--init`; `other` for `-n` and `--fmt --check` | `just test`: "run the recipe `test` of the justfile" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
@@ -526,6 +529,17 @@ terminal)", no `details`). A first word of letters before another is the method;
 `k=v`, `k:=json` and `@file` are a body (POST), `k==v` and `Header:v` are not; files
 named by items (`f@file`, `k=@file`, `Header:@file`) are read, `-o` and `-d -o` written,
 a `--session` path read and written. `XH_CONFIG_DIR` (its config can add options) leaves
-the command unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
+the command unknown.
+
+hyperfine, watchexec and just run commands the flow doesn't parse yet: they are
+`run_code` and name the command text. hyperfine's `--setup`, `--prepare`, `--conclude`,
+`--cleanup` and `--reference` run commands too; `--export-*` and `--output` (a path with a
+`/`) are written, `--input` read. watchexec takes every word from the first operand on as
+its command (also options), and an optional value (`-c`, `-N`, `--poll`, `--log-file`)
+takes the next word when it is no option: `watchexec -c make` is an invalid `--clear`
+mode, unknown. just takes the words from the first argument on as recipes and their
+arguments (`NAME=VALUE` before them are overrides); `--dotenv-command` runs a command, `-f`
+and `--dotenv-path` are read. `WATCHEXEC_*` and `JUST_*` variables leave the command
+unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
 instead when there is one), `eza --color-scale` (any number of values), `tokei -i`, `dua`
 `diff` / `stacks` / `flamegraph` / `completions` / `config`, `fd --gen-completions`.

@@ -10,6 +10,7 @@
 
 mod data;
 mod files;
+mod run;
 mod search;
 
 use super::search::{attached_value, next_value};
@@ -37,6 +38,9 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "rga" => search::rga(cx),
         "ast-grep" | "sg" => search::ast_grep(cx),
         "xh" | "xhs" => search::xh(cx),
+        "hyperfine" => run::hyperfine(cx),
+        "watchexec" => run::watchexec(cx),
+        "just" => run::just(cx),
         _ => None,
     }
 }
@@ -56,6 +60,15 @@ pub(super) enum Takes {
     Optional,
     /// The words up to a `;` or the end, also those that start with `-` (`fd -x CMD… \;`).
     Until,
+    /// Exactly this many words (`hyperfine -P VAR MIN MAX`): one entry per word.
+    Count(usize),
+    /// One or more words up to the next option (clap's `num_args(1..)`): one entry per word.
+    Many,
+    /// Any number of words up to the next option (`num_args(0..)`); none: one entry
+    /// without a value.
+    AnyMany,
+    /// All the words that follow, options too (`just -c CMD…`), joined.
+    Rest,
 }
 
 /// One option of a table: the name the code uses (the first long name), what it takes.
@@ -68,11 +81,22 @@ pub(super) struct Opt {
 /// The option of `table` named `name`. A table is written as the grep and ripgrep tables
 /// (`search.rs`): each word names one option, its names joined with `|`; `=` after it: it
 /// takes a value, `=?` one only when attached, `=*` an optional value, `=;` the words up
-/// to a `;`.
+/// to a `;`, `=2` / `=3` that many words, `=+` one or more, `=%` any number, `=!` all
+/// the rest.
 pub(super) fn lookup(table: &'static str, name: &str) -> Option<Opt> {
     table.split_ascii_whitespace().find_map(|word| {
         let (names, takes) = if let Some(n) = word.strip_suffix("=?") {
             (n, Takes::Attached)
+        } else if let Some(n) = word.strip_suffix("=2") {
+            (n, Takes::Count(2))
+        } else if let Some(n) = word.strip_suffix("=3") {
+            (n, Takes::Count(3))
+        } else if let Some(n) = word.strip_suffix("=+") {
+            (n, Takes::Many)
+        } else if let Some(n) = word.strip_suffix("=%") {
+            (n, Takes::AnyMany)
+        } else if let Some(n) = word.strip_suffix("=!") {
+            (n, Takes::Rest)
         } else if let Some(n) = word.strip_suffix("=*") {
             (n, Takes::Optional)
         } else if let Some(n) = word.strip_suffix("=;") {
@@ -146,27 +170,21 @@ impl Parsed<'_> {
 /// ends the options, `-` is an operand. `None` for an option not in the table (also one
 /// only known at runtime), a value given to a switch, a missing value, a value of its own
 /// word that starts with `-` (clap refuses it unless the option allows it) or that the
-/// shell may split ([`may_split`]).
+/// shell may split ([`may_split`](super::search::may_split)).
 pub(super) fn clap<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
-    let mut flags = Vec::new();
+    clap_with(words, table, false)
+}
+
+/// [`clap`]; with `trailing`, the first operand ends the options: it and every word
+/// after it are operands (clap's `trailing_var_arg`).
+pub(super) fn clap_with<'a>(
+    words: &'a [Word],
+    table: &'static str,
+    trailing: bool,
+) -> Option<Parsed<'a>> {
+    let mut flags: Vec<(&'static str, Option<Word>)> = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;
-    let value_word = |i: &mut usize| -> Option<Word> {
-        let w = words.get(*i)?;
-        if w.text.len() > 1 && w.text.starts_with('-') {
-            return None;
-        }
-        next_value(words, i).cloned()
-    };
-    // A value that is the next word only when it is no option.
-    let optional_word = |i: &mut usize| -> Option<Option<Word>> {
-        match words.get(*i) {
-            Some(w) if !w.text.starts_with('-') || w.text == "-" => {
-                next_value(words, i).map(|v| Some(v.clone()))
-            }
-            _ => Some(None),
-        }
-    };
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         i += 1;
@@ -176,6 +194,10 @@ pub(super) fn clap<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<
         }
         if t == "-" || !t.starts_with('-') {
             operands.push(w);
+            if trailing {
+                operands.extend(&words[i..]);
+                break;
+            }
             continue;
         }
         if let Some(long) = t.strip_prefix("--") {
@@ -184,45 +206,92 @@ pub(super) fn clap<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<
                 None => (long, None),
             };
             let o = lookup(table, &format!("--{name}"))?;
-            let v = match (o.takes, attached) {
+            match (o.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
-                (Takes::Nothing | Takes::Attached, None) => None,
-                (Takes::Until, Some(_)) => return None,
-                (Takes::Until, None) => Some(until(words, &mut i)?),
-                (_, Some(v)) => Some(attached_value(w, v)?),
-                (Takes::Value, None) => Some(value_word(&mut i)?),
-                (Takes::Optional, None) => optional_word(&mut i)?,
-            };
-            flags.push((o.canonical, v));
+                (Takes::Nothing | Takes::Attached, None) => flags.push((o.canonical, None)),
+                (Takes::Until | Takes::Count(_) | Takes::Rest, Some(_)) => return None,
+                (_, Some(v)) => flags.push((o.canonical, Some(attached_value(w, v)?))),
+                (takes, None) => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
+            }
             continue;
         }
         let cluster = &t[1..];
         for (pos, c) in cluster.char_indices() {
             let o = lookup(table, &format!("-{c}"))?;
             let rest = &cluster[pos + c.len_utf8()..];
-            let v = match o.takes {
+            match o.takes {
                 Takes::Nothing => {
                     flags.push((o.canonical, None));
                     continue;
                 }
-                Takes::Until if rest.is_empty() => Some(until(words, &mut i)?),
-                Takes::Until => return None,
                 Takes::Attached => match rest.strip_prefix('=') {
-                    Some(v) => Some(attached_value(w, v)?),
-                    None if rest.is_empty() => None,
+                    Some(v) => flags.push((o.canonical, Some(attached_value(w, v)?))),
+                    None if rest.is_empty() => flags.push((o.canonical, None)),
                     None => return None,
                 },
+                Takes::Until | Takes::Count(_) | Takes::Rest if !rest.is_empty() => return None,
                 _ if !rest.is_empty() => {
-                    Some(attached_value(w, rest.strip_prefix('=').unwrap_or(rest))?)
+                    let v = attached_value(w, rest.strip_prefix('=').unwrap_or(rest))?;
+                    flags.push((o.canonical, Some(v)));
                 }
-                Takes::Optional => optional_word(&mut i)?,
-                _ => Some(value_word(&mut i)?),
-            };
-            flags.push((o.canonical, v));
+                takes => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
+            }
             break;
         }
     }
     Some(Parsed { flags, operands })
+}
+
+/// The values of an option from the words after it, as [`Takes`] says.
+fn take_values(
+    words: &[Word],
+    i: &mut usize,
+    name: &'static str,
+    takes: Takes,
+    flags: &mut Vec<(&'static str, Option<Word>)>,
+) -> Option<()> {
+    let option = |w: &Word| w.text.len() > 1 && w.text.starts_with('-');
+    // A word of its own: no option, and one word when the shell expands it.
+    let value = |i: &mut usize| -> Option<Word> {
+        let w = words.get(*i)?;
+        if option(w) {
+            return None;
+        }
+        next_value(words, i).cloned()
+    };
+    match takes {
+        Takes::Nothing | Takes::Attached => flags.push((name, None)),
+        Takes::Value => flags.push((name, Some(value(i)?))),
+        Takes::Optional => match words.get(*i) {
+            Some(w) if !option(w) => flags.push((name, Some(value(i)?))),
+            _ => flags.push((name, None)),
+        },
+        Takes::Until => flags.push((name, Some(until(words, i)?))),
+        Takes::Count(n) => {
+            for _ in 0..n {
+                flags.push((name, Some(value(i)?)));
+            }
+        }
+        Takes::Many | Takes::AnyMany => {
+            let mut n = 0;
+            while words.get(*i).is_some_and(|w| !option(w) && w.text != "--") {
+                flags.push((name, Some(value(i)?)));
+                n += 1;
+            }
+            if n == 0 {
+                if takes == Takes::Many {
+                    return None;
+                }
+                flags.push((name, None));
+            }
+        }
+        Takes::Rest => {
+            let rest = joined(words.get(*i..).unwrap_or_default())?;
+            *i = words.len();
+            flags.push((name, Some(rest)));
+        }
+    }
+    Some(())
 }
 
 /// The words of a `=;` option, joined with blanks (as shown in phrases): up to a word `;`
@@ -265,6 +334,7 @@ pub(super) fn env_set(cx: &Cx, names: &[&str]) -> bool {
 /// option not in the table or a missing value.
 pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize> {
     let mut i = 0;
+    let mut flags = Vec::new();
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" {
@@ -282,19 +352,8 @@ pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize
             let o = lookup(table, &format!("--{name}"))?;
             match (o.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
-                (Takes::Value, None) => i += 1,
-                (Takes::Until, None) => {
-                    while words.get(i).is_some_and(|n| !(n.text == ";" && !n.dynamic)) {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                (Takes::Optional, None)
-                    if words.get(i).is_some_and(|n| !n.text.starts_with('-')) =>
-                {
-                    i += 1;
-                }
-                _ => {}
+                (_, Some(_)) => {}
+                (takes, None) => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
             }
             continue;
         }
@@ -303,21 +362,8 @@ pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize
             if o.takes == Takes::Nothing {
                 continue;
             }
-            let attached = !t[1 + pos + c.len_utf8()..].is_empty();
-            match o.takes {
-                Takes::Until if !attached => {
-                    while words.get(i).is_some_and(|n| !(n.text == ";" && !n.dynamic)) {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                Takes::Value if !attached => i += 1,
-                Takes::Optional
-                    if !attached && words.get(i).is_some_and(|n| !n.text.starts_with('-')) =>
-                {
-                    i += 1;
-                }
-                _ => {}
+            if t[1 + pos + c.len_utf8()..].is_empty() && o.takes != Takes::Attached {
+                take_values(words, &mut i, o.canonical, o.takes, &mut flags)?;
             }
             break;
         }
