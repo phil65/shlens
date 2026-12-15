@@ -621,3 +621,68 @@ fn incomplete_commands_never_fail() {
         let _ = step(cmd);
     }
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn options_of_run_must_all_be_known() {
+    // `--net` is a hidden alias of `--network` (it takes a value).
+    let f = files("docker run --net host -v /etc:/host alpine ls /host");
+    assert_eq!(f.read, ["/etc"]);
+    assert_eq!(
+        phrase("docker run --net host -v /etc:/host alpine ls /host"),
+        "run `ls /host` in a new container from `alpine`, with /etc mounted"
+    );
+    // An option not in the table: the image can't be told, so no description.
+    unknown("podman run --pod web -v /srv/data:/data alpine sh");
+    unknown("docker exec --frobnicate x web ls");
+    unknown("docker compose run --frobnicate x web ls");
+}
+
+#[test]
+fn compose_config_output_file() {
+    assert_eq!(
+        phrase("docker compose config --services -o services.txt"),
+        "write the Compose services to services.txt"
+    );
+    assert_eq!(
+        files("docker compose config --services -o services.txt").written,
+        ["/srv/app/services.txt"]
+    );
+    assert_eq!(
+        category("docker compose config --volumes --output vols.txt"),
+        Some(Category::Write)
+    );
+}
+
+#[test]
+fn compose_run_entrypoint() {
+    assert_eq!(
+        phrase("docker compose run --entrypoint 'rm -rf /data' web"),
+        "run `rm -rf /data` in a new container of the service `web`"
+    );
+    assert_eq!(
+        phrase("docker compose run --entrypoint sh web -c 'ls /'"),
+        "run `sh -c ls /` in a new container of the service `web`"
+    );
+}
+
+#[test]
+fn build_exports_with_key_value_outputs() {
+    assert_eq!(
+        files("docker build -o type=local,dest=./dist .").written,
+        ["/srv/app/dist"]
+    );
+    assert_eq!(
+        files("docker buildx build --output type=tar,dest=out.tar .").written,
+        ["/srv/app/out.tar"]
+    );
+    assert_eq!(
+        files("docker build --output=type=docker .").written,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        category("docker buildx build --output type=image,name=r.example.com/app,push=true ."),
+        Some(Category::Send)
+    );
+}

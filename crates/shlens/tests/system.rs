@@ -230,7 +230,7 @@ fn pgrep() {
     );
     assert_eq!(
         phrase("pgrep -v -x bash"),
-        "find processes not named `bash`"
+        "find all processes except those named `bash`"
     );
     assert_eq!(category("pgrep -f x"), Some(Category::Find));
     assert_eq!(short("pgrep -f x"), "pgrep");
@@ -736,5 +736,79 @@ fn ps_lists_of_values() {
     assert_eq!(
         shlens::parse("pgrep -f server | xargs ps -o pid,etime -p").steps()[1].phrase,
         "show `pid,etime` of the processes given as input"
+    );
+}
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn help_is_an_option_not_a_word_or_a_value() {
+    // `help` as a name of a namespace or interface, and `-h` as an option's value.
+    unknown("ip netns exec help ls");
+    assert_eq!(
+        phrase("ip link del help"),
+        "change the network configuration: `link del help`"
+    );
+    assert_eq!(
+        phrase("systemctl poweroff --message -h"),
+        "power off the machine"
+    );
+    assert_eq!(
+        phrase("journalctl -u app -g --help"),
+        "show the log entries of the unit `app` matching `--help`"
+    );
+    assert_eq!(
+        phrase("pgrep -f -- --help"),
+        "find processes whose command line matches `--help`"
+    );
+    // Real help requests.
+    assert_eq!(phrase("ip help"), "show the help of `ip`");
+    assert_eq!(phrase("ip addr help"), "show the help of `ip`");
+    assert_eq!(phrase("systemctl -h"), "show the help of `systemctl`");
+    assert_eq!(phrase("ps --help all"), "show the help of `ps`");
+    assert_eq!(phrase("dig -h"), "show the help of `dig`");
+    assert_eq!(phrase("lsof -h"), "show the help of `lsof`");
+}
+
+#[test]
+fn inverse_matching_negates_the_whole_selection() {
+    assert_eq!(
+        phrase("pkill --inverse sshd"),
+        "stop all processes except those whose name matches `sshd`"
+    );
+    assert_eq!(
+        phrase("pkill --inverse -u root"),
+        "stop all processes except those of the user `root`"
+    );
+    assert_eq!(
+        phrase("pgrep -v -u root"),
+        "find all processes except those of the user `root`"
+    );
+    // pkill has no short `-v`.
+    unknown_or_not_inverse("pkill -v sshd");
+}
+
+/// `pkill -v` is refused by pkill: it may stay unknown, but must not read as a match.
+fn unknown_or_not_inverse(cmd: &str) {
+    if let Some(op) = step(cmd).op {
+        assert_eq!(op.category, Category::Other, "{cmd}");
+        assert!(!step(cmd).phrase.contains("except"), "{cmd}");
+    }
+}
+
+#[test]
+fn dry_run_only_where_systemctl_supports_it() {
+    // systemctl only honours --dry-run for the power and special target verbs.
+    assert_eq!(
+        phrase("systemctl --dry-run stop app"),
+        "stop the service `app`"
+    );
+    assert_eq!(
+        phrase("systemctl --dry-run disable --now app"),
+        "disable and stop the service `app`"
+    );
+    assert_eq!(
+        phrase("systemctl --dry-run poweroff"),
+        "show what `systemctl poweroff` would do"
     );
 }

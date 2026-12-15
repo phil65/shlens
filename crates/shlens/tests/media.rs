@@ -229,3 +229,62 @@ fn incomplete_commands_never_fail() {
         let _ = step(cmd);
     }
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn ffmpeg_values_that_look_like_options() {
+    // `-default` is the value of `-disposition` (a flag removed), not an option.
+    let cmd = "ffmpeg -y -i in.mp4 -disposition:s:0 -default out.mp4";
+    assert_eq!(phrase(cmd), "convert in.mp4 to out.mp4");
+    assert_eq!(files(cmd).written, ["/srv/app/out.mp4"]);
+    assert_eq!(
+        files("ffmpeg -i in.mp4 -c copy -movflags -faststart out.mp4").written,
+        ["/srv/app/out.mp4"]
+    );
+    // `-xerror` is a switch.
+    assert_eq!(
+        files("ffmpeg -y -i in.mp4 -xerror out.mp4").written,
+        ["/srv/app/out.mp4"]
+    );
+    assert_eq!(
+        files("ffmpeg -i in.mp4 -itsoffset -0.5 -i in.wav out.mp4").read,
+        ["/srv/app/in.mp4", "/srv/app/in.wav"]
+    );
+}
+
+#[test]
+fn ffmpeg_format_belongs_to_the_next_output() {
+    let cmd = "ffmpeg -y -i in.mp4 out.mp4 -f null -";
+    assert_eq!(phrase(cmd), "convert in.mp4 to out.mp4");
+    assert_eq!(files(cmd).written, ["/srv/app/out.mp4"]);
+    assert_eq!(category(cmd), Some(Category::Write));
+    // A format before the output names that output's format, not the input's.
+    let cmd = "ffmpeg -f lavfi -i testsrc -f mp4 out.mp4";
+    assert_eq!(files(cmd).written, ["/srv/app/out.mp4"]);
+}
+
+#[test]
+fn imagemagick_writes_beside_info_and_null() {
+    let cmd = "magick in.png -resize 50% -write out.png info:";
+    assert_eq!(files(cmd).written, ["/srv/app/out.png"]);
+    assert_eq!(category(cmd), Some(Category::Write));
+    let cmd = "magick in.png info:details.txt";
+    assert_eq!(files(cmd).written, ["/srv/app/details.txt"]);
+    assert_eq!(
+        phrase(cmd),
+        "write the image details of in.png to details.txt"
+    );
+    let cmd = "magick in.png -resize 50% -write out.png null:";
+    assert_eq!(files(cmd).written, ["/srv/app/out.png"]);
+    assert_eq!(phrase(cmd), "convert in.png to out.png (resize `50%`)");
+    assert_eq!(category(cmd), Some(Category::Write));
+}
+
+#[test]
+fn mogrify_write_is_an_output() {
+    assert_eq!(
+        files("mogrify -resize 50% -write copy.png a.png").written,
+        ["/srv/app/a.png", "/srv/app/copy.png"]
+    );
+}

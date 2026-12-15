@@ -4,7 +4,7 @@
 //! inside the container, not files of this machine. Local files are the build context
 //! and Dockerfile, bind mounts, env files, Compose files and the local side of `docker cp`.
 
-use super::system::{help_op, shown, signal, split_options, version_op};
+use super::system::{help_op, shown, signal, split_known, version_op};
 use super::{Args, Cx, OpExt, Stdin, file_name, list, op, q};
 use crate::ir::{Category, Operation, Target, Word};
 
@@ -53,6 +53,100 @@ const GLOBAL_VALUE: &[&str] = &[
     "--tlscacert",
     "--tlscert",
     "--tlskey",
+];
+
+const GLOBAL_SWITCHES: &[&str] = &[
+    "-D",
+    "--debug",
+    "--tls",
+    "--tlsverify",
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+];
+
+const COMPOSE_SWITCHES: &[&str] = &[
+    "--all-resources",
+    "--compatibility",
+    "--dry-run",
+    "-v",
+    "--version",
+    "-h",
+    "--help",
+];
+
+/// The switches of `run`, `create` and `exec` (`docker run --help`).
+fn docker_switches(sub: &str) -> &'static [&'static str] {
+    match sub {
+        "run" | "create" => &[
+            "-d",
+            "--detach",
+            "--disable-content-trust",
+            "--help",
+            "--init",
+            "-i",
+            "--interactive",
+            "--no-healthcheck",
+            "--oom-kill-disable",
+            "--privileged",
+            "-P",
+            "--publish-all",
+            "-q",
+            "--quiet",
+            "--read-only",
+            "--rm",
+            "--sig-proxy",
+            "-t",
+            "--tty",
+            "--use-api-socket",
+        ],
+        _ => &[
+            "-d",
+            "--detach",
+            "-i",
+            "--interactive",
+            "--privileged",
+            "-t",
+            "--tty",
+            "-h",
+            "--help",
+        ],
+    }
+}
+
+const COMPOSE_RUN_SWITCHES: &[&str] = &[
+    "--build",
+    "-d",
+    "--detach",
+    "--dry-run",
+    "-i",
+    "--interactive",
+    "-T",
+    "--no-TTY",
+    "--no-deps",
+    "-q",
+    "--quiet",
+    "--quiet-build",
+    "--quiet-pull",
+    "--remove-orphans",
+    "--rm",
+    "-P",
+    "--service-ports",
+    "--use-aliases",
+    "-h",
+    "--help",
+];
+
+const COMPOSE_EXEC_SWITCHES: &[&str] = &[
+    "-d",
+    "--detach",
+    "--dry-run",
+    "-T",
+    "--no-tty",
+    "--privileged",
+    "-h",
+    "--help",
 ];
 
 const COMPOSE_VALUE: &[&str] = &[
@@ -164,6 +258,14 @@ const RUN_VALUE: &[&str] = &[
     "--volumes-from",
     "-w",
     "--workdir",
+    // Hidden aliases and Windows-only options (docker/cli `opts.go`).
+    "--net",
+    "--net-alias",
+    "--dns-opt",
+    "--cpu-count",
+    "--cpu-percent",
+    "--io-maxbandwidth",
+    "--io-maxiops",
 ];
 
 const EXEC_VALUE: &[&str] = &[
@@ -459,7 +561,7 @@ fn joined(words: &[Word]) -> String {
 
 fn docker(mut d: D) -> Option<Operation> {
     let cx = d.cx;
-    let (globals, rest) = split_options(cx.args, GLOBAL_VALUE);
+    let (globals, rest) = split_known(cx.args, GLOBAL_VALUE, GLOBAL_SWITCHES)?;
     let g = Args::parse(globals, GLOBAL_VALUE);
     if asks_help(&g, &[]) {
         return Some(help_op(d.tool));
@@ -480,10 +582,12 @@ fn docker(mut d: D) -> Option<Operation> {
     let table = docker_table(sub);
     // run/create/exec: options end at the image or container (the rest is the command's).
     let interspersed = !matches!(sub, "run" | "create" | "exec");
+    // Their options must all be known: one with a value missing from the table would
+    // make that value the image.
     let (opts, after) = if interspersed {
         (args, &[][..])
     } else {
-        split_options(args, table)
+        split_known(args, table, docker_switches(sub))?
     };
     let a = Args::parse(opts, table);
     if asks_help(&a, table) {
@@ -971,8 +1075,10 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
     };
     let output_values = a.values(&["-o", "--output"]);
     for o in &output_values {
-        if !o.text.contains('=') && o.text != "-" {
-            outputs.push(cx.target(o));
+        match build_output(o) {
+            Some(BuildOutput::Path(w)) => outputs.push(cx.target(&w)),
+            Some(BuildOutput::Stdout) => outputs.push(Target::Stdout),
+            None => {}
         }
     }
     for f in a.values(&["--iidfile", "--metadata-file"]) {
@@ -1000,6 +1106,37 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
         (format!("build {image} from {from}"), Category::Other)
     };
     Some(op(category, &phrase, short).inputs(inputs).outputs(outputs))
+}
+
+enum BuildOutput {
+    Path(Word),
+    Stdout,
+}
+
+/// Where `-o` / `--output` writes on this machine: `-o DIR` (`type=local`), or the `dest`
+/// of a `type=local|tar|oci|docker` export (`-` is stdout); other types (`image`,
+/// `registry`, `docker` without `dest`) write no file here.
+fn build_output(o: &Word) -> Option<BuildOutput> {
+    let t = o.text.as_str();
+    let dest = if !t.contains('=') {
+        Some(t)
+    } else {
+        let mut kind = "local";
+        let mut dest = None;
+        for field in t.split(',') {
+            match field.split_once('=') {
+                Some(("type", v)) => kind = v,
+                Some(("dest", v)) => dest = Some(v),
+                _ => {}
+            }
+        }
+        dest.filter(|_| matches!(kind, "local" | "tar" | "oci" | "docker"))
+    };
+    match dest? {
+        "-" => Some(BuildOutput::Stdout),
+        "" => None,
+        d => Some(BuildOutput::Path(part(o, d))),
+    }
 }
 
 /// `NAME:path`: a path in a container (or Compose service).
@@ -1111,7 +1248,7 @@ fn services(words: &[&Word]) -> String {
 
 fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
     let cx = d.cx;
-    let (globals, rest) = split_options(args, COMPOSE_VALUE);
+    let (globals, rest) = split_known(args, COMPOSE_VALUE, COMPOSE_SWITCHES)?;
     let g = Args::parse(globals, COMPOSE_VALUE);
     let typed = format!("{} compose", d.tool);
     if asks_help(&g, &[]) {
@@ -1134,7 +1271,12 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
     };
     let table = compose_table(sub);
     let (opts, after) = if matches!(sub, "exec" | "run") {
-        split_options(sub_args, table)
+        let switches = if sub == "run" {
+            COMPOSE_RUN_SWITCHES
+        } else {
+            COMPOSE_EXEC_SWITCHES
+        };
+        split_known(sub_args, table, switches)?
     } else {
         (sub_args, &[][..])
     };
@@ -1209,21 +1351,30 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             named("service", &ops[..1])
         )),
         "config" => {
+            // `-o` writes whatever is printed otherwise.
+            if let Some(f) = a.value(&["-o", "--output"]) {
+                let what = if a.has(&["--services"]) {
+                    "the Compose services"
+                } else if a.has(&["--volumes"]) {
+                    "the Compose volumes"
+                } else {
+                    "the Compose configuration"
+                };
+                return with(
+                    op(
+                        Category::Write,
+                        &format!("write {what} to {}", cx.show(f)),
+                        &short,
+                    )
+                    .outputs(vec![cx.target(f)]),
+                );
+            }
             if a.has(&["--services"]) {
                 find("list the Compose services".into())
             } else if a.has(&["--volumes"]) {
                 find("list the Compose volumes".into())
             } else if a.has(&["-q", "--quiet"]) {
                 other("check the Compose configuration".into())
-            } else if let Some(f) = a.value(&["-o", "--output"]) {
-                with(
-                    op(
-                        Category::Write,
-                        &format!("write the Compose configuration to {}", cx.show(f)),
-                        &short,
-                    )
-                    .outputs(vec![cx.target(f)]),
-                )
             } else {
                 read("show the Compose configuration".into())
             }
@@ -1265,14 +1416,19 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
         }
         "exec" => exec(&d, &a, after, &short, "the service"),
         "run" => {
-            let (service, command) = after.split_first()?;
+            let (service, rest) = after.split_first()?;
+            let mut command: Vec<Word> = Vec::new();
+            if let Some(e) = a.value(&["--entrypoint"]) {
+                command.push(e.clone());
+            }
+            command.extend(rest.iter().cloned());
             let (mut run_inputs, outputs, mounts) = container_files(&d, &a, &["--env-from-file"]);
             run_inputs.extend(inputs.clone());
             let of = format!("a new container of {}", named("service", &[service]));
             let mut phrase = if command.is_empty() {
                 format!("start {of}")
             } else {
-                format!("run {} in {of}", q(&joined(command)))
+                format!("run {} in {of}", q(&joined(&command)))
             };
             if a.has(&["-d", "--detach"]) {
                 phrase.push_str(" in the background");

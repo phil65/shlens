@@ -7,9 +7,8 @@ use super::{Args, Cx, OpExt, list, op, q};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    let (help, version) = modes(cx.name)?;
-    let words = before_dashdash(cx.args);
-    if words.iter().any(|w| help.contains(&w.text.as_str())) {
+    let version = versions(cx.name)?;
+    if asks_help(cx) {
         return Some(help_op(cx.name));
     }
     if let [w] = cx.args
@@ -49,34 +48,59 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     }
 }
 
-/// The words that ask a tool for its help (anywhere) and for its version (alone).
-fn modes(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    const H: &[&str] = &["--help", "-h"];
-    const LONG_H: &[&str] = &["--help"];
+/// The words that ask a tool for its version (alone).
+fn versions(name: &str) -> Option<&'static [&'static str]> {
     const V: &[&str] = &["--version", "-V"];
     Some(match name {
         "ss" | "pgrep" | "pkill" | "uptime" | "netstat" | "top" | "lsblk" | "lscpu" | "nproc"
-        | "uname" => (H, V),
-        "ps" => (LONG_H, &["--version", "-V", "V"]),
-        "killall" | "free" => (LONG_H, V),
-        "df" => (LONG_H, &["--version"]),
-        "lsof" => (&["-h", "-?"], &["-v"]),
-        "ip" => (&["help"], &["-V", "-Version"]),
-        "dig" => (&["-h"], &["-v"]),
-        "host" => (&[], &["-V"]),
-        "nslookup" => (&[], &["-version"]),
-        "ping" => (&["-h"], &["-V"]),
-        "journalctl" | "systemctl" => (H, &["--version"]),
-        "tmux" => (&[], &["-V"]),
+        | "uname" | "killall" | "free" => V,
+        "ps" => &["--version", "-V", "V"],
+        "df" | "journalctl" | "systemctl" => &["--version"],
+        "lsof" => &["-v"],
+        "ip" => &["-V", "-Version"],
+        "dig" => &["-v"],
+        "host" | "ping" | "tmux" => &["-V"],
+        "nslookup" => &["-version"],
         _ => return None,
     })
 }
 
-fn before_dashdash(words: &[Word]) -> &[Word] {
-    match words.iter().position(|w| w.text == "--") {
-        Some(i) => &words[..i],
-        None => words,
-    }
+/// A help option among the options (not a word, not an option's value: `ip netns exec
+/// help …`, `systemctl poweroff --message -h`). ps, lsof, ip and dig check it while
+/// reading their words; host, nslookup and tmux have none.
+fn asks_help(cx: &Cx) -> bool {
+    const H: &[&str] = &["--help", "-h"];
+    const LONG_H: &[&str] = &["--help"];
+    let (values, optional, help): (&[&str], &[&str], &[&str]) = match cx.name {
+        "ss" => (SS_VALUE, &[], H),
+        "pgrep" => (PGREP_VALUE, &[], H),
+        "pkill" => (PKILL_VALUE, &[], H),
+        "uptime" | "uname" => (&[], &[], H),
+        "nproc" => (&["--ignore"], &[], H),
+        "lscpu" => (
+            &["-s", "--sysroot", "--output"],
+            &["-e", "--extended", "-p", "--parse", "-C", "--caches"],
+            H,
+        ),
+        "netstat" => (&["-A"], &[], H),
+        "top" => (TOP_VALUE, TOP_OPTIONAL, H),
+        "lsblk" => (LSBLK_VALUE, &[], H),
+        "killall" => (KILLALL_VALUE, &[], LONG_H),
+        "free" => (FREE_VALUE, &[], LONG_H),
+        "df" => (DF_VALUE, &[], LONG_H),
+        "ping" => (PING_VALUE, &[], &["-h"]),
+        "journalctl" => (JOURNAL_VALUE, JOURNAL_OPTIONAL, H),
+        "systemctl" => (SYSTEMCTL_VALUE, &[], H),
+        _ => return false,
+    };
+    let args = match cx.name {
+        "pkill" | "killall" => leading_signal(cx.args).1,
+        _ => cx.args,
+    };
+    Args::parse_optional(args, values, optional)
+        .flags
+        .iter()
+        .any(|(f, _)| help.contains(&f.as_str()))
 }
 
 pub(super) fn help_op(name: &str) -> Operation {
@@ -439,6 +463,7 @@ fn lsof(cx: &Cx) -> Option<Operation> {
                 ('-', 'a' | 'b' | 'l' | 'n' | 'N' | 'O' | 'P' | 'R' | 'U' | 'V' | 'X' | 'H') => {}
                 ('-', 'Q' | 'E' | 'w') | ('+', 'w' | 'E') => {}
                 ('-', 't') => terse = true,
+                ('-', 'h' | '?') => return Some(help_op("lsof")),
                 ('-', 'i') => {
                     let spec = if !rest.is_empty() {
                         rest
@@ -617,6 +642,7 @@ fn ps(cx: &Cx) -> Option<Operation> {
                 "cols" | "columns" | "width" | "rows" | "lines" => {
                     value()?;
                 }
+                "help" => return Some(help_op("ps")),
                 "deselect" => s.deselect = true,
                 "forest" => s.tree = true,
                 "context" | "headers" | "no-headers" | "signames" | "cumulative" | "info" => {}
@@ -852,7 +878,7 @@ fn signal_verb(sig: Option<&str>) -> String {
 }
 
 /// The selection of pgrep / pkill: " whose command line matches `x`", " of the user `u`".
-fn pattern_clause(a: &Args, inverse: bool) -> Option<String> {
+fn pattern_clause(a: &Args) -> Option<String> {
     if a.operands.len() > 1 {
         return None;
     }
@@ -869,15 +895,11 @@ fn pattern_clause(a: &Args, inverse: bool) -> Option<String> {
         let p = q(&p.text);
         let full = a.has(&["-f", "--full"]);
         let exact = a.has(&["-x", "--exact"]);
-        clause.push_str(&match (full, exact, inverse) {
-            (true, true, false) => format!(" whose command line is {p}"),
-            (true, true, true) => format!(" whose command line is not {p}"),
-            (true, false, false) => format!(" whose command line matches {p}"),
-            (true, false, true) => format!(" whose command line doesn't match {p}"),
-            (false, true, false) => format!(" named {p}"),
-            (false, true, true) => format!(" not named {p}"),
-            (false, false, false) => format!(" whose name matches {p}"),
-            (false, false, true) => format!(" whose name doesn't match {p}"),
+        clause.push_str(&match (full, exact) {
+            (true, true) => format!(" whose command line is {p}"),
+            (true, false) => format!(" whose command line matches {p}"),
+            (false, true) => format!(" named {p}"),
+            (false, false) => format!(" whose name matches {p}"),
         });
         if a.has(&["-i", "--ignore-case"]) {
             clause.push_str(" (ignoring case)");
@@ -905,9 +927,12 @@ fn pattern_clause(a: &Args, inverse: bool) -> Option<String> {
     selects.then_some(clause)
 }
 
-/// "processes", "the newest process".
-fn which_processes(a: &Args) -> &'static str {
-    if a.has(&["-n", "--newest"]) {
+/// "processes", "the newest process"; with `--inverse` (which negates every selection
+/// criterion) "all processes except those".
+fn which_processes(a: &Args, inverse: &[&str]) -> &'static str {
+    if a.has(inverse) {
+        "all processes except those"
+    } else if a.has(&["-n", "--newest"]) {
         "the newest process"
     } else if a.has(&["-o", "--oldest"]) {
         "the oldest process"
@@ -924,11 +949,11 @@ fn pidfile(cx: &Cx, a: &Args) -> Vec<Target> {
 
 fn pgrep(cx: &Cx) -> Option<Operation> {
     let a = cx.parse(PGREP_VALUE);
-    let clause = pattern_clause(&a, a.has(&["-v", "--inverse"]))?;
+    let clause = pattern_clause(&a)?;
     let head = if a.has(&["-c", "--count"]) {
-        "count processes".to_string()
+        format!("count {}", which_processes(&a, &["-v", "--inverse"]))
     } else {
-        format!("find {}", which_processes(&a))
+        format!("find {}", which_processes(&a, &["-v", "--inverse"]))
     };
     let note = if a.has(&["-a", "--list-full"]) {
         " (with command lines)"
@@ -949,34 +974,34 @@ fn pkill(cx: &Cx) -> Option<Operation> {
     {
         return None;
     }
-    let clause = pattern_clause(&a, false)?;
+    // pkill takes only the long `--inverse` (`-v` is refused, the command fails).
+    let clause = pattern_clause(&a)?;
     let phrase = format!(
         "{} {}{clause}",
         signal_verb(sig.as_deref()),
-        which_processes(&a)
+        which_processes(&a, &["--inverse"])
     );
     Some(op(Category::Other, &phrase, "pkill").inputs(pidfile(cx, &a)))
 }
 
+const KILLALL_VALUE: &[&str] = &[
+    "-y",
+    "--younger-than",
+    "-o",
+    "--older-than",
+    "-s",
+    "--signal",
+    "-u",
+    "--user",
+    "-n",
+    "--ns",
+    "-Z",
+    "--context",
+];
+
 fn killall(cx: &Cx) -> Option<Operation> {
     let (sig, rest) = leading_signal(cx.args);
-    let a = Args::parse(
-        rest,
-        &[
-            "-y",
-            "--younger-than",
-            "-o",
-            "--older-than",
-            "-s",
-            "--signal",
-            "-u",
-            "--user",
-            "-n",
-            "--ns",
-            "-Z",
-            "--context",
-        ],
-    );
+    let a = Args::parse(rest, KILLALL_VALUE);
     if a.has(&["-l", "--list"]) {
         return Some(shown(
             Category::Find,
@@ -1007,29 +1032,29 @@ fn killall(cx: &Cx) -> Option<Operation> {
     Some(op(Category::Other, &phrase, "killall"))
 }
 
+const TOP_VALUE: &[&str] = &[
+    "-d",
+    "--delay",
+    "-E",
+    "--scale-summary-mem",
+    "-e",
+    "--scale-task-mem",
+    "-n",
+    "--iterations",
+    "-o",
+    "--sort-override",
+    "-p",
+    "--pid",
+    "-U",
+    "--filter-any-user",
+    "-u",
+    "--filter-only-euser",
+];
+
+const TOP_OPTIONAL: &[&str] = &["-w", "--width"];
+
 fn top(cx: &Cx) -> Option<Operation> {
-    let a = Args::parse_optional(
-        cx.args,
-        &[
-            "-d",
-            "--delay",
-            "-E",
-            "--scale-summary-mem",
-            "-e",
-            "--scale-task-mem",
-            "-n",
-            "--iterations",
-            "-o",
-            "--sort-override",
-            "-p",
-            "--pid",
-            "-U",
-            "--filter-any-user",
-            "-u",
-            "--filter-only-euser",
-        ],
-        &["-w", "--width"],
-    );
+    let a = Args::parse_optional(cx.args, TOP_VALUE, TOP_OPTIONAL);
     if a.has(&["-O", "--list-fields"]) || !a.operands.is_empty() {
         return None;
     }
@@ -1072,8 +1097,10 @@ fn uptime(cx: &Cx) -> Operation {
     shown(Category::Read, phrase.into(), "uptime")
 }
 
+const FREE_VALUE: &[&str] = &["-s", "--seconds", "-c", "--count"];
+
 fn free(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-s", "--seconds", "-c", "--count"]);
+    let a = cx.parse(FREE_VALUE);
     let mut phrase = "show the memory usage".to_string();
     if let Some(s) = a.value(&["-s", "--seconds"]) {
         phrase.push_str(&format!(" every {} seconds", s.text));
@@ -1114,32 +1141,30 @@ fn uname(cx: &Cx) -> Operation {
     printed(&format!("print {}", list(names)), "uname")
 }
 
+const LSBLK_VALUE: &[&str] = &[
+    "-E",
+    "--dedup",
+    "-I",
+    "--include",
+    "-Q",
+    "--filter",
+    "--highlight",
+    "--ct-filter",
+    "--ct",
+    "-e",
+    "--exclude",
+    "-o",
+    "--output",
+    "-w",
+    "--width",
+    "-x",
+    "--sort",
+    "--sysroot",
+    "--properties-by",
+];
+
 fn lsblk(cx: &Cx) -> Operation {
-    let a = Args::parse_optional(
-        cx.args,
-        &[
-            "-E",
-            "--dedup",
-            "-I",
-            "--include",
-            "-Q",
-            "--filter",
-            "--highlight",
-            "--ct-filter",
-            "--ct",
-            "-e",
-            "--exclude",
-            "-o",
-            "--output",
-            "-w",
-            "--width",
-            "-x",
-            "--sort",
-            "--sysroot",
-            "--properties-by",
-        ],
-        &[],
-    );
+    let a = cx.parse(LSBLK_VALUE);
     let phrase = match a.operands.as_slice() {
         [] => "list the block devices".to_string(),
         [one] => format!("list the block device {}", one.text),
@@ -1151,8 +1176,10 @@ fn lsblk(cx: &Cx) -> Operation {
     shown(Category::Find, phrase, "lsblk")
 }
 
+const DF_VALUE: &[&str] = &["-B", "--block-size", "-t", "--type", "-x", "--exclude-type"];
+
 fn df(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-B", "--block-size", "-t", "--type", "-x", "--exclude-type"]);
+    let a = cx.parse(DF_VALUE);
     let what = if a.has(&["-i", "--inodes"]) {
         "the free inodes"
     } else {
@@ -1221,6 +1248,12 @@ fn ip(cx: &Cx) -> Option<Operation> {
         } else if opt == "4" || opt == "6" {
             family = Some(if opt == "4" { "IPv4" } else { "IPv6" });
         }
+    }
+    // `ip help`, `ip address help`: help only as the object or its command.
+    if words.first().is_some_and(|w| w.text == "help")
+        || words.get(1).is_some_and(|w| w.text == "help")
+    {
+        return Some(help_op("ip"));
     }
     let object = ip_object(&words.first()?.text)?;
     let rest: Vec<&Word> = words[1..].iter().collect();
@@ -1357,6 +1390,8 @@ fn dig(cx: &Cx) -> Option<Operation> {
                     'f' => batch = Some(value.clone()),
                     _ => {}
                 }
+            } else if c == 'h' {
+                return Some(help_op("dig"));
             } else if !"46mru".contains(c) {
                 return None;
             }
@@ -1457,11 +1492,13 @@ fn nslookup(cx: &Cx) -> Option<Operation> {
     Some(shown(Category::Fetch, phrase, "nslookup"))
 }
 
+const PING_VALUE: &[&str] = &[
+    "-c", "-e", "-I", "-i", "-l", "-m", "-M", "-p", "-Q", "-s", "-S", "-t", "-w", "-W", "-T", "-F",
+    "-N",
+];
+
 fn ping(cx: &Cx) -> Option<Operation> {
-    let a = cx.parse(&[
-        "-c", "-e", "-I", "-i", "-l", "-m", "-M", "-p", "-Q", "-s", "-S", "-t", "-w", "-W", "-T",
-        "-F", "-N",
-    ]);
+    let a = cx.parse(PING_VALUE);
     let target = a.operands.last()?;
     let mut phrase = format!("ping {}", target.text);
     match a.value(&["-c"]).map(|w| w.text.as_str()) {
@@ -1528,12 +1565,10 @@ fn units_phrase(kind: &str, units: &[String]) -> String {
     format!("the {noun} {}", list(units.iter().map(|u| q(u)).collect()))
 }
 
+const JOURNAL_OPTIONAL: &[&str] = &["-n", "--lines", "-b", "--boot", "--case-sensitive"];
+
 fn journalctl(cx: &Cx) -> Option<Operation> {
-    let a = Args::parse_optional(
-        cx.args,
-        JOURNAL_VALUE,
-        &["-n", "--lines", "-b", "--boot", "--case-sensitive"],
-    );
+    let a = Args::parse_optional(cx.args, JOURNAL_VALUE, JOURNAL_OPTIONAL);
     if let Some(t) = a.value(&["--vacuum-time"]) {
         return Some(op(
             Category::Delete,
@@ -1853,7 +1888,25 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
         "hibernate" => "hibernate the machine".into(),
         _ => return None,
     };
-    if a.has(&["--dry-run"]) {
+    // Only these verbs honour --dry-run (`man systemctl`); the others run for real.
+    if a.has(&["--dry-run"])
+        && matches!(
+            verb,
+            "halt"
+                | "poweroff"
+                | "reboot"
+                | "kexec"
+                | "soft-reboot"
+                | "suspend"
+                | "hibernate"
+                | "hybrid-sleep"
+                | "suspend-then-hibernate"
+                | "default"
+                | "rescue"
+                | "emergency"
+                | "exit"
+        )
+    {
         let words: Vec<&Word> = a.operands.clone();
         return Some(op(
             Category::Other,
@@ -1869,36 +1922,52 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
 
 // ------------------------------------------------------------------ tmux
 
-/// Splits off the options before the first operand (getopt stops there): the options
-/// and what follows.
-pub(super) fn split_options<'a>(words: &'a [Word], values: &[&str]) -> (&'a [Word], &'a [Word]) {
+/// Splits off the options before the first operand (getopt stops there; so do docker's
+/// `run` and `exec`): the options and what follows. All options must be known: `switches`
+/// take no value, `values` one. `None` for any other option: whether it takes a value decides
+/// where the operands start (`docker run --pod web -v …` would make `web` the image).
+pub(super) fn split_known<'a>(
+    words: &'a [Word],
+    values: &[&str],
+    switches: &[&str],
+) -> Option<(&'a [Word], &'a [Word])> {
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" {
-            return (&words[..i], words.get(i + 1..).unwrap_or_default());
+            return Some((&words[..i], words.get(i + 1..).unwrap_or_default()));
         }
         if !t.starts_with('-') || t == "-" {
             break;
         }
         i += 1;
         if t.starts_with("--") {
-            if !t.contains('=') && values.contains(&t) {
-                i += 1;
+            let name = t.split_once('=').map_or(t, |(n, _)| n);
+            if values.contains(&name) {
+                if !t.contains('=') {
+                    i += 1;
+                }
+            } else if !switches.contains(&name) {
+                return None;
             }
             continue;
         }
         let chars: Vec<char> = t[1..].chars().collect();
-        if let Some(j) = chars
-            .iter()
-            .position(|c| values.contains(&format!("-{c}").as_str()))
-            && j + 1 == chars.len()
-        {
-            i += 1;
+        for (j, c) in chars.iter().enumerate() {
+            let flag = format!("-{c}");
+            if values.contains(&flag.as_str()) {
+                if j + 1 == chars.len() {
+                    i += 1;
+                }
+                break;
+            }
+            if !switches.contains(&flag.as_str()) {
+                return None;
+            }
         }
     }
     let i = i.min(words.len());
-    (&words[..i], &words[i..])
+    Some((&words[..i], &words[i..]))
 }
 
 /// A key name tmux knows (`Enter`, `C-c`, `F5`), not text to type.
@@ -1923,7 +1992,11 @@ fn tmux(cx: &Cx) -> Option<Operation> {
     {
         return None;
     }
-    let (globals, rest) = split_options(cx.args, &["-c", "-f", "-L", "-S", "-T"]);
+    let (globals, rest) = split_known(
+        cx.args,
+        &["-c", "-f", "-L", "-S", "-T"],
+        &["-2", "-C", "-D", "-h", "-l", "-N", "-u", "-V", "-v"],
+    )?;
     if Args::parse(globals, &["-c", "-f", "-L", "-S", "-T"]).has(&["-c"]) {
         return None;
     }
@@ -1947,18 +2020,39 @@ fn tmux(cx: &Cx) -> Option<Operation> {
         "display-message" | "display" => "display-message",
         _ => return None,
     };
-    let values: &[&str] = match command {
-        "new-session" => &["-c", "-e", "-F", "-f", "-n", "-s", "-t", "-x", "-y"],
-        "new-window" => &["-c", "-e", "-F", "-n", "-t"],
-        "send-keys" => &["-c", "-N", "-t"],
-        "capture-pane" => &["-b", "-E", "-S", "-t"],
-        "list-sessions" => &["-F", "-f"],
-        "list-windows" | "list-panes" => &["-F", "-f", "-t"],
-        "attach-session" => &["-c", "-f", "-t"],
-        "display-message" => &["-c", "-d", "-F", "-t"],
-        _ => &["-t"],
+    // From `tmux list-commands`: the options with a value, and the switches.
+    let (values, switches): (&[&str], &[&str]) = match command {
+        "new-session" => (
+            &["-c", "-e", "-F", "-f", "-n", "-s", "-t", "-x", "-y"],
+            &["-A", "-d", "-D", "-E", "-P", "-X"],
+        ),
+        "new-window" => (
+            &["-c", "-e", "-F", "-n", "-t"],
+            &["-a", "-b", "-d", "-k", "-P", "-S"],
+        ),
+        "send-keys" => (
+            &["-c", "-N", "-t"],
+            &["-F", "-H", "-K", "-l", "-M", "-R", "-X"],
+        ),
+        "capture-pane" => (
+            &["-b", "-E", "-S", "-t"],
+            &["-a", "-C", "-e", "-J", "-M", "-N", "-p", "-P", "-q", "-T"],
+        ),
+        "list-sessions" => (&["-F", "-f"], &[]),
+        "list-windows" => (&["-F", "-f", "-t"], &["-a"]),
+        "list-panes" => (&["-F", "-f", "-t"], &["-a", "-s"]),
+        "attach-session" => (&["-c", "-f", "-t"], &["-d", "-E", "-r", "-x"]),
+        "display-message" => (
+            &["-c", "-d", "-F", "-t"],
+            &["-a", "-C", "-I", "-l", "-N", "-p", "-v"],
+        ),
+        "kill-session" => (&["-t"], &["-a", "-C"]),
+        "kill-window" | "kill-pane" => (&["-t"], &["-a"]),
+        "has-session" => (&["-t"], &[]),
+        _ => (&[], &[]),
     };
-    let (opts, operands) = split_options(&rest[1..], values);
+    // A value may start with `-` (`-S -200`): split_known skips it with its option.
+    let (opts, operands) = split_known(&rest[1..], values, switches)?;
     let a = Args::parse(opts, values);
     let target = a.value(&["-t"]).map(|w| q(&w.text));
     let short = format!("tmux {command}");
