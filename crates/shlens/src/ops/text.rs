@@ -433,8 +433,8 @@ fn search(cx: &Cx) -> Operation {
         where_ = Some(cx.here());
     }
     let filter = where_.is_none() && matches!(cx.io.stdin, Stdin::Pipe | Stdin::Text(_));
-    let quiet =
-        a.has(&["-q", "--quiet", "--silent", "-s"]) && !rg || (rg && a.has(&["-q", "--quiet"]));
+    // `-s` (grep) only hides messages about unreadable files.
+    let quiet = a.has(&["-q", "--quiet"]) || (!rg && a.has(&["--silent"]));
     let mut phrase = if quiet {
         format!(
             "check whether {} contains {shown_pattern}",

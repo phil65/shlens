@@ -1084,20 +1084,18 @@ impl<'a, 'c> Lower<'a, 'c> {
                     "perl" => "perl",
                     _ => "javascript",
                 };
-                let code = flag_value(&cmd.argv[1..], "-c")
-                    .or_else(|| flag_value(&cmd.argv[1..], "-e"))
-                    .or_else(|| flag_value(&cmd.argv[1..], "--eval"))
-                    .or_else(|| {
-                        let has_script = cmd.argv[1..]
-                            .iter()
-                            .any(|w| !w.text.starts_with('-') || w.text == "-");
-                        let only_dash = cmd.argv[1..].iter().all(|w| w.text.starts_with('-'));
-                        if !has_script || only_dash {
-                            heredoc.clone()
-                        } else {
-                            None
-                        }
-                    });
+                // A heredoc is the program when the arguments name none (`python <<EOF`,
+                // `python - <<EOF`); with a script or module it is their input.
+                let args = interpreter_args(&name, &cmd.argv[1..]);
+                let code = match args {
+                    InterpreterArgs { code: Some(c), .. } => Some(c),
+                    InterpreterArgs {
+                        module: None,
+                        script: None,
+                        ..
+                    } => heredoc.clone(),
+                    _ => None,
+                };
                 if let Some(code) = code {
                     cmd.embedded = Some(Embedded {
                         language: lang.into(),
@@ -1581,10 +1579,196 @@ pub(crate) fn base_name(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s)
 }
 
-/// The value after `flag` (as its own word: `-c 'code'`).
-fn flag_value(args: &[Word], flag: &str) -> Option<Word> {
-    let pos = args.iter().position(|w| w.text == flag)?;
-    args.get(pos + 1).cloned()
+/// What the arguments of an interpreter (`python`, `node`, `perl`, `ruby`, …) name as the
+/// program: code (`-c` / `-e`), a module (`python -m`), a script file, or none of them
+/// (the program comes from stdin). Everything after it belongs to the program.
+pub(crate) struct InterpreterArgs<'a> {
+    pub code: Option<Word>,
+    pub module: Option<&'a Word>,
+    pub script: Option<&'a Word>,
+    /// The arguments after the module or script.
+    pub rest: &'a [Word],
+}
+
+/// The options of one interpreter that matter for finding its program.
+struct InterpreterOptions {
+    /// Short options followed by code (`-c`, `-e`).
+    code: &'static str,
+    /// Long options followed by code (`--eval`).
+    code_long: &'static [&'static str],
+    /// The code option may be repeated (`perl -e a -e b`).
+    repeated: bool,
+    /// Short option naming a module to run (`python -m`).
+    module: Option<char>,
+    /// Short options with a value, attached or as the next word (`-X dev`, `-MJSON`).
+    value: &'static str,
+    /// Short options with an optional attached value (`-i.bak`); digits after an option
+    /// (`-0777`, `-l012`) need no entry, they read as options without a meaning here.
+    attached: &'static str,
+    /// Long options whose value is the next word.
+    value_long: &'static [&'static str],
+}
+
+fn interpreter_options(name: &str) -> InterpreterOptions {
+    match name {
+        "python" | "python3" => InterpreterOptions {
+            code: "c",
+            code_long: &[],
+            repeated: false,
+            module: Some('m'),
+            value: "XWQ",
+            attached: "",
+            value_long: &["--check-hash-based-pycs"],
+        },
+        "perl" => InterpreterOptions {
+            code: "eE",
+            code_long: &[],
+            repeated: true,
+            module: None,
+            value: "IMm",
+            attached: "iFxCD",
+            value_long: &[],
+        },
+        "ruby" => InterpreterOptions {
+            code: "e",
+            code_long: &[],
+            repeated: true,
+            module: None,
+            value: "rICE",
+            attached: "iFxKT",
+            value_long: &["--encoding", "--external-encoding", "--internal-encoding"],
+        },
+        // node, bun, deno, js-exec
+        _ => InterpreterOptions {
+            code: "ep",
+            code_long: &["--eval", "--print"],
+            repeated: false,
+            module: None,
+            value: "rC",
+            attached: "",
+            value_long: &[
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--conditions",
+                "--env-file",
+                "--cwd",
+                "--config",
+            ],
+        },
+    }
+}
+
+pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterArgs<'a> {
+    let opts = interpreter_options(name);
+    let mut out = InterpreterArgs {
+        code: None,
+        module: None,
+        script: None,
+        rest: &[],
+    };
+    let add_code = |out: &mut InterpreterArgs<'a>, w: Word| match &mut out.code {
+        Some(code) => {
+            code.text.push('\n');
+            code.text.push_str(&w.text);
+            code.dynamic |= w.dynamic;
+        }
+        None => out.code = Some(w),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        let t = w.text.as_str();
+        i += 1;
+        if t == "-" {
+            // The program comes from stdin.
+            break;
+        }
+        if t == "--" || !t.starts_with('-') {
+            let script = if t == "--" { args.get(i) } else { Some(w) };
+            // After code, the remaining words are the program's arguments.
+            if out.code.is_none() {
+                out.script = script.filter(|s| s.text != "-");
+                out.rest = args.get(i + usize::from(t == "--")..).unwrap_or(&[]);
+            }
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (key, value) = match long.split_once('=') {
+                Some((k, v)) => (&t[..2 + k.len()], Some(v)),
+                None => (t, None),
+            };
+            if opts.code_long.contains(&key) {
+                let code = match value {
+                    Some(v) => Some(part_of(w, v)),
+                    None => {
+                        i += 1;
+                        args.get(i - 1).cloned()
+                    }
+                };
+                if let Some(c) = code {
+                    add_code(&mut out, c);
+                }
+                if !opts.repeated {
+                    break;
+                }
+            } else if value.is_none() && opts.value_long.contains(&key) {
+                i += 1;
+            }
+            continue;
+        }
+        // A cluster of short options: `-uc CODE`, `-pi.bak`, `-MJSON`, `-lne CODE`.
+        let cluster = &t[1..];
+        for (pos, c) in cluster.char_indices() {
+            let rest = &cluster[pos + c.len_utf8()..];
+            if opts.code.contains(c) {
+                if let Some(code) = option_value(w, rest, args, &mut i) {
+                    add_code(&mut out, code);
+                }
+                if !opts.repeated {
+                    return out;
+                }
+                break;
+            }
+            if opts.module == Some(c) {
+                if rest.is_empty() {
+                    out.module = args.get(i);
+                    out.rest = args.get(i + 1..).unwrap_or(&[]);
+                }
+                return out;
+            }
+            if opts.value.contains(c) {
+                option_value(w, rest, args, &mut i);
+                break;
+            }
+            if opts.attached.contains(c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The value of a short option: the rest of its word, else the next word (taken from
+/// `args` at `next`).
+fn option_value(w: &Word, rest: &str, args: &[Word], next: &mut usize) -> Option<Word> {
+    if rest.is_empty() {
+        *next += 1;
+        args.get(*next - 1).cloned()
+    } else {
+        Some(part_of(w, rest))
+    }
+}
+
+/// A word made from part of another (a value attached to its option).
+fn part_of(w: &Word, text: &str) -> Word {
+    Word {
+        text: text.to_string(),
+        dynamic: w.dynamic,
+        glob: false,
+        span: w.span,
+    }
 }
 
 /// What `sh` / `bash` arguments mean: `-c CODE` (also clustered: `-ec`, `-lc`), a script

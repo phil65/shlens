@@ -2,6 +2,7 @@
 
 use super::{Cx, OpExt, Stdin, line_count, list, op, plural, q, trunc};
 use crate::ir::{Category, Details, Operation, Target, Word};
+use crate::parse::interpreter_args;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     Some(match cx.name {
@@ -495,51 +496,42 @@ fn run_code(cx: &Cx) -> Operation {
     }
     // `python -m module args`, `python script.py args`
     let args = cx.args;
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "-m" {
-            let module = args.get(i + 1).map_or(String::new(), |w| w.text.clone());
-            let rest: Vec<&str> = args.iter().skip(i + 2).map(|w| w.text.as_str()).collect();
-            let what = if rest.is_empty() {
-                q(&module)
-            } else {
-                q(&format!("{module} {}", rest.join(" ")))
-            };
-            return op(
-                Category::RunCode,
-                &format!("run the {lang} module {what}"),
-                &format!("run {module}"),
-            )
-            .details(Details::Code {
-                language: lang_id,
-                source: None,
-            });
-        }
-        if matches!(t, "-W" | "-X" | "--require" | "-r") {
-            i += 2;
-            continue;
-        }
-        if !t.starts_with('-') {
-            let script = &args[i];
-            let rest: Vec<&str> = args.iter().skip(i + 1).map(|w| w.text.as_str()).collect();
-            let with = if rest.is_empty() {
-                String::new()
-            } else {
-                format!(" with {}", q(&rest.join(" ")))
-            };
-            return op(
-                Category::RunCode,
-                &format!("run the {lang} script {}{with}", cx.show(script)),
-                &format!("run {}", script.text),
-            )
-            .inputs(vec![cx.target(script)])
-            .details(Details::Code {
-                language: lang_id,
-                source: None,
-            });
-        }
-        i += 1;
+    let program = interpreter_args(cx.name, args);
+    let words = |ws: &[Word]| -> Vec<String> { ws.iter().map(|w| w.text.clone()).collect() };
+    if let Some(module) = program.module {
+        let rest = words(program.rest);
+        let what = if rest.is_empty() {
+            q(&module.text)
+        } else {
+            q(&format!("{} {}", module.text, rest.join(" ")))
+        };
+        return op(
+            Category::RunCode,
+            &format!("run the {lang} module {what}"),
+            &format!("run {}", module.text),
+        )
+        .details(Details::Code {
+            language: lang_id,
+            source: None,
+        });
+    }
+    if let Some(script) = program.script {
+        let rest = words(program.rest);
+        let with = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" with {}", q(&rest.join(" ")))
+        };
+        return op(
+            Category::RunCode,
+            &format!("run the {lang} script {}{with}", cx.show(script)),
+            &format!("run {}", script.text),
+        )
+        .inputs(vec![cx.target(script)])
+        .details(Details::Code {
+            language: lang_id,
+            source: None,
+        });
     }
     if args.iter().any(|w| w.text == "--version" || w.text == "-V") {
         return op(
