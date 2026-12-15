@@ -191,9 +191,11 @@ nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the l
 TCP sockets (with processes)"; see
 [Operations](https://phil65.github.io/shlens/operations/#system)), docker / podman
 with Compose ("run `cat /etc/hosts` in the container `web`"; see
-[Operations](https://phil65.github.io/shlens/operations/#docker)), and media tools: ffmpeg,
+[Operations](https://phil65.github.io/shlens/operations/#docker)), media tools: ffmpeg,
 ffprobe and ImageMagick ("convert in.png to out.png (resize `50%`)"; see
-[Operations](https://phil65.github.io/shlens/operations/#media)).
+[Operations](https://phil65.github.io/shlens/operations/#media)), and browser automation
+with `playwright-cli` ("click `e12` in the page"; see
+[Operations](https://phil65.github.io/shlens/operations/#browser)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
 the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x

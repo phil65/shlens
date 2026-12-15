@@ -196,3 +196,33 @@ lists (per tool: `montage` and `identify` have tables of their own); an option n
 table leaves the command unknown. The last image is the output, the others are inputs;
 `-write FILE` writes another one. Pseudo-images (`xc:white`, `label:Hi`, `info:`) are no
 files, `png:out.png` names out.png and `in.gif[0]` names in.gif.
+
+## Browser
+
+`playwright-cli` (`@playwright/cli`, browser automation from the terminal) is described
+per command, with the options and argument counts of its `help.json` (`playwright-cli
+--help <command>`). Options are read the way its parser (minimist) reads them: anywhere
+on the line, `--x v` and `--x=v`, a boolean takes a following `true` / `false`, `--no-x`
+turns it off, everything after `--` is an argument; the session (`-s=NAME`, `--session
+NAME`) is named ("…, in the browser session `admin`"). An unknown command or option, or
+a wrong number of arguments, leaves the command unknown.
+
+| Commands | Category | Example |
+|---|---|---|
+| `open URL`, `goto`, `tab-new URL`, `reload`, `go-back`, `go-forward`, `install-browser` | `fetch` | `playwright-cli goto https://example.com`: "go to https://example.com" |
+| `snapshot`, `console`, `requests`, `request`, `tab-list`, `list`, cookie and storage `-list` / `-get`, `route-list` | `read` | `playwright-cli console error`: "show the console messages of the page (level `error` and above)" |
+| `find` | `search` | `playwright-cli find 'Sign in'`: "search the page for `Sign in`" |
+| `screenshot`, `pdf`, `state-save`, `video-start FILE`; anything with `--filename` that saves (`snapshot`, `find`, `eval`, `request`) | `write` | `playwright-cli screenshot --filename shot.png`: "save a screenshot of the page to shot.png" |
+| `eval`, `run-code` | `run_code` | `playwright-cli eval 'document.title'`: "run JavaScript in the page: `document.title`" |
+| `click`, `dblclick`, `fill`, `type`, `press`, `keydown`, `keyup`, `select`, `check`, `uncheck`, `drag`, `drop`, `upload`, `mousedown`, `mouseup`, `dialog-accept`, `dialog-dismiss`, `webmcp-call` | `send` | `playwright-cli click e12`: "click `e12` in the page" |
+| `cookie-delete`, `cookie-clear`, storage `-delete` / `-clear`, `delete-data` | `delete` | `playwright-cli cookie-clear`: "delete all cookies" |
+| `open` (no URL), `close`, `close-all`, `kill-all`, `resize`, `tab-select`, `tab-close`, `hover`, `mousemove`, `mousewheel`, `state-load`, `cookie-set`, storage `-set`, `route`, emulation (`set-*`, `clear-*`) | `other` | `playwright-cli resize 1280 720`: "resize the browser window to 1280×720" |
+
+Actions on the page as a user would do them (clicking, typing, pressing keys, selecting,
+uploading, answering a dialog) may submit something to the site, so they are `send`;
+hovering, moving the mouse and scrolling are `other`. The code of `eval` and `run-code` is
+quoted, not parsed (`run-code --filename F` reads F). Targets are the files of this
+machine: `--filename` (written; read by `run-code`), the files `upload` and `drop --path`
+send, `state-load` reads, `state-save` and `video-start` write, `open --config` (read)
+and `--profile` (read and written), `route --body-file`. A screenshot or PDF without
+`--filename` goes to a file the tool names: no target.
