@@ -183,7 +183,7 @@ fn reading_the_page() {
     assert_eq!(category("playwright-cli snapshot"), Some(Category::Read));
     assert_eq!(
         phrase("playwright-cli snapshot e12"),
-        "show the accessibility snapshot of `e12`"
+        "show the accessibility snapshot of the element `e12`"
     );
     assert_eq!(
         phrase("playwright-cli snapshot --filename page.md"),
@@ -280,7 +280,7 @@ fn saving_files() {
     );
     assert_eq!(
         phrase("playwright-cli screenshot e7 --filename btn.png"),
-        "save a screenshot of `e7` to btn.png"
+        "save a screenshot of the element `e7` to btn.png"
     );
     assert_eq!(
         phrase("playwright-cli pdf --filename page.pdf"),
@@ -333,7 +333,7 @@ fn running_code_in_the_page() {
     );
     assert_eq!(
         phrase("playwright-cli eval 'el => el.textContent' e5"),
-        "run JavaScript on `e5`: `el => el.textContent`"
+        "run JavaScript on the element `e5`: `el => el.textContent`"
     );
     // The code is quoted, not parsed: the path inside is no target.
     assert_eq!(
@@ -372,87 +372,131 @@ fn running_code_in_the_page() {
 // ------------------------------------------------------------------ interacting
 
 #[test]
-fn interactions_may_send_something_to_the_site() {
+fn interactions_that_trigger_something_are_send() {
     assert_eq!(
         phrase("playwright-cli click e12"),
-        "click `e12` in the page"
+        "click the element `e12` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli -s=admin click e12"),
+        "click the element `e12` in the browser session `admin`"
     );
     assert_eq!(
         phrase("playwright-cli click e12 right"),
-        "click `e12` in the page (right button)"
+        "click the element `e12` (right button) in the browser"
     );
     assert_eq!(
         phrase("playwright-cli dblclick e3"),
-        "double-click `e3` in the page"
-    );
-    assert_eq!(
-        phrase("playwright-cli fill e5 'user@example.com'"),
-        "fill `e5` with `user@example.com`"
+        "double-click the element `e3` in the browser"
     );
     assert_eq!(
         phrase("playwright-cli fill e5 hello --submit"),
-        "fill `e5` with `hello` and submit"
+        "fill the element `e5` with `hello` and submit in the browser"
     );
     assert_eq!(
-        phrase("playwright-cli type 'hello world'"),
-        "type `hello world` into the page"
+        phrase("playwright-cli type 'hello' --submit"),
+        "type `hello` and press Enter in the browser"
     );
     assert_eq!(
         phrase("playwright-cli press Enter"),
-        "press `Enter` in the page"
+        "press `Enter` in the browser"
     );
     assert_eq!(
-        phrase("playwright-cli select e9 blue"),
-        "select `blue` in `e9`"
+        phrase("playwright-cli drag e1 e2"),
+        "drag the element `e1` to the element `e2` in the browser"
     );
-    assert_eq!(phrase("playwright-cli check e4"), "check `e4`");
-    assert_eq!(phrase("playwright-cli uncheck e4"), "uncheck `e4`");
-    assert_eq!(phrase("playwright-cli drag e1 e2"), "drag `e1` to `e2`");
-    assert_eq!(phrase("playwright-cli mousedown"), "press the mouse button");
-    assert_eq!(phrase("playwright-cli mouseup"), "release the mouse button");
-    assert_eq!(phrase("playwright-cli dialog-accept"), "accept the dialog");
+    assert_eq!(
+        phrase("playwright-cli mousedown"),
+        "press the mouse button in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli dialog-accept"),
+        "accept the dialog in the browser"
+    );
     assert_eq!(
         phrase("playwright-cli dialog-accept 'yes'"),
-        "accept the dialog with `yes`"
-    );
-    assert_eq!(
-        phrase("playwright-cli dialog-dismiss"),
-        "dismiss the dialog"
+        "accept the dialog with `yes` in the browser"
     );
     for cmd in [
         "playwright-cli click e12",
         "playwright-cli dblclick e3",
-        "playwright-cli fill e5 x",
-        "playwright-cli type x",
+        "playwright-cli fill e5 x --submit",
+        "playwright-cli type x --submit",
         "playwright-cli press Enter",
+        "playwright-cli press Control+Enter",
+        "playwright-cli press enter",
+        "playwright-cli press \"$KEY\"",
+        "playwright-cli keydown Enter",
+        "playwright-cli drag e1 e2",
+        "playwright-cli drop e1 --path /tmp/a.png",
+        "playwright-cli mousedown",
+        "playwright-cli mouseup right",
+        "playwright-cli dialog-accept",
+        "playwright-cli upload /tmp/a.png",
+        "playwright-cli webmcp-call search",
+    ] {
+        assert_eq!(category(cmd), Some(Category::Send), "{cmd}");
+    }
+}
+
+#[test]
+fn interactions_that_only_change_the_page_are_other() {
+    assert_eq!(
+        phrase("playwright-cli fill e5 'user@example.com'"),
+        "fill the element `e5` with `user@example.com` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli fill e5 hi --submit false"),
+        "fill the element `e5` with `hi` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli type 'hello world'"),
+        "type `hello world` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli press Tab"),
+        "press `Tab` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli select e9 blue"),
+        "select `blue` in the element `e9` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli check e4"),
+        "check the element `e4` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli hover e2"),
+        "hover over the element `e2` in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli mousemove 100 200"),
+        "move the mouse to 100, 200 in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli mousewheel 0 -400"),
+        "scroll the page by 0, -400 in the browser"
+    );
+    assert_eq!(
+        phrase("playwright-cli dialog-dismiss"),
+        "dismiss the dialog in the browser"
+    );
+    for cmd in [
+        "playwright-cli fill e5 x",
+        "playwright-cli fill e5 x --no-submit",
+        "playwright-cli type x",
+        "playwright-cli press Tab",
+        "playwright-cli press ArrowDown",
+        "playwright-cli press Control+a",
         "playwright-cli keydown Shift",
         "playwright-cli keyup Shift",
         "playwright-cli select e9 blue",
         "playwright-cli check e4",
         "playwright-cli uncheck e4",
-        "playwright-cli drag e1 e2",
-        "playwright-cli mousedown",
-        "playwright-cli mouseup right",
-        "playwright-cli dialog-accept",
-        "playwright-cli dialog-dismiss",
-        "playwright-cli upload /tmp/a.png",
-    ] {
-        assert_eq!(category(cmd), Some(Category::Send), "{cmd}");
-    }
-    // Moving the mouse and scrolling submit nothing.
-    assert_eq!(phrase("playwright-cli hover e2"), "hover over `e2`");
-    assert_eq!(
-        phrase("playwright-cli mousemove 100 200"),
-        "move the mouse to 100, 200"
-    );
-    assert_eq!(
-        phrase("playwright-cli mousewheel 0 -400"),
-        "scroll the page by 0, -400"
-    );
-    for cmd in [
         "playwright-cli hover e2",
         "playwright-cli mousemove 100 200",
         "playwright-cli mousewheel 0 -400",
+        "playwright-cli dialog-dismiss",
     ] {
         assert_eq!(category(cmd), Some(Category::Other), "{cmd}");
     }
@@ -463,10 +507,16 @@ fn uploads_read_their_files() {
     let cmd = "playwright-cli upload ./docs/a.pdf /tmp/b.png";
     assert_eq!(
         phrase(cmd),
-        "upload ./docs/a.pdf and /tmp/b.png to the page"
+        "upload ./docs/a.pdf and /tmp/b.png in the browser"
     );
     assert_eq!(files(cmd).read, ["/srv/app/docs/a.pdf", "/tmp/b.png"]);
     assert_eq!(files(cmd).written, Vec::<String>::new());
+    let cmd = "playwright-cli drop e1 --path ./a.png";
+    assert_eq!(
+        phrase(cmd),
+        "drop ./a.png onto the element `e1` in the browser"
+    );
+    assert_eq!(files(cmd).read, ["/srv/app/a.png"]);
 }
 
 #[test]
@@ -567,23 +617,23 @@ fn minimist_reads_options_anywhere() {
     );
     // A boolean takes a following `true` / `false`.
     assert_eq!(
-        phrase("playwright-cli fill e5 hi --submit false"),
-        "fill `e5` with `hi`"
+        category("playwright-cli fill e5 hi --submit false"),
+        Some(Category::Other)
     );
     assert_eq!(
-        phrase("playwright-cli fill e5 hi --no-submit"),
-        "fill `e5` with `hi`"
+        category("playwright-cli fill e5 hi --submit true"),
+        Some(Category::Send)
     );
     // Everything after `--` is an argument.
     assert_eq!(
         phrase("playwright-cli type -- --verbose"),
-        "type `--verbose` into the page"
+        "type `--verbose` in the browser"
     );
     // Also where an option would take it as its value.
     unknown("playwright-cli screenshot --filename -- a.png");
     // A number with a minus is an argument, not an option.
     assert_eq!(
         phrase("playwright-cli mousewheel -100 0"),
-        "scroll the page by -100, 0"
+        "scroll the page by -100, 0 in the browser"
     );
 }

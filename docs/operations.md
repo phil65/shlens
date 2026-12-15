@@ -224,14 +224,18 @@ a wrong number of arguments, leaves the command unknown.
 | `find` | `search` | `playwright-cli find 'Sign in'`: "search the page for `Sign in`" |
 | `screenshot`, `pdf`, `state-save`, `video-start FILE`; anything with `--filename` that saves (`snapshot`, `find`, `eval`, `request`) | `write` | `playwright-cli screenshot --filename shot.png`: "save a screenshot of the page to shot.png" |
 | `eval`, `run-code` | `run_code` | `playwright-cli eval 'document.title'`: "run JavaScript in the page: `document.title`" |
-| `click`, `dblclick`, `fill`, `type`, `press`, `keydown`, `keyup`, `select`, `check`, `uncheck`, `drag`, `drop`, `upload`, `mousedown`, `mouseup`, `dialog-accept`, `dialog-dismiss`, `webmcp-call` | `send` | `playwright-cli click e12`: "click `e12` in the page" |
+| `click`, `dblclick`, `press Enter` (also in a combination like `Control+Enter`, or a key from a variable), `keydown` / `keyup` of Enter, `type` / `fill` with `--submit`, `drag`, `drop`, `upload`, `mousedown`, `mouseup`, `dialog-accept`, `webmcp-call` | `send` | `playwright-cli click e12`: "click the element `e12` in the browser" |
 | `cookie-delete`, `cookie-clear`, storage `-delete` / `-clear`, `delete-data` | `delete` | `playwright-cli cookie-clear`: "delete all cookies" |
-| `open` (no URL), `close`, `close-all`, `kill-all`, `resize`, `tab-select`, `tab-close`, `hover`, `mousemove`, `mousewheel`, `state-load`, `cookie-set`, storage `-set`, `route`, emulation (`set-*`, `clear-*`) | `other` | `playwright-cli resize 1280 720`: "resize the browser window to 1280×720" |
+| `fill`, `type` without `--submit`, `press` / `keydown` / `keyup` of other keys, `select`, `check`, `uncheck`, `hover`, `mousemove`, `mousewheel`, `dialog-dismiss`; `open` (no URL), `close`, `close-all`, `kill-all`, `resize`, `tab-select`, `tab-close`, `state-load`, `cookie-set`, storage `-set`, `route`, emulation (`set-*`, `clear-*`) | `other` | `playwright-cli resize 1280 720`: "resize the browser window to 1280×720" |
 
-Actions on the page as a user would do them (clicking, typing, pressing keys, selecting,
-uploading, answering a dialog) may submit something to the site, so they are `send`;
-hovering, moving the mouse and scrolling are `other`. The code of `eval` and `run-code` is
-quoted, not parsed (`run-code --filename F` reads F). Targets are the files of this
+Page interactions are classified by what they conventionally do, the way a GET is `fetch`
+and a POST is `send`: a click, Enter, typing with `--submit`, an upload, a drag or
+accepting a dialog triggers or confirms something on the site (`send`); filling a field,
+selecting, checking, hovering, other keys or dismissing a dialog only change the page in
+front of you (`other`). What can't be placed (`mousedown`, `mouseup`) is `send`. With a
+session the phrase says where: "click the element `e12` in the browser session `admin`".
+
+The code of `eval` and `run-code` is quoted, not parsed (`run-code --filename F` reads F). Targets are the files of this
 machine: `--filename` (written; read by `run-code`), the files `upload` and `drop --path`
 send, `state-load` reads, `state-save` and `video-start` write, `open --config` (read)
 and `--profile` (read and written), `route --body-file`. A screenshot or PDF without

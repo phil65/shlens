@@ -194,7 +194,7 @@ with Compose ("run `cat /etc/hosts` in the container `web`"; see
 [Operations](https://phil65.github.io/shlens/operations/#docker)), media tools: ffmpeg,
 ffprobe and ImageMagick ("convert in.png to out.png (resize `50%`)"; see
 [Operations](https://phil65.github.io/shlens/operations/#media)), and browser automation
-with `playwright-cli` ("click `e12` in the page"; see
+with `playwright-cli` ("click the element `e12` in the browser"; see
 [Operations](https://phil65.github.io/shlens/operations/#browser)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by

@@ -8,10 +8,13 @@
 //!
 //! Navigating to a URL is `fetch`; reading the page (snapshot, console, requests,
 //! storage) is `read`; saving a screenshot, PDF, snapshot or state file is `write`;
-//! running JavaScript in the page is `run_code`, the code quoted, not parsed. Clicking,
-//! typing, pressing keys, selecting, uploading and answering dialogs act on the page as
-//! a user would and may submit something to the site: `send`. File names are resolved
-//! against the working directory, as the tool does.
+//! running JavaScript in the page is `run_code`, the code quoted, not parsed. Page
+//! interactions go by what they conventionally do, as a GET is `fetch` and a POST
+//! `send`: what triggers or confirms something on the site (a click, Enter, typing with
+//! submit, an upload, a drag, accepting a dialog) is `send`; what only changes the page in
+//! front of you (filling a field, selecting, checking, hovering, other keys, dismissing a
+//! dialog) is `other`; what can't be placed is `send`. File names are resolved against
+//! the working directory, as the tool does.
 
 use super::system::{help_op, version_op};
 use super::{Cx, OpExt, list, op, q};
@@ -70,7 +73,12 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let mut o = p.describe(command)?;
     o.short = format!("playwright-cli {command}");
     if let Some(s) = session {
-        o.phrase = format!("{}, in the browser session {}", o.phrase, q(&s.text));
+        let name = q(&s.text);
+        o.phrase = if o.phrase.ends_with(BROWSER) {
+            format!("{} session {name}", o.phrase)
+        } else {
+            format!("{}, in the browser session {name}", o.phrase)
+        };
     }
     Some(o)
 }
@@ -447,8 +455,9 @@ impl Pw<'_> {
         let delete = |p: String| op(Category::Delete, &p, "");
         let a0 = self.arg_q(0);
         let a1 = self.arg_q(1);
+        let element = |i: usize| self.arg(i).map(|w| format!("the element {}", q(&w.text)));
         let page_or = |i: usize| match self.arg(i) {
-            Some(w) => q(&w.text),
+            Some(w) => format!("the element {}", q(&w.text)),
             None => "the page".to_string(),
         };
         Some(match command {
@@ -647,7 +656,7 @@ impl Pw<'_> {
             }
             "screenshot" => {
                 let of = match self.arg(0) {
-                    Some(t) => q(&t.text),
+                    Some(t) => format!("the element {}", q(&t.text)),
                     None if self.on("full-page") => "the full page".to_string(),
                     None => "the page".to_string(),
                 };
@@ -660,7 +669,7 @@ impl Pw<'_> {
             "eval" => {
                 let code = self.arg(0)?;
                 let on = match self.arg(1) {
-                    Some(t) => format!("on {}", q(&t.text)),
+                    Some(t) => format!("on the element {}", q(&t.text)),
                     None => "in the page".to_string(),
                 };
                 let o = javascript(&format!("run JavaScript {on}"), &code.text);
@@ -703,27 +712,40 @@ impl Pw<'_> {
                 } else {
                     format!(" ({})", notes.join(", "))
                 };
-                send(format!("{verb} {a0} in the page{notes}"))
+                send(format!("{verb} {}{notes} {BROWSER}", element(0)?))
             }
             "fill" => {
-                let submit = if self.on("submit") { " and submit" } else { "" };
-                send(format!("fill {a0} with {a1}{submit}"))
+                let (submit, o): (&str, fn(String) -> Operation) = if self.on("submit") {
+                    (" and submit", send)
+                } else {
+                    ("", other)
+                };
+                o(format!("fill {} with {a1}{submit} {BROWSER}", element(0)?))
             }
             "type" => {
-                let submit = if self.on("submit") {
-                    " and press Enter"
+                if self.on("submit") {
+                    send(format!("type {a0} and press Enter {BROWSER}"))
                 } else {
-                    ""
-                };
-                send(format!("type {a0} into the page{submit}"))
+                    other(format!("type {a0} {BROWSER}"))
+                }
             }
-            "press" => send(format!("press {a0} in the page")),
-            "keydown" => send(format!("press {a0} down in the page")),
-            "keyup" => send(format!("release {a0} in the page")),
-            "select" => send(format!("select {a1} in {a0}")),
-            "check" => send(format!("check {a0}")),
-            "uncheck" => send(format!("uncheck {a0}")),
-            "drag" => send(format!("drag {a0} to {a1}")),
+            "press" | "keydown" | "keyup" => {
+                let key = self.arg(0)?;
+                let phrase = match command {
+                    "press" => format!("press {a0} {BROWSER}"),
+                    "keydown" => format!("press {a0} down {BROWSER}"),
+                    _ => format!("release {a0} {BROWSER}"),
+                };
+                if submits(key) {
+                    send(phrase)
+                } else {
+                    other(phrase)
+                }
+            }
+            "select" => other(format!("select {a1} in {} {BROWSER}", element(0)?)),
+            "check" => other(format!("check {} {BROWSER}", element(0)?)),
+            "uncheck" => other(format!("uncheck {} {BROWSER}", element(0)?)),
+            "drag" => send(format!("drag {} to {} {BROWSER}", element(0)?, element(1)?)),
             "drop" => {
                 let paths = self.values("path");
                 let data = self.values("data");
@@ -736,25 +758,26 @@ impl Pw<'_> {
                     ),
                     (true, true) => return None,
                 };
-                send(format!("drop {what} onto {a0}"))
+                send(format!("drop {what} onto {} {BROWSER}", element(0)?))
                     .inputs(paths.iter().map(|w| cx.target(w)).collect())
             }
             "upload" => {
                 let files: Vec<String> = self.args.iter().map(|w| cx.show(w)).collect();
-                send(format!("upload {} to the page", list(files)))
+                send(format!("upload {} {BROWSER}", list(files)))
                     .inputs(self.args.iter().map(|w| cx.target(w)).collect())
             }
-            "hover" => other(format!("hover over {a0}")),
+            "hover" => other(format!("hover over {} {BROWSER}", element(0)?)),
             "mousemove" => other(format!(
-                "move the mouse to {}, {}",
+                "move the mouse to {}, {} {BROWSER}",
                 self.arg(0)?.text,
                 self.arg(1)?.text
             )),
             "mousewheel" => other(format!(
-                "scroll the page by {}, {}",
+                "scroll the page by {}, {} {BROWSER}",
                 self.arg(0)?.text,
                 self.arg(1)?.text
             )),
+            // Half a click, or the end of one: where it lands is not known.
             "mousedown" | "mouseup" => {
                 let verb = if command == "mousedown" {
                     "press"
@@ -764,13 +787,13 @@ impl Pw<'_> {
                 let button = self.arg(0).map_or("the mouse button".to_string(), |b| {
                     format!("the {} mouse button", b.text)
                 });
-                send(format!("{verb} {button}"))
+                send(format!("{verb} {button} {BROWSER}"))
             }
             "dialog-accept" => match self.arg(0) {
-                Some(t) => send(format!("accept the dialog with {}", q(&t.text))),
-                None => send("accept the dialog".into()),
+                Some(t) => send(format!("accept the dialog with {} {BROWSER}", q(&t.text))),
+                None => send(format!("accept the dialog {BROWSER}")),
             },
-            "dialog-dismiss" => send("dismiss the dialog".into()),
+            "dialog-dismiss" => other(format!("dismiss the dialog {BROWSER}")),
             "set-color-scheme" | "set-reduced-motion" | "set-forced-colors" | "set-contrast"
             | "set-media" => other(format!("emulate the {} {a0}", emulated(command))),
             "clear-color-scheme"
@@ -780,7 +803,7 @@ impl Pw<'_> {
             | "clear-media" => other(format!("stop emulating the {}", emulated(command))),
             "generate-locator" => op(
                 Category::Print,
-                &format!("print a Playwright locator for {a0}"),
+                &format!("print a Playwright locator for {}", element(0)?),
                 "",
             )
             .outputs(vec![Target::Stdout]),
@@ -788,7 +811,7 @@ impl Pw<'_> {
                 if self.on("hide") {
                     other(format!("remove the highlight of {}", page_or(0)))
                 } else {
-                    other(format!("highlight {a0} in the page"))
+                    other(format!("highlight {} in the page", element(0)?))
                 }
             }
             "config-print" => op(
@@ -842,6 +865,20 @@ impl Pw<'_> {
             _ => return None,
         })
     }
+}
+
+/// Where a page interaction happens; with a session, "in the browser session `x`".
+const BROWSER: &str = "in the browser";
+
+/// Whether pressing a key conventionally submits: Enter, alone or in a combination
+/// (`Control+Enter`), or a key only known at runtime.
+fn submits(key: &Word) -> bool {
+    key.dynamic
+        || key.text.contains('$')
+        || key
+            .text
+            .split('+')
+            .any(|k| k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("numpadenter"))
 }
 
 /// "run JavaScript in the page: `code`", or the number of lines of longer code.
