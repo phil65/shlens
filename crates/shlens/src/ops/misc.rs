@@ -164,6 +164,15 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             )
             .outputs(vec![Target::Stdout])
         }
+        // `(( … ))`: evaluated in the shell, nothing is printed.
+        "((" => {
+            let e: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
+            op(
+                Category::Other,
+                &format!("calculate {}", q(&e.join(" "))),
+                "calculate",
+            )
+        }
         "expr" | "let" | "bc" => {
             let e: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
             op(

@@ -228,6 +228,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             "list" => self.list(n),
             "redirected_statement" => self.redirected(n),
             "subshell" => self.subshell(n),
+            "compound_statement" if self.text(n).starts_with("((") => self.arithmetic_command(n),
             "compound_statement" => Node::Group {
                 body: Box::new(self.statements(n, &["{", "}"])),
                 redirects: Vec::new(),
@@ -255,6 +256,21 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.opaque(n)
             }
         })
+    }
+
+    /// `(( … ))`: an arithmetic expression evaluated in this shell, a command of its own
+    /// (`((i++))`, `while ((i < 3))`).
+    fn arithmetic_command(&mut self, n: TsNode) -> Node {
+        let span = self.span(n);
+        let inner = strip(self.text(n), "((", "))").trim();
+        self.risky(n);
+        self.arithmetic(inner, false);
+        let mut subst = Vec::new();
+        collect_substitutions(n, &mut subst);
+        let mut expression = self.word_from_text(inner, span);
+        expression.dynamic = inner.contains(['$', '`']);
+        let argv = vec![self.word_from_text("((", span), expression];
+        self.make_command(argv, Vec::new(), Vec::new(), subst, None, span)
     }
 
     /// `for (( … ))`: the header is arithmetic run in this shell, the first part once.

@@ -75,3 +75,36 @@ fn a_dash_operand_is_the_input() {
         "[\"-\"]"
     );
 }
+
+/// `(( … ))` is a command of its own: an arithmetic expression that is evaluated.
+#[test]
+fn an_arithmetic_command_is_a_step() {
+    assert_eq!(phrases("((i++))"), ["calculate `i++`"]);
+    assert_eq!(
+        phrases("(( total = a + b ))"),
+        ["calculate `total = a + b`"]
+    );
+    assert_eq!(
+        phrases("while ((i<3)); do echo x; done"),
+        ["calculate `i<3`", "print `x`"]
+    );
+    assert_eq!(
+        phrases("if (( a > b )); then echo more; fi"),
+        ["calculate `a > b`", "print `more`"]
+    );
+    assert_eq!(
+        phrases("((n > 0)) && echo yes"),
+        ["calculate `n > 0`", "print `yes`"]
+    );
+    for cmd in ["((i++))", "while ((i<3)); do echo x; ((i++)); done"] {
+        let flow = shlens::parse(cmd);
+        assert!(flow.complete, "{cmd}");
+        assert!(flow.steps().iter().all(|s| !s.opaque), "{cmd}");
+    }
+    // Nothing is printed and no file is touched.
+    let op = steps("((i++))")[0].op.clone().unwrap();
+    assert_eq!(op.category, shlens::Category::Other);
+    assert!(op.inputs.is_empty() && op.outputs.is_empty());
+    // A block in braces is still a block.
+    assert_eq!(phrases("{ echo a; }"), ["print `a`"]);
+}
