@@ -465,3 +465,35 @@ Tables are read from the operands (stdin without one, or `-`), and so are the fi
 `write`, `copy` or `move` make them `write` ("(writes files)"), `read`, `read_csv`,
 `read_json` add "(reads files)". `compgen`, `heatmap --green-hills` and `spark debate`
 are not described.
+
+## Modern tools
+
+The modern replacements of the classic tools are described like their classic
+counterparts ("find `.rs` files under src", "show src/main.rs"), so a reader doesn't have
+to know the tool. Their option tables follow each tool's `--help` and its hidden options,
+checked against the binary (every option run as `TOOL OPT=v --zzprobe`: clap fails while
+reading the arguments, before the tool does anything). They are read as clap reads them:
+options anywhere, exact long names, clusters, `-n5` / `-n=5`, `--`; a value of its own
+word that starts with `-`, an option not in the table, an unquoted glob or brace list where
+an extra word would change the meaning (the pattern of `fd`, an option's value), and a
+configuration a prefix assignment or `env` points the tool to when it can add options or
+commands, leave the command unknown.
+
+| Tool | Category | Example |
+|---|---|---|
+| `fd` / `fdfind` (10.5.2) | `find`; `run_code` with `-x` / `-X` | `fd -e rs . src`: "find `.rs` files under src"; `fd -e tmp -x rm`: "find `.tmp` files under the current folder and run `rm` on each" |
+| `eza` (0.23.5), `exa` (0.10.1, its own table), `lsd` (1.2.0) | `find`; `transform` for `eza --code` | `eza -la src`: "list src (with details, including hidden files)"; `eza -T -L 2`: "show the folder tree of the current folder (2 levels deep)" |
+| `bat` / `batcat` (0.27) | `read`; `run_code` with a `--pager` that runs (paging `always`, or `auto` on a terminal); `write` / `delete` for `bat cache --build` / `--clear` and `--generate-config-file` | `bat -r 30:40 src/main.rs`: "show lines 30–40 of src/main.rs" |
+| `dust` (1.2.8), `dua` (3.2.0) | `find`; `delete` for `dua interactive` / `clean` (the view can delete what it shows: everything inside the folders) | `dust -d 2 target`: "show the disk usage of target (2 levels deep)" |
+| `duf` (0.9.1, Go flags: they end at the first operand) | `read` | "show the free disk space of all file systems" |
+| `procs` (0.14.12) | `find`; `write` for `--gen-completion` (a file in the current folder) | `procs -o zsh bash`: "list the processes matching `zsh` or `bash`" |
+| `tokei` (15.0.0) | `transform` | `tokei -f src`: "count the lines of code in src (per file)" |
+
+The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
+--config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
+`--import`, `procs --load-config`), the files it writes are outputs (`dua --log-file` /
+`--export`, `bat cache --target`). `BAT_CONFIG_PATH`, `BAT_CONFIG_DIR`, `BAT_OPTS`,
+`BAT_PAGER` and `PAGER` (bat), `PAGER` (procs) and every `DUA_*` variable (dua) leave the
+command unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
+instead when there is one), `eza --color-scale` (any number of values), `tokei -i`, `dua`
+`diff` / `stacks` / `flamegraph` / `completions` / `config`, `fd --gen-completions`.

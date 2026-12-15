@@ -151,7 +151,7 @@ type Flags = Vec<(&'static str, Option<Word>)>;
 
 /// A word the shell may turn into several: an unquoted glob, or a brace list it expands
 /// ([`braces_may_expand`]). A variable is one word, as everywhere in shlens.
-fn may_split(w: &Word) -> bool {
+pub(super) fn may_split(w: &Word) -> bool {
     w.glob || braces_may_expand(w)
 }
 
@@ -163,7 +163,7 @@ fn may_split(w: &Word) -> bool {
 /// `{1,3}`) after a punctuation character (`]`, `)`, `.`, `#`, …) or a class like `\w`.
 /// Every other list may expand (`'foo'{a,b}` and `foo\ {1,2}` are two words, and so may
 /// `'*.{rs,toml}'` or `'a{2,}'` be as far as shlens can see).
-fn braces_may_expand(w: &Word) -> bool {
+pub(super) fn braces_may_expand(w: &Word) -> bool {
     let quoted = w.span.end.saturating_sub(w.span.start) != w.text.len();
     brace_lists(&w.text)
         .into_iter()
@@ -209,7 +209,7 @@ fn regex_braces(before: &str, inside: &str) -> bool {
 
 /// The value of an option in the next word: `None` when there is none or the shell may
 /// make it several words (the others would become operands, the value another one).
-fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Word> {
+pub(super) fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Word> {
     let v = words.get(*i)?;
     *i += 1;
     (!may_split(v)).then_some(v)
@@ -218,7 +218,7 @@ fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Word> {
 /// A value attached to its option (`--glob=*.rs`, `-e{a,b}`): `None` when the shell
 /// may expand a brace list in the word (each value would be an option of its own). A
 /// glob stays: the shell would only expand it to files named like the option.
-fn attached_value(w: &Word, value: &str) -> Option<Word> {
+pub(super) fn attached_value(w: &Word, value: &str) -> Option<Word> {
     (!braces_may_expand(w)).then(|| sub_word(w, value))
 }
 
@@ -886,7 +886,7 @@ fn rg_files(cx: &Cx, flags: &Flags, operands: &[&Word]) -> Operation {
 }
 
 /// `.`, the folder a tool searches when given none.
-fn here_word(cx: &Cx) -> Word {
+pub(super) fn here_word(cx: &Cx) -> Word {
     Word {
         text: ".".into(),
         dynamic: false,
@@ -899,7 +899,7 @@ fn here_word(cx: &Cx) -> Word {
 /// or socket) is one; for a device (`/dev/null`, `/dev/tty`) or a folder it searches the
 /// current folder. `None` when that is not known: an expansion, `/dev/stdin`, `/dev/fd/N`.
 /// Any other path is taken as a file (a folder named without a trailing `/` is not seen).
-fn readable_stdin(f: &Word) -> Option<bool> {
+pub(super) fn readable_stdin(f: &Word) -> Option<bool> {
     let t = f.text.as_str();
     if f.dynamic
         || matches!(t, "/dev/stdin" | "/dev/stdout" | "/dev/stderr")

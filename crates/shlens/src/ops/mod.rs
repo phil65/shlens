@@ -8,6 +8,7 @@ mod gh;
 mod git;
 mod media;
 pub(crate) mod misc;
+mod modern;
 pub(crate) mod remote;
 mod rsync;
 mod search;
@@ -118,6 +119,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))
         .or_else(|| xan::describe(&cx))
+        .or_else(|| modern::describe(&cx))
 }
 
 /// A command shlens has no description for, when its redirects name files: what it reads
@@ -271,6 +273,8 @@ const DASH_IS_STDIN: &[&str] = &[
     "unexpand",
     "fmt",
     "shuf",
+    "bat",
+    "batcat",
 ];
 
 /// The same, after a first operand that is the pattern (their handler, `search.rs`, finds
