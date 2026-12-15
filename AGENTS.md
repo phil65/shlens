@@ -70,7 +70,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 
 ## tree-sitter-bash quirks handled in `parse.rs`
 
-- A trailing redirect binds to the whole list: `a && b > f` → applied to the last command.
+- A trailing redirect binds to the whole list: `a && b > f` → applied to the last command,
+  and read when that command is built (`statements_around`: `X=2 && echo > $X` writes to
+  2). When the list ends in a block or an assignment, it is read before the list and
+  kept without values if the list may change one it uses.
 - `a && b 2>&1 | c` parses as `(a && b) | c`: `splice_pipeline` moves the pipeline onto the
   last command of the list.
 - Everything after `<<'EOF'` on its line (`> f`, `2>&1 | tail`, `&& x`) lands inside the
@@ -99,16 +102,17 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   `word_parts` adds the text no child covers.
 - Words after a redirect's target are further `destination`s (`echo hi > f more`, `a &&
   b 2>&1 c`): they are arguments of the command the redirect belongs to
-  (`trailing_words`, `redirect_words`); after a block, loop or function (a syntax error
+  (`statements_around`, `redirect_words`); after a block, loop or function (a syntax error
   in bash) the flow is incomplete.
 - A word ends at a `$` no name follows (`$a-$b.c` is `$a-$` and `b.c`) and before a
   `<(…)`: siblings that touch are one word (`glued`), dynamic. Done for arguments, the
   command name, assignment values (also of `export`/`local`), redirect targets,
   herestrings and `for` items; `case`, `[ ]`/`[[ ]]` and arrays are read right.
 - `P=new > out.txt` (assignments and redirects, no command) swallows what follows: the
-  next command after `;` (an error node) or on the next line, a missing command name
-  when alone. `assignment_parts` splits it into commands; after `&&`, `||`, `|`, `&`
-  the error stays.
+  next commands after `;` (an error node) or on the next lines, a missing command name
+  when alone. `assignment_parts` splits it at every `;` and line break. After `&&`,
+  `||`, `|`, `!` (`splits_in_place`) and before `&&`, `|`, `&` it is not split: the
+  flow is incomplete and the values forgotten.
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
   `complete = false`).
 

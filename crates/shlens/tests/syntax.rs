@@ -558,3 +558,105 @@ fn an_assignment_with_a_redirect_is_a_statement_of_its_own() {
     assert!(flow.complete);
     assert_eq!(flow.files().written, ["out.txt", "x.txt"]);
 }
+
+/// The paths `rm` deletes in `cmd`.
+fn deleted(cmd: &str) -> Vec<String> {
+    shlens::parse(cmd).files().deleted
+}
+
+/// bash joins a word and a `<(…)` that touch it (`a<(x)` is `a/dev/fd/63`).
+#[test]
+fn a_process_substitution_that_touches_a_word_is_part_of_it() {
+    assert_eq!(
+        argvs("printf %s a<(true) b")[0],
+        ["printf", "%s", "a<(true)", "b"]
+    );
+    let flow = shlens::parse("rm old.txt<(true)");
+    assert!(!flow.files().deleted.contains(&"old.txt".to_string()));
+}
+
+/// After `&&`, `||` or `|` the command the grammar swallows is not part of the list:
+/// not read as if it were.
+#[test]
+fn an_assignment_with_a_redirect_in_a_list_is_not_split_into_it() {
+    for cmd in [
+        "false && P=new > out.txt; rm x",
+        "false && P=new > out.txt\nrm x",
+        "true || P=new > out.txt\nrm x",
+    ] {
+        let flow = shlens::parse(cmd);
+        assert!(!flow.complete, "{cmd}");
+    }
+    // In a pipeline the grammar ends it right.
+    let flow = shlens::parse("echo 1 | P=new > out.txt\nxargs kill");
+    assert!(flow.complete);
+    let all = flow.steps();
+    assert_ne!(all[2].group, all[0].group);
+    // At the start of a list it is.
+    let flow = shlens::parse("P=new > out.txt; b && c");
+    assert!(flow.complete);
+    let all = flow.steps();
+    assert_eq!(all.len(), 3);
+    assert!(matches!(
+        all[2].condition,
+        shlens::Condition::OnSuccess { .. }
+    ));
+}
+
+/// What the grammar swallows after `P=new > out.txt` ends at every line break.
+#[test]
+fn every_line_of_a_swallowed_command_is_a_statement() {
+    assert_eq!(
+        deleted("F=safe.txt; P=new > out.txt\nF=other.txt\nrm $F"),
+        ["$F"]
+    );
+    let flow = shlens::parse("P=new > out.txt\n> other.txt\necho hi");
+    assert!(flow.complete);
+    assert_eq!(flow.files().written, ["out.txt", "other.txt"]);
+    assert_eq!(flow.steps().last().unwrap().phrase, "print `hi`");
+    let flow = shlens::parse("P=new > out.txt\n# note\nQ=2 > err.txt\necho hi");
+    assert!(flow.complete);
+    assert_eq!(flow.steps().last().unwrap().phrase, "print `hi`");
+    // A trailing `;` adds nothing.
+    let flow = shlens::parse("P=new > out.txt;");
+    assert!(flow.complete);
+    assert_eq!(flow.steps().len(), 1);
+    // A declaration on a line of its own: its variable is not the old value.
+    assert_eq!(
+        deleted("F=safe.txt; P=new > out.txt\nexport F=other.txt\nrm $F"),
+        ["$F"]
+    );
+    assert_eq!(
+        deleted("F=safe.txt; P=new > out.txt\nunset F\nrm $F"),
+        ["$F"]
+    );
+}
+
+/// An assignment where the grammar's command name was: not read, nothing kept.
+#[test]
+fn an_assignment_after_a_glued_name_forgets_the_variables() {
+    assert!(!shlens::parse(">$a-$b.log Y=1 rm -rf data").complete);
+    assert_ne!(
+        deleted("F=safe.txt; >$a-$b.log F=other.txt; rm $F"),
+        ["safe.txt"]
+    );
+    assert_ne!(
+        deleted("F=safe.txt; X=$a-$b.c F=other.txt; rm $F"),
+        ["safe.txt"]
+    );
+}
+
+/// Words after a redirect on a declaration are not read: nothing is kept either.
+#[test]
+fn words_after_a_redirect_of_a_declaration_forget_the_variables() {
+    let flow = shlens::parse("F=safe.txt; export X=1 2>/dev/null F=other.txt; rm $F");
+    assert!(!flow.complete);
+    assert_ne!(flow.files().deleted, ["safe.txt"]);
+    let flow = shlens::parse("F=safe.txt; unset X 2>/dev/null F; echo $F");
+    assert!(!flow.complete);
+    assert!(command_named(&flow, "echo").argv[1].dynamic);
+    // A heredoc's line: the assignment is the prefix of the command after it.
+    let flow = shlens::parse("P=old; P=new <<EOF 2>/dev/null rm x\nhi\nEOF\necho $P");
+    assert_eq!(flow.files().deleted, ["x"]);
+    assert!(command_named(&flow, "echo").argv[1].dynamic);
+}

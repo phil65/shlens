@@ -102,6 +102,21 @@ impl Vars {
         }
     }
 
+    /// Whether a value may have changed since `mark` that `uses` says is read (set,
+    /// forgotten, all of them forgotten, `IFS` changed).
+    pub(crate) fn changed_since(
+        &self,
+        mark: &Mark,
+        ifs: bool,
+        uses: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.cleared != mark.cleared
+            || self.ifs_changed != ifs
+            || self.log[mark.log.min(self.log.len())..]
+                .iter()
+                .any(|n| uses(n))
+    }
+
     /// Forgets every value set or forgotten since `mark`, and moves `mark` to now (what
     /// was forgotten stays forgotten until it is set again, which logs it again).
     pub(crate) fn forget_since(&mut self, mark: &mut Mark) {

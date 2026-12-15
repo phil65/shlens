@@ -144,3 +144,50 @@ fn printed_output_saved_to_a_file_reads_right() {
     assert_eq!(op.category, Category::Write);
     assert_eq!(flow.files().written, ["f"]);
 }
+
+/// The redirect of a list's last command sees the values of the time it runs.
+#[test]
+fn a_redirect_of_a_list_reads_values_when_its_command_runs() {
+    let written = |c: &str| shlens::parse(c).files().written;
+    assert_eq!(written("X=1; X=2 && echo hi > $X"), ["2"]);
+    assert_eq!(written("X=1; true && X=2 && echo hi > $X 2>&1"), ["2"]);
+    assert_eq!(written("X=1; X=2 && echo hi | cat > $X"), ["2"]);
+    let read = shlens::parse("X=1; X=2 && cat < $X").files().read;
+    assert_eq!(read, ["2"]);
+    // `X=2` may or may not have run: not known.
+    assert_eq!(written("X=1; test -f a && X=2 || echo hi > $X"), ["$X"]);
+    // On an assignment bash assigns first: not read.
+    assert_ne!(written("X=1; true && X=3 > $X"), ["1"]);
+    // A function's redirect is opened when it is called.
+    let flow = shlens::parse("X=1; f() { echo hi; } > $X; X=2; f");
+    assert!(!flow.render().contains("to 1"), "{}", flow.render());
+}
+
+/// Every file a command's redirects open for writing is written, the last one too.
+#[test]
+fn every_redirect_target_is_written() {
+    let written = |c: &str| shlens::parse(c).files().written;
+    assert_eq!(written("echo hi > f > g"), ["g", "f"]);
+    assert_eq!(written("cmd > f a > g b"), ["g", "f"]);
+    assert_eq!(written("echo hi 2> e1 2> e2"), ["e2", "e1"]);
+    assert_eq!(phrases("echo hi > f > g"), ["write `hi` to g"]);
+    assert_eq!(written("echo hi > /dev/null > g"), ["g"]);
+}
+
+/// A list ending in a block: its redirect is read when the block starts.
+#[test]
+fn a_redirect_of_a_list_ending_in_a_block_reads_values_of_that_time() {
+    let written = |c: &str| shlens::parse(c).files().written;
+    assert_eq!(
+        written("D=out; a && ( b; c ) > $D/log.txt"),
+        ["out/log.txt"]
+    );
+    assert_eq!(
+        written("D=out; a && D=tmp && { b; } > $D/log.txt"),
+        ["$D/log.txt"]
+    );
+    assert_eq!(
+        written("D=out; a && D=tmp && ( b ) > $D/log.txt"),
+        ["$D/log.txt"]
+    );
+}

@@ -53,7 +53,7 @@ pub(crate) struct Lower<'a, 'c> {
     /// are applied already.
     in_declaration: bool,
     /// Commands that get the words after a redirect's target (see
-    /// [`Lower::trailing_words`]), by syntax node id.
+    /// [`Lower::statements_around`]), by syntax node id.
     trailing: Vec<usize>,
 }
 
@@ -321,10 +321,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             .child_by_field_name("name")
             .map(|w| self.text(w).to_string())
             .unwrap_or_default();
-        // `f() { …; } > file`: the redirect is opened on each call, around the body.
-        let (redirects, subst) = self.redirects_of(n);
-        let extra = if redirects.is_empty() { 0 } else { 3 };
         let body = self.when_called(|s| {
+            // `f() { …; } > file`: the redirect is opened on each call, around the body,
+            // with the values of that time.
+            let (redirects, subst) = s.redirects_of(n);
+            let extra = if redirects.is_empty() { 0 } else { 3 };
             let jobs = s.deeper(2, |s| s.lower_substitutions(subst));
             let mut body = s.deeper(extra, |s| {
                 n.child_by_field_name("body")
@@ -620,7 +621,34 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// A statement with trailing redirects; `group` when it is a pipeline stage.
     fn redirected_in(&mut self, n: TsNode, group: Option<usize>) -> Node {
-        let (redirects, subst) = self.redirects_of(n);
+        // tree-sitter-bash puts a list's trailing redirect on the whole list; bash opens
+        // it for the last command, after the ones before it ran: read when that command
+        // is built, with the values of that time (see `statements_around`).
+        let late = n
+            .child_by_field_name("body")
+            .filter(|b| b.kind() != "command" && !is_compound(b.kind()));
+        if let Some(target) = late.and_then(trailing_target) {
+            if !self.trailing.contains(&target.id()) {
+                self.trailing.push(target.id());
+            }
+            let Some(node) = late.and_then(|b| self.statement(b)) else {
+                self.forget_all();
+                return self.opaque(n);
+            };
+            return self.heredoc_line(n, node);
+        }
+        // Not on a command (`a && { …; } > $X`): read now, and again without values in
+        // case the list before the last statement changed one they use.
+        let before = late.map(|_| {
+            let unread = self.unread_redirects(n);
+            let state = (
+                self.vars.mark(),
+                self.vars.ifs_changed(),
+                self.vflags.disabled,
+            );
+            (unread, state)
+        });
+        let (mut redirects, subst) = self.redirects_of(n);
         let Some(body) = n.child_by_field_name("body") else {
             // A bare redirect (`> file`): truncates or creates the file.
             let group = group.unwrap_or_else(|| self.next_group());
@@ -648,14 +676,25 @@ impl<'a, 'c> Lower<'a, 'c> {
             attach_redirects(&mut node, redirects);
             self.behind_jobs(jobs, node, n)
         } else {
-            // tree-sitter-bash puts a list's trailing redirect on the whole list; bash
-            // opens it for the last command, after the ones before it ran.
+            // A list ending in something else than a command; a block.
             let extra = if subst.is_empty() { 0 } else { 2 };
             let Some(mut node) = self.deeper(extra, |s| s.statement(body)) else {
                 self.forget_all();
                 return self.opaque(n);
             };
             let substitutions = self.deeper(extra, |s| s.lower_substitutions(subst));
+            if let Some((unread, (mark, ifs, disabled))) = before {
+                let mut c = n.walk();
+                let names: Vec<&str> = n
+                    .children_by_field_name("redirect", &mut c)
+                    .flat_map(|r| vars::identifiers(self.text(r)).map(|(_, t)| t))
+                    .collect();
+                let changed = self.vflags.disabled != disabled
+                    || self.vars.changed_since(&mark, ifs, |v| names.contains(&v));
+                if changed {
+                    redirects = unread;
+                }
+            }
             attach_redirects(&mut node, redirects);
             // The redirects (a heredoc among them) arrived after the command was built.
             if let Some(Node::Command(cmd)) = rightmost_command_mut(&mut node) {
@@ -721,6 +760,13 @@ impl<'a, 'c> Lower<'a, 'c> {
         let Node::Command(mut cmd) = std::mem::replace(leaf, empty(placeholder_span)) else {
             unreachable!("rightmost_command_mut returns commands");
         };
+        if cmd.argv.is_empty() {
+            // `P=new <<EOF 2>&1 cmd`: the rest may hold the command, and the assignments
+            // were its prefix, not the shell's: their old value is gone.
+            for a in &cmd.env {
+                self.forget_var(&a.name);
+            }
+        }
         // `:` stands on the byte before `rest`; spans starting there are fixed below.
         let (offset, fixed_span) = match self.fixed_span {
             Some(s) => (0, Some(s)),
@@ -771,7 +817,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     /// Trailing redirects and the `$(…)` / `<(…)` inside them. Words after a target
-    /// (`> f more`) are not read here (see [`Lower::trailing_words`]): the
+    /// (`> f more`) are not read here (see [`Lower::statements_around`]): the
     /// flow is not complete when `n` has no command for them.
     fn redirects_of<'t>(&mut self, n: TsNode<'t>) -> (Vec<Redirect>, Vec<TsNode<'t>>) {
         let mut out = Vec::new();
@@ -786,26 +832,50 @@ impl<'a, 'c> Lower<'a, 'c> {
                 match target {
                     Some(t) if !self.trailing.contains(&t.id()) => self.trailing.push(t.id()),
                     Some(_) => {}
-                    None => self.counters.error = true,
+                    // A syntax error after a block; on a declaration (`export A=1 2>&1
+                    // B=2`) more names, not read: any variable may have changed.
+                    None => {
+                        self.counters.error = true;
+                        self.forget_all();
+                    }
                 }
             }
-            self.risky(child);
-            if let Some(r) = self.redirect(child) {
-                out.push(r);
-            }
-            if child.kind() == "heredoc_redirect" {
-                // The rest of the heredoc line is parsed again by `heredoc_line`.
-                for body in named_children(child)
-                    .into_iter()
-                    .filter(|k| k.kind() == "heredoc_body")
-                {
-                    collect_substitutions(body, &mut subst);
-                }
-            } else {
-                collect_substitutions(child, &mut subst);
-            }
+            out.extend(self.redirect_of_statement(child, &mut subst));
         }
         (out, subst)
+    }
+
+    /// The redirects of statement `n` with their words as written (no values).
+    fn unread_redirects(&mut self, n: TsNode) -> Vec<Redirect> {
+        self.vflags.suspended += 1;
+        let mut c = n.walk();
+        let out = n
+            .children_by_field_name("redirect", &mut c)
+            .filter_map(|r| self.redirect(r))
+            .collect();
+        self.vflags.suspended -= 1;
+        out
+    }
+
+    /// A redirect of a statement, and the `$(…)` / `<(…)` in it.
+    fn redirect_of_statement<'t>(
+        &mut self,
+        r: TsNode<'t>,
+        subst: &mut Vec<TsNode<'t>>,
+    ) -> Option<Redirect> {
+        self.risky(r);
+        if r.kind() == "heredoc_redirect" {
+            // The rest of the heredoc line is parsed again by `heredoc_line`.
+            for body in named_children(r)
+                .into_iter()
+                .filter(|k| k.kind() == "heredoc_body")
+            {
+                collect_substitutions(body, subst);
+            }
+        } else {
+            collect_substitutions(r, subst);
+        }
+        self.redirect(r)
     }
 
     fn for_loop(&mut self, n: TsNode) -> Node {
@@ -1033,9 +1103,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             let kids = &children[parts[0].clone()];
             return self.simple_command(kids, span, group, extra_redirects, extra_subst, Some(n));
         }
-        if self.depth + 2 > MAX_DEPTH {
-            // The sequence doesn't fit: read as the grammar has it, and not complete.
+        if self.depth + 2 > MAX_DEPTH || !splits_in_place(n) {
+            // The sequence doesn't fit, or doesn't belong where the grammar put it: read
+            // as the grammar has it, not complete, and nothing known after it.
             self.counters.error = true;
+            self.forget_all();
             return self.simple_command(
                 &children,
                 span,
@@ -1128,6 +1200,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     let mut redirect = self.redirect(child);
                     let mut words = self.redirect_words(child);
                     if let Some((first, more)) = rest.split_first() {
+                        // `>$a-$b.log Y=1 cmd`: the name is the end of the target.
+                        name_in_value |= rest.iter().any(|k| k.kind() == "command_name");
                         let target = redirect.as_mut().map(|r| &mut r.target);
                         match (words.last_mut(), target) {
                             (Some(w), _) | (None, Some(Some(w))) => {
@@ -1150,9 +1224,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         self.masked = outer;
-        // `X=$a-$b.c Y=1 cmd`: `Y=1` is an assignment, not the command.
+        // `X=$a-$b.c Y=1 cmd`: `Y=1` is an assignment, not the command. Not read: it
+        // may set any variable.
         if name_in_value && argv.first().is_some_and(|w| looks_like_assignment(&w.text)) {
             self.counters.error = true;
+            self.forget_all();
         }
         if let Some(n) = tail {
             if !argv.is_empty()
@@ -1160,10 +1236,16 @@ impl<'a, 'c> Lower<'a, 'c> {
             {
                 argv.push(dash);
             }
-            argv.extend(self.trailing_words(n));
+            let (late, words, subst) = self.statements_around(n);
+            argv.extend(words);
+            redirects.extend(extra_redirects);
+            redirects.extend(late);
+            subst_nodes.extend(extra_subst);
+            subst_nodes.extend(subst);
+        } else {
+            redirects.extend(extra_redirects);
+            subst_nodes.extend(extra_subst);
         }
-        redirects.extend(extra_redirects);
-        subst_nodes.extend(extra_subst);
         let group = group.unwrap_or_else(|| self.next_group());
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
     }
@@ -1703,15 +1785,19 @@ impl<'a, 'c> Lower<'a, 'c> {
             .collect()
     }
 
-    /// The words after redirect targets that tree-sitter-bash put on the statements
-    /// around command `n`, in source order: `n` is the body of a statement with
-    /// redirects (`cat a 2>&1 b`), or the last command of a list or pipeline that is
-    /// (`a && b > f more`). bash passes them to `n`.
-    fn trailing_words(&mut self, n: TsNode) -> Vec<Word> {
-        let mut out = Vec::new();
+    /// What tree-sitter-bash put on the statements around command `n` and bash gives
+    /// `n`, in source order: the words after redirect targets, when `n` is the body of
+    /// a statement with redirects (`cat a 2>&1 b`) or the last command of a list or
+    /// pipeline that is (`a && b > f more`); in the second case also the redirects and
+    /// their `$(…)` (the ones of `n`'s own statement come with the call).
+    fn statements_around<'t>(
+        &mut self,
+        n: TsNode<'t>,
+    ) -> (Vec<Redirect>, Vec<Word>, Vec<TsNode<'t>>) {
+        let (mut redirects, mut words, mut subst) = (Vec::new(), Vec::new(), Vec::new());
         // Walking up costs (tree-sitter finds a parent from the root): only where needed.
         let Some(pos) = self.trailing.iter().position(|id| *id == n.id()) else {
-            return out;
+            return (redirects, words, subst);
         };
         self.trailing.swap_remove(pos);
         let mut cur = n;
@@ -1721,9 +1807,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                     if p.child_by_field_name("body")
                         .is_some_and(|b| b.id() == cur.id()) =>
                 {
+                    let own = cur.id() == n.id();
                     let mut c = p.walk();
-                    for r in p.children_by_field_name("redirect", &mut c) {
-                        out.extend(self.redirect_words(r));
+                    let rs: Vec<TsNode<'t>> =
+                        p.children_by_field_name("redirect", &mut c).collect();
+                    for r in rs {
+                        if !own {
+                            redirects.extend(self.redirect_of_statement(r, &mut subst));
+                        }
+                        words.extend(self.redirect_words(r));
                     }
                 }
                 "list" | "pipeline" | "negated_command"
@@ -1732,7 +1824,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             cur = p;
         }
-        out
+        (redirects, words, subst)
     }
 
     /// One word from `head` and the siblings the grammar split off it (see [`glued`]).
@@ -2734,8 +2826,9 @@ pub(crate) fn has_real_error(root: TsNode, src: &str) -> bool {
 /// (`P=new > out.txt`): it reads what follows into it, the next command after a `;`
 /// (as an error) or on the next line, and alone it gets a missing command name. When
 /// `kids` (the children of a command) are such a command: the ranges of them that are
-/// commands of their own (the `;` and the missing name left out). Other operators (`&&`,
-/// `|`, `&`) are not put right: the error stays.
+/// commands of their own. Once swallowing, every `;` and line break ends a command (bash
+/// never has them inside one); the `;`, the missing name and lines of comments only are
+/// left out. Other operators (`&&`, `|`, `&`) are not put right: the error stays.
 fn assignment_parts(kids: &[TsNode], src: &str) -> Option<Vec<std::ops::Range<usize>>> {
     if !kids
         .first()
@@ -2747,48 +2840,63 @@ fn assignment_parts(kids: &[TsNode], src: &str) -> Option<Vec<std::ops::Range<us
         src.get(a.end_byte()..b.start_byte())
             .is_some_and(|gap| gap.replace("\\\n", "").contains('\n'))
     };
+    let semicolon =
+        |k: &TsNode| k.is_error() && all_children(*k).iter().map(|t| t.kind()).eq([";"]);
+    let missing_name = |i: usize, k: &TsNode| {
+        k.kind() == "command_name" && k.byte_range().is_empty() && i + 1 == kids.len()
+    };
+    // Where the commands end: before a line break, at a `;`, at the missing name.
     let mut parts = Vec::new();
     let mut start = 0;
-    while start < kids.len() {
-        let (mut assigned, mut redirected) = (false, false);
-        let mut end = start;
-        let mut next = None;
-        while let Some(k) = kids.get(end) {
-            if end > start && line_break(kids[end - 1], *k) {
-                next = Some(end);
-                break;
-            }
-            match k.kind() {
-                "variable_assignment" => assigned = true,
-                "file_redirect" | "herestring_redirect" => redirected = true,
-                "comment" => {}
-                "ERROR" if all_children(*k).iter().map(|t| t.kind()).eq([";"]) => {
-                    next = Some(end + 1);
-                    break;
-                }
-                "command_name" if k.byte_range().is_empty() && end + 1 == kids.len() => {
-                    next = Some(kids.len());
-                    break;
-                }
-                _ => break,
-            }
-            end += 1;
+    for (i, k) in kids.iter().enumerate() {
+        if i > start && line_break(kids[i - 1], *k) {
+            parts.push(start..i);
+            start = i;
         }
-        match next {
-            Some(next) if assigned && redirected => {
-                parts.push(start..end);
-                start = next;
-            }
-            _ => break,
+        if semicolon(k) || missing_name(i, k) {
+            parts.push(start..i);
+            start = i + 1;
         }
     }
-    if parts.is_empty() {
+    parts.push(start..kids.len());
+    // It swallows only after a first command of assignments and redirects.
+    let first = &kids[parts[0].clone()];
+    let only = first.iter().all(|k| {
+        matches!(
+            k.kind(),
+            "variable_assignment" | "file_redirect" | "herestring_redirect" | "comment"
+        )
+    });
+    let assigned = first.iter().any(|k| k.kind() == "variable_assignment");
+    let redirected = first.iter().any(|k| k.kind().ends_with("redirect"));
+    if parts.len() < 2 || !only || !assigned || !redirected {
         return None;
     }
-    if start < kids.len() {
-        parts.push(start..kids.len());
-    }
+    parts.retain(|r| kids[r.clone()].iter().any(|k| k.kind() != "comment"));
     Some(parts)
+}
+
+/// Whether the commands of a swallowed command (see [`assignment_parts`]) can stand in
+/// its place. After `&&`, `||`, `|` or `!` they can't: bash ends the list at the `;` or
+/// line break, the grammar's tree has the commands after it inside.
+fn splits_in_place(n: TsNode) -> bool {
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "list" | "pipeline" => {
+                let mut c = p.walk();
+                let first = p.named_children(&mut c).find(|k| k.kind() != "comment");
+                if first.is_none_or(|f| f.id() != cur.id()) {
+                    return false;
+                }
+            }
+            "negated_command" => return false,
+            "redirected_statement" => {}
+            _ => return true,
+        }
+        cur = p;
+    }
+    true
 }
 
 /// Whether `k` can be (part of) a word: an argument or a command name.
@@ -2839,7 +2947,7 @@ fn last_statement(n: TsNode) -> Option<TsNode> {
 }
 
 /// The command that gets the words after a redirect's target on `n` (see
-/// [`Lower::trailing_words`]). After a block, a loop or a function bash reports a
+/// [`Lower::statements_around`]). After a block, a loop or a function bash reports a
 /// syntax error: none.
 fn trailing_target(n: TsNode) -> Option<TsNode> {
     let mut cur = n;

@@ -138,6 +138,24 @@ fn command(cmd: &mut Command, io: &Io) {
     let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
     if let Some(op) = op.as_mut() {
         apply_output(cmd, &io, op);
+        // `echo hi > f > g` writes to g, and creates (or empties) f too.
+        for r in &cmd.redirects {
+            let Some(t) = &r.target else { continue };
+            let opened = matches!(
+                r.kind,
+                RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append
+            );
+            let process = t.text.starts_with("<(") || t.text.starts_with(">(");
+            let target = file_target(&io, t);
+            if opened
+                && !process
+                && !is_null(t)
+                && !ops::is_device(t)
+                && !op.outputs.contains(&target)
+            {
+                op.outputs.push(target);
+            }
+        }
         op.phrase = ops::with_notes(std::mem::take(&mut op.phrase), &cmd.wrappers);
         // An argument of several lines (a quoted string) must not break the phrase.
         for text in [&mut op.phrase, &mut op.short] {
