@@ -83,6 +83,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         &self.src[n.byte_range()]
     }
 
+    /// The source between two positions; empty when they don't form a range.
+    fn between(&self, start: usize, end: usize) -> &'a str {
+        self.src.get(start..end).unwrap_or("")
+    }
+
     fn next_id(&mut self) -> usize {
         self.counters.next_id += 1;
         self.counters.next_id
@@ -961,7 +966,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let mut pos = n.start_byte();
                 let mut c = n.walk();
                 for child in n.children(&mut c) {
-                    text.push_str(&unescape_dq(&self.src[pos..child.start_byte()]));
+                    text.push_str(&unescape_dq(self.between(pos, child.start_byte())));
                     pos = child.end_byte();
                     match child.kind() {
                         "\"" | "$\"" => {}
@@ -974,7 +979,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                 }
                 // An unfinished string has no closing quote.
-                text.push_str(&unescape_dq(&self.src[pos.min(n.end_byte())..n.end_byte()]));
+                text.push_str(&unescape_dq(self.between(pos, n.end_byte())));
                 (text, dynamic, false)
             }
             "concatenation" => {
