@@ -113,7 +113,7 @@ pub fn analyze_json(source: &str, cwd: Option<&str>, offsets: Offsets) -> String
         flow: &flow,
         steps: &steps,
         graph: views::graph(&steps),
-        files: views::files(&steps),
+        files: views::files(&flow, &steps),
         summary: views::summary(&steps),
         render: render::render(&flow, &steps),
         mermaid: mermaid::mermaid(&flow, &steps),
@@ -188,7 +188,7 @@ impl Flow {
     /// entries deleted inside a folder that stays (`find DIR -name '*.png' -delete`) are in
     /// [`Files::deleted_matching`], not in [`Files::deleted`].
     pub fn files(&self) -> Files {
-        views::files(&self.steps())
+        views::files(self, &self.steps())
     }
 
     /// One line: "search for `x`, replace `a`, query JSON `.items`".

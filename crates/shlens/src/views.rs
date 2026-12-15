@@ -6,7 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    Category, Command, Flow, LoopKind, Matching, Node, Operation, Span, Target, Wrapper,
+    Category, Command, Flow, LoopKind, Matching, Node, Operation, Redirect, RedirectKind, Span,
+    Target, Wrapper,
 };
 use crate::ops::{self, trunc};
 
@@ -657,8 +658,10 @@ pub struct Files {
     pub deleted_matching: Vec<Matching>,
 }
 
-pub(crate) fn files(steps: &[Step]) -> Files {
+pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
     let mut f = Files::default();
+    let mut redirected = HashMap::new();
+    redirected_files(&flow.root, &mut Vec::new(), &mut redirected);
     let push = |v: &mut Vec<String>, p: &str| {
         if !v.iter().any(|x| x == p) {
             v.push(p.to_string());
@@ -678,7 +681,20 @@ pub(crate) fn files(steps: &[Step]) -> Files {
         let outs = paths(&op.outputs);
         match op.category {
             Category::Delete => {
+                // Its outputs name what it deletes; the files its redirects write
+                // (`rm x > log`) come last among them.
+                let mut open = redirected.get(&s.id).cloned().unwrap_or_default();
+                let mut deleted = op.outputs.len();
+                while let Some(Target::Path { path, .. }) = op.outputs[..deleted].last()
+                    && let Some(i) = open.iter().position(|t| t == path)
+                {
+                    open.swap_remove(i);
+                    deleted -= 1;
+                }
+                let (outs, written) =
+                    (paths(&op.outputs[..deleted]), paths(&op.outputs[deleted..]));
                 outs.iter().for_each(|p| push(&mut f.deleted, p));
+                written.iter().for_each(|p| push(&mut f.written, p));
                 for t in &op.outputs {
                     if let Target::Matching(m) = t
                         && !f.deleted_matching.contains(m)
@@ -700,6 +716,37 @@ pub(crate) fn files(steps: &[Step]) -> Files {
         }
     }
     f
+}
+
+/// The files the redirects around each command open for writing, as written, by the
+/// command's id: its own and those of the blocks and loops it is in.
+fn redirected_files(node: &Node, scope: &mut Vec<String>, out: &mut HashMap<usize, Vec<String>>) {
+    let writes = |redirects: &[Redirect]| -> Vec<String> {
+        redirects
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.kind,
+                    RedirectKind::Write | RedirectKind::Append | RedirectKind::WriteAll
+                )
+            })
+            .filter_map(|r| r.target.as_ref().map(|t| t.text.clone()))
+            .collect()
+    };
+    let own = match node {
+        Node::Command(c) => writes(&c.redirects),
+        Node::Group { redirects, .. } | Node::Loop { redirects, .. } => writes(redirects),
+        _ => Vec::new(),
+    };
+    let outer = scope.len();
+    scope.extend(own);
+    if let Node::Command(c) = node {
+        out.insert(c.id, scope.clone());
+    }
+    for child in node.children() {
+        redirected_files(child, scope, out);
+    }
+    scope.truncate(outer);
 }
 
 fn in_function(s: &Step) -> bool {

@@ -191,3 +191,39 @@ fn a_redirect_of_a_list_ending_in_a_block_reads_values_of_that_time() {
         ["$D/log.txt"]
     );
 }
+
+/// What the redirects of a delete command write is written, not deleted.
+#[test]
+fn the_redirect_of_a_delete_is_written() {
+    let f = shlens::parse("rm old.txt > log.txt 2> err.txt").files();
+    assert_eq!(f.deleted, ["old.txt"]);
+    assert_eq!(f.written, ["log.txt", "err.txt"]);
+
+    let f = shlens::parse("{ rm old.txt; } >> log.txt").files();
+    assert_eq!(f.deleted, ["old.txt"]);
+    assert_eq!(f.written, ["log.txt"]);
+
+    let f = shlens::parse("for f in a b; do rm $f; done > log.txt").files();
+    assert_eq!(f.deleted, ["$f"]);
+    assert_eq!(f.written, ["log.txt"]);
+
+    let f = shlens::parse("find build -name '*.o' -delete > log.txt").files();
+    assert!(f.deleted.is_empty(), "{:?}", f.deleted);
+    assert_eq!(f.deleted_matching.len(), 1);
+    assert_eq!(f.written, ["log.txt"]);
+
+    let f = shlens::parse("sudo rm -rf cache > log.txt > last.txt").files();
+    assert_eq!(f.deleted, ["cache"]);
+    assert_eq!(f.written, ["last.txt", "log.txt"]);
+
+    // The file it deletes and the file it writes can be the same one.
+    let f = shlens::parse("rm log.txt > log.txt").files();
+    assert_eq!(f.deleted, ["log.txt"]);
+    assert_eq!(f.written, ["log.txt"]);
+
+    // The same through the JSON of the bindings.
+    let json = shlens::analyze_json("rm old.txt > log.txt", None, shlens::Offsets::Bytes);
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["files"]["deleted"], serde_json::json!(["old.txt"]));
+    assert_eq!(v["files"]["written"], serde_json::json!(["log.txt"]));
+}
