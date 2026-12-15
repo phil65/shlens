@@ -5062,12 +5062,25 @@ fn unescape_backticks(s: &str) -> String {
 /// (`{{a,b}}` expands the inner list). Checked against bash 5.3 (`printf '[%s]' WORD`).
 fn brace_expands(raw: &str) -> bool {
     let b = raw.as_bytes();
+    // The `{` still open, innermost last: where its contents start, and whether a `,`
+    // stood at its own level. One pass: a word can hold thousands of braces.
+    let mut open: Vec<(usize, bool)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'{' => {
-                if let Some((close, comma)) = brace_close(b, i + 1)
-                    && (comma || is_sequence(&raw[i + 1..close]))
+                open.push((i + 1, false));
+                i += 1;
+            }
+            b',' => {
+                if let Some(innermost) = open.last_mut() {
+                    innermost.1 = true;
+                }
+                i += 1;
+            }
+            b'}' => {
+                if let Some((from, comma)) = open.pop()
+                    && (comma || is_sequence(&raw[from..i]))
                 {
                     return true;
                 }
@@ -5081,6 +5094,9 @@ fn brace_expands(raw: &str) -> bool {
 
 /// The index after what starts at `b[i]` when it is quoted or an expansion bash keeps
 /// whole (`'…'`, `"…"`, `$'…'`, `\x`, `$(…)`, `${…}`, `` `…` ``); else `i + 1`.
+///
+/// Inside a `$(…)` or `${…}` its own bracket nests by depth and what is quoted is
+/// skipped. No recursion: a command can nest these thousands deep.
 fn skip_quoted(b: &[u8], i: usize) -> usize {
     let close = |from: usize, end: u8, escapes: bool| {
         let mut j = from;
@@ -5096,69 +5112,58 @@ fn skip_quoted(b: &[u8], i: usize) -> usize {
         }
         b.len()
     };
-    // A nested `(…)` / `{…}`: by depth, skipping what is quoted inside.
-    let nested = |from: usize, open: u8, end: u8| {
-        let mut depth = 1;
-        let mut j = from;
-        while j < b.len() {
-            if b[j] == open {
-                depth += 1;
-            } else if b[j] == end {
-                depth -= 1;
-                if depth == 0 {
-                    return j + 1;
-                }
-            } else {
-                j = skip_quoted(b, j);
-                continue;
+    // The brackets still open, innermost last: the byte that nests one and the byte that
+    // closes it.
+    let mut open: Vec<(u8, u8)> = Vec::new();
+    let mut j = i;
+    while j < b.len() {
+        j = match (b[j], b.get(j + 1)) {
+            (b'\\', _) => j + 2,
+            (b'\'', _) => close(j + 1, b'\'', false),
+            (b'"', _) => close(j + 1, b'"', true),
+            (b'`', _) => close(j + 1, b'`', true),
+            (b'$', Some(b'\'')) => close(j + 2, b'\'', true),
+            (b'$', Some(b'(')) => {
+                open.push((b'(', b')'));
+                j + 2
             }
-            j += 1;
+            (b'$', Some(b'{')) => {
+                open.push((b'{', b'}'));
+                j + 2
+            }
+            (c, _) => {
+                match open.last().copied() {
+                    Some((nests, _)) if c == nests => open.push((nests, closing(nests))),
+                    Some((_, closes)) if c == closes => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+                j + 1
+            }
+        };
+        if open.is_empty() {
+            break;
         }
-        b.len()
-    };
-    match (b[i], b.get(i + 1)) {
-        (b'\\', _) => i + 2,
-        (b'\'', _) => close(i + 1, b'\'', false),
-        (b'"', _) => close(i + 1, b'"', true),
-        (b'`', _) => close(i + 1, b'`', true),
-        (b'$', Some(b'\'')) => close(i + 2, b'\'', true),
-        (b'$', Some(b'(')) => nested(i + 2, b'(', b')'),
-        (b'$', Some(b'{')) => nested(i + 2, b'{', b'}'),
-        _ => i + 1,
     }
-    .min(b.len())
+    j.min(b.len())
 }
 
-/// The `}` closing a `{` whose contents start at `from`, and whether a `,` stands at its
-/// own level, unquoted; `None` without one.
-fn brace_close(b: &[u8], from: usize) -> Option<(usize, bool)> {
-    let mut depth = 0usize;
-    let mut comma = false;
-    let mut j = from;
-    while j < b.len() {
-        match b[j] {
-            b'{' => {
-                depth += 1;
-                j += 1;
-            }
-            b'}' if depth == 0 => return Some((j, comma)),
-            b'}' => {
-                depth -= 1;
-                j += 1;
-            }
-            b',' if depth == 0 => {
-                comma = true;
-                j += 1;
-            }
-            _ => j = skip_quoted(b, j),
-        }
-    }
-    None
+/// The byte closing a `(` or a `{`.
+fn closing(open: u8) -> u8 {
+    if open == b'(' { b')' } else { b'}' }
 }
 
 /// `x..y` or `x..y..incr` as bash's `expand_seqterm` takes it: integers (a sign allowed)
 /// or single letters, the increment an integer.
 fn is_sequence(s: &str) -> bool {
+    // Only these characters: decided at the first other one, however long the text.
+    if !s
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'-'))
+    {
+        return false;
+    }
     let int = |t: &str| {
         let d = t.strip_prefix(['+', '-']).unwrap_or(t);
         !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())
