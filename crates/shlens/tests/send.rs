@@ -279,3 +279,52 @@ fn publishing_sends_installing_fetches() {
         ("playwright install", Fetch),
     ]);
 }
+
+fn phrase(cmd: &str) -> String {
+    shlens::parse(cmd)
+        .steps()
+        .pop()
+        .expect("a step")
+        .op
+        .expect("a description")
+        .phrase
+}
+
+#[test]
+fn curl_get_puts_the_data_in_the_url_and_reads() {
+    check(&[
+        ("curl -G -d q=x https://example.com/search", Fetch),
+        (
+            "curl --get --data-urlencode q=x https://example.com/search",
+            Fetch,
+        ),
+        ("curl -G -X POST -d q=x https://example.com/search", Send),
+        ("curl -G -T a.txt https://example.com/upload", Send),
+    ]);
+    assert_eq!(
+        phrase("curl -G -d q=x https://example.com/search"),
+        "fetch https://example.com/search"
+    );
+}
+
+#[test]
+fn a_publish_dry_run_sends_nothing() {
+    check(&[
+        ("cargo publish --dry-run", Other),
+        ("cargo publish -n -p core", Other),
+        ("npm publish --dry-run", Other),
+        ("pnpm publish --dry-run", Other),
+        ("bun publish --dry-run", Other),
+        ("uv publish --dry-run", Other),
+        ("npm publish --dry-run=false", Send),
+        ("npm publish --access public", Send),
+    ]);
+    assert_eq!(
+        phrase("cargo publish --dry-run -p core"),
+        "check what publishing the crate `core` would do"
+    );
+    assert_eq!(
+        phrase("npm publish --dry-run"),
+        "check what publishing the package would do"
+    );
+}

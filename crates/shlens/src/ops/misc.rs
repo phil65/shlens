@@ -347,10 +347,12 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         a.value(&["--method"])
     };
+    // `-G` puts the data into the URL's query string: no body, and the method stays GET.
+    let data = a.has(CURL_DATA) && !(curl && a.has(&["-G", "--get"]));
     let method = if curl {
         if let Some(m) = method_word {
             m.text.to_uppercase()
-        } else if a.has(CURL_DATA) {
+        } else if data {
             "POST".into()
         } else if a.has(&["-T", "--upload-file"]) {
             "PUT".into()
@@ -462,7 +464,7 @@ fn fetch(cx: &Cx) -> Operation {
     // A body or an upload counts as a change whatever the method (`-X GET -d x`), and so
     // does a method known only at runtime (`-X "$M"`).
     let body = if curl {
-        a.has(CURL_DATA) || a.has(&["-T", "--upload-file"])
+        data || a.has(&["-T", "--upload-file"])
     } else {
         a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
     };

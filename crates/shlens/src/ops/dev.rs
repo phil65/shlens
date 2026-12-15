@@ -663,6 +663,29 @@ fn next(cx: &Cx) -> Option<Operation> {
     })
 }
 
+/// Publishing, or with a dry-run flag only checking what it would do: nothing is sent
+/// then. `--dry-run=false` and a value known only at runtime publish.
+fn publish(a: &Args, dry_run: &[&str], what: &str) -> Operation {
+    let dry = a
+        .flags
+        .iter()
+        .rev()
+        .find(|(f, _)| dry_run.contains(&f.as_str()))
+        .is_some_and(|(_, v)| {
+            v.as_ref()
+                .is_none_or(|v| !v.dynamic && matches!(v.text.as_str(), "true" | "1"))
+        });
+    if dry {
+        op(
+            Category::Other,
+            &format!("check what publishing {what} would do"),
+            "publish (dry run)",
+        )
+    } else {
+        op(Category::Send, &format!("publish {what}"), "publish")
+    }
+}
+
 // ------------------------------------------------------------------ cargo
 
 fn cargo(cx: &Cx) -> Option<Operation> {
@@ -817,7 +840,7 @@ fn cargo(cx: &Cx) -> Option<Operation> {
             "dependency tree",
         )
         .outputs(vec![Target::Stdout]),
-        "publish" => op(Category::Send, &format!("publish {}", what()), "publish"),
+        "publish" => publish(&a, &["--dry-run", "-n"], &what()),
         _ => return None,
     })
 }
@@ -929,7 +952,7 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
                 &format!("look up {}", q(&pkg.text)),
             )
         }
-        "publish" => op(Category::Send, "publish the package", "publish"),
+        "publish" => publish(&Args::parse(rest, value), &["--dry-run"], "the package"),
         "pack" => op(Category::Archive, "pack the package", "pack"),
         "version" => {
             // yarn 1: `--new-version 1.2.3`, `--major`; npm: `version patch`.
@@ -1242,7 +1265,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
                     .outputs(vec![Target::Stdout])
             }
         }
-        "publish" => op(Category::Send, "publish the package", "publish"),
+        "publish" => publish(&parse(UV_PUBLISH_VALUE), &["--dry-run"], "the package"),
         "tree" => op(
             Category::Print,
             "show the dependency tree",
@@ -2359,6 +2382,27 @@ const UV_ADD_VALUE: &[&str] = &[
     "--upgrade-package",
 ];
 /// `uv remove --help` (uv 0.13).
+/// `uv publish --help`: the options that take a value.
+const UV_PUBLISH_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--check-url",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--index",
+    "--keyring-provider",
+    "-p",
+    "--password",
+    "--project",
+    "--publish-url",
+    "-t",
+    "--token",
+    "--trusted-publishing",
+    "-u",
+    "--username",
+];
+
 const UV_REMOVE_VALUE: &[&str] = &[
     "--allow-insecure-host",
     "-C",

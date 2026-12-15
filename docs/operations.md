@@ -13,7 +13,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh |
-| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …) |
+| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET) |
 
 ## Dev tools
 
@@ -26,7 +26,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
 | `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch` | "install `zod` as a dev dependency", "look up `zod` in the npm registry" |
-| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send` | "publish the package" |
+| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
 | `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
 | duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
 
