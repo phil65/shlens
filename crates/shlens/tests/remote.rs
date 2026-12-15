@@ -728,9 +728,14 @@ fn scp_uploads_and_downloads() {
 
     let cmd = "scp -i key -o BatchMode=yes a.txt b.txt web1:";
     assert_eq!(phrase(cmd), "upload a.txt and b.txt to `web1:`");
+    // The key is read here too.
     assert_eq!(
         files(cmd),
-        read(&["/home/me/proj/a.txt", "/home/me/proj/b.txt"])
+        read(&[
+            "/home/me/proj/key",
+            "/home/me/proj/a.txt",
+            "/home/me/proj/b.txt"
+        ])
     );
 
     let cmd = "scp -3 a:/x b:/y";
@@ -758,4 +763,235 @@ fn scp_unknown() {
     // Local or remote: not known.
     unknown("scp $SRC web1:/tmp/");
     unknown("scp a.txt $DEST");
+}
+
+// ------------------------------------------------------------------ review findings
+
+fn summary(cmd: &str) -> String {
+    shlens::parse(cmd).summary()
+}
+
+/// The paths of `files()`, each kind sorted.
+fn sorted_files(cmd: &str) -> (Vec<String>, Vec<String>) {
+    let f = files(cmd);
+    let (mut r, mut w) = (f.read, f.written);
+    r.sort();
+    w.sort();
+    (r, w)
+}
+
+#[test]
+fn brace_expansion_here_makes_the_text_unknown() {
+    // bash expands `{a,b}` and `{1..3}` here, into several words.
+    quoted(
+        "ssh web1 rm -rf /srv/{a,b}",
+        "run `rm -rf /srv/{a,b}` on `web1`",
+    );
+    quoted("ssh web1 echo {1..3}", "run `echo {1..3}` on `web1`");
+    let s = steps(r"ssh web1 echo \'{a,\;rm\ -rf\ /\ \#} \'");
+    assert!(s.iter().all(|s| host(s).is_none()), "{:?}", phrases("x"));
+    assert_eq!(s[0].op.as_ref().map(|o| o.category), Some(Category::Send));
+    // Quoted, escaped, or no list: the text is as written.
+    assert_eq!(argvs("ssh web1 'echo {a,b}'")[1], ["echo", "{a,b}"]);
+    assert_eq!(argvs("ssh web1 echo \\{a,b\\}")[1], ["echo", "{a,b}"]);
+    assert_eq!(argvs("ssh web1 echo {a} {}")[1], ["echo", "{a}", "{}"]);
+}
+
+#[test]
+fn words_before_the_command_must_be_what_they_say() {
+    // `$'…'` is decoded here: `\x2d` is a dash, so this is an option.
+    unknown("ssh $'\\x2doProxyCommand=x' echo hi");
+    unknown("ssh web1 $'\\x2dp' 22 ls");
+    // A glob or a brace list here may become several words, or an option.
+    unknown("ssh -i *.pem web1 cat /etc/hostname");
+    unknown("ssh web* uptime");
+    unknown("ssh web{1,2} uptime");
+    unknown("ssh web1 *.sh");
+    unknown("ssh web1 {-p,22} uptime");
+    unknown("scp $'\\x2dS' /tmp/evil.sh web1:/tmp/a ./");
+    unknown("scp -i *.pem a.txt web1:");
+    unknown("scp a.txt web1:/srv/{x,y}");
+    unknown("scp web1:/var/log/app.log *.d");
+}
+
+#[test]
+fn options_that_run_or_load_local_code_leave_ssh_unknown() {
+    unknown("ssh -X -o XAuthLocation=/tmp/x web1 'cat /etc/hostname'");
+    unknown("ssh -o PKCS11Provider=/tmp/lib.so web1 uptime");
+    unknown("ssh -I /tmp/lib.so web1 uptime");
+    unknown("ssh -o SecurityKeyProvider=/tmp/lib.so web1 uptime");
+    unknown("scp -o XAuthLocation=/tmp/x a.txt web1:");
+}
+
+#[test]
+fn the_first_value_of_an_o_option_counts() {
+    // `ssh -G -o StdinNull=no -o StdinNull=yes web1`: `stdinnull no`.
+    let cmd = "ssh -o StdinNull=no -o StdinNull=yes web1 cat < notes.txt";
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(files(cmd), read(&["/home/me/proj/notes.txt"]));
+    let cmd = "ssh -o StdinNull=yes -o StdinNull=no web1 cat < notes.txt";
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    // `-n` wins, before or after (`stdinnull yes` either way).
+    let cmd = "ssh -o StdinNull=no -n web1 'bash -s' <<'EOF'\nrm -rf /tmp/x\nEOF";
+    assert_eq!(steps(cmd).len(), 2);
+    // `-N` after another session type is an error; before, it wins.
+    unknown("ssh -o SessionType=default -N web1");
+    assert_eq!(
+        phrase("ssh -N -o SessionType=default web1"),
+        "connect to `web1` without running a command"
+    );
+    assert_eq!(
+        phrase("ssh -o SessionType=none -o SessionType=default web1"),
+        "connect to `web1` without running a command"
+    );
+    // `-f` wins over `ForkAfterAuthentication=no`.
+    assert_eq!(
+        phrase("ssh -o ForkAfterAuthentication=no -f web1 uptime"),
+        "run on `web1`, in the background:"
+    );
+}
+
+#[test]
+fn local_files_of_ssh_and_scp() {
+    let cmd = "ssh -E /tmp/ssh.log -i ./deploy.key -F ./ssh.cfg web1 'cat /etc/hostname'";
+    assert_eq!(
+        sorted_files(cmd),
+        (
+            vec![
+                "/home/me/proj/deploy.key".to_string(),
+                "/home/me/proj/ssh.cfg".to_string()
+            ],
+            vec!["/tmp/ssh.log".to_string()]
+        )
+    );
+    // Writing a log here: not only reading.
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(
+        category("ssh -i ./deploy.key web1 'cat /etc/hostname'"),
+        Some(Category::Fetch)
+    );
+    assert_eq!(
+        files("ssh -o IdentityFile=k.pem web1 uptime"),
+        read(&["/home/me/proj/k.pem"])
+    );
+    assert_eq!(
+        files("ssh -G -F ssh.cfg web1"),
+        read(&["/home/me/proj/ssh.cfg"])
+    );
+    assert_eq!(
+        sorted_files("scp -i ./deploy.key -F ./ssh.cfg web1:/var/log/app.log ./"),
+        (
+            vec![
+                "/home/me/proj/deploy.key".to_string(),
+                "/home/me/proj/ssh.cfg".to_string()
+            ],
+            vec!["/home/me/proj/".to_string()]
+        )
+    );
+}
+
+#[test]
+fn words_added_at_runtime_make_ssh_unknown() {
+    unknown_step("xargs -a args.txt ssh web1 echo");
+    unknown_step("echo x | xargs ssh web1 echo");
+    unknown_step("cat hosts | xargs -I{} ssh {} uptime");
+    unknown_step(r"find . -name '*.txt' -exec ssh web1 cat {} \;");
+    // A placeholder the command doesn't use adds nothing.
+    let s = steps("cat hosts | xargs -I{} ssh web1 uptime");
+    assert!(s.iter().any(|s| host(s).is_some()), "{:?}", phrases("x"));
+}
+
+/// The ssh step (wherever it is) is unknown and nothing runs on the host.
+fn unknown_step(cmd: &str) {
+    let s = steps(cmd);
+    assert!(s.iter().all(|s| host(s).is_none()), "{cmd}");
+    let ssh = s
+        .iter()
+        .find(|s| s.argv.first().is_some_and(|a| a == "ssh"))
+        .unwrap();
+    assert!(ssh.op.is_none(), "{cmd}: {}", ssh.phrase);
+}
+
+#[test]
+fn the_last_redirect_of_stdin_counts() {
+    let cmd = "ssh web1 <<'A' < evil.sh\ncat /etc/hostname\nA";
+    assert_eq!(phrase(cmd), "run the commands in evil.sh on `web1`");
+    assert_eq!(files(cmd), read(&["/home/me/proj/evil.sh"]));
+    assert!(steps(cmd).iter().all(|s| host(s).is_none()));
+    // A file on another descriptor is no stdin.
+    let cmd = "ssh web1 'cat' 3< notes.txt";
+    assert_eq!(phrases(cmd)[1], "pass the input through, on `web1`");
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    // The later heredoc is stdin.
+    let cmd = "ssh web1 'bash -s' < local.sh <<'EOF'\nrm -rf /tmp/x\nEOF";
+    assert_eq!(
+        phrases(cmd).last().unwrap(),
+        "delete /tmp/x (with everything inside), on `web1`"
+    );
+    // Two heredocs on one line are a known limit of the parser: not complete.
+    let cmd = "ssh web1 <<'A' <<'B'\ncat /etc/hostname\nA\nrm -rf /tmp/x\nB";
+    assert!(!shlens::parse(cmd).complete);
+}
+
+#[test]
+fn a_heredoc_there_starts_in_no_local_folder() {
+    for cmd in [
+        "cd /home/me && ssh web1 'bash -s' <<'EOF'\ncat config.yaml\nrm -rf build\nEOF",
+        "ssh web1 'bash -s' <<'EOF'\ncat config.yaml\nrm -rf build\nEOF",
+    ] {
+        let flow = shlens::parse_with(cmd, Some("/home/me/proj"));
+        let s = flow.steps();
+        let rm = s
+            .iter()
+            .find(|s| s.argv.first().is_some_and(|a| a == "rm"))
+            .unwrap();
+        assert_eq!(rm.cwd, None, "{cmd}");
+        let out = &rm.op.as_ref().unwrap().outputs[0];
+        assert!(
+            matches!(out, shlens::Target::Path { resolved, .. } if resolved == "build"),
+            "{cmd}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_summary_keeps_ssh_when_its_steps_say_nothing_or_it_does_more() {
+    assert!(summary("ssh web1 'f() { rm -rf /tmp/x; }'").contains("ssh `web1`"));
+    assert!(summary("ssh web1 'cd /srv/app'; ls").contains("ssh `web1`"));
+    assert!(summary("ssh -L 8080:db:5432 web1 'sleep 60'").contains("ssh `web1`"));
+    assert!(summary("ssh -f web1 'sleep 60'").contains("ssh `web1`"));
+    assert_eq!(
+        summary("ssh web1 'rm -rf /tmp/x'"),
+        "delete /tmp/x on `web1`"
+    );
+}
+
+#[test]
+fn options_after_a_double_dash_and_the_destination_are_the_command() {
+    // `ssh -G -- web1 -p 2222`: port 22 (OpenSSH 10.2 reads no options after `--`).
+    assert_eq!(
+        argvs("ssh -- web1 -p 2222 uptime")[1],
+        ["-p", "2222", "uptime"]
+    );
+}
+
+#[test]
+fn ipv6_hosts_and_attached_query_values() {
+    assert_eq!(
+        steps("scp '[::1]:/var/log/app.log' ./")[0].short,
+        "download from `[::1]`"
+    );
+    assert_eq!(
+        steps("scp 'deploy@[2001:db8::1]:/x' ./")[0].short,
+        "download from `deploy@[2001:db8::1]`"
+    );
+    assert_eq!(
+        steps("scp scp://[::1]:2222/x .")[0].short,
+        "download from `[::1]`"
+    );
+    assert_eq!(
+        phrase("ssh -Qcipher"),
+        "list the `cipher` values ssh supports"
+    );
+    assert_eq!(phrase("ssh -vQkey"), "list the `key` values ssh supports");
 }

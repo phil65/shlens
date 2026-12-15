@@ -1,7 +1,7 @@
 //! Adds an [`Operation`] to every command, knowing where its input comes from and where
 //! its output goes.
 
-use crate::ir::{Category, Command, Node, Operation, RedirectKind, Target, Word};
+use crate::ir::{Category, Command, Node, Operation, RedirectKind, Span, Target, Word};
 use crate::ops::{self, Io, Stdin};
 use crate::path;
 
@@ -90,7 +90,10 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
         let Some(t) = &r.target else { continue };
         // `< <(cmd)` and `> >(cmd)` are pipes to that command, not files.
         let process = t.text.starts_with("<(") || t.text.starts_with(">(");
+        // `3< f`, `3<<EOF`: another descriptor, not stdin.
+        let stdin = r.fd.is_none_or(|fd| fd == 0);
         match r.kind {
+            RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring if !stdin => {}
             RedirectKind::Read if process => inner.stdin = Stdin::Pipe,
             RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append if process => {
                 match r.fd {
@@ -139,6 +142,9 @@ fn command(cmd: &mut Command, io: &Io) {
         .argv
         .first()
         .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+    if ssh {
+        drop_stale_stdin_code(cmd);
+    }
     let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
     if let Some(op) = op.as_mut() {
         // "run on `web1`:" is followed by the steps there: what is added comes first.
@@ -231,6 +237,38 @@ fn command(cmd: &mut Command, io: &Io) {
     }
 }
 
+/// Code read from a heredoc of `ssh` that is not its stdin after all: a redirect of stdin
+/// later on the line (`ssh host <<EOF < file`) arrives after the command was built.
+fn drop_stale_stdin_code(cmd: &mut Command) {
+    let Some(s) = ops::remote::ssh_args(cmd.argv.get(1..).unwrap_or(&[])) else {
+        return;
+    };
+    let stdin = crate::parse::stdin_text(&cmd.redirects).filter(|_| !s.no_stdin);
+    // The heredocs of the command that are not its stdin.
+    let stale: Vec<Span> = cmd
+        .redirects
+        .iter()
+        .filter(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
+        .filter_map(|r| r.target.as_ref())
+        .filter(|t| stdin.as_ref().is_none_or(|w| w.span != t.span))
+        .map(|t| t.span)
+        .collect();
+    let from_stale = |sp: Span| stale.iter().any(|h| h.start <= sp.start && sp.end <= h.end);
+    let has_command = s.has_command();
+    match cmd.inner.as_deref_mut() {
+        Some(n) if !has_command && from_stale(n.span()) => cmd.inner = None,
+        Some(Node::Command(c)) if has_command => {
+            if c.inner.as_deref().is_some_and(|n| from_stale(n.span())) {
+                c.inner = None;
+            }
+            if c.embedded.as_ref().is_some_and(|e| from_stale(e.span)) {
+                c.embedded = None;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The note of the `ssh` wrapper of a command that runs on another machine ("on
 /// `web1`").
 fn remote_note(cmd: &Command) -> Option<&str> {
@@ -273,7 +311,8 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
             Stdin::Text(_) => s.has_command(),
             Stdin::Pipe | Stdin::File(_) => true,
         };
-    if sends_input || !s.forwards.is_empty() || s.other_forwards {
+    // `-E`: a log written here.
+    if sends_input || !s.forwards.is_empty() || s.other_forwards || s.log.is_some() {
         return false;
     }
     let mut stack = vec![inner];

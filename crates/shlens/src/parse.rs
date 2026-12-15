@@ -2467,7 +2467,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
             "find" => self.find_exec(cmd),
-            "ssh" => self.ssh(cmd, heredoc),
+            "ssh" => self.ssh(cmd),
             _ => {}
         }
     }
@@ -2477,7 +2477,16 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// no command, the login shell there reads its commands from stdin (`ssh host <<EOF`).
     /// When the local shell expands something in the words that shlens doesn't know, the
     /// text is not known: no inner flow.
-    fn ssh(&mut self, cmd: &mut Command, heredoc: Option<Word>) {
+    fn ssh(&mut self, cmd: &mut Command) {
+        // `xargs` adds words at runtime: at the end, or in place of its placeholder.
+        let added = cmd.wrappers.iter().any(|w| {
+            w.name == "xargs"
+                && w.placeholder()
+                    .is_none_or(|p| cmd.argv.iter().any(|a| a.text.contains(p)))
+        });
+        if added {
+            return;
+        }
         let Some(s) = crate::ops::remote::ssh_args(&cmd.argv[1..]) else {
             return;
         };
@@ -2485,7 +2494,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             return;
         }
         // Without `-n`, ssh sends its stdin to the command there.
-        let stdin = heredoc.filter(|_| !s.no_stdin);
+        let stdin = stdin_text(&cmd.redirects).filter(|_| !s.no_stdin);
         let mut inner = if !s.has_command() {
             match stdin {
                 Some(code) if !s.no_command && !code.dynamic => self.nested(&code, None),
@@ -2534,15 +2543,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         if c.inner.is_some() || c.embedded.is_some() {
             return;
         }
-        let heredoc = cmd
-            .redirects
-            .iter()
-            .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
-            .and_then(|r| r.target.clone());
         let Some(s) = crate::ops::remote::ssh_args(&cmd.argv[1..]) else {
             return;
         };
-        let Some(text) = heredoc.filter(|_| !s.no_stdin) else {
+        let Some(text) = stdin_text(&cmd.redirects).filter(|_| !s.no_stdin) else {
             return;
         };
         self.deeper(1 + STATEMENT, |l| l.specials_with(c, Some(text)));
@@ -2564,20 +2568,24 @@ impl<'a, 'c> Lower<'a, 'c> {
             return None;
         }
         for w in words {
-            if w.dynamic || w.glob || (fixed && w.text.contains('~')) {
+            if w.dynamic || w.glob {
                 return None;
             }
             if fixed {
+                // What may be an expansion here, quoted or not.
+                if w.text.contains(['~', '{']) {
+                    return None;
+                }
                 continue;
             }
             let raw = self.between(
                 w.span.start.saturating_sub(self.offset),
                 w.span.end.saturating_sub(self.offset),
             );
-            if raw.contains("$'") || raw.contains("$\"") {
+            if raw.contains("$'") || raw.contains("$\"") || expands_here(raw) {
                 return None;
             }
-            if w.text.contains('~') && (raw.contains('$') || unquoted_tilde(raw)) {
+            if w.text.contains('~') && raw.contains('$') {
                 return None;
             }
         }
@@ -2682,7 +2690,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             span,
         };
         unwrap_wrappers(&mut inner);
-        self.specials(&mut inner);
+        // `-exec ssh host cat {} \;`: the found names become part of the command text
+        // there, which is then not known.
+        let each_name_there = inner.name().map(base_name) == Some("ssh")
+            && inner.argv.iter().any(|w| w.text.contains("{}"));
+        if !each_name_there {
+            self.specials(&mut inner);
+        }
         cmd.inner = Some(Box::new(Node::Command(Box::new(inner))));
     }
 
@@ -2926,11 +2940,15 @@ fn mark_remote(node: &mut Node, wrapper: &Wrapper) {
     }
 }
 
-/// Whether a word as written has a `~` outside quotes (the local shell may expand it to
-/// the home folder here).
-fn unquoted_tilde(raw: &str) -> bool {
+/// Whether the local shell may expand a word as written into another text, or several
+/// words, by what shlens doesn't follow: an unquoted `~` (the home folder here) or a
+/// brace list (`{a,b}`, `{1..3}`). (Variables, `$(…)` and globs make a word dynamic
+/// already; tree-sitter-bash reads an unquoted extglob pattern as a syntax error.)
+fn expands_here(raw: &str) -> bool {
     let mut quote: Option<char> = None;
-    let mut chars = raw.chars();
+    // Unquoted `{` not closed yet.
+    let mut braces = 0usize;
+    let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         match (quote, c) {
             (None, '\\') | (Some('"'), '\\') => {
@@ -2939,10 +2957,31 @@ fn unquoted_tilde(raw: &str) -> bool {
             (None, '\'' | '"') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             (None, '~') => return true,
+            (None, '{') => braces += 1,
+            (None, '}') => braces = braces.saturating_sub(1),
+            (None, ',') if braces > 0 => return true,
+            (None, '.') if braces > 0 && chars.peek() == Some(&'.') => return true,
             _ => {}
         }
     }
     false
+}
+
+/// The text a command reads on stdin when the last redirect of its stdin (`<`, `<<`,
+/// `<<<`, on no descriptor or 0) is a heredoc or herestring: bash applies them left to
+/// right, the last one wins.
+pub(crate) fn stdin_text(redirects: &[Redirect]) -> Option<Word> {
+    let last = redirects.iter().rev().find(|r| {
+        r.fd.is_none_or(|fd| fd == 0)
+            && matches!(
+                r.kind,
+                RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring
+            )
+    })?;
+    match last.kind {
+        RedirectKind::Heredoc | RedirectKind::Herestring => last.target.clone(),
+        _ => None,
+    }
 }
 
 /// The command whose redirects a trailing redirect becomes (see [`attach_redirects`]).

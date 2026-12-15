@@ -229,7 +229,9 @@ its phrase and short form say where it runs ("delete cache (with everything insi
 `web1`"). The steps there keep their own categories; the `ssh` step is `fetch` when every
 step there is known and only reads (`read`, `search`, `find`, `transform`, `query`,
 `compare`, `print`, `navigate`, no file written) and nothing of this machine is sent
-(no input, no forwarding), else `send`.
+(no input, no forwarding) or written (`-E` log), else `send`. Local files of ssh are
+targets: the keys (`-i`, `-o IdentityFile`) and the configuration (`-F`) are read, the
+log (`-E`) is written.
 
 | Command | Category | Example |
 |---|---|---|
@@ -249,31 +251,40 @@ What runs where:
 - The local shell expands first: in `ssh web1 "rm -rf $DIR/cache"` and `ssh web1 rm $DIR`,
   `$DIR` is the local variable (its known value is used), in `ssh web1 'rm -rf $DIR'` the
   remote one (not known: the flow there starts without values, and what it sets stays
-  there). An unquoted glob or `~`, `$(…)`, an unknown value, `$'…'`, or a known value
-  holding a `~` (bash expanded it when it was assigned) make the text unknown: the
-  command is quoted in one step, not parsed. The local quotes are gone there: `ssh web1
+  there). An unquoted glob, `~` or brace list (`/srv/{a,b}`, `{1..3}`), `$(…)`, an
+  unknown value, `$'…'`, or a known value holding a `~` (bash expanded it when it was
+  assigned) make the text unknown: the command is quoted in one step, not parsed. So do
+  words a runner adds at runtime (`xargs ssh host …`, `find -exec ssh host cat {} \;`):
+  then ssh is unknown. The local quotes are gone there: `ssh web1
   rm -rf "a b"` deletes `a` and `b`.
 - Redirects and pipes of the `ssh` command are local (`> out.txt` is written here,
   `< local.txt` read here); the steps there get what ssh sends as their input (`-n` and
-  `-f` send none) and no local files.
+  `-f` send none; the last redirect of stdin counts) and no local files.
 - Paths there are no files of this machine: `files()` leaves out every step with the `ssh`
   wrapper, their paths are not resolved against the local working directory (the flow
   there starts in an unknown folder, the home folder there, and follows its own `cd`), and
   the graph links files only between steps on the same machine.
 - Options follow `man ssh` (OpenSSH 10.2), before and after the destination, up to the
-  first word that is none (or `--`). An unknown option, a missing value, a word before the
-  command that is only known at runtime (`ssh $OPTS host`, `ssh "$HOST" …`), `-s`
-  (subsystem), `-O`, `-W`, `-w`, `-N` with a command (which doesn't run) or `-f` without
-  one (an error), and the `-o` keywords that run a command here or there
-  (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`,
-  `RemoteCommand`) or read more options (`Include`) leave the command unknown.
+  first word that is none (or `--`; after `--` and the destination ssh reads no more
+  options: `ssh -G -- web1 -p 2222` keeps port 22). Of an `-o` keyword given twice the
+  first value counts; `-n`, `-f` and `-N` count whatever came before (as `ssh -G`
+  shows). An unknown option, a missing value, a word before the command that is only
+  known at runtime or may be several words or an option (`ssh $OPTS host`,
+  `ssh "$HOST" …`, a glob, a brace list, `$'…'`), `-s` (subsystem), `-O`, `-W`, `-w`, `-I`
+  (a PKCS#11 library), `-N` with a command (which doesn't run), `-f` without one or `-N`
+  after another session type (errors), and the `-o` keywords that run a program or load a
+  library here or run a command there (`ProxyCommand`, `LocalCommand`,
+  `PermitLocalCommand`, `KnownHostsCommand`, `XAuthLocation`, `PKCS11Provider`,
+  `SecurityKeyProvider`, `RemoteCommand`) or read more options (`Include`) leave the
+  command unknown.
 - `sshpass -p … ssh …` is a wrapper; a further hop (`ssh bastion ssh web1 '…'`) is
   parsed again, its steps run on the last host. Each hop parses the rest of the line
   again: past 64 KiB of such text in one command, the command is quoted, not parsed.
 - `scp` operands are remote as scp reads them: `[user@]host:[path]` (a colon before any
-  slash) or `scp://…`. Local sources are read, a local target is written; a dynamic
-  operand (local or remote is not known), `-S` and `-D` (another program) leave scp
-  unknown. `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
+  slash, `[…]` around an IPv6 address) or `scp://…`. Local sources, keys (`-i`) and the
+  configuration (`-F`) are read, a local target is written; a dynamic operand (local or
+  remote is not known), a brace list, `$'…'`, a glob as the target or in an option,
+  operands added by `xargs`, and `-S` and `-D` (another program) leave scp unknown. `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
 
 ## Media
 

@@ -909,11 +909,26 @@ pub(crate) fn summary(steps: &[Step]) -> String {
         s.op.as_ref()
             .is_some_and(|o| o.category == Category::Navigate)
     });
-    // A step that runs code on another machine, when the steps there say what (and
-    // where) it is.
+    // Steps the summary has a part for (before leaving out the ssh steps).
+    let shown = |s: &Step| {
+        !in_function(s)
+            && (only_navigation
+                || !s
+                    .op
+                    .as_ref()
+                    .is_some_and(|o| o.category == Category::Navigate))
+            && !s
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Substitution { .. }))
+            && !s.short.is_empty()
+    };
+    // A step that runs code on another machine, when the steps there that are shown
+    // say what (and where) it is, and it does nothing else (no forwarding, background,
+    // local file or wrapper: its phrase is "run on `host`:" alone).
     let hops: BTreeSet<usize> = steps
         .iter()
-        .filter(|s| remote(s).is_some())
+        .filter(|s| remote(s).is_some() && shown(s))
         .flat_map(|s| {
             s.blocks.iter().filter_map(|b| match b {
                 Block::Inner { of, .. } => Some(*of),
@@ -921,24 +936,13 @@ pub(crate) fn summary(steps: &[Step]) -> String {
             })
         })
         .collect();
-    for s in steps.iter().filter(|s| !in_function(s)) {
+    for s in steps.iter().filter(|s| shown(s)) {
         if hops.contains(&s.id)
             && s.argv
                 .first()
                 .is_some_and(|a| crate::parse::base_name(a) == "ssh")
-        {
-            continue;
-        }
-        if !only_navigation
-            && s.op
-                .as_ref()
-                .is_some_and(|o| o.category == Category::Navigate)
-        {
-            continue;
-        }
-        if s.blocks
-            .iter()
-            .any(|b| matches!(b, Block::Substitution { .. }))
+            && s.phrase.ends_with(':')
+            && !s.phrase.contains(", ")
         {
             continue;
         }
