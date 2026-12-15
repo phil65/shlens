@@ -8,6 +8,7 @@ mod gh;
 mod git;
 mod media;
 mod misc;
+pub(crate) mod remote;
 mod system;
 mod text;
 mod tools;
@@ -106,6 +107,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| browser::describe(&cx))
         .or_else(|| tools::describe(&cx))
         .or_else(|| misc::describe(&cx))
+        .or_else(|| remote::describe(&cx))
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))
 }

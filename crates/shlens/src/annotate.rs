@@ -135,8 +135,17 @@ fn command(cmd: &mut Command, io: &Io) {
             None => io.args_from_stdin = true,
         }
     }
+    let ssh = cmd
+        .argv
+        .first()
+        .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
     let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
     if let Some(op) = op.as_mut() {
+        // "run on `web1`:" is followed by the steps there: what is added comes first.
+        let colon = ssh && op.phrase.ends_with(':');
+        if colon {
+            op.phrase.pop();
+        }
         apply_output(cmd, &io, op);
         // `echo hi > f > g` writes to g, and creates (or empties) f too.
         for r in &cmd.redirects {
@@ -157,6 +166,13 @@ fn command(cmd: &mut Command, io: &Io) {
             }
         }
         op.phrase = ops::with_notes(std::mem::take(&mut op.phrase), &cmd.wrappers);
+        if colon {
+            op.phrase.push(':');
+        }
+        // A step on another machine says so in its short form too.
+        if let Some(note) = remote_note(cmd) {
+            op.short = format!("{} {note}", op.short);
+        }
         // An argument of several lines (a quoted string) must not break the phrase.
         for text in [&mut op.phrase, &mut op.short] {
             if text.contains('\n') {
@@ -176,6 +192,7 @@ fn command(cmd: &mut Command, io: &Io) {
         );
     }
     let each_found = cmd.inner.as_ref().and_then(|_| ops::find_each(cmd, &io));
+    let ssh_io = (ssh && cmd.inner.is_some()).then(|| remote_io(cmd, &io));
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
         let inner_io = if name == "find" {
@@ -184,6 +201,8 @@ fn command(cmd: &mut Command, io: &Io) {
                 found: each_found,
                 ..fresh(&io)
             }
+        } else if let Some(remote) = ssh_io {
+            remote
         } else {
             Io {
                 stdin: if matches!(io.stdin, Stdin::Text(_)) {
@@ -199,6 +218,101 @@ fn command(cmd: &mut Command, io: &Io) {
         };
         annotate(inner, &inner_io);
     }
+    if ssh
+        && cmd
+            .op
+            .as_ref()
+            .is_some_and(|o| o.category == Category::Send)
+        && let Some(inner) = cmd.inner.as_deref()
+        && only_reads_there(cmd, &io, inner)
+        && let Some(op) = cmd.op.as_mut()
+    {
+        op.category = Category::Fetch;
+    }
+}
+
+/// The note of the `ssh` wrapper of a command that runs on another machine ("on
+/// `web1`").
+fn remote_note(cmd: &Command) -> Option<&str> {
+    cmd.wrappers
+        .iter()
+        .find(|w| w.name == "ssh")
+        .and_then(|w| w.note.as_deref())
+}
+
+/// The io of the flow ssh runs there: its stdin is what ssh sends (a local file arrives
+/// as a stream; a heredoc that is the code, without a command, is not its input), and
+/// its output comes back through ssh: the local files of the ssh command are no files
+/// there.
+fn remote_io(cmd: &Command, io: &Io) -> Io {
+    let args = ops::remote::ssh_args(cmd.argv.get(1..).unwrap_or(&[]));
+    let stdin = match (&args, &io.stdin) {
+        (None, _) => Stdin::Terminal,
+        (Some(s), _) if s.no_stdin => Stdin::Terminal,
+        (Some(s), Stdin::Text(_)) if !s.has_command() => Stdin::Terminal,
+        (Some(_), Stdin::File(_)) => Stdin::Pipe,
+        (Some(_), other) => other.clone(),
+    };
+    Io {
+        stdin,
+        piped_out: io.piped_out,
+        ..fresh(io)
+    }
+}
+
+/// Whether ssh only reads there: no forwarding, nothing of this machine sent but the
+/// command, and every step there is known and reads only (no file written, also by a
+/// redirect).
+fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
+    let Some(s) = ops::remote::ssh_args(cmd.argv.get(1..).unwrap_or(&[])) else {
+        return false;
+    };
+    let sends_input = !s.no_stdin
+        && match &io.stdin {
+            Stdin::Terminal => false,
+            Stdin::Text(_) => s.has_command(),
+            Stdin::Pipe | Stdin::File(_) => true,
+        };
+    if sends_input || !s.forwards.is_empty() || s.other_forwards {
+        return false;
+    }
+    let mut stack = vec![inner];
+    while let Some(n) = stack.pop() {
+        match n {
+            Node::Opaque { .. } => return false,
+            Node::Command(c) => {
+                // A further `ssh` that only reads there is `fetch`.
+                let hop = c
+                    .argv
+                    .first()
+                    .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+                let reads = c.op.as_ref().is_some_and(|o| {
+                    (hop && o.category == Category::Fetch
+                        || matches!(
+                            o.category,
+                            Category::Read
+                                | Category::Search
+                                | Category::Find
+                                | Category::Transform
+                                | Category::Query
+                                | Category::Compare
+                                | Category::Print
+                                | Category::Navigate
+                        ))
+                        && !o
+                            .outputs
+                            .iter()
+                            .any(|t| matches!(t, Target::Path { .. } | Target::Matching(_)))
+                });
+                if !reads {
+                    return false;
+                }
+                stack.extend(n.children());
+            }
+            n => stack.extend(n.children()),
+        }
+    }
+    true
 }
 
 /// A default io that keeps what holds for the whole flow.

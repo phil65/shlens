@@ -24,7 +24,14 @@ pub(crate) struct Counters {
     /// Bytes of variable values put into words so far (see
     /// [`vars::SUBSTITUTION_BUDGET`]).
     pub substituted: std::cell::Cell<usize>,
+    /// Bytes of `ssh` command text parsed so far (see [`REMOTE_BUDGET`]).
+    pub remote: usize,
 }
+
+/// Bytes of the command text of `ssh` parsed as inner flows in one parse. Each hop of
+/// `ssh a ssh b …` parses the rest of the line again; past the budget the text stays
+/// as written (the command is described, not its steps).
+const REMOTE_BUDGET: usize = 64 << 10;
 
 pub(crate) struct Lower<'a, 'c> {
     src: &'a str,
@@ -701,6 +708,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 cmd.substitutions.extend(substitutions);
                 if cmd.inner.is_none() && cmd.embedded.is_none() {
                     self.specials(cmd);
+                } else {
+                    self.ssh_heredoc(cmd);
                 }
                 node
             } else if substitutions.is_empty() {
@@ -2383,14 +2392,20 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// Nested shell code and embedded code in other languages.
     fn specials(&mut self, cmd: &mut Command) {
-        let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
-            return;
-        };
         let heredoc = cmd
             .redirects
             .iter()
             .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
             .and_then(|r| r.target.clone());
+        self.specials_with(cmd, heredoc);
+    }
+
+    /// [`Lower::specials`] with the text the command reads on stdin, if it is given
+    /// (`heredoc`): its own heredoc, or the one `ssh` passes on to the command it runs.
+    fn specials_with(&mut self, cmd: &mut Command, heredoc: Option<Word>) {
+        let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
+            return;
+        };
         match name.as_str() {
             "sh" | "bash" | "zsh" | "dash" => {
                 let args = shell_args(&cmd.argv[1..]);
@@ -2452,8 +2467,130 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
             "find" => self.find_exec(cmd),
+            "ssh" => self.ssh(cmd, heredoc),
             _ => {}
         }
+    }
+
+    /// `ssh host CMD…`: ssh joins the command words with blanks and the shell there
+    /// parses the text again, an inner flow whose commands carry an `ssh` wrapper. With
+    /// no command, the login shell there reads its commands from stdin (`ssh host <<EOF`).
+    /// When the local shell expands something in the words that shlens doesn't know, the
+    /// text is not known: no inner flow.
+    fn ssh(&mut self, cmd: &mut Command, heredoc: Option<Word>) {
+        let Some(s) = crate::ops::remote::ssh_args(&cmd.argv[1..]) else {
+            return;
+        };
+        if s.mode != crate::ops::remote::SshMode::Connect {
+            return;
+        }
+        // Without `-n`, ssh sends its stdin to the command there.
+        let stdin = heredoc.filter(|_| !s.no_stdin);
+        let mut inner = if !s.has_command() {
+            match stdin {
+                Some(code) if !s.no_command && !code.dynamic => self.nested(&code, None),
+                _ => return,
+            }
+        } else {
+            let Some(code) = self.remote_command(s.command) else {
+                return;
+            };
+            if self.counters.remote + code.text.len() > REMOTE_BUDGET {
+                return;
+            }
+            self.counters.remote += code.text.len();
+            let mut node = self.nested(&code, None);
+            // One command there reads the heredoc: `ssh host 'bash -s' <<EOF`,
+            // `ssh host python3 - <<EOF`.
+            if let (Some(text), Node::Command(c)) = (stdin, &mut node)
+                && c.inner.is_none()
+                && c.embedded.is_none()
+            {
+                self.deeper(1 + STATEMENT, |l| l.specials_with(c, Some(text)));
+            }
+            node
+        };
+        let wrapper = Wrapper {
+            name: "ssh".into(),
+            args: s.own.to_vec(),
+            note: Some(crate::ops::remote::note(&s)),
+        };
+        mark_remote(&mut inner, &wrapper);
+        cmd.inner = Some(Box::new(inner));
+    }
+
+    /// A heredoc that reached an `ssh` command after it was built (`a && ssh host
+    /// 'bash -s' <<EOF`: a trailing redirect binds to the whole list).
+    fn ssh_heredoc(&mut self, cmd: &mut Command) {
+        if cmd.argv.first().map(|w| base_name(&w.text)) != Some("ssh") {
+            return;
+        }
+        let Some(Node::Command(c)) = cmd.inner.as_deref_mut() else {
+            return;
+        };
+        let Some(wrapper) = c.wrappers.first().filter(|w| w.name == "ssh").cloned() else {
+            return;
+        };
+        if c.inner.is_some() || c.embedded.is_some() {
+            return;
+        }
+        let heredoc = cmd
+            .redirects
+            .iter()
+            .find(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring))
+            .and_then(|r| r.target.clone());
+        let Some(s) = crate::ops::remote::ssh_args(&cmd.argv[1..]) else {
+            return;
+        };
+        let Some(text) = heredoc.filter(|_| !s.no_stdin) else {
+            return;
+        };
+        self.deeper(1 + STATEMENT, |l| l.specials_with(c, Some(text)));
+        if let Some(n) = c.inner.as_deref_mut() {
+            mark_remote(n, &wrapper);
+        }
+    }
+
+    /// The text `ssh` sends for its command words, as one word in the outer source;
+    /// `None` when the local shell expands something in them whose result is not known:
+    /// an unknown value or `$(…)`, a glob, a `~` (the home folder here; also inside a
+    /// known value, which bash expanded when it was assigned), or `$'…'` (escapes shlens
+    /// doesn't decode).
+    fn remote_command(&self, words: &[Word]) -> Option<Word> {
+        // In nested code that doesn't map onto the source, a word's own text is not
+        // there: decided by what the code may hold.
+        let fixed = self.fixed_span.is_some();
+        if fixed && (self.src.contains("$'") || self.src.contains("$\"")) {
+            return None;
+        }
+        for w in words {
+            if w.dynamic || w.glob || (fixed && w.text.contains('~')) {
+                return None;
+            }
+            if fixed {
+                continue;
+            }
+            let raw = self.between(
+                w.span.start.saturating_sub(self.offset),
+                w.span.end.saturating_sub(self.offset),
+            );
+            if raw.contains("$'") || raw.contains("$\"") {
+                return None;
+            }
+            if w.text.contains('~') && (raw.contains('$') || unquoted_tilde(raw)) {
+                return None;
+            }
+        }
+        let (first, last) = (words.first()?, words.last()?);
+        Some(Word {
+            text: crate::ops::remote::joined(words),
+            dynamic: false,
+            glob: false,
+            span: Span {
+                start: first.span.start,
+                end: last.span.end.max(first.span.start),
+            },
+        })
     }
 
     /// Parses shell code found inside a word or heredoc as a nested flow.
@@ -2736,6 +2873,76 @@ fn literal_value(text: &str, raw: &str) -> bool {
                 r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '{')
             })
     }
+}
+
+/// Puts the `ssh` wrapper in front of the wrappers of every command in `node`, the flow
+/// ssh runs on its host: in its nested code and `$(…)` too, except where a further `ssh`
+/// runs it elsewhere (those commands carry the wrapper of that host already).
+fn mark_remote(node: &mut Node, wrapper: &Wrapper) {
+    // A stack of our own: the flow is as deep as the depth budget lets it be.
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n {
+            Node::Command(c) => {
+                if c.wrappers.iter().any(|w| w.name == "ssh") {
+                    continue;
+                }
+                c.wrappers.insert(0, wrapper.clone());
+                stack.extend(c.inner.as_deref_mut());
+                stack.extend(c.substitutions.iter_mut());
+            }
+            Node::Seq { items, .. } => stack.extend(items.iter_mut()),
+            Node::Pipeline { stages, .. } => stack.extend(stages.iter_mut()),
+            Node::And { left, right, .. } | Node::Or { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Node::Subshell { body, .. }
+            | Node::Group { body, .. }
+            | Node::FunctionDef { body, .. }
+            | Node::Background { body, .. } => stack.push(body),
+            Node::Loop {
+                condition, body, ..
+            } => {
+                stack.extend(condition.as_deref_mut());
+                stack.push(body);
+            }
+            Node::If {
+                branches,
+                else_body,
+                ..
+            } => {
+                for b in branches {
+                    stack.push(&mut b.condition);
+                    stack.push(&mut b.body);
+                }
+                stack.extend(else_body.as_deref_mut());
+            }
+            Node::Case { arms, .. } => {
+                stack.extend(arms.iter_mut().filter_map(|a| a.body.as_mut()))
+            }
+            Node::Opaque { .. } => {}
+        }
+    }
+}
+
+/// Whether a word as written has a `~` outside quotes (the local shell may expand it to
+/// the home folder here).
+fn unquoted_tilde(raw: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\\') | (Some('"'), '\\') => {
+                chars.next();
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '~') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The command whose redirects a trailing redirect becomes (see [`attach_redirects`]).
@@ -3565,7 +3772,7 @@ pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
 }
 
 /// Removes `xargs`, `timeout`, `time`, `env`, `nice`, `nohup`, `exec`, `command`,
-/// `builtin`, `sudo` from the front of argv, recording them in `wrappers`.
+/// `builtin`, `sudo`, `sshpass` from the front of argv, recording them in `wrappers`.
 pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
     loop {
         let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
@@ -3614,6 +3821,8 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                 skip_flags(args, &[])
             }
             "sudo" | "doas" => skip_flags(args, SUDO_VALUE_FLAGS),
+            // `sshpass -p PASS ssh …` (`man sshpass`): types the password for the command.
+            "sshpass" => skip_flags(args, &["-p", "-f", "-d", "-P"]),
             "env" => {
                 let mut i = 0;
                 while i < args.len() {

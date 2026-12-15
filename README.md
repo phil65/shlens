@@ -36,7 +36,7 @@ every command. Everything else is derived from it:
 | `flow` (tree) | the structure: sequence, `&&` / `\|\|`, pipelines, loops, subshells, with spans | exact rendering, tooling |
 | `steps()` | flat list of commands, each with its operation, its condition ("then", "if ① fails", "reads the output of …") and the blocks around it (loop, branch, subshell, `$(…)`) | chat UIs: one row per step |
 | `graph()` | data flow: steps as nodes, edges for pipes, files (written by one step, read by a later one), `$(…)` and `find -exec` | visualising where data goes |
-| `files()` | files and folders read / written / deleted, resolved against each step's working directory; entries deleted inside a folder that stays (`find out -name '*.png' -delete`, `rm build/*.log`) as the folder with its filter | ACP `locations`, "touched files" lists |
+| `files()` | files and folders of this machine read / written / deleted, resolved against each step's working directory; entries deleted inside a folder that stays (`find out -name '*.png' -delete`, `rm build/*.log`) as the folder with its filter; nothing of what runs on another machine (`ssh host '…'`) | ACP `locations`, "touched files" lists |
 | `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
 | `render()` | the text tree shown above | CLI, logs, hooks |
 | `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs | Markdown, docs, chat UIs that render Mermaid |
@@ -86,7 +86,8 @@ A value is known after a plain assignment (also `export`, `local`, `declare`,
   it, and it may assign);
 - inside a loop that may change how a later round reads values (it defines a function,
   sets an attribute, uses `trap`, `eval` or `read "$V"`), inside a function body (it
-  runs when called) and in code run by another shell (`sh -c '…'`); a subshell,
+  runs when called) and in code run by another shell (`sh -c '…'`, `ssh host '…'`,
+  where a value set outside is not known and one set inside stays there); a subshell,
   pipeline stage, `$(…)` or background job sees the values, but what it sets stays
   there;
 - unquoted, when the value would be split or globbed (`P='a b'; rm $P`) or `IFS` was
@@ -208,7 +209,11 @@ Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exe
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python
 version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").
-`sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows. Unknown commands
+`sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows, and so is
+`ssh host '…'`: the text the shell there parses, with each step marked as running there
+("delete cache (with everything inside), on `web1`"; a wrapper named `ssh`). Its paths are
+not files of this machine: `files()` leaves them out (see
+[Operations](https://phil65.github.io/shlens/operations/#ssh)). Unknown commands
 keep their argv and no operation (shown as "run `mytool status`"); when a redirect names a file
 (`mytool status > out.txt`), they get an operation with that file as output. Code in heredocs
 and `python -c` is kept as embedded code with its language. `git` is described per

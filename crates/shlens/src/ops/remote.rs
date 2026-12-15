@@ -1,0 +1,490 @@
+//! `ssh`: commands that run on another machine.
+//!
+//! `ssh host CMD…` joins its command words with blanks and the shell on the host parses
+//! the result again: [`crate::parse`] lowers that text as an inner flow, and every command
+//! in it carries an `ssh` wrapper (its args: ssh's options and the destination; its note:
+//! "on `host`"). Paths there are not files of this machine: the files view leaves them
+//! out. The option table follows `man ssh` (OpenSSH 10.2); an option not in
+//! it, or one that runs a command of its own (`-o ProxyCommand=…`), leaves the command
+//! unknown.
+
+use super::{Cx, OpExt, Stdin, list, op, q, trunc};
+use crate::ir::{Category, Details, Operation, Target, Word};
+
+pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    match cx.name {
+        "ssh" => ssh(cx),
+        _ => None,
+    }
+}
+
+/// The options of `ssh` that take a value, and those that don't (`man ssh`). `-O`, `-W`,
+/// `-w` (control commands, stdio and tunnel forwarding) and `-s` (a subsystem instead of
+/// a command) are left out: not described.
+const SSH_VALUE: &str = "BbcDEeFIiJLlmopPQRS";
+const SSH_SWITCHES: &str = "46AaCfGgKkMNnqTtVvXxYy";
+
+/// `-o` keywords (`man ssh`) that change nothing about what runs where. Not in it: the
+/// ones that run a command here or there (`ProxyCommand`, `LocalCommand` and
+/// `PermitLocalCommand`, `KnownHostsCommand`, `RemoteCommand`), `Include` (a file of
+/// further options), `Tunnel`, and those read by [`SshArgs::config`].
+const SSH_CONFIG: &[&str] = &[
+    "addkeystoagent",
+    "addressfamily",
+    "batchmode",
+    "bindaddress",
+    "bindinterface",
+    "casignaturealgorithms",
+    "canonicaldomains",
+    "canonicalizefallbacklocal",
+    "canonicalizehostname",
+    "canonicalizemaxdots",
+    "canonicalizepermittedcnames",
+    "certificatefile",
+    "channeltimeout",
+    "checkhostip",
+    "ciphers",
+    "clearallforwardings",
+    "compression",
+    "connecttimeout",
+    "connectionattempts",
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "enableescapecommandline",
+    "enablesshkeysign",
+    "escapechar",
+    "exitonforwardfailure",
+    "fingerprinthash",
+    "forwardagent",
+    "forwardx11",
+    "forwardx11timeout",
+    "forwardx11trusted",
+    "gssapiauthentication",
+    "gssapikeyexchange",
+    "gssapiclientidentity",
+    "gssapidelegatecredentials",
+    "gssapikexalgorithms",
+    "gssapirenewalforcesrekey",
+    "gssapiserveridentity",
+    "gssapitrustdns",
+    "gatewayports",
+    "globalknownhostsfile",
+    "hashknownhosts",
+    "hostkeyalgorithms",
+    "hostkeyalias",
+    "hostbasedacceptedalgorithms",
+    "hostbasedauthentication",
+    "hostname",
+    "ipqos",
+    "identitiesonly",
+    "identityagent",
+    "identityfile",
+    "ignoreunknown",
+    "kbdinteractiveauthentication",
+    "kbdinteractivedevices",
+    "kexalgorithms",
+    "loglevel",
+    "logverbose",
+    "macs",
+    "nohostauthenticationforlocalhost",
+    "numberofpasswordprompts",
+    "obscurekeystroketiming",
+    "pkcs11provider",
+    "passwordauthentication",
+    "permitremoteopen",
+    "port",
+    "preferredauthentications",
+    "proxyjump",
+    "proxyusefdpass",
+    "pubkeyacceptedalgorithms",
+    "pubkeyauthentication",
+    "rekeylimit",
+    "requesttty",
+    "requiredrsasize",
+    "revokedhostkeys",
+    "securitykeyprovider",
+    "sendenv",
+    "serveralivecountmax",
+    "serveraliveinterval",
+    "setenv",
+    "streamlocalbindmask",
+    "streamlocalbindunlink",
+    "stricthostkeychecking",
+    "syslogfacility",
+    "tcpkeepalive",
+    "tag",
+    "tunneldevice",
+    "updatehostkeys",
+    "user",
+    "userknownhostsfile",
+    "verifyhostkeydns",
+    "visualhostkey",
+    "xauthlocation",
+];
+
+/// What ssh does besides connecting: print something and exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SshMode {
+    Connect,
+    /// `-G`: print the configuration for the destination.
+    Config,
+    /// `-V`
+    Version,
+    /// `-Q what`
+    Query,
+}
+
+/// The arguments of `ssh`, read with its option table.
+pub(crate) struct SshArgs<'a> {
+    pub mode: SshMode,
+    /// The words before the command: options and the destination (the wrapper's args).
+    pub own: &'a [Word],
+    pub destination: Option<&'a Word>,
+    /// The words ssh joins into the command it runs there.
+    pub command: &'a [Word],
+    /// `-n`, `-f`: the command there doesn't get this command's stdin.
+    pub no_stdin: bool,
+    /// `-f`: ssh goes to the background.
+    pub background: bool,
+    /// `-N`: no command, forwarding only.
+    pub no_command: bool,
+    /// `-L`, `-R`, `-D` with their values.
+    pub forwards: Vec<(char, String)>,
+    /// Forwarding set up by `-o LocalForward=…` & co.
+    pub other_forwards: bool,
+    /// `-Q`: what to list.
+    pub query: Option<&'a Word>,
+}
+
+impl SshArgs<'_> {
+    fn new() -> Self {
+        SshArgs {
+            mode: SshMode::Connect,
+            own: &[],
+            destination: None,
+            command: &[],
+            no_stdin: false,
+            background: false,
+            no_command: false,
+            forwards: Vec::new(),
+            other_forwards: false,
+            query: None,
+        }
+    }
+
+    /// Reads an `-o` value; `false` when it is not one shlens can describe.
+    fn config(&mut self, value: &str) -> bool {
+        let value = value.trim();
+        let (key, rest) = value
+            .split_once(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or((value, ""));
+        let key = key.to_ascii_lowercase();
+        let rest = rest.trim_start_matches(|c: char| c == '=' || c.is_whitespace());
+        let yes = || match rest.to_ascii_lowercase().as_str() {
+            "yes" | "true" => Some(true),
+            "no" | "false" => Some(false),
+            _ => None,
+        };
+        match key.as_str() {
+            "stdinnull" => match yes() {
+                Some(v) => self.no_stdin |= v,
+                None => return false,
+            },
+            "forkafterauthentication" => match yes() {
+                Some(v) => {
+                    self.background |= v;
+                    self.no_stdin |= v;
+                }
+                None => return false,
+            },
+            "sessiontype" => match rest.to_ascii_lowercase().as_str() {
+                "none" => self.no_command = true,
+                "default" => {}
+                _ => return false,
+            },
+            "localforward" | "remoteforward" | "dynamicforward" => self.other_forwards = true,
+            k => return SSH_CONFIG.contains(&k),
+        }
+        true
+    }
+
+    /// Whether ssh runs a command there (an empty command string is a login shell).
+    pub(crate) fn has_command(&self) -> bool {
+        self.command.iter().any(|w| !w.text.is_empty()) || self.command.len() > 1
+    }
+
+    /// The destination as shown: "`web1`".
+    pub(crate) fn host(&self) -> String {
+        q(self.destination.map_or("", |d| d.text.as_str()))
+    }
+}
+
+/// Reads `ssh [options] destination [options] [command [argument …]]`; `None` for an
+/// option shlens doesn't know, a missing value, a word before the command that is only
+/// known at runtime (it may be several words, or an option), or no destination.
+pub(crate) fn ssh_args(args: &[Word]) -> Option<SshArgs<'_>> {
+    let mut out = SshArgs::new();
+    let mut i = 0;
+    let mut terminated = false;
+    loop {
+        // Options; after the destination ssh reads options again, up to the first word
+        // that is none (or `--`).
+        while let Some(w) = args.get(i) {
+            let t = w.text.as_str();
+            // A word only known at runtime may be an option, or several words; it is the
+            // command when it starts with something written out that is none.
+            if w.dynamic && (out.destination.is_none() || t.starts_with(['$', '`', '-', '<'])) {
+                return None;
+            }
+            if terminated || t == "-" || !t.starts_with('-') {
+                break;
+            }
+            i += 1;
+            if t == "--" {
+                terminated = true;
+                break;
+            }
+            let cluster = &t[1..];
+            for (pos, c) in cluster.char_indices() {
+                if SSH_SWITCHES.contains(c) {
+                    match c {
+                        'n' => out.no_stdin = true,
+                        'f' => {
+                            out.background = true;
+                            out.no_stdin = true;
+                        }
+                        'N' => out.no_command = true,
+                        'G' if out.mode == SshMode::Connect => out.mode = SshMode::Config,
+                        'V' => out.mode = SshMode::Version,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if !SSH_VALUE.contains(c) {
+                    return None;
+                }
+                let rest = &cluster[pos + c.len_utf8()..];
+                let value = if rest.is_empty() {
+                    i += 1;
+                    let v = args.get(i - 1)?;
+                    if v.dynamic {
+                        return None;
+                    }
+                    v
+                } else {
+                    w
+                };
+                let text = if rest.is_empty() {
+                    value.text.as_str()
+                } else {
+                    rest
+                };
+                match c {
+                    'o' if !out.config(text) => return None,
+                    'L' | 'R' | 'D' => out.forwards.push((c, text.to_string())),
+                    'Q' => {
+                        out.mode = SshMode::Query;
+                        out.query = Some(value);
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+        if out.destination.is_some() || matches!(out.mode, SshMode::Version | SshMode::Query) {
+            break;
+        }
+        let d = args.get(i)?;
+        if d.dynamic || d.text.is_empty() {
+            return None;
+        }
+        out.destination = Some(d);
+        i += 1;
+        if terminated {
+            break;
+        }
+    }
+    out.own = &args[..i.min(args.len())];
+    out.command = args.get(i..).unwrap_or(&[]);
+    // `-N` opens no session: a command given with it doesn't run. `-f` without a
+    // command (or `-N`) is an error.
+    if out.no_command && out.has_command()
+        || out.background && !out.no_command && !out.has_command()
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// The command text ssh sends: its command words joined with blanks.
+pub(crate) fn joined(words: &[Word]) -> String {
+    words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The note of a command that runs on the destination: "on `web1`".
+pub(crate) fn note(s: &SshArgs) -> String {
+    format!("on {}", s.host())
+}
+
+fn ssh(cx: &Cx) -> Option<Operation> {
+    let s = ssh_args(cx.args)?;
+    let host = s.host();
+    match s.mode {
+        SshMode::Version => {
+            return Some(
+                op(Category::Print, "print the ssh version", "ssh version")
+                    .outputs(vec![Target::Stdout]),
+            );
+        }
+        SshMode::Query => {
+            let what = s.query.map_or(String::new(), |w| q(&w.text));
+            return Some(
+                op(
+                    Category::Print,
+                    &format!("list the {what} values ssh supports"),
+                    "ssh query",
+                )
+                .outputs(vec![Target::Stdout]),
+            );
+        }
+        SshMode::Config => {
+            return Some(
+                op(
+                    Category::Print,
+                    &format!("print the ssh configuration for {host}"),
+                    "ssh config",
+                )
+                .outputs(vec![Target::Stdout]),
+            );
+        }
+        SshMode::Connect => {}
+    }
+    let forwards = list(
+        s.forwards
+            .iter()
+            .map(|(k, t)| forward(*k, t, &host, true))
+            .collect(),
+    );
+    let stdin = !s.no_stdin;
+    let mut inputs = Vec::new();
+    let command = joined(s.command);
+    let short = format!("ssh {host}");
+    let mut phrase = if s.has_command() {
+        // The command string, parsed as an inner flow when its text is known.
+        let mut p = match cx.cmd.inner {
+            Some(_) => format!("run on {host}"),
+            None => format!("run {} on {host}", q(&command)),
+        };
+        if !forwards.is_empty() {
+            p.push_str(&format!(", {forwards}"));
+        }
+        if stdin && let Stdin::File(f) = &cx.io.stdin {
+            p.push_str(&format!(", input from {}", super::file_name(f)));
+            inputs.push(cx.redirect_target(f));
+        }
+        p
+    } else if s.no_command {
+        if forwards.is_empty() {
+            format!("connect to {host} without running a command")
+        } else {
+            forwards_alone(&s, &host)
+        }
+    } else {
+        // No command: the login shell there reads its commands from stdin.
+        let mut p = match (&cx.io.stdin, cx.cmd.inner.is_some()) {
+            (_, true) if stdin => format!("run on {host}"),
+            (Stdin::Text(_), _) if stdin => format!("run shell code from the given text on {host}"),
+            (Stdin::Pipe, _) if stdin => format!("run shell code from the input on {host}"),
+            (Stdin::File(f), _) if stdin => {
+                inputs.push(cx.redirect_target(f));
+                format!("run the commands in {} on {host}", super::file_name(f))
+            }
+            _ => format!("open a shell on {host}"),
+        };
+        if !forwards.is_empty() {
+            p.push_str(&format!(", {forwards}"));
+        }
+        p
+    };
+    if s.background {
+        phrase.push_str(", in the background");
+    }
+    // Followed by the steps that run there.
+    if cx.cmd.inner.is_some() {
+        phrase.push(':');
+    }
+    let source = match &cx.io.stdin {
+        _ if s.has_command() => Some(command),
+        Stdin::Text(t) if stdin => Some(t.text.clone()),
+        _ => None,
+    };
+    let mut o = op(Category::Send, &phrase, &trunc(&short, 60)).inputs(inputs);
+    if source.is_some() {
+        o = o.details(Details::Code {
+            language: "bash".into(),
+            source,
+        });
+    }
+    Some(o)
+}
+
+/// `-N` with forwards: the forwards are what it does.
+fn forwards_alone(s: &SshArgs, host: &str) -> String {
+    let parts: Vec<String> = s
+        .forwards
+        .iter()
+        .map(|(k, t)| forward(*k, t, host, false))
+        .collect();
+    // "forward local port 8080 to `x:80` via `web1`": the host is named once, at the end
+    // of the local forwards (a remote forward names it itself).
+    list(
+        parts
+            .into_iter()
+            .zip(&s.forwards)
+            .map(|(p, (k, _))| match k {
+                'R' => p,
+                _ => format!("{p} via {host}"),
+            })
+            .collect(),
+    )
+}
+
+/// One forward as a phrase (without "via host" for `-L` / `-D`): "forward local port
+/// 8080 to `localhost:80`", "forward port 9000 of `web1` to `localhost:3000`"; `along`:
+/// as it reads after what ssh does besides ("forwarding …", "with a SOCKS proxy …").
+fn forward(kind: char, text: &str, host: &str, along: bool) -> String {
+    let verb = if along { "forwarding" } else { "forward" };
+    let parts: Vec<&str> = text.split(':').collect();
+    // `[bind:]port:host:hostport`; a port is digits.
+    let port_at = |i: usize| {
+        parts
+            .get(i)
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let (port, target) = match parts.len() {
+        3 if port_at(0) => (parts[0], format!("{}:{}", parts[1], parts[2])),
+        4 if port_at(1) => (parts[1], format!("{}:{}", parts[2], parts[3])),
+        1 if port_at(0) => (parts[0], String::new()),
+        2 if port_at(1) => (parts[1], String::new()),
+        _ => ("", String::new()),
+    };
+    match kind {
+        'D' if !port.is_empty() && target.is_empty() => {
+            let open = if along { "with" } else { "open" };
+            format!("{open} a SOCKS proxy on local port {port}")
+        }
+        'L' if !port.is_empty() && !target.is_empty() => {
+            format!("{verb} local port {port} to {}", q(&target))
+        }
+        'R' if !port.is_empty() && !target.is_empty() => {
+            format!("{verb} port {port} of {host} to {}", q(&target))
+        }
+        'R' => format!("{verb} {} from {host}", q(text)),
+        _ => format!("{verb} {}", q(text)),
+    }
+}

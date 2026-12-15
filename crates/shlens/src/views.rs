@@ -65,13 +65,38 @@ impl Step {
         match &self.op {
             Some(op) => op.short.clone(),
             None if self.opaque => "…".into(),
-            None => ops::unknown_short(&self.argv_refs()),
+            None => match remote(self) {
+                Some(w) => format!(
+                    "{} {}",
+                    ops::unknown_short(&self.argv_refs()),
+                    w.note.as_deref().unwrap_or("")
+                ),
+                None => ops::unknown_short(&self.argv_refs()),
+            },
         }
     }
 
     fn argv_refs(&self) -> Vec<&str> {
         self.argv.iter().map(String::as_str).collect()
     }
+}
+
+/// The `ssh` wrapper of a step that runs on another machine (in the flow `ssh host '…'`
+/// runs there): its paths are not files of this machine.
+pub(crate) fn remote(s: &Step) -> Option<&Wrapper> {
+    s.wrappers.iter().find(|w| w.name == "ssh")
+}
+
+/// The machine a step's paths are on: "" for this one, ssh's options and destination
+/// for another.
+fn machine(s: &Step) -> String {
+    remote(s).map_or(String::new(), |w| {
+        w.args
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\0")
+    })
 }
 
 /// The phrase of a part shlens could not parse.
@@ -667,7 +692,11 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
             v.push(p.to_string());
         }
     };
-    for s in steps.iter().filter(|s| !in_function(s)) {
+    // Steps on another machine touch no files of this one.
+    for s in steps
+        .iter()
+        .filter(|s| !in_function(s) && remote(s).is_none())
+    {
         let Some(op) = &s.op else { continue };
         let paths = |ts: &[Target]| -> Vec<String> {
             ts.iter()
@@ -799,8 +828,10 @@ pub enum EdgeKind {
 
 pub(crate) fn graph(steps: &[Step]) -> Graph {
     let mut g = Graph::default();
-    let mut writers: HashMap<String, usize> = HashMap::new();
+    // A file by the machine it is on and its path.
+    let mut writers: HashMap<(String, String), usize> = HashMap::new();
     for s in steps.iter().filter(|s| !s.opaque) {
+        let machine = machine(s);
         g.nodes.push(GraphNode {
             id: s.id,
             group: s.group,
@@ -820,7 +851,7 @@ pub(crate) fn graph(steps: &[Step]) -> Graph {
             let mut seen = BTreeSet::new();
             for t in &op.inputs {
                 if let Target::Path { resolved, .. } = t
-                    && let Some(&from) = writers.get(resolved)
+                    && let Some(&from) = writers.get(&(machine.clone(), resolved.clone()))
                     && from != s.id
                     && seen.insert(resolved.clone())
                 {
@@ -836,7 +867,7 @@ pub(crate) fn graph(steps: &[Step]) -> Graph {
                 if let Target::Path { resolved, .. } = t
                     && op.category != Category::Delete
                 {
-                    writers.insert(resolved.clone(), s.id);
+                    writers.insert((machine.clone(), resolved.clone()), s.id);
                 }
             }
         }
@@ -878,7 +909,26 @@ pub(crate) fn summary(steps: &[Step]) -> String {
         s.op.as_ref()
             .is_some_and(|o| o.category == Category::Navigate)
     });
+    // A step that runs code on another machine, when the steps there say what (and
+    // where) it is.
+    let hops: BTreeSet<usize> = steps
+        .iter()
+        .filter(|s| remote(s).is_some())
+        .flat_map(|s| {
+            s.blocks.iter().filter_map(|b| match b {
+                Block::Inner { of, .. } => Some(*of),
+                _ => None,
+            })
+        })
+        .collect();
     for s in steps.iter().filter(|s| !in_function(s)) {
+        if hops.contains(&s.id)
+            && s.argv
+                .first()
+                .is_some_and(|a| crate::parse::base_name(a) == "ssh")
+        {
+            continue;
+        }
         if !only_navigation
             && s.op
                 .as_ref()

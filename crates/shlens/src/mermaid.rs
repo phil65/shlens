@@ -309,13 +309,21 @@ impl Builder<'_> {
         self.declare(&id, line);
         if let Some(inner) = &cmd.inner {
             let f = self.node(inner);
+            // The code `ssh` runs is on its host.
+            let host = cmd
+                .name()
+                .filter(|n| crate::parse::base_name(n) == "ssh")
+                .and_then(|_| crate::ops::remote::ssh_args(&cmd.argv[1..]))
+                .map(|s| crate::ops::remote::note(&s));
             let label = if cmd.name() == Some("find") {
-                "for each found file"
+                "for each found file".to_string()
+            } else if let Some(note) = host {
+                format!("runs {note}")
             } else {
-                "runs"
+                "runs".to_string()
             };
             if let Some(entry) = &f.entry {
-                self.edge(&id, entry, Arrow::Normal, Some(label));
+                self.edge(&id, entry, Arrow::Normal, Some(&label));
             }
         }
         for s in &cmd.substitutions {

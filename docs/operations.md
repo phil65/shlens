@@ -219,6 +219,56 @@ cp` (read when copying into the container, written when copying out), `save -o`,
 -i`, and Compose's `-f` and `--env-file`. Compose (`docker compose`, `docker-compose`)
 names the services ("restart the service `web`"; without names "the services").
 
+## ssh
+
+`ssh host CMD…` joins its command words with blanks, and the shell on the host parses the
+text again: shlens does the same and describes the result as a flow on the host, one step
+per command, under the `ssh` step ("run on `web1`:"). Every step there carries a wrapper
+named `ssh` (its `args`: ssh's options and the destination; its `note`: "on `web1`"), so
+its phrase and short form say where it runs ("delete cache (with everything inside), on
+`web1`"). The steps there keep their own categories; the `ssh` step is `fetch` when every
+step there is known and only reads (`read`, `search`, `find`, `transform`, `query`,
+`compare`, `print`, `navigate`, no file written) and nothing of this machine is sent
+(no input, no forwarding), else `send`.
+
+| Command | Category | Example |
+|---|---|---|
+| `ssh host 'CMD'`, `ssh host CMD ARG…` | `send` / `fetch` | `ssh web1 'cd /srv/app && rm -rf cache'`: "run on `web1`:", then "go to /srv/app, on `web1`" and "delete cache (with everything inside), on `web1`" |
+| `ssh host "… $UNKNOWN …"`, `ssh host ls *.log` | `send` | "run `rm -rf $DIR/cache` on `web1`": what the local shell expands is not known, so neither is the text there |
+| `ssh host 'bash -s' <<EOF`, `ssh host <<EOF`, `ssh host python3 - <<EOF` | `send` / `fetch` | the heredoc is code there (the program of the shell or interpreter, or of the login shell without a command) |
+| `ssh host < script.sh`, `… \| ssh host` | `send` | "run the commands in script.sh on `web1`", "run shell code from the input on `web1`" |
+| `ssh host` | `send` | "open a shell on `web1`" |
+| `ssh -N -L 8080:localhost:80 host`, `-R`, `-D` | `send` | "forward local port 8080 to `localhost:80` via `web1`", "open a SOCKS proxy on local port 1080 via `web1`" |
+| `ssh -G host`, `ssh -V`, `ssh -Q what` | `print` | "print the ssh configuration for `web1`" |
+
+What runs where:
+
+- The local shell expands first: in `ssh web1 "rm -rf $DIR/cache"` and `ssh web1 rm $DIR`,
+  `$DIR` is the local variable (its known value is used), in `ssh web1 'rm -rf $DIR'` the
+  remote one (not known: the flow there starts without values, and what it sets stays
+  there). An unquoted glob or `~`, `$(…)`, an unknown value, `$'…'`, or a known value
+  holding a `~` (bash expanded it when it was assigned) make the text unknown: the
+  command is quoted in one step, not parsed. The local quotes are gone there: `ssh web1
+  rm -rf "a b"` deletes `a` and `b`.
+- Redirects and pipes of the `ssh` command are local (`> out.txt` is written here,
+  `< local.txt` read here); the steps there get what ssh sends as their input (`-n` and
+  `-f` send none) and no local files.
+- Paths there are no files of this machine: `files()` leaves out every step with the `ssh`
+  wrapper, their paths are not resolved against the local working directory (the flow
+  there starts in an unknown folder, the home folder there, and follows its own `cd`), and
+  the graph links files only between steps on the same machine.
+- Options follow `man ssh` (OpenSSH 10.2), before and after the destination, up to the
+  first word that is none (or `--`). An unknown option, a missing value, a word before the
+  command that is only known at runtime (`ssh $OPTS host`, `ssh "$HOST" …`), `-s`
+  (subsystem), `-O`, `-W`, `-w`, `-N` with a command (which doesn't run) or `-f` without
+  one (an error), and the `-o` keywords that run a command here or there
+  (`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `KnownHostsCommand`,
+  `RemoteCommand`) or read more options (`Include`) leave the command unknown.
+- `sshpass -p … ssh …` is a wrapper; a further hop (`ssh bastion ssh web1 '…'`) is
+  parsed again, its steps run on the last host. Each hop parses the rest of the line
+  again: past 64 KiB of such text in one command, the command is quoted, not parsed.
+- `scp`, `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
+
 ## Media
 
 | Tools | Category | Example |

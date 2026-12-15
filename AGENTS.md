@@ -18,12 +18,16 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
 - `crates/shlens/` — the library:
   - `parse.rs` — tree-sitter-bash tree → IR (`ir.rs`): structure, working directory,
     wrapper unwrapping (`xargs`, `timeout`, `env`, …), nested code (`sh -c`, `bash <<EOF`,
-    `find -exec`), and fixes for tree-sitter-bash quirks (see below).
+    `find -exec`, `ssh host '…'`), and fixes for tree-sitter-bash quirks (see below).
+    The flow `ssh` runs is on another machine: every command in it gets a wrapper named
+    `ssh` (`mark_remote`), which the views check (`views::remote`: no files, file edges
+    only between steps on the same machine); no IR field says "remote".
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
     heredoc) and stdout (pipe, `> file`).
   - `ops/` — the operation registry: `text.rs` (read, search, sed/awk, sort & co,
     jq/yq/xan/sqlite3), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
-    sh, cd/export, test, …). `Args::parse` is the shared GNU-style option parser.
+    sh, cd/export, test, …), `remote.rs` (ssh; `ssh_args` is shared with
+    `parse.rs` and `annotate.rs`). `Args::parse` is the shared GNU-style option parser.
   - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree; `mermaid.rs` —
     the Mermaid flowchart (`tests/mermaid.rs` parses and lays out every snapshot with the
     `merman` dev-dependency).

@@ -129,6 +129,23 @@ pub fn deep_shapes() -> Vec<String> {
         format!("{}a", "time ".repeat(n)),
         format!("{}x", "eval ".repeat(n)),
         format!("{}x", "ssh host ".repeat(n)),
+        // ssh runs its words as code on the host, with heredocs as its input.
+        requote(7, |code| format!("ssh -o BatchMode=yes deploy@host {code}")),
+        requote(7, |code| format!("ssh host \"sudo sh -c {code}\"")),
+        format!("{}x", "ssh -t -p 22 host -- ".repeat(n)),
+        format!("{}x", "sshpass -p pw ssh host ".repeat(n)),
+        format!("ssh host 'bash -s' <<'EOF'\n{}\nEOF", nest("( ", " )", n)),
+        format!("ssh host <<'EOF'\n{}\nEOF", chain(n, " && ")),
+        format!(
+            "ssh host <<'EOF'\n{}\nEOF",
+            nest("ssh h2 'bash -s' <<'X'\n", "\nX", 40)
+        ),
+        format!(
+            "{} && ssh host 'bash -s' <<'EOF'\n{}\nEOF",
+            chain(100, " && "),
+            nest("{ ", "; }", n)
+        ),
+        format!("ssh host {}", nest("\"$(echo ", ")\"", n)),
         format!("{}x", "bash -c ".repeat(n)),
         format!("{} && sh -c '{}'", chain(100, " && "), chain(200, " && ")),
         format!(
