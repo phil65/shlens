@@ -355,6 +355,9 @@ fn double_angle_brackets_that_are_no_heredoc() {
         "echo '<<A' \"<<A\" \\<<A\necho next",
         "echo hi # <<A\necho next",
         "cat <<< x\necho next",
+        "echo $[1<<2] \"$((1<<2))\"\necho next",
+        "echo ${x:1<<2}\necho next",
+        "for ((i=1<<1; i<3; i++)); do echo $i; done\necho next",
     ] {
         let all = argvs(cmd);
         assert_eq!(all.last().unwrap(), &["echo", "next"], "{cmd:?}");
@@ -387,5 +390,150 @@ fn spans_after_a_heredoc_with_wide_characters() {
             chars[a..b].iter().collect::<String>(),
             s["text"].as_str().unwrap()
         );
+    }
+}
+
+// ------------------------------------------------- review findings
+
+fn deleted(cmd: &str) -> Vec<String> {
+    shlens::parse(cmd).files().deleted
+}
+
+#[test]
+fn an_unquoted_body_is_matched_after_joining_continued_lines() {
+    // bash 5.2: `E\` and `OF` join to the delimiter, `rm x` runs.
+    let cmd = "cat <<EOF\nE\\\nOF\nrm x\nEOF";
+    assert_eq!(deleted(cmd), ["x"]);
+    assert_eq!(heredoc(&shlens::parse(cmd), "cat"), "");
+}
+
+#[test]
+fn backticks_end_at_the_next_backtick() {
+    // A `#` inside does not hide the closing backtick.
+    let cmd = "cat <<EOF\n`echo #` `rm x`\nEOF";
+    assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo"], vec!["rm", "x"]]);
+    assert!(shlens::parse(cmd).complete);
+    // The backtick ends before the delimiter: bash warns, the body is cut short, and
+    // what follows the backtick runs.
+    let cmd = "x=`cat <<EOF\nhi\nfoo` ; rm x\nEOF";
+    let flow = shlens::parse(cmd);
+    assert!(!flow.complete);
+    assert_eq!(flow.files().deleted, ["x"]);
+    // A heredoc in backticks never reads the lines after them.
+    let cmd = "echo `cat <<EOF`\nrm x\nEOF";
+    let flow = shlens::parse(cmd);
+    assert!(!flow.complete);
+    assert_eq!(flow.files().deleted, ["x"]);
+    // `\"` in backticks in double quotes: no heredoc in bash; not cut out here.
+    // tree-sitter-bash reads that one wrongly too: not complete.
+    let cmd = "echo \"`echo \\\" <<EOF \\\"`\"\nrm x\nEOF";
+    let flow = shlens::parse(cmd);
+    assert!(flow.files().deleted == ["x"] || !flow.complete);
+}
+
+#[test]
+fn a_double_parenthesis_that_is_a_subshell_in_a_substitution() {
+    // `$((` is arithmetic only when its `((` closes with `))`.
+    let cmd = "cat <<EOF\n$((rm x); true)\nEOF";
+    assert_eq!(deleted(cmd), ["x"]);
+    // No heredoc is found; tree-sitter-bash reads `$((true); true)` and `((true) && …)`
+    // as arithmetic: not complete, nothing cut out.
+    let cmd = "x=$((true); true)\necho '))\"'\necho \" <<EOF \"\"\nrm x\nEOF";
+    let flow = shlens::parse(cmd);
+    assert!(flow.files().deleted == ["x"] || !flow.complete);
+    let cmd = "((true) && rm x)\ncat <<E\nEach\nE";
+    let flow = shlens::parse(cmd);
+    assert!(flow.files().deleted == ["x"] || !flow.complete);
+    assert_eq!(heredoc(&shlens::parse(cmd), "cat"), "Each\n");
+}
+
+#[test]
+fn a_delimiter_with_a_line_continuation_or_ansi_quotes() {
+    // bash removes `\` and the line break: the delimiter is `EOF`, unquoted.
+    let cmd = "cat <<E\\\nOF\n$(date)\nEOF\necho after";
+    let flow = shlens::parse(cmd);
+    assert!(flow.complete);
+    assert_eq!(
+        argvs(cmd),
+        [vec!["cat"], vec!["date"], vec!["echo", "after"]]
+    );
+    let cmd = "cat <<\"E\\\nOF\"\nbody\nEOF\necho after";
+    assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "after"]]);
+    assert_eq!(heredoc(&shlens::parse(cmd), "cat"), "body\n");
+    // `$'…'` is decoded.
+    let cmd = "cat <<$'A\\tB'\nhello\nA\tB\necho after";
+    assert!(shlens::parse(cmd).complete);
+    assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "after"]]);
+    let cmd = "cat <<$'E\\'F'\nhello\nE'F\necho after";
+    assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "after"]]);
+}
+
+#[test]
+fn double_angle_brackets_in_an_assignment_subscript() {
+    for cmd in [
+        "flags[1<<2]=1\nrm x",
+        "y[1<<2]+=2; rm x",
+        "a=1 b[1<<2]=2\nrm x",
+    ] {
+        let flow = shlens::parse(cmd);
+        assert!(
+            flow.files().deleted == ["x"] || !flow.complete,
+            "{cmd:?}: {:?}",
+            flow.steps().iter().map(|s| &s.argv).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(deleted("flags[1<<2]=1\nrm x"), ["x"]);
+    // In an argument it is a heredoc (bash: `echo a[1<<2]` waits for `2]`).
+    let cmd = "echo a[1<<2]\nrm x\n2]";
+    let flow = shlens::parse(cmd);
+    assert!(flow.files().deleted.is_empty() || !flow.complete);
+}
+
+#[test]
+fn parentheses_in_a_test_are_no_arithmetic() {
+    let cmd = "[[ -n \"$x\" && ((a == b) || (c == d)) ]] && echo t\ncat <<E\nEach\nE\necho ran";
+    let flow = shlens::parse(cmd);
+    assert_eq!(heredoc(&flow, "cat"), "Each\n");
+    assert_eq!(argvs(cmd).last().unwrap(), &["echo", "ran"]);
+}
+
+#[test]
+fn a_dash_heredoc_gives_its_command_the_lines_without_tabs() {
+    let cmd = "bash <<-OUTER\n\tcat <<INNER\n\thello\n\tINNER\n\trm x\n\tOUTER";
+    let flow = shlens::parse(cmd);
+    assert!(flow.complete);
+    assert_eq!(argvs(cmd), [vec!["bash"], vec!["cat"], vec!["rm", "x"]]);
+    assert_eq!(flow.files().deleted, ["x"]);
+    let s = &shlens::parse("python3 - <<-EOF\n\tprint(1)\n\tEOF").steps()[0];
+    assert_eq!(s.embedded.as_ref().unwrap().source, "print(1)\n");
+}
+
+#[test]
+fn ansi_quotes_inside_a_parameter_expansion() {
+    // `$'\''` is a quote: the `}` after it is in the quotes.
+    let cmd = "echo ${x:-$'\\'}'} <<E\nEach\nE\necho after";
+    let all = argvs(cmd);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[1], ["echo", "after"]);
+    assert_eq!(heredoc(&shlens::parse(cmd), "echo"), "Each\n");
+}
+
+#[test]
+fn unfinished_quoted_delimiters_take_linear_time() {
+    // Each word holds a `$(`: not read as a delimiter here.
+    let cmd = "<<\"$(".repeat(50_000);
+    let start = std::time::Instant::now();
+    let flow = shlens::parse(&cmd);
+    assert!(!flow.complete);
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// `let` and `declare` take words: bash reads a heredoc there.
+#[test]
+fn double_angle_brackets_in_the_words_of_let_and_declare() {
+    for cmd in ["let x=1<<2\necho ran\n2", "declare -i x=1<<2\necho ran\n2"] {
+        let flow = shlens::parse(cmd);
+        assert!(flow.complete, "{cmd:?}");
+        assert_eq!(argvs(cmd).len(), 1, "{cmd:?}");
     }
 }

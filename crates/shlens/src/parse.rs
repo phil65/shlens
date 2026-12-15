@@ -1974,7 +1974,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd: None,
             kind: RedirectKind::Heredoc,
             target: Some(Word {
-                text: h.body.to_string(),
+                text: h.text().into_owned(),
                 dynamic: !h.expansions.is_empty(),
                 glob: false,
                 span: at(h.body_start, h.body_start + h.body.len()),

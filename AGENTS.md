@@ -86,10 +86,15 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   delimiter (also indented: `<<'E'` ends at `  Entry,`), drops leading blank lines, and the
   grammar puts everything after `<<'EOF'` on its line inside the heredoc node, `;` as an
   ERROR. `heredoc::prepare` finds the heredocs first with bash's line-based rule (a `<<`
-  outside quotes, comments, `[[ ]]` and arithmetic; the bodies of a line follow it in
-  order, each ending at a line equal to the delimiter, tabs stripped for `<<-`, an
-  unquoted body's `\`-continued lines joined; `EOF)` ends one inside `$(…)`; a missing
-  delimiter takes the rest and makes the flow incomplete). tree-sitter parses a text
+  outside quotes, comments, `[[ ]]`, arithmetic and the subscript of `a[…]=` at the
+  start of a command; `$((` is arithmetic only when it closes with `))`; `` `…` `` ends
+  at the next unescaped backtick, its text scanned on its own when it has no backslash;
+  the delimiter loses `\`-line breaks, `$'…'` is decoded; the bodies of a line follow
+  it in order, each ending at a line equal to the delimiter (checked by bash 5.2: an
+  unquoted body's `\`-continued lines are joined first), tabs stripped for `<<-` (also
+  from the text the command reads); `EOF)` ends one inside `$(…)`, whose heredocs
+  otherwise read the lines after it; a missing delimiter takes the rest and makes the
+  flow incomplete). tree-sitter parses a text
   in which every opener is a plain input redirect of the same length (`<______`) and
   every body with its closing line is cut out (not blanked: tree-sitter takes time for
   every token, and a run of spaces quadratic time). `Lower::start`/`end`/`text`/
@@ -99,8 +104,8 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   `$(…)` / `` `…` `` of an unquoted body are parsed as code of their own
   (`heredoc_substitutions`), its `${P:=x}` / `$((…))` forget values (`risky_body`).
   `heredoc_line` (the rest of an opener line parsed again as `: <rest>`) is left for
-  openers tree-sitter still sees: one whose quoted delimiter is unfinished (a prefix
-  of the input).
+  openers tree-sitter still sees: an unfinished quoted delimiter (a prefix of the
+  input), a delimiter word with a substitution.
 - `a | b | c && d` parses as `a | ((b | c) && d)`: `splice_tail` moves the stages in
   front of the list onto its first command. `! a | b` negates the first stage: the
   pipeline is negated instead.
@@ -135,10 +140,12 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   when alone. `assignment_parts` splits it at every `;` and line break. After `&&`,
   `||`, `|`, `!` (`splits_in_place`) and before `&&`, `|`, `&` it is not split: the
   flow is incomplete and the values forgotten.
-- Known limits of `heredoc`: it knows `case … esac` only well enough to see that a `)`
-  in `$(…)` ends a pattern; `((` at the start of a command is arithmetic (after
-  `((a) | b)` no heredoc is found); a delimiter word with `$(…)` in it (`<<E$(x)`) ends
-  at the `(`. What it misses, tree-sitter-bash reads as before.
+- Known limits of `heredoc` (each fails safe: what it does not read, tree-sitter-bash
+  reads as before, and a `<<` it is not sure about makes the flow incomplete,
+  `Prepared::complete`): a `<<` in backticks with a backslash in them, in a word
+  `a[…<<` that is not at the start of a command (an argument or a later assignment), a
+  delimiter word with a substitution (`<<E$(x)`) or with `$'\c…'` / `$'\u…'`. It knows
+  `case … esac` only well enough to see that a `)` in `$(…)` ends a pattern.
 
 ## Conventions
 

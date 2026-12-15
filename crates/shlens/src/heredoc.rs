@@ -33,6 +33,8 @@ pub(crate) struct Heredoc<'s> {
     pub end: usize,
     /// The closing delimiter came.
     pub terminated: bool,
+    /// `<<-`: the command reads the lines without their leading tabs.
+    pub dash: bool,
     /// What the shell expands in the body, in order (nothing when the delimiter is
     /// quoted).
     pub expansions: Vec<Expansion>,
@@ -50,6 +52,19 @@ impl Heredoc<'_> {
             e.range = e.range.start - by..e.range.end - by;
         }
         h
+    }
+
+    /// The text the command reads: the body, for `<<-` without leading tabs.
+    pub(crate) fn text(&self) -> Cow<'_, str> {
+        if !self.dash || !self.body.split('\n').any(|l| l.starts_with('\t')) {
+            return Cow::Borrowed(self.body);
+        }
+        Cow::Owned(
+            self.body
+                .split_inclusive('\n')
+                .map(|l| l.trim_start_matches('\t'))
+                .collect(),
+        )
     }
 
     /// The text of an expansion of this body.
@@ -99,12 +114,16 @@ pub(crate) struct Prepared<'s> {
     pub cuts: Vec<Cut>,
     /// In source order.
     pub heredocs: Vec<Heredoc<'s>>,
+    /// Something that may be a heredoc was not read for certain: a `<<` in backticks
+    /// with a backslash, in a word that may be an assignment's subscript, a `$'…'`
+    /// delimiter with an escape not decoded.
+    unsure: bool,
 }
 
 impl Prepared<'_> {
-    /// Every heredoc found its delimiter.
+    /// Every heredoc found its delimiter, and nothing was left unsure.
     pub(crate) fn complete(&self) -> bool {
-        self.heredocs.iter().all(|h| h.terminated)
+        !self.unsure && self.heredocs.iter().all(|h| h.terminated)
     }
 }
 
@@ -136,19 +155,20 @@ pub(crate) fn end(cuts: &[Cut], p: usize) -> usize {
 }
 
 pub(crate) fn prepare(src: &str) -> Prepared<'_> {
-    fn plain(src: &str) -> Prepared<'_> {
+    fn plain(src: &str, unsure: bool) -> Prepared<'_> {
         Prepared {
             text: Cow::Borrowed(src),
             cuts: Vec::new(),
             heredocs: Vec::new(),
+            unsure,
         }
     }
     if !src.contains("<<") {
-        return plain(src);
+        return plain(src, false);
     }
-    let heredocs = Scanner::new(src.as_bytes(), src.len()).heredocs(src);
+    let Found { heredocs, unsure } = Scanner::new(src.as_bytes(), src.len()).heredocs(src);
     if heredocs.is_empty() {
-        return plain(src);
+        return plain(src, unsure);
     }
     // The text without the bodies: tree-sitter-bash takes time for every token, and
     // blanks of the same length are many tokens (a run of spaces takes quadratic time).
@@ -165,7 +185,7 @@ pub(crate) fn prepare(src: &str) -> Prepared<'_> {
     for body in &bodies {
         if body.start < pos {
             // Bodies don't overlap; if they did, nothing is cut.
-            return plain(src);
+            return plain(src, true);
         }
         text.extend_from_slice(&b[pos..body.start]);
         let shift = cuts.last().map_or(0, |c| c.shift) + body.len();
@@ -189,24 +209,23 @@ pub(crate) fn prepare(src: &str) -> Prepared<'_> {
             text: Cow::Owned(text),
             cuts,
             heredocs,
+            unsure,
         },
-        Err(_) => plain(src),
+        Err(_) => plain(src, true),
     }
 }
 
 /// How a frame of code ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Close {
-    /// The end of the input.
+    /// The end of the input (of the text of a `` `…` ``).
     End,
     /// `)`: `$(…)`, `<(…)`, `>(…)`.
     Paren,
     /// `))`: `$((…))`, `((…))`.
     Arithmetic,
-    /// `]`: `$[…]`.
+    /// `]`: `$[…]`, the subscript of `a[…]=`.
     Bracket,
-    /// `` ` ``: `` `…` ``.
-    Backtick,
 }
 
 #[derive(Debug)]
@@ -216,7 +235,7 @@ struct Code {
     parens: usize,
     /// Heredocs opened on the current line, waiting for its end.
     pending: Vec<Pending>,
-    /// At the start of a command (where `((`, `[[` and `case` are keywords).
+    /// At the start of a command (where `((`, `[[`, `case` and `a[…]=` are special).
     at_command: bool,
     /// Inside `[[ … ]]`.
     test: bool,
@@ -249,10 +268,6 @@ enum Frame {
     Parameter,
 }
 
-fn backtick() -> Frame {
-    Frame::Code(Code::new(Close::Backtick))
-}
-
 #[derive(Debug)]
 struct Pending {
     op: usize,
@@ -266,16 +281,23 @@ struct Pending {
 enum BodyEnd {
     /// At its delimiter line: the body, the end of the delimiter, where reading goes on.
     Line(usize, usize, usize),
-    /// At `EOF)` inside `$(…)`: the `)` is code again (`` ` `` inside `` `…` ``).
+    /// At `EOF)` inside `$(…)`: the `)` is code again.
     Paren(usize, usize),
     /// Never.
     Missing,
 }
 
+/// What [`Scanner::heredocs`] found.
+struct Found<'s> {
+    heredocs: Vec<Heredoc<'s>>,
+    /// Something that may hold a heredoc was not read (see [`Prepared::complete`]).
+    unsure: bool,
+}
+
 /// A lexer that knows just enough of bash to find heredocs: quotes, escapes, comments,
-/// `$(…)` / `` `…` `` / `${…}` / arithmetic nesting and the line breaks that end a
-/// command line.
-/// Iterative (a stack of frames): input nests as deep as it likes.
+/// `$(…)` / `${…}` / arithmetic nesting, `` `…` `` (lexical, as bash reads it) and the
+/// line breaks that end a command line. Iterative (a stack of frames): input nests as
+/// deep as it likes.
 struct Scanner<'b> {
     b: &'b [u8],
     /// Where the input ends for this scanner.
@@ -284,9 +306,18 @@ struct Scanner<'b> {
     frames: Vec<Frame>,
     /// Heredocs as their bodies are read.
     found: Vec<(Pending, Range<usize>, usize, bool)>,
+    unsure: bool,
+    /// From here on there is no `'` / `"` (an unfinished quote in a delimiter was
+    /// searched to the end already: later searches stop at once).
+    no_single_from: usize,
+    no_double_from: usize,
 }
 
 const META: &[u8] = b" \t\n;&|()<>";
+
+/// How far a `$((` / `((` is looked at to tell arithmetic from a subshell, and an
+/// `a[…]` to tell an assignment's subscript.
+const DPAREN_LOOKAHEAD: usize = 4096;
 
 impl<'b> Scanner<'b> {
     fn new(b: &'b [u8], limit: usize) -> Self {
@@ -296,6 +327,9 @@ impl<'b> Scanner<'b> {
             i: 0,
             frames: Vec::new(),
             found: Vec::new(),
+            unsure: false,
+            no_single_from: usize::MAX,
+            no_double_from: usize::MAX,
         }
     }
 
@@ -303,12 +337,12 @@ impl<'b> Scanner<'b> {
         (i < self.limit).then(|| self.b[i])
     }
 
-    fn heredocs<'s>(mut self, src: &'s str) -> Vec<Heredoc<'s>> {
+    /// Scans `self.i..self.limit` as code; heredocs still waiting at the end get no body.
+    fn run(&mut self) {
         self.frames.push(Frame::Code(Code::new(Close::End)));
         while self.i < self.limit {
             self.step();
         }
-        // Openers whose line never ended: no body at all.
         let limit = self.limit;
         for f in std::mem::take(&mut self.frames) {
             if let Frame::Code(c) = f {
@@ -317,6 +351,10 @@ impl<'b> Scanner<'b> {
                 }
             }
         }
+    }
+
+    fn heredocs(mut self, src: &str) -> Found<'_> {
+        self.run();
         let mut out: Vec<Heredoc> = self
             .found
             .into_iter()
@@ -332,10 +370,14 @@ impl<'b> Scanner<'b> {
                 body: &src[body],
                 end,
                 terminated,
+                dash: p.dash,
             })
             .collect();
         out.sort_by_key(|h| h.op);
-        out
+        Found {
+            heredocs: out,
+            unsure: self.unsure,
+        }
     }
 
     /// Runs from `from` inside `frame` until it closes; where it closed.
@@ -360,7 +402,7 @@ impl<'b> Scanner<'b> {
                 b'\\' => self.i += 2,
                 b'"' => self.pop(1),
                 b'$' => self.dollar(false),
-                b'`' => self.push(backtick(), 1),
+                b'`' => self.backtick(),
                 _ => self.i += 1,
             },
             Some(Frame::Parameter) => match c {
@@ -368,8 +410,8 @@ impl<'b> Scanner<'b> {
                 // Inside `"${…}"` a single quote is text.
                 b'\'' if !in_quotes => self.single_quote(),
                 b'"' => self.push(Frame::DoubleQuote, 1),
-                b'$' => self.dollar(false),
-                b'`' => self.push(backtick(), 1),
+                b'$' => self.dollar(!in_quotes),
+                b'`' => self.backtick(),
                 b'}' => self.pop(1),
                 _ => self.i += 1,
             },
@@ -382,7 +424,8 @@ impl<'b> Scanner<'b> {
         self.frames.push(f);
     }
 
-    /// Closes the innermost frame; heredocs still waiting go to the code around it.
+    /// Closes the innermost frame; heredocs still waiting go to the code around it
+    /// (bash reads the body of `$(cat <<EOF)` after the line).
     fn pop(&mut self, len: usize) {
         self.i += len;
         if let Some(Frame::Code(c)) = self.frames.pop()
@@ -410,29 +453,39 @@ impl<'b> Scanner<'b> {
         };
     }
 
+    /// At a `` ` ``: bash takes the text up to the next unescaped backtick, then reads it
+    /// as code. Without a backslash in it that text maps 1:1 and is scanned on its own
+    /// (a heredoc in it ends with it); with one, nothing in it is read, and a `<<` in it
+    /// makes the flow incomplete.
+    fn backtick(&mut self) {
+        let close = backtick_end(self.b, self.i + 1, self.limit);
+        let inner = &self.b[self.i + 1..close];
+        if inner.contains(&b'\\') {
+            self.unsure |= inner.windows(2).any(|w| w == b"<<");
+        } else if inner.windows(2).any(|w| w == b"<<") {
+            let mut s = Scanner::new(self.b, close);
+            s.i = self.i + 1;
+            s.run();
+            self.found.append(&mut s.found);
+            self.unsure |= s.unsure;
+        }
+        self.i = (close + 1).min(self.limit);
+        if let Some(Frame::Code(c)) = self.frames.last_mut() {
+            c.at_command = false;
+        }
+    }
+
     /// At a `$`.
-    fn dollar(&mut self, in_code: bool) {
+    fn dollar(&mut self, ansi: bool) {
         match (self.at(self.i + 1), self.at(self.i + 2)) {
-            (Some(b'('), Some(b'(')) => self.push(Frame::Code(Code::new(Close::Arithmetic)), 3),
+            (Some(b'('), Some(b'(')) if is_arithmetic(self.b, self.i + 1, self.limit) => {
+                self.push(Frame::Code(Code::new(Close::Arithmetic)), 3);
+            }
             (Some(b'('), _) => self.push(Frame::Code(Code::new(Close::Paren)), 2),
             (Some(b'{'), _) => self.push(Frame::Parameter, 2),
             (Some(b'['), _) => self.push(Frame::Code(Code::new(Close::Bracket)), 2),
-            (Some(b'"'), _) if in_code => self.push(Frame::DoubleQuote, 2),
-            (Some(b'\''), _) if in_code => {
-                // `$'…'`: backslash escapes inside.
-                let mut i = self.i + 2;
-                while let Some(c) = self.at(i) {
-                    match c {
-                        b'\\' => i += 2,
-                        b'\'' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                self.i = i.min(self.limit);
-            }
+            (Some(b'"'), _) if ansi => self.push(Frame::DoubleQuote, 2),
+            (Some(b'\''), _) if ansi => self.i = ansi_end(self.b, self.i + 2, self.limit),
             _ => self.i += 1,
         }
     }
@@ -444,18 +497,26 @@ impl<'b> Scanner<'b> {
     fn code(&mut self, c: u8, next: Option<u8>) {
         let word_start = self.word_start(self.i);
         let third = self.at(self.i + 2);
+        // `a[1<<2]=x`: the subscript of an assignment is arithmetic.
+        let subscript = (word_start && (c.is_ascii_alphabetic() || c == b'_'))
+            .then(|| assignment_subscript(self.b, self.i, self.limit))
+            .flatten();
         let Some(Frame::Code(code)) = self.frames.last_mut() else {
             return;
         };
         let arithmetic = code.arithmetic();
         match c {
+            _ if word_start && code.at_command && !arithmetic && subscript.is_some() => {
+                // The value is lexed as usual; a command may still follow.
+                self.i = subscript.unwrap_or(self.i + 1);
+            }
             b'\\' => {
                 if next != Some(b'\n') {
                     code.at_command = false;
                 }
                 self.i += 2;
             }
-            b'\'' if !arithmetic => {
+            b'\'' => {
                 code.at_command = false;
                 self.single_quote();
             }
@@ -463,11 +524,7 @@ impl<'b> Scanner<'b> {
                 code.at_command = false;
                 self.push(Frame::DoubleQuote, 1);
             }
-            b'`' if code.close == Close::Backtick => self.pop(1),
-            b'`' => {
-                code.at_command = false;
-                self.push(backtick(), 1);
-            }
+            b'`' => self.backtick(),
             b'$' => {
                 code.at_command = false;
                 self.dollar(true);
@@ -492,7 +549,12 @@ impl<'b> Scanner<'b> {
                     self.opener();
                 }
             }
-            b'(' if !arithmetic && code.at_command && next == Some(b'(') => {
+            b'(' if !arithmetic
+                && !code.test
+                && code.at_command
+                && next == Some(b'(')
+                && is_arithmetic(self.b, self.i, self.limit) =>
+            {
                 self.push(Frame::Code(Code::new(Close::Arithmetic)), 2);
             }
             b'(' | b'[' if c == b'(' || code.close == Close::Bracket => {
@@ -527,12 +589,8 @@ impl<'b> Scanner<'b> {
                 code.at_command = true;
                 if !code.pending.is_empty() {
                     let pending = std::mem::take(&mut code.pending);
-                    let closer = match code.close {
-                        Close::Paren => Some(b')'),
-                        Close::Backtick => Some(b'`'),
-                        _ => None,
-                    };
-                    self.bodies(pending, closer);
+                    let in_substitution = code.close == Close::Paren;
+                    self.bodies(pending, in_substitution);
                 }
             }
             b';' | b'&' | b'|' => {
@@ -593,6 +651,15 @@ impl<'b> Scanner<'b> {
     /// the line.
     fn opener(&mut self) {
         let op = self.i;
+        // `x[1<<2]`: in an assignment a subscript, in an argument a heredoc. An
+        // assignment is skipped where a command starts; elsewhere not certain.
+        let word = self.b[..op]
+            .iter()
+            .rposition(|c| META.contains(c))
+            .map_or(0, |p| p + 1);
+        if looks_like_subscript(&self.b[word..op]) {
+            self.unsure = true;
+        }
         let mut j = op + 2;
         let dash = self.at(j) == Some(b'-');
         j += usize::from(dash);
@@ -603,32 +670,58 @@ impl<'b> Scanner<'b> {
         let mut quoted = false;
         while let Some(c) = self.at(j) {
             match c {
+                // A line continuation is removed.
+                b'\\' if self.at(j + 1) == Some(b'\n') => j += 2,
                 _ if META.contains(&c) => break,
                 b'\'' => {
                     quoted = true;
-                    let Some(p) = self.b[j + 1..self.limit].iter().position(|&c| c == b'\'') else {
+                    let found = (j + 1 < self.no_single_from)
+                        .then(|| self.b[j + 1..self.limit].iter().position(|&c| c == b'\''))
+                        .flatten();
+                    let Some(p) = found else {
                         // An unfinished quote: not read here.
+                        self.no_single_from = self.no_single_from.min(j + 1);
                         self.i = op + 2;
                         return;
                     };
                     delimiter.extend_from_slice(&self.b[j + 1..j + 1 + p]);
                     j += p + 2;
                 }
+                b'$' if self.at(j + 1) == Some(b'\'') => {
+                    quoted = true;
+                    let end = ansi_end(self.b, j + 2, self.limit);
+                    if self.b.get(end - 1) != Some(&b'\'') || end <= j + 2 {
+                        self.i = op + 2;
+                        return;
+                    }
+                    match decode_ansi(&self.b[j + 2..end - 1]) {
+                        Some(text) => delimiter.extend(text),
+                        None => {
+                            // An escape not decoded here: the delimiter is not certain.
+                            self.unsure = true;
+                            delimiter.extend_from_slice(&self.b[j + 2..end - 1]);
+                        }
+                    }
+                    j = end;
+                }
                 b'"' => {
                     quoted = true;
                     let mut k = j + 1;
                     loop {
+                        if k >= self.no_double_from {
+                            self.i = op + 2;
+                            return;
+                        }
                         match self.at(k) {
                             None => {
+                                self.no_double_from = j + 1;
                                 self.i = op + 2;
                                 return;
                             }
                             Some(b'"') => break,
+                            Some(b'\\') if self.at(k + 1) == Some(b'\n') => k += 2,
                             Some(b'\\')
-                                if matches!(
-                                    self.at(k + 1),
-                                    Some(b'$' | b'`' | b'"' | b'\\' | b'\n')
-                                ) =>
+                                if matches!(self.at(k + 1), Some(b'$' | b'`' | b'"' | b'\\')) =>
                             {
                                 delimiter.push(self.b[k + 1]);
                                 k += 2;
@@ -648,9 +741,12 @@ impl<'b> Scanner<'b> {
                     }
                     j += 2;
                 }
-                b'$' if matches!(self.at(j + 1), Some(b'\'' | b'"')) => {
-                    quoted = true;
-                    j += 1;
+                b'$' if self.at(j + 1) == Some(b'"') => j += 1,
+                b'$' | b'`' if c == b'`' || self.at(j + 1) == Some(b'(') => {
+                    // A substitution in the delimiter word: not read here.
+                    self.unsure = true;
+                    self.i = op + 2;
+                    return;
                 }
                 _ => {
                     delimiter.push(c);
@@ -677,12 +773,11 @@ impl<'b> Scanner<'b> {
     }
 
     /// Reads the bodies of the heredocs of the line that just ended.
-    /// `closer`: what ends the substitution the heredocs are in (`)`, `` ` ``).
-    fn bodies(&mut self, pending: Vec<Pending>, closer: Option<u8>) {
+    fn bodies(&mut self, pending: Vec<Pending>, in_substitution: bool) {
         let mut pos = self.i;
         let mut waiting = pending.into_iter();
         while let Some(p) = waiting.next() {
-            match self.body(&p, pos, closer) {
+            match self.body(&p, pos, in_substitution) {
                 BodyEnd::Line(body_end, end, next) => {
                     self.found.push((p, pos..body_end, end, true));
                     pos = next;
@@ -716,7 +811,7 @@ impl<'b> Scanner<'b> {
         }
     }
 
-    fn body(&self, p: &Pending, start: usize, closer: Option<u8>) -> BodyEnd {
+    fn body(&self, p: &Pending, start: usize, in_substitution: bool) -> BodyEnd {
         let mut pos = start;
         while pos < self.limit {
             let line_start = pos;
@@ -745,11 +840,11 @@ impl<'b> Scanner<'b> {
             if text == p.delimiter.as_slice() {
                 return BodyEnd::Line(line_start, line_end, (line_end + 1).min(self.limit));
             }
-            // bash also ends a heredoc in `$(…)` at `EOF)` (in `` `…` `` at ``EOF` ``).
-            if closer.is_some()
+            // bash also ends a heredoc in `$(…)` at `EOF)`.
+            if in_substitution
                 && joined.is_none()
                 && text.starts_with(&p.delimiter)
-                && text.get(p.delimiter.len()) == closer.as_ref()
+                && text.get(p.delimiter.len()) == Some(&b')')
             {
                 return BodyEnd::Paren(line_start, line_start + tabs + p.delimiter.len());
             }
@@ -761,6 +856,156 @@ impl<'b> Scanner<'b> {
 
 fn odd_backslashes(line: &[u8]) -> bool {
     line.iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
+}
+
+/// The position of the `` ` `` closing a backtick substitution whose text starts at
+/// `from` (`limit` when there is none): bash's lexical scan, a backslash escapes the
+/// next character.
+fn backtick_end(b: &[u8], from: usize, limit: usize) -> usize {
+    let mut i = from;
+    while i < limit {
+        match b[i] {
+            b'\\' => i += 2,
+            b'`' => return i,
+            _ => i += 1,
+        }
+    }
+    limit
+}
+
+/// The end of `$'…'` whose text starts at `from` (after the closing quote).
+fn ansi_end(b: &[u8], from: usize, limit: usize) -> usize {
+    let mut i = from;
+    while i < limit {
+        match b[i] {
+            b'\\' => i += 2,
+            b'\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    limit
+}
+
+/// The text of `$'…'`; `None` for an escape not decoded here (`\c`, `\u`, `\U`).
+fn decode_ansi(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] != b'\\' || i + 1 >= s.len() {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        let e = s[i + 1];
+        i += 2;
+        let simple = match e {
+            b'a' => Some(7),
+            b'b' => Some(8),
+            b'e' | b'E' => Some(27),
+            b'f' => Some(12),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'v' => Some(11),
+            b'\\' | b'\'' | b'"' | b'?' => Some(e),
+            _ => None,
+        };
+        if let Some(c) = simple {
+            out.push(c);
+            continue;
+        }
+        let (radix, max, start) = match e {
+            b'x' => (16, 2, i),
+            b'0'..=b'7' => (8, 3, i - 1),
+            _ => return None,
+        };
+        let digits = s[start..]
+            .iter()
+            .take(max)
+            .take_while(|c| char::from(**c).is_digit(radix))
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        let text = std::str::from_utf8(&s[start..start + digits]).ok()?;
+        out.push(u8::try_from(u32::from_str_radix(text, radix).ok()? & 0xff).ok()?);
+        i = start + digits;
+    }
+    Some(out)
+}
+
+/// Whether the `((` at `open` is arithmetic: bash takes it so when the parenthesis
+/// that closes its second `(` is followed by `)` (`$((a); b)` is a subshell in a
+/// command substitution). Looked at for [`DPAREN_LOOKAHEAD`] bytes; beyond, arithmetic.
+fn is_arithmetic(b: &[u8], open: usize, limit: usize) -> bool {
+    let end = limit.min(open.saturating_add(DPAREN_LOOKAHEAD));
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < end {
+        match b[i] {
+            b'\\' => i += 1,
+            b'\'' => {
+                i += b[i + 1..end]
+                    .iter()
+                    .position(|&c| c == b'\'')
+                    .map_or(end - i, |p| p + 1);
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    return i + 1 < end && b[i + 1] == b')';
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `name[` with the bracket still open: the start of a subscript.
+fn looks_like_subscript(word: &[u8]) -> bool {
+    let name = word
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+        .count();
+    name > 0
+        && !word[0].is_ascii_digit()
+        && word.get(name) == Some(&b'[')
+        && !word[name..].contains(&b']')
+}
+
+/// At an assignment `name[…]=` / `name[…]+=` starting at `at`: where its `=` is.
+fn assignment_subscript(b: &[u8], at: usize, limit: usize) -> Option<usize> {
+    let name = b[at..limit]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+        .count();
+    let open = at + name;
+    if name == 0 || b.get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    let limit = limit.min(open.saturating_add(DPAREN_LOOKAHEAD));
+    while i < limit {
+        match b[i] {
+            b'\\' => i += 1,
+            b'\n' => return None,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    let rest = &b[i + 1..limit];
+                    return (rest.starts_with(b"=") || rest.starts_with(b"+=")).then_some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// What an unquoted body expands, in order of their start: `$x`, `${…}`, `$((…))`,
@@ -784,14 +1029,14 @@ fn expansions(b: &[u8], body: Range<usize>) -> Vec<Expansion> {
         match (b[i], next) {
             (b'\\', _) => i += 2,
             (b'`', _) => {
-                let to = Scanner::skip(b, backtick(), i + 1, end);
+                let to = (backtick_end(b, i + 1, end) + 1).min(end);
                 out.push(Expansion {
                     kind: ExpansionKind::Backtick,
                     range: i..to,
                 });
                 i = to;
             }
-            (b'$', Some(b'(')) if after != Some(b'(') => {
+            (b'$', Some(b'(')) if after != Some(b'(') || !is_arithmetic(b, i + 1, end) => {
                 let to = Scanner::skip(b, Frame::Code(Code::new(Close::Paren)), i + 2, end);
                 out.push(Expansion {
                     kind: ExpansionKind::Command,
