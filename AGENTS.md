@@ -132,6 +132,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   b 2>&1 c`): they are arguments of the command the redirect belongs to
   (`statements_around`, `redirect_words`); after a block, loop or function (a syntax error
   in bash) the flow is incomplete.
+- `cat 0< f`, `0<<EOF`, `0<<<x`: the grammar reads the `0` as an argument (`3< f` as a
+  descriptor): a word of digits as written right before a redirect without one is its
+  descriptor (`descriptor_words`). `<&3` gets descriptor 0 (`>&3` none), and stdin is
+  `/dev/fd/3` for the handlers (ripgrep can't tell a pipe from the terminal there).
 - Brace lists: tree-sitter-bash splits `{a,b}` into words and reads only `{1..3}` as a
   `brace_expression`. `brace_expands` decides from the source as written whether bash
   expands a word into several (`{a,b}`, `'q'{a,b}`, `--include=*.{md,js}`, `{1..3}`; not

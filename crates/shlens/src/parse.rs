@@ -1684,6 +1684,8 @@ impl<'a, 'c> Lower<'a, 'c> {
         span: Span,
     ) -> Node {
         let declaration = std::mem::take(&mut self.in_declaration);
+        let (mut argv, mut redirects) = (argv, redirects);
+        self.descriptor_words(&mut argv, &mut redirects);
         let mut cmd = Command {
             id,
             group,
@@ -2463,6 +2465,30 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
+    /// `cat 0< f`, `0<<EOF`, `0<<<text`: tree-sitter-bash reads the `0` before the
+    /// operator as an argument (`3< f` as a descriptor). A word of digits as written that
+    /// ends where a redirect without a descriptor starts is its descriptor. (In nested code
+    /// that doesn't map onto the source the word stays.)
+    fn descriptor_words(&self, argv: &mut Vec<Word>, redirects: &mut [Redirect]) {
+        for r in redirects.iter_mut().filter(|r| r.fd.is_none()) {
+            let Some(i) = argv
+                .iter()
+                .position(|w| !w.dynamic && w.span.end == r.span.start)
+            else {
+                continue;
+            };
+            let Some(raw) = self.raw(argv[i].span) else {
+                continue;
+            };
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(fd) = raw.parse() else { continue };
+            argv.remove(i);
+            r.fd = Some(fd);
+        }
+    }
+
     /// Marks a word that bash's brace expansion makes several (`{a,b}`, `{1..3}`) as a
     /// glob: it expands to several words at runtime. Read from the source as written; in
     /// nested code that doesn't map onto it, from the text (a `{…}` with `,` or `..`).
@@ -2811,6 +2837,11 @@ impl<'a, 'c> Lower<'a, 'c> {
                         RedirectKind::WriteAll
                     }
                     _ => kind,
+                };
+                // `<&3` is `0<&3`: stdin becomes another descriptor (`>&3` is stdout's).
+                let fd = match fd {
+                    None if kind == RedirectKind::Dup && op.starts_with('<') => Some(0),
+                    fd => fd,
                 };
                 Some(Redirect {
                     fd,
@@ -4481,6 +4512,7 @@ pub(crate) fn stdin_text(redirects: &[Redirect]) -> Option<Word> {
                 r.kind,
                 RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring
             )
+            || (r.fd == Some(0) && r.kind == RedirectKind::Dup)
     })?;
     match last.kind {
         RedirectKind::Heredoc | RedirectKind::Herestring => last.target.clone(),

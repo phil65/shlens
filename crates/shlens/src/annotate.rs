@@ -122,6 +122,18 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
             RedirectKind::Write | RedirectKind::Append if r.fd == Some(2) => {
                 inner.stderr_to = Some(t.clone());
             }
+            // `<&3`: stdin is descriptor 3, what it is not known (`/dev/fd/3` is no file
+            // and no stream shlens can tell: ripgrep's rule can't be applied). `<&-` closes it.
+            RedirectKind::Dup
+                if r.fd == Some(0)
+                    && t.text != "0"
+                    && !t.text.is_empty()
+                    && t.text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let mut fd = t.clone();
+                fd.text = format!("/dev/fd/{}", t.text);
+                inner.stdin = Stdin::File(fd);
+            }
             _ => {}
         }
     }

@@ -298,3 +298,59 @@ fn the_words_after_dash_s_are_arguments_not_a_script() {
         ]
     );
 }
+
+fn argv_and_fds(cmd: &str) -> (Vec<String>, Vec<Option<u32>>) {
+    match shlens::parse(cmd).root {
+        shlens::Node::Command(c) => (
+            c.argv.iter().map(|w| w.text.clone()).collect(),
+            c.redirects.iter().map(|r| r.fd).collect(),
+        ),
+        other => panic!("{cmd}: {other:?}"),
+    }
+}
+
+/// tree-sitter-bash reads the `0` of `0<` as an argument; bash 5.3 opens the file on
+/// descriptor 0 (checked with `cat 0< f`, `cat 0<<EOF`, `cat 0<<<text`).
+#[test]
+fn a_descriptor_number_right_before_a_redirect() {
+    for (cmd, argv, fd) in [
+        ("cat 0< notes.txt", vec!["cat"], 0),
+        ("cat 3< notes.txt", vec!["cat"], 3),
+        ("cat 0<<EOF\nx\nEOF", vec!["cat"], 0),
+        ("cat 0<<<text", vec!["cat"], 0),
+        ("echo hi 1> f", vec!["echo", "hi"], 1),
+        ("echo hi 2>> f", vec!["echo", "hi"], 2),
+        ("echo hi 10> f", vec!["echo", "hi"], 10),
+        ("cat x 0< notes.txt y", vec!["cat", "x", "y"], 0),
+        ("X=1 0<notes.txt cat", vec!["cat"], 0),
+    ] {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        assert_eq!(argv_and_fds(cmd), (argv, vec![Some(fd)]), "{cmd}");
+    }
+    // A separate word, a quoted one: an argument.
+    assert_eq!(argv_and_fds("cat 0 < f").0, ["cat", "0"]);
+    assert_eq!(argv_and_fds("cat \"0\"< f").0, ["cat", "0"]);
+    assert_eq!(phrases("cat 0< notes.txt"), ["show notes.txt"]);
+    let flow = shlens::parse_with("cat 0< notes.txt", Some("/work"));
+    assert_eq!(flow.files().read, ["/work/notes.txt"]);
+}
+
+/// `<&3`: stdin is another descriptor, neither the terminal nor a file shlens knows.
+#[test]
+fn stdin_from_another_descriptor() {
+    assert_eq!(argv_and_fds("cat <&3").1, [Some(0)]);
+    assert_eq!(argv_and_fds("cat >&3").1, [None]);
+    // ripgrep searches its stdin when it is readable, else the current folder.
+    let flow = shlens::parse("rg foo <&3");
+    assert!(flow.steps()[0].op.is_none(), "{}", flow.steps()[0].phrase);
+    assert_eq!(
+        shlens::parse("rg foo").steps()[0].phrase,
+        "search the current folder for `foo`"
+    );
+    // The last redirect of stdin counts: no heredoc after `<&3`.
+    let flow = shlens::parse("rg foo <<EOF <&3\nx\nEOF");
+    assert!(flow.steps()[0].op.is_none(), "{}", flow.steps()[0].phrase);
+    // Other commands read it as `/dev/fd/3` (a device, as `/dev/stdin` is).
+    assert_eq!(phrases("cat <&3"), ["show /dev/fd/3"]);
+    assert_eq!(phrases("cat <&-"), ["pass the input through"]);
+}
