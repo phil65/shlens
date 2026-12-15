@@ -452,3 +452,126 @@ fn rust_tools() {
     unknown("maturin build -i 3.13 3.14");
     unknown("maturin publish");
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn help_as_an_option_value_is_no_help() {
+    // The value of an option, whatever it looks like: the command runs.
+    assert_eq!(category("mkdocs gh-deploy -m --help"), Some(Category::Send));
+    assert_eq!(
+        category("copier copy --trust -r -h ../tpl out"),
+        Some(Category::RunCode)
+    );
+    assert_eq!(
+        category("pdftotext -opw -h a.pdf out.txt"),
+        Some(Category::Write)
+    );
+    assert_eq!(
+        files("pdftotext -opw -h a.pdf out.txt").written,
+        ["/w/out.txt"]
+    );
+    assert_eq!(
+        category("deptry --config --help src"),
+        Some(Category::Other)
+    );
+    unknown("rustc -o -h main.rs");
+    unknown("rustc main.rs --help");
+    // Help among the options still is help.
+    assert_eq!(
+        phrase("mkdocs build --help"),
+        "show the help of `mkdocs build`"
+    );
+    assert_eq!(
+        phrase("mkdocs gh-deploy --force -h"),
+        "show the help of `mkdocs gh-deploy`"
+    );
+    assert_eq!(phrase("pdftotext -h"), "show the help of `pdftotext`");
+    assert_eq!(phrase("copier copy -h"), "show the help of `copier copy`");
+    assert_eq!(phrase("rustc --help"), "show the help of `rustc`");
+    assert_eq!(phrase("tsx --help"), "show the help of `tsx`");
+    assert_eq!(
+        category("tsx scripts/gen.ts --help"),
+        Some(Category::RunCode)
+    );
+}
+
+#[test]
+fn implied_fixes_and_writes() {
+    // `--fix-type` and `--allow-remove-files` turn on fixing.
+    assert_eq!(category("knip --fix-type exports"), Some(Category::Edit));
+    assert_eq!(
+        phrase("knip --fix-type exports"),
+        "remove unused code found by knip (`exports`)"
+    );
+    assert_eq!(
+        category("knip --fix-type files --allow-remove-files"),
+        Some(Category::Delete)
+    );
+    assert_eq!(
+        category("knip --allow-remove-files"),
+        Some(Category::Delete)
+    );
+    // Files are removed only when `files` is among the fixed types.
+    assert_eq!(
+        category("knip --fix --fix-type exports --allow-remove-files"),
+        Some(Category::Edit)
+    );
+    // A trusted template runs its Jinja extensions also in a dry run.
+    let cmd = "copier copy --pretend --trust ../tpl out";
+    assert_eq!(
+        phrase(cmd),
+        "check what rendering the template ../tpl into out would do, trusting its code"
+    );
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    assert_eq!(files(cmd).written, Vec::<String>::new());
+    // deptry's report is a file it writes.
+    assert_eq!(category("deptry -o report.json src"), Some(Category::Write));
+    // esbuild's metafile and mangle cache are files, also when the bundle is printed.
+    let cmd = "esbuild src/app.ts --bundle --metafile=meta.json";
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(
+        phrase(cmd),
+        "bundle src/app.ts and print the result, writing the metafile to meta.json"
+    );
+    assert_eq!(files(cmd).written, ["/w/meta.json"]);
+    let cmd = "esbuild src/app.ts --mangle-props=_$ --mangle-cache=cache.json";
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files(cmd).read, ["/w/src/app.ts", "/w/cache.json"]);
+    assert_eq!(files(cmd).written, ["/w/cache.json"]);
+}
+
+#[test]
+fn rustfmt_toolchain_and_stdin() {
+    let cmd = "rustfmt +nightly src/lib.rs";
+    assert_eq!(phrase(cmd), "format src/lib.rs with rustfmt");
+    assert_eq!(files(cmd).read, ["/w/src/lib.rs"]);
+    assert_eq!(files(cmd).written, ["/w/src/lib.rs"]);
+    assert_eq!(category("rustfmt +nightly"), Some(Category::Transform));
+    assert_eq!(files("rustfmt +nightly").written, Vec::<String>::new());
+    // Only the first word selects a toolchain.
+    unknown("rustfmt src/lib.rs +nightly");
+}
+
+#[test]
+fn short_options_with_an_equals_sign() {
+    // click and getopt keep the `=` in the value (`-d=site` is the folder `=site`).
+    unknown("mkdocs build -d=site");
+    unknown("deptry -o=report.json src");
+    unknown("deptry -o= report.json src");
+    unknown("dpkg-deb -Z=xz -b pkg out.deb");
+}
+
+#[test]
+fn tombi_stdin() {
+    let cmd = "tombi format -";
+    assert_eq!(phrase(cmd), "format the input with tombi");
+    assert_eq!(category(cmd), Some(Category::Transform));
+    assert_eq!(files(cmd), none());
+    assert_eq!(
+        phrase("tombi format --check -"),
+        "check the formatting of the input with tombi"
+    );
+    assert_eq!(category("tombi format --check -"), Some(Category::Other));
+    assert_eq!(phrase("tombi lint -"), "lint the input with tombi");
+}

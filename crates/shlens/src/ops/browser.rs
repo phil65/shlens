@@ -440,7 +440,10 @@ impl Pw<'_> {
             Some(f) => {
                 let mut o = o.outputs(vec![self.cx.target(f)]);
                 o.phrase = format!("{}{prep}{}", o.phrase, self.cx.show(f));
-                o.category = Category::Write;
+                // Saving the result of code that ran is still running code.
+                if o.category != Category::RunCode {
+                    o.category = Category::Write;
+                }
                 o
             }
             None => o,

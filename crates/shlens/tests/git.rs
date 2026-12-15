@@ -1630,3 +1630,14 @@ fn show_ref_and_fsck() {
     assert_eq!(category(cmd), Some(Category::Write));
     unknown("git fsck --frob");
 }
+
+#[test]
+fn help_as_an_option_value_is_no_help() {
+    // `-m` takes `--help` as its message: the ref is updated.
+    assert_ne!(
+        category("git update-ref -m --help refs/heads/x HEAD"),
+        Some(Category::Print)
+    );
+    assert_ne!(category("git commit -m --help"), Some(Category::Print));
+    assert_eq!(phrase("git commit --help"), "show help for git commit");
+}

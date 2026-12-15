@@ -11,21 +11,22 @@ use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let tool = Tool::of(cx.name)?;
-    let before_dashdash = cx.args.iter().take_while(|w| w.text != "--");
-    let helps = tool.help_flags();
-    if before_dashdash
-        .clone()
-        .any(|w| helps.contains(&w.text.as_str()))
-    {
-        let sub = cx
+    // A help flag counts only as an option among the options (`mkdocs gh-deploy -m
+    // --help` deploys with that message): first on the line here, elsewhere where the
+    // handler's own option table reads it as one. esbuild's values always follow `=`.
+    let help = tool.help_flags();
+    let first_is_help = cx
+        .args
+        .first()
+        .is_some_and(|w| help.contains(&w.text.as_str()));
+    let esbuild_help = matches!(tool, Tool::Esbuild)
+        && cx
             .args
-            .first()
-            .filter(|w| tool.subcommands().contains(&w.text.as_str()));
-        let name = match sub {
-            Some(s) => format!("{} {}", cx.name, s.text),
-            None => cx.name.to_string(),
-        };
-        return Some(help_op(&name));
+            .iter()
+            .take_while(|w| w.text != "--")
+            .any(|w| help.contains(&w.text.as_str()));
+    if first_is_help || esbuild_help {
+        return Some(help_op(cx.name));
     }
     if let [w] = cx.args
         && tool.version_flags().contains(&w.text.as_str())
@@ -33,20 +34,20 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         return Some(version_op(cx.name));
     }
     match tool {
-        Tool::Copier => copier(cx),
-        Tool::Mkdocs => mkdocs(cx),
-        Tool::Mknodes => mknodes(cx),
-        Tool::Zensical => zensical(cx),
-        Tool::Tombi => tombi(cx),
-        Tool::Deptry => deptry(cx),
-        Tool::Knip => knip(cx),
+        Tool::Copier => copier(cx, help),
+        Tool::Mkdocs => mkdocs(cx, help),
+        Tool::Mknodes => mknodes(cx, help),
+        Tool::Zensical => zensical(cx, help),
+        Tool::Tombi => tombi(cx, help),
+        Tool::Deptry => deptry(cx, help),
+        Tool::Knip => knip(cx, help),
         Tool::Esbuild => esbuild(cx),
-        Tool::DpkgDeb => dpkg_deb(cx),
+        Tool::DpkgDeb => dpkg_deb(cx, help),
         Tool::Tsx => tsx(cx),
-        Tool::Pdfinfo | Tool::Pdftotext | Tool::Pdftoppm => poppler(cx, tool),
-        Tool::Rustfmt => rustfmt(cx),
+        Tool::Pdfinfo | Tool::Pdftotext | Tool::Pdftoppm => poppler(cx, tool, help),
+        Tool::Rustfmt => rustfmt(cx, help),
         Tool::Rustc => None,
-        Tool::Maturin => maturin(cx),
+        Tool::Maturin => maturin(cx, help),
     }
 }
 
@@ -138,10 +139,28 @@ impl Tool {
 struct Opts<'a> {
     flags: Vec<(&'static str, Option<Word>)>,
     operands: Vec<&'a Word>,
+    /// A help flag of the tool among the options (not as an option's value).
+    help: bool,
 }
+
+/// "show the help of `mkdocs build`": the tool and the subcommand it was given.
+fn help_of(cx: &Cx) -> Operation {
+    let sub = Tool::of(cx.name)
+        .zip(cx.args.first())
+        .filter(|(t, w)| t.subcommands().contains(&w.text.as_str()))
+        .map(|(_, w)| w.text.as_str());
+    match sub {
+        Some(s) => help_op(&format!("{} {s}", cx.name)),
+        None => help_op(cx.name),
+    }
+}
+
+/// The words that ask a tool for help.
+type Help = &'static [&'static str];
 
 impl<'a> Opts<'a> {
     fn parse(
+        help: Help,
         words: &'a [Word],
         values: &[&'static str],
         switches: &[&'static str],
@@ -150,6 +169,7 @@ impl<'a> Opts<'a> {
         let mut o = Opts {
             flags: Vec::new(),
             operands: Vec::new(),
+            help: false,
         };
         let mut i = 0;
         while let Some(w) = words.get(i) {
@@ -161,6 +181,10 @@ impl<'a> Opts<'a> {
             }
             if t == "-" || !t.starts_with('-') {
                 o.operands.push(w);
+                continue;
+            }
+            if help.contains(&t) {
+                o.help = true;
                 continue;
             }
             if t.starts_with("--") {
@@ -203,7 +227,11 @@ impl<'a> Opts<'a> {
                 let flag = format!("-{c}");
                 if let Some(v) = find(&flag, values) {
                     let rest: String = chars[j + 1..].iter().collect();
-                    let rest = rest.strip_prefix('=').unwrap_or(&rest).to_string();
+                    // `-d=site`: click and getopt keep the `=` (the folder `=site`),
+                    // plumbum may not: left unknown.
+                    if rest.starts_with('=') {
+                        return None;
+                    }
                     let value = if rest.is_empty() {
                         i += 1;
                         words.get(i - 1)?.clone()
@@ -289,7 +317,7 @@ fn is_remote(t: &str) -> bool {
 /// `copier copy SRC DEST`, `copier update [DEST]`, `copier recopy [DEST]`: they render a
 /// template into DEST. A trusted template (`--trust`) runs its own code (tasks,
 /// migrations, Jinja extensions); `--pretend` changes nothing.
-fn copier(cx: &Cx) -> Option<Operation> {
+fn copier(cx: &Cx, h: Help) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
         "copy" => (
@@ -329,7 +357,10 @@ fn copier(cx: &Cx) -> Option<Operation> {
         ),
         _ => return None,
     };
-    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    let o = Opts::parse(h, &cx.args[1..], &values, &switches)?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     let mut inputs: Vec<Target> = o
         .values(&["--data-file"])
         .iter()
@@ -372,23 +403,24 @@ fn copier(cx: &Cx) -> Option<Operation> {
         _ => return None,
     };
     let short = format!("copier {sub}");
+    // A trusted template's Jinja extensions run while rendering, also in a dry run.
+    let trusted = o.has(&["--trust", "--UNSAFE"]);
     if o.has(&["-n", "--pretend"]) {
         let (verb, rest) = phrase.split_once(' ').unwrap_or((&phrase, ""));
         let gerund = match verb {
             "render" => "rendering",
             _ => "updating",
         };
-        return Some(
-            op(
-                Category::Other,
-                &format!("check what {gerund} {rest} would do"),
-                &short,
-            )
-            .inputs(inputs),
-        );
+        let check = format!("check what {gerund} {rest} would do");
+        let (category, check) = if trusted {
+            (Category::RunCode, format!("{check}, trusting its code"))
+        } else {
+            (Category::Other, check)
+        };
+        return Some(op(category, &check, &short).inputs(inputs));
     }
     let outputs: Vec<Target> = dest.map(|d| cx.target(d)).into_iter().collect();
-    let (category, phrase) = if o.has(&["--trust", "--UNSAFE"]) {
+    let (category, phrase) = if trusted {
         (Category::RunCode, format!("{phrase}, trusting its code"))
     } else if sub == "copy" {
         (Category::Write, phrase)
@@ -419,7 +451,7 @@ const MKDOCS_COMMON_SWITCHES: &[&str] = &[
 
 /// `mkdocs build|serve|gh-deploy|new` (`mkdocs SUB --help`). The site folder of `-d` is
 /// resolved against the folder of the config, so it is a target only without `-f`.
-fn mkdocs(cx: &Cx) -> Option<Operation> {
+fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     let rest = &cx.args[1..];
     let short = format!("mkdocs {sub}");
@@ -430,7 +462,7 @@ fn mkdocs(cx: &Cx) -> Option<Operation> {
             .chain(switches)
             .copied()
             .collect();
-        Opts::parse(rest, &v, &s).filter(|o| o.operands.is_empty())
+        Opts::parse(h, rest, &v, &s).filter(|o| o.operands.is_empty())
     };
     let config = |o: &Opts| o.value(&["-f", "--config-file"]).cloned();
     let strict = |o: &Opts| {
@@ -480,6 +512,9 @@ fn mkdocs(cx: &Cx) -> Option<Operation> {
                     ],
                 )?
             };
+            if o.help {
+                return Some(help_of(cx));
+            }
             let c = config(&o);
             let of = c
                 .as_ref()
@@ -529,6 +564,9 @@ fn mkdocs(cx: &Cx) -> Option<Operation> {
                     "--watch-theme",
                 ],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             let at = o
                 .value(&["-a", "--dev-addr"])
                 .map_or(String::new(), |a| format!(" at {}", a.text));
@@ -540,7 +578,10 @@ fn mkdocs(cx: &Cx) -> Option<Operation> {
             .inputs(config_inputs(&config(&o)))
         }
         "new" => {
-            let o = Opts::parse(rest, &[], &["-q", "--quiet", "-v", "--verbose"])?;
+            let o = Opts::parse(h, rest, &[], &["-q", "--quiet", "-v", "--verbose"])?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             let [dir] = o.operands[..] else { return None };
             op(
                 Category::Write,
@@ -555,7 +596,7 @@ fn mkdocs(cx: &Cx) -> Option<Operation> {
 
 /// `mknodes build|generate|serve` (also the former `mkdocs-mknodes`), from `mknodes SUB
 /// --help` (mknodes 4).
-fn mknodes(cx: &Cx) -> Option<Operation> {
+fn mknodes(cx: &Cx, h: Help) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     let short = format!("{} {sub}", cx.name);
     const VALUE: &[&str] = &[
@@ -596,7 +637,10 @@ fn mknodes(cx: &Cx) -> Option<Operation> {
         "serve" => (VALUE.to_vec(), SWITCHES.to_vec()),
         _ => return None,
     };
-    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    let o = Opts::parse(h, &cx.args[1..], &values, &switches)?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     if !o.operands.is_empty() {
         return None;
     }
@@ -657,7 +701,7 @@ fn mknodes(cx: &Cx) -> Option<Operation> {
 }
 
 /// `zensical build|serve|new` (`zensical SUB --help`).
-fn zensical(cx: &Cx) -> Option<Operation> {
+fn zensical(cx: &Cx, h: Help) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     let short = format!("zensical {sub}");
     let rest = &cx.args[1..];
@@ -670,10 +714,14 @@ fn zensical(cx: &Cx) -> Option<Operation> {
     Some(match sub {
         "build" => {
             let o = Opts::parse(
+                h,
                 rest,
                 &["-f", "--config-file"],
                 &["-c", "--clean", "-s", "--strict"],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             if !o.operands.is_empty() {
                 return None;
             }
@@ -691,6 +739,7 @@ fn zensical(cx: &Cx) -> Option<Operation> {
         }
         "serve" => {
             let o = Opts::parse(
+                h,
                 rest,
                 &[
                     "-f",
@@ -701,6 +750,9 @@ fn zensical(cx: &Cx) -> Option<Operation> {
                 ],
                 &["-o", "--open", "-s", "--strict"],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             if !o.operands.is_empty() {
                 return None;
             }
@@ -715,7 +767,10 @@ fn zensical(cx: &Cx) -> Option<Operation> {
             .inputs(config_inputs(&o))
         }
         "new" => {
-            let o = Opts::parse(rest, &[], &[])?;
+            let o = Opts::parse(h, rest, &[], &[])?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             match o.operands[..] {
                 [dir] => op(
                     Category::Write,
@@ -739,7 +794,7 @@ fn zensical(cx: &Cx) -> Option<Operation> {
 
 /// `tombi format|lint [FILES]` (`tombi SUB --help`, tombi 1.12). `format --diff` without
 /// `--check` is left unknown (its help doesn't say whether it still writes).
-fn tombi(cx: &Cx) -> Option<Operation> {
+fn tombi(cx: &Cx, h: Help) -> Option<Operation> {
     const GLOBAL: &[&str] = &["-v", "--verbose", "-q", "--quiet"];
     let sub = cx.args.first()?.text.as_str();
     const VALUE: &[&str] = &["--stdin-filename", "--diagnostics-format", "--cache-ttl"];
@@ -754,11 +809,36 @@ fn tombi(cx: &Cx) -> Option<Operation> {
         "lint" => SWITCHES.iter().chain(GLOBAL).copied().collect(),
         _ => return None,
     };
-    let o = Opts::parse(&cx.args[1..], VALUE, &switches)?;
-    let files: Vec<&Word> = match o.operands.as_slice() {
-        [w] if w.text == "-" => Vec::new(),
-        many => many.to_vec(),
-    };
+    let o = Opts::parse(h, &cx.args[1..], VALUE, &switches)?;
+    if o.help {
+        return Some(help_of(cx));
+    }
+    // `-` alone: the standard input, printed formatted (or checked, or linted).
+    if let [w] = o.operands.as_slice()
+        && w.text == "-"
+    {
+        let check = o.has(&["--check"]);
+        let (category, phrase, outputs) = match sub {
+            "format" if check => (
+                Category::Other,
+                "check the formatting of the input with tombi",
+                Vec::new(),
+            ),
+            "format" if o.has(&["--diff"]) => return None,
+            "format" => (
+                Category::Transform,
+                "format the input with tombi",
+                vec![Target::Stdout],
+            ),
+            _ => (Category::Other, "lint the input with tombi", Vec::new()),
+        };
+        return Some(
+            op(category, phrase, &format!("tombi {sub}"))
+                .inputs(vec![cx.stdin_target()])
+                .outputs(outputs),
+        );
+    }
+    let files: Vec<&Word> = o.operands.clone();
     let mut result = if sub == "format" {
         let check = o.has(&["--check"]);
         if o.has(&["--diff"]) && !check {
@@ -768,17 +848,14 @@ fn tombi(cx: &Cx) -> Option<Operation> {
     } else {
         lint(cx, "tombi", &files, false)
     };
-    if o.operands.len() == 1 && o.operands[0].text == "-" {
-        result.inputs = vec![cx.stdin_target()];
-        result.outputs = vec![Target::Stdout];
-    }
     result.short = format!("tombi {sub}");
     Some(result)
 }
 
 /// `deptry ROOT…`: checks the imports of the code against the declared dependencies.
-fn deptry(cx: &Cx) -> Option<Operation> {
+fn deptry(cx: &Cx, h: Help) -> Option<Operation> {
     let o = Opts::parse(
+        h,
         cx.args,
         &[
             "--config",
@@ -820,22 +897,26 @@ fn deptry(cx: &Cx) -> Option<Operation> {
             "--experimental-namespace-package",
         ],
     )?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     if o.operands.is_empty() {
         return None;
     }
     let roots = list(o.operands.iter().map(|w| cx.show(w)).collect());
     let mut inputs = cx.targets(&o.operands);
     inputs.extend(o.value(&["--config"]).map(|c| cx.target(c)));
-    let (to, outputs) = match o.value(&["-o", "--json-output"]) {
+    let (to, outputs, category) = match o.value(&["-o", "--json-output"]) {
         Some(f) => (
             format!(", writing the report to {}", cx.show(f)),
             vec![cx.target(f)],
+            Category::Write,
         ),
-        None => (String::new(), Vec::new()),
+        None => (String::new(), Vec::new(), Category::Other),
     };
     Some(
         op(
-            Category::Other,
+            category,
             &format!("check the dependencies of {roots} with deptry{to}"),
             "check dependencies",
         )
@@ -846,8 +927,9 @@ fn deptry(cx: &Cx) -> Option<Operation> {
 
 /// `knip`: unused files, dependencies and exports of a JavaScript project; `--fix`
 /// changes the code, `--allow-remove-files` also deletes files.
-fn knip(cx: &Cx) -> Option<Operation> {
+fn knip(cx: &Cx, h: Help) -> Option<Operation> {
     let o = Opts::parse(
+        h,
         cx.args,
         &[
             "-c",
@@ -911,6 +993,9 @@ fn knip(cx: &Cx) -> Option<Operation> {
             "--trace",
         ],
     )?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     // No operands; watch mode and the suppression files are left out.
     if !o.operands.is_empty() {
         return None;
@@ -918,8 +1003,18 @@ fn knip(cx: &Cx) -> Option<Operation> {
     let place = o
         .value(&["-D", "--directory"])
         .map_or(String::new(), |d| format!(" in {}", cx.show(d)));
-    let types: Vec<&Word> = if o.has(&["-f", "--fix"]) {
-        o.values(&["--fix-type"])
+    // knip fixes with `--fix`, and also when given `--fix-type` or `--allow-remove-files`
+    // (`isFix = fix ?? isFixFiles ?? fixTypes.length > 0`); it removes files with
+    // `--allow-remove-files` unless the fixed types leave `files` out.
+    let fix_types = o.values(&["--fix-type"]);
+    let removes_files = o.has(&["--allow-remove-files"])
+        && (fix_types.is_empty()
+            || fix_types
+                .iter()
+                .any(|w| w.dynamic || w.text.split(',').any(|t| t == "files")));
+    let fix = o.has(&["-f", "--fix", "--allow-remove-files"]) || !fix_types.is_empty();
+    let types: Vec<&Word> = if fix {
+        fix_types
     } else {
         o.values(&["--include"])
     };
@@ -928,8 +1023,8 @@ fn knip(cx: &Cx) -> Option<Operation> {
     } else {
         format!(" ({})", list(types.iter().map(|w| q(&w.text)).collect()))
     };
-    Some(if o.has(&["-f", "--fix"]) {
-        if o.has(&["--allow-remove-files"]) {
+    Some(if fix {
+        if removes_files {
             op(
                 Category::Delete,
                 &format!("remove unused code and files found by knip{place}{types}"),
@@ -1089,6 +1184,9 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
         cx.targets(&entries)
     };
     inputs.extend(value("--tsconfig").map(|w| cx.target(w)));
+    // The mangle cache is read and written again.
+    let mangle_cache = value("--mangle-cache");
+    inputs.extend(mangle_cache.map(|w| cx.target(w)));
     if has("--serve") {
         let at = value("--serve").map_or(String::new(), |a| format!(" at {}", a.text));
         let of = if bundle { "the bundle of " } else { "" };
@@ -1111,7 +1209,9 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
     let mut outputs: Vec<Target> = Vec::new();
     let out = value("--outfile").or_else(|| value("--outdir"));
     outputs.extend(out.map(|w| cx.target(w)));
-    outputs.extend(value("--metafile").map(|w| cx.target(w)));
+    let metafile = value("--metafile");
+    outputs.extend(metafile.map(|w| cx.target(w)));
+    outputs.extend(mangle_cache.map(|w| cx.target(w)));
     Some(match out {
         Some(o) => op(
             Category::Write,
@@ -1121,10 +1221,20 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
         .inputs(inputs)
         .outputs(outputs),
         None => {
+            // The metafile and the mangle cache are written also when the result is
+            // printed.
+            let category = if outputs.is_empty() {
+                Category::Transform
+            } else {
+                Category::Write
+            };
+            let meta = metafile.map_or(String::new(), |m| {
+                format!(", writing the metafile to {}", cx.show(m))
+            });
             outputs.insert(0, Target::Stdout);
             op(
-                Category::Transform,
-                &format!("{verb} {what} and print the result{}", notes(&n)),
+                category,
+                &format!("{verb} {what} and print the result{}{meta}", notes(&n)),
                 "esbuild",
             )
             .inputs(inputs)
@@ -1134,7 +1244,7 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
 }
 
 /// `dpkg-deb -b|-c|-I|-f|-W|-e|-x|-X|-R …` (`dpkg-deb --help`).
-fn dpkg_deb(cx: &Cx) -> Option<Operation> {
+fn dpkg_deb(cx: &Cx, h: Help) -> Option<Operation> {
     const COMMANDS: &[&str] = &[
         "-b",
         "--build",
@@ -1173,6 +1283,7 @@ fn dpkg_deb(cx: &Cx) -> Option<Operation> {
         ])
         .collect();
     let o = Opts::parse(
+        h,
         cx.args,
         &[
             "--showformat",
@@ -1187,6 +1298,9 @@ fn dpkg_deb(cx: &Cx) -> Option<Operation> {
         ],
         &switches,
     )?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     let commands: Vec<&str> = o
         .flags
         .iter()
@@ -1327,6 +1441,7 @@ fn tsx(cx: &Cx) -> Option<Operation> {
 /// Poppler's options are whole words with one dash; a value option takes the next word
 /// (`-f 2`, not `-f2`). `None` for any other option.
 fn whole_words<'a>(
+    help: Help,
     words: &'a [Word],
     values: &[&'static str],
     switches: &[&'static str],
@@ -1334,6 +1449,7 @@ fn whole_words<'a>(
     let mut o = Opts {
         flags: Vec::new(),
         operands: Vec::new(),
+        help: false,
     };
     let mut i = 0;
     while let Some(w) = words.get(i) {
@@ -1341,6 +1457,8 @@ fn whole_words<'a>(
         let t = w.text.as_str();
         if t == "-" || !t.starts_with('-') {
             o.operands.push(w);
+        } else if help.contains(&t) {
+            o.help = true;
         } else if let Some(v) = values.iter().copied().find(|v| *v == t) {
             i += 1;
             o.flags.push((v, Some(words.get(i - 1)?.clone())));
@@ -1373,13 +1491,14 @@ fn sibling(input: &Word, ext: &str) -> Option<Word> {
     Some(super::sub_word(input, &format!("{stem}.{ext}")))
 }
 
-fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
+fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
     const COMMON_VALUE: &[&str] = &["-f", "-l", "-opw", "-upw"];
     let short = cx.name.to_string();
     match tool {
         Tool::Pdfinfo => {
             let values: Vec<&'static str> = COMMON_VALUE.iter().copied().chain(["-enc"]).collect();
             let o = whole_words(
+                h,
                 cx.args,
                 &values,
                 &[
@@ -1395,6 +1514,9 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
                     "-url",
                 ],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             let [pdf] = o.operands[..] else { return None };
             if pdf.text == "-" {
                 return None;
@@ -1444,6 +1566,7 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
                 ])
                 .collect();
             let o = whole_words(
+                h,
                 cx.args,
                 &values,
                 &[
@@ -1459,6 +1582,9 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
                     "-q",
                 ],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             let (pdf, out) = match o.operands[..] {
                 [pdf] => (pdf, None),
                 [pdf, out] => (pdf, Some(out)),
@@ -1556,6 +1682,7 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
                 ])
                 .collect();
             let o = whole_words(
+                h,
                 cx.args,
                 &values,
                 &[
@@ -1577,6 +1704,9 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
                     "-progress",
                 ],
             )?;
+            if o.help {
+                return Some(help_of(cx));
+            }
             let [pdf, prefix] = o.operands[..] else {
                 return None;
             };
@@ -1630,9 +1760,15 @@ fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
 
 /// `rustfmt [FILES]` (`rustfmt --help`): formats the files in place; without files it
 /// formats stdin to stdout.
-fn rustfmt(cx: &Cx) -> Option<Operation> {
+fn rustfmt(cx: &Cx, h: Help) -> Option<Operation> {
+    // rustup's proxy takes a toolchain (`rustfmt +nightly …`) as the first word.
+    let args = match cx.args.first() {
+        Some(w) if w.text.starts_with('+') => &cx.args[1..],
+        _ => cx.args,
+    };
     let o = Opts::parse(
-        cx.args,
+        h,
+        args,
         &[
             "--emit",
             "--config-path",
@@ -1652,7 +1788,14 @@ fn rustfmt(cx: &Cx) -> Option<Operation> {
             "--quiet",
         ],
     )?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     let files = &o.operands;
+    // Elsewhere `+x` would be a file of that name: not followed.
+    if files.iter().any(|w| w.text.starts_with('+')) {
+        return None;
+    }
     let mut inputs = cx.targets(files);
     inputs.extend(o.value(&["--config-path"]).map(|c| cx.target(c)));
     let check = o.has(&["--check"]);
@@ -1686,7 +1829,7 @@ fn rustfmt(cx: &Cx) -> Option<Operation> {
 }
 
 /// `maturin develop|build|sdist` (`maturin SUB --help`, maturin 1.16).
-fn maturin(cx: &Cx) -> Option<Operation> {
+fn maturin(cx: &Cx, h: Help) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     const CARGO_VALUE: &[&str] = &[
         "--color",
@@ -1764,7 +1907,10 @@ fn maturin(cx: &Cx) -> Option<Operation> {
         ),
         _ => return None,
     };
-    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    let o = Opts::parse(h, &cx.args[1..], &values, &switches)?;
+    if o.help {
+        return Some(help_of(cx));
+    }
     if !o.operands.is_empty() {
         return None;
     }

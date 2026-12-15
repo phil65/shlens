@@ -51,7 +51,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         name: cx.name,
         args: &args[i + 1..],
     };
-    let mut o = if asks_for_help(g.args) {
+    let mut o = if asks_for_help(g.args)? {
         printed(
             Category::Print,
             format!("show help for git {sub}"),
@@ -165,12 +165,21 @@ fn subcommand(cx: &Cx, sub: &str) -> Option<Operation> {
 // ------------------------------------------------------------------ helpers
 
 /// `git SUB --help`, or `git SUB -h` alone (elsewhere `-h` can be an option: `grep -h`).
-fn asks_for_help(args: &[Word]) -> bool {
-    matches!(args, [w] if w.text == "-h")
-        || args
-            .iter()
-            .take_while(|w| w.text != "--")
-            .any(|w| w.text == "--help")
+/// `--help` right after an option that may take a value is that value (`git commit -m
+/// --help` commits with that message): `None`, unsure.
+fn asks_for_help(args: &[Word]) -> Option<bool> {
+    if matches!(args, [w] if w.text == "-h") {
+        return Some(true);
+    }
+    let words: Vec<&Word> = args.iter().take_while(|w| w.text != "--").collect();
+    let Some(i) = words.iter().position(|w| w.text == "--help") else {
+        return Some(false);
+    };
+    let after_option = i > 0 && {
+        let before = words[i - 1].text.as_str();
+        before.starts_with('-') && before != "-" && !before.contains('=')
+    };
+    if after_option { None } else { Some(true) }
 }
 
 fn short(sub: &str) -> String {

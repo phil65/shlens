@@ -637,3 +637,10 @@ fn minimist_reads_options_anywhere() {
         "scroll the page by -100, 0 in the browser"
     );
 }
+
+#[test]
+fn saving_the_result_of_code_still_runs_code() {
+    let cmd = "playwright-cli eval 'document.title' --filename title.json";
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    assert_eq!(files(cmd).written, ["/srv/app/title.json"]);
+}

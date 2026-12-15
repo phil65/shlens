@@ -1826,7 +1826,14 @@ fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
             .outputs(vec![Target::Stdout])
         }
         "compile" => {
-            if has_directory(cx.args) || a.operands.is_empty() {
+            // Only the options of `uv pip compile --help`: a hidden or unknown one may
+            // take a value that would read as a requirements file.
+            let known = a.flags.iter().all(|(f, v)| {
+                let f = f.as_str();
+                UV_PIP_COMPILE_VALUE.contains(&f) && v.is_some()
+                    || UV_PIP_COMPILE_SWITCHES.contains(&f) && v.is_none()
+            });
+            if !known || has_directory(cx.args) || a.operands.is_empty() {
                 return None;
             }
             let sources = list(
@@ -2619,6 +2626,44 @@ const UV_PIP_COMPILE_VALUE: &[&str] = &[
     "--directory",
     "--project",
     "--config-file",
+];
+
+/// `uv pip compile --help`: the switches (uv 0.13).
+const UV_PIP_COMPILE_SWITCHES: &[&str] = &[
+    "--require-build-hashes",
+    "--all-extras",
+    "--no-deps",
+    "--no-strip-extras",
+    "--no-strip-markers",
+    "--no-annotate",
+    "--no-header",
+    "--system",
+    "--generate-hashes",
+    "--no-build",
+    "--universal",
+    "--emit-index-url",
+    "--emit-find-links",
+    "--emit-build-options",
+    "--emit-index-annotation",
+    "--no-index",
+    "-U",
+    "--upgrade",
+    "--no-sources",
+    "--no-build-isolation",
+    "-n",
+    "--no-cache",
+    "--refresh",
+    "--managed-python",
+    "--no-managed-python",
+    "--no-python-downloads",
+    "-q",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--system-certs",
+    "--offline",
+    "--no-progress",
+    "--no-config",
 ];
 
 /// `uv pip tree --help`: `<value>` (uv 0.13).

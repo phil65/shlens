@@ -1023,3 +1023,14 @@ fn more_uv_subcommands() {
     assert_eq!(phrase("uv cache dir"), "print the uv cache folder");
     assert_eq!(category("uv cache dir"), Some(Category::Print));
 }
+
+#[test]
+fn uv_pip_compile_reads_only_documented_options() {
+    // Hidden options (`--python-preference`) take a value: not a requirements file.
+    unknown_dev("uv pip compile --python-preference only-managed requirements.in");
+    unknown_dev("uv pip compile --frob requirements.in");
+    assert_eq!(
+        phrase("uv pip compile -q --universal --generate-hashes requirements.in"),
+        "pin the requirements in requirements.in"
+    );
+}

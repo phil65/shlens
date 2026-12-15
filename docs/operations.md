@@ -33,21 +33,24 @@ Some operations have `details`, told apart by `details.kind`:
 | `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
 | `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
 | duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
-| `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust`; `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
+| `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust` (also with `--pretend`: the template's extensions run while rendering); `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
 | `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
 | `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
 | `mkdocs gh-deploy` | `send` | "build the MkDocs site and push it to GitHub Pages" |
-| `tombi format` (`--check`: `other`), `tombi lint`, deptry, knip (`--fix`: `edit`, with `--allow-remove-files` `delete`) | `edit` / `other` | "format Cargo.toml with tombi", "check the dependencies of src with deptry", "remove unused code found by knip (`exports,types`)" |
-| esbuild | `write` with `--outfile` / `--outdir`; `transform` to stdout | "bundle src/app.ts into dist/app.js (minified)" |
+| `tombi format` (`--check`: `other`; `-` formats stdin to stdout: `transform`), `tombi lint`, deptry (`-o`: `write`), knip (`--fix`, also implied by `--fix-type` and `--allow-remove-files`: `edit`; removing files: `delete`) | `edit` / `other` | "format Cargo.toml with tombi", "check the dependencies of src with deptry", "remove unused code found by knip (`exports,types`)" |
+| esbuild | `write` with `--outfile` / `--outdir`, `--metafile` or `--mangle-cache`; `transform` to stdout | "bundle src/app.ts into dist/app.js (minified)" |
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
-| `rustfmt FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
+| `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
 | `maturin develop` (`fetch`: installs), `maturin build` / `sdist` (`write` with `--out`, else `other`) | `fetch` / `write` | "build the wheels in release mode into dist" |
 | `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
 
 The project tools of the rows from copier on take only the options of their `--help`
 (copier 9.19, mkdocs 1.6, mknodes 4, zensical, tombi 1.12, deptry, knip, esbuild, dpkg-deb,
-tsx, rustfmt, maturin 1.16); another option or a wrong number of operands leaves the command unknown. Targets are
+tsx, rustfmt, maturin 1.16); another option or a wrong number of operands leaves the command unknown.
+A help flag is help only as an option among the options, read with the tool's value
+table (`mkdocs gh-deploy -m --help` deploys with that message); a short option with
+`=` (`-d=site`, which click and getopt read as the folder `=site`) leaves it unknown. Targets are
 the folder copier renders into (the template is read: a folder, or a `url` for `gh:` and
 git URLs), the site folder of `mkdocs build -d` (only without `-f`: it is relative to the
 config's folder), of `mknodes build -d` and `generate --generated-dir`, the files and
@@ -76,7 +79,9 @@ Each entry of `inputs` and `outputs` has a `kind`:
 
 `git` is described per subcommand; an unknown subcommand (mostly plumbing such as
 `mktag` or `pack-objects`) stays unknown. Global options before the subcommand are
-skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase.
+skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase. `--help`
+right after an option that may take a value is that value (`git commit -m --help`
+commits): the command stays unknown.
 
 | Subcommands | Category | Example |
 |---|---|---|
