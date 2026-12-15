@@ -22,6 +22,8 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
     The flow `ssh` runs is on another machine: every command in it gets a wrapper named
     `ssh` (`mark_remote`), which the views check (`views::remote`: no files, file edges
     only between steps on the same machine); no IR field says "remote".
+  - `heredoc.rs` — finds heredocs the way bash does before tree-sitter-bash parses
+    (see below).
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
     heredoc) and stdout (pipe, `> file`).
   - `ops/` — the operation registry: `text.rs` (read, search, sed/awk, sort & co,
@@ -80,9 +82,25 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   kept without values if the list may change one it uses.
 - `a && b 2>&1 | c` parses as `(a && b) | c`: `splice_pipeline` moves the pipeline onto the
   last command of the list.
-- Everything after `<<'EOF'` on its line (`> f`, `2>&1 | tail`, `&& x`) lands inside the
-  heredoc node, sometimes as an ERROR: `heredoc_line` parses that rest again as `: <rest>`
-  and puts the command in place of `:`. Errors there don't make the flow incomplete.
+- Heredocs: the grammar's scanner ends a body at a line that only starts with the
+  delimiter (also indented: `<<'E'` ends at `  Entry,`), drops leading blank lines, and the
+  grammar puts everything after `<<'EOF'` on its line inside the heredoc node, `;` as an
+  ERROR. `heredoc::prepare` finds the heredocs first with bash's line-based rule (a `<<`
+  outside quotes, comments, `[[ ]]` and arithmetic; the bodies of a line follow it in
+  order, each ending at a line equal to the delimiter, tabs stripped for `<<-`, an
+  unquoted body's `\`-continued lines joined; `EOF)` ends one inside `$(…)`; a missing
+  delimiter takes the rest and makes the flow incomplete). tree-sitter parses a text
+  in which every opener is a plain input redirect of the same length (`<______`) and
+  every body with its closing line is cut out (not blanked: tree-sitter takes time for
+  every token, and a run of spaces quadratic time). `Lower::start`/`end`/`text`/
+  `between` map tree positions back to the source (`heredoc::Cut`): never use
+  `start_byte()`/`end_byte()`/`self.src[…]` for spans or text. `Lower::heredoc_at`
+  recognises an opener; the redirect takes its body from `heredoc::Heredoc`, and the
+  `$(…)` / `` `…` `` of an unquoted body are parsed as code of their own
+  (`heredoc_substitutions`), its `${P:=x}` / `$((…))` forget values (`risky_body`).
+  `heredoc_line` (the rest of an opener line parsed again as `: <rest>`) is left for
+  openers tree-sitter still sees: one whose quoted delimiter is unfinished (a prefix
+  of the input).
 - `a | b | c && d` parses as `a | ((b | c) && d)`: `splice_tail` moves the stages in
   front of the list onto its first command. `! a | b` negates the first stage: the
   pipeline is negated instead.
@@ -117,8 +135,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   when alone. `assignment_parts` splits it at every `;` and line break. After `&&`,
   `||`, `|`, `!` (`splits_in_place`) and before `&&`, `|`, `&` it is not split: the
   flow is incomplete and the values forgotten.
-- Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
-  `complete = false`).
+- Known limits of `heredoc`: it knows `case … esac` only well enough to see that a `)`
+  in `$(…)` ends a pattern; `((` at the start of a command is arithmetic (after
+  `((a) | b)` no heredoc is found); a delimiter word with `$(…)` in it (`<<E$(x)`) ends
+  at the `(`. What it misses, tree-sitter-bash reads as before.
 
 ## Conventions
 
