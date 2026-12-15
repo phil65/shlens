@@ -536,7 +536,8 @@ fn a_glob_in_the_pattern_position_is_unknown() {
         phrase("grep -E '[0-9]{2,}' src"),
         "search src for `[0-9]{2,}`"
     );
-    assert_eq!(phrase("rg 'a{b,c}' src"), "search src for `a{b,c}`");
+    // Not a regex: which part was quoted is not known (`'a'{b,c}` is two words).
+    unknown("rg 'a{b,c}' src");
 }
 
 #[test]
@@ -606,5 +607,171 @@ fn notes_for_hidden_ignored_and_excluded_files() {
     assert_eq!(
         phrase("rg --json TODO src"),
         "search src for `TODO`, as JSON"
+    );
+}
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn ripgrep_searches_the_folder_when_stdin_is_no_file_or_pipe() {
+    // A character device (and a folder) is no readable stdin for ripgrep.
+    for cmd in [
+        "rg TODO < /dev/null",
+        "rg TODO < /dev/zero",
+        "rg TODO < /dev/tty",
+        "rg TODO < src/",
+        "rg TODO < ..",
+    ] {
+        assert_eq!(phrase(cmd), "search the current folder for `TODO`", "{cmd}");
+        assert_eq!(paths(cmd), ["."], "{cmd}");
+    }
+    let cmd = "rg --pre ./convert.sh TODO < /dev/null";
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    // A file or a here-string: the standard input.
+    assert_eq!(phrase("rg TODO < notes.txt"), "search notes.txt for `TODO`");
+    assert_eq!(phrase("rg TODO <<< 'x'"), "keep lines matching `TODO`");
+    assert_eq!(
+        phrase("rg TODO < /dev/shm/notes.txt"),
+        "search /dev/shm/notes.txt for `TODO`"
+    );
+    // What the redirect opens is not known.
+    // (A redirect from a file still names its input.)
+    assert_eq!(phrase("rg TODO < \"$F\""), "run `rg TODO`, input from $F");
+    unknown("rg TODO < /dev/stdin");
+    // Named paths don't look at stdin; grep reads any stdin.
+    assert_eq!(phrase("rg TODO src < /dev/null"), "search src for `TODO`");
+    assert_eq!(
+        phrase("grep TODO < /dev/null"),
+        "search /dev/null for `TODO`"
+    );
+}
+
+#[test]
+fn files_mode_reads_ignore_files_and_the_current_folder() {
+    let cmd = "rg --files --ignore-file skip.txt src";
+    assert_eq!(paths(cmd), ["skip.txt", "src"]);
+    assert_eq!(paths("rg --files"), ["."]);
+    // Pattern files are not read when nothing is searched.
+    assert_eq!(paths("rg --files -f patterns.txt src"), ["src"]);
+    assert!(
+        files("rg --type-list --ignore-file skip.txt")
+            .read
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_dash_among_files_is_the_standard_input() {
+    let cmd = "echo hi | grep foo - bar.txt";
+    assert_eq!(step(cmd).phrase, "search the input and bar.txt for `foo`");
+    assert_eq!(paths(cmd), ["<stdin>", "bar.txt"]);
+    let cmd = "echo hi | rg foo - bar.txt";
+    assert_eq!(step(cmd).phrase, "search the input and bar.txt for `foo`");
+    assert_eq!(paths(cmd), ["<stdin>", "bar.txt"]);
+    // ripgrep refuses to search stdin after reading patterns from it.
+    unknown("echo hi | rg -f - - bar.txt");
+}
+
+#[test]
+fn every_color_value_is_checked() {
+    // An unknown value shows the help (the version still wins); case doesn't matter.
+    assert_eq!(
+        phrase("grep --color=bogus --color foo bar.txt"),
+        "show the help of `grep`"
+    );
+    assert_eq!(
+        phrase("grep --color= foo bar.txt"),
+        "show the help of `grep`"
+    );
+    assert_eq!(phrase("grep --color=bogus -V"), "print the grep version");
+    assert_eq!(
+        phrase("grep --color=ALWAYS foo bar.txt"),
+        "search bar.txt for `foo`"
+    );
+    // `--version` wins over `--help` in either order.
+    assert_eq!(phrase("grep --help -V"), "print the grep version");
+    assert_eq!(phrase("grep -V --help"), "print the grep version");
+}
+
+#[test]
+fn values_the_tools_reject_leave_the_command_unknown() {
+    for cmd in [
+        "grep -A x foo bar.txt",
+        "grep -C -1 foo bar.txt",
+        "grep -m 1k foo bar.txt",
+        "grep -d RECURSE foo .",
+        "grep -d re foo .",
+        "grep -D sk foo bar.txt",
+        "grep --binary-files=tex foo bar.txt",
+        "rg -A x foo src",
+        "rg -m -1 foo src",
+        "rg --color bogus foo src",
+        "rg --sort bogus foo src",
+        "rg --engine bogus foo src",
+    ] {
+        unknown(cmd);
+    }
+    // getopt's argmatch takes an unambiguous prefix.
+    assert_eq!(
+        phrase("grep -d rec foo"),
+        "search the current folder for `foo`"
+    );
+    assert_eq!(
+        phrase("grep -A +1 -m -1 foo bar.txt"),
+        "search bar.txt for `foo`"
+    );
+    assert_eq!(
+        phrase("rg -A +1 --color never foo src"),
+        "search src for `foo`"
+    );
+}
+
+#[test]
+fn brace_lists_the_shell_may_expand() {
+    // Partly quoted or escaped: the list outside the quotes splits the word.
+    unknown("rg 'foo'{a,b} target.txt");
+    unknown("grep foo\\ {1,2} target.txt");
+    unknown("grep -f 'p'{1,2} target.txt");
+    unknown("rg -g '*.'{rs,toml} TODO");
+    // Attached to an option, every value becomes an option of its own.
+    unknown("grep -f{a,b} target.txt");
+    unknown("grep --exclude-from={a,b} pat src");
+    unknown("rg --ignore-file={a,b} pat src");
+    unknown("rg --pre={/bin/true,./convert.sh} pat src");
+    unknown("rg -e{foo,bar} target.txt");
+    // Regex repetitions in quotes stay one word.
+    assert_eq!(
+        phrase("grep -E '[0-9]{2,}' src"),
+        "search src for `[0-9]{2,}`"
+    );
+    assert_eq!(
+        phrase("grep 'x.\\{0,80\\}y' src"),
+        "search src for `x.\\{0,80\\}y`"
+    );
+    assert_eq!(phrase("rg '\\w{2,5}' src"), "search src for `\\w{2,5}`");
+    assert_eq!(phrase("grep -E '^#{1,3} ' src"), "search src for `^#{1,3}`");
+    // After a letter or a space it may be `'a'{2,}` / `foo\ {1,2}`.
+    unknown("grep -E 'a{2,}' src");
+    assert_eq!(
+        phrase("grep -o '\"[^\"]{0,40}' src"),
+        "search src for `\"[^\"]{0,40}`, print only the matches"
+    );
+    // A glob attached to an option names no file.
+    assert_eq!(
+        phrase("grep -r --include=*.py TODO src"),
+        "search src for `TODO` (only `*.py` files)"
+    );
+}
+
+#[test]
+fn preprocessor_and_compressed_files_turn_each_other_off() {
+    // Checked with ripgrep 15.1.0: the later of the two counts.
+    assert_eq!(
+        category("rg --pre ./convert.sh -z TODO src"),
+        Some(Category::Search)
+    );
+    assert_eq!(
+        category("rg -z --pre ./convert.sh TODO src"),
+        Some(Category::RunCode)
     );
 }

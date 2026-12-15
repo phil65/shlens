@@ -93,26 +93,35 @@ and `-z` ("also in compressed files"), and `-l`, `-L` (`--files-without-match` i
 | `rg --type-list`, `--generate KIND`, `--version`, `--pcre2-version`, `-h`; grep `--version`, `--help` | `print` | "list the file types of `rg`", "print the zsh completion script of `rg`" (nothing is read) |
 
 - Files: the operands after the pattern (the first operand, unless `-e` or `-f` gave
-  one), pattern files (`-f`, `-` is the standard input), `rg --ignore-file` and grep
-  `--exclude-from` are read. Without files grep reads the standard input, with `-r`,
-  `-R` or `-d recurse` the current folder (also when stdin is a pipe); ripgrep reads a
-  pipe, a `< file` or a heredoc, else the current folder (also after `-f -`). `-` is the
-  standard input for both.
+  one), pattern files (`-f`, `-` is the standard input), `rg --ignore-file` (also with
+  `--files`) and grep `--exclude-from` are read. Without files grep reads the standard
+  input, with `-r`, `-R` or `-d recurse` the current folder (also when stdin is a pipe);
+  ripgrep reads a pipe, a heredoc or a `< file`, else the current folder: also after `-f
+  -` and for a `<` from a device (`/dev/null`, `/dev/tty`) or a folder (`< src/`); a `<`
+  whose target is only known at runtime (`< "$F"`, `/dev/stdin`) leaves it unknown. `-`
+  is the standard input for both, also next to files.
 - The option tables follow `grep --help` and grep's `long_options`, and ripgrep's flag
   definitions (`rg --help`, with its hidden aliases and `--no-*` negations); a probe ran
   every option against both binaries. grep reads them with getopt: clusters, `-A3` /
   `-A 3`, long options abbreviated to an unambiguous prefix (`--inc='*.py'`; `--fi` is
   ambiguous), `--color` takes a value only after `=` (`grep --color never x` searches x for
   `never`), `-NUM` is the context, options may follow operands unless `POSIXLY_CORRECT`
-  is set, `-e=x` searches for `=x`. ripgrep takes no abbreviations, `-A=3` is `-A 3`,
-  the last of a switch and its `--no-*` form counts, and so does the last mode (`--files
-  -l x` searches). `GREP_OPTIONS` is ignored (grep 3.12 does).
+  is set, `-e=x` searches for `=x`; `--version` wins over `--help`, and an unknown
+  `--color` value anywhere shows the help. ripgrep takes no abbreviations, `-A=3` is `-A
+  3`, the last of a switch and its `--no-*` form counts (also `--pre` against `-z`), and
+  so does the last mode (`--files -l x` searches). `GREP_OPTIONS` is ignored (grep 3.12
+  does).
 - Unknown: an option not in the table (also an ambiguous abbreviation, `-uuuu`), a missing
-  value, two different matchers (`grep -E -F`, `egrep -F`), a missing pattern (also
-  under `xargs`, whose words would become it), `RIPGREP_CONFIG_PATH` set on the command
-  without `--no-config`, and an unquoted glob or brace list as the pattern (`rg *.txt`)
-  or as an option's value of its own word (`rg -g *.rs x`): the shell may make it several
-  words. As a file, attached to its option (`--include=*.py`) or quoted, it stays.
+  value or one the tool rejects (`-A x`, `-d RECURSE`, `rg --sort bogus`), two different
+  matchers (`grep -E -F`, `egrep -F`), a missing pattern (also under `xargs`, whose words
+  would become it), `RIPGREP_CONFIG_PATH` set on the command without `--no-config`, `rg
+  -f - -`, smart case (`-S`) with patterns shlens can't read, and a word the shell may
+  make several as the pattern or as an option's value: an unquoted glob (`rg *.txt`, `rg
+  -g *.rs x`; attached to its option, `--include=*.py`, it names no file and stays) or a
+  brace list (`-e{a,b}`, `--pre={a,b}`, `'foo'{a,b}`). A word's text does not say which
+  part was quoted: in a word with quotes or escapes a brace list counts as quoted only
+  where it reads as a regex (`'\{0,80\}'`, `'[0-9]{2,}'`, `'\w{2,5}'`). As a file a
+  glob or brace list stays.
 
 ## git
 

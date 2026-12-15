@@ -17,10 +17,14 @@
 //! `--pcre2-version`, `--help`). The files options name are read: pattern files (`-f`;
 //! `-` is the standard input), ripgrep's `--ignore-file`, grep's `--exclude-from`.
 //!
+//! Values the tools reject while reading options (`-A x`, `--sort bogus`) leave the command
+//! unknown. Without files ripgrep searches the standard input only when it is a pipe or a
+//! regular file (not `< /dev/null`, see [`readable_stdin`]).
+//!
 //! A word the shell may turn into several (an unquoted glob or brace list) is a file like
 //! any other where files stand, but not where it would move the pattern (the first operand
-//! without `-e` / `-f`) or stand as an option's value of its own: those leave the command
-//! unknown. An option word only known at runtime is read up to its expansion
+//! without `-e` / `-f`) or be an option's value (a brace list also when attached:
+//! `-e{a,b}` is two options): those leave the command unknown. An option word only known at runtime is read up to its expansion
 //! (`--include=$EXT` has a value only known at runtime, `-$FLAGS` is no option shlens
 //! knows).
 
@@ -145,20 +149,31 @@ fn lookup_abbreviated(table: &'static str, name: &str) -> Option<Entry> {
 /// The options given (by the name the code uses) with their values, in order.
 type Flags = Vec<(&'static str, Option<Word>)>;
 
-/// A word the shell may turn into several: an unquoted glob, or a brace list
-/// (`{a,b}`, `{1..3}`) written without quotes. A word's text has its quotes removed; one
-/// whose source is as long as its text had none (a quoted or escaped one is longer). A
-/// variable is one word, as everywhere in shlens.
+/// A word the shell may turn into several: an unquoted glob, or a brace list it expands
+/// ([`braces_may_expand`]). A variable is one word, as everywhere in shlens.
 fn may_split(w: &Word) -> bool {
-    if w.glob {
-        return true;
-    }
-    let unquoted = w.span.end.saturating_sub(w.span.start) == w.text.len();
-    unquoted && has_brace_list(&w.text)
+    w.glob || braces_may_expand(w)
 }
 
-/// `{…}` with a `,` or `..` inside.
-fn has_brace_list(s: &str) -> bool {
+/// Whether a brace list in the word (`{a,b}`, `{1..3}`) may be expanded by the shell into
+/// several words. A word's text has its quotes removed, and nothing says which part was
+/// quoted: a word whose source is as long as its text had no quotes or escapes, so its
+/// brace lists expand. In a word with quotes or escapes a list counts as quoted only
+/// where it reads as a regex: an escaped brace (`\{0,80\}`) or a repetition (`{2,}`,
+/// `{1,3}`) after a punctuation character (`]`, `)`, `.`, `#`, …) or a class like `\w`.
+/// Every other list may expand (`'foo'{a,b}` and `foo\ {1,2}` are two words, and so may
+/// `'*.{rs,toml}'` or `'a{2,}'` be as far as shlens can see).
+fn braces_may_expand(w: &Word) -> bool {
+    let quoted = w.span.end.saturating_sub(w.span.start) != w.text.len();
+    brace_lists(&w.text)
+        .into_iter()
+        .any(|(start, inside)| !quoted || !regex_braces(&w.text[..start], inside))
+}
+
+/// The brace lists of a text: where each `{` stands, and what is inside (with a `,` or
+/// `..`). `${…}` is a parameter, no list.
+fn brace_lists(s: &str) -> Vec<(usize, &str)> {
+    let mut lists = Vec::new();
     let mut opens = Vec::new();
     for (i, c) in s.char_indices() {
         match c {
@@ -166,15 +181,30 @@ fn has_brace_list(s: &str) -> bool {
             '}' => {
                 if let Some(start) = opens.pop() {
                     let inside = &s[start + 1..i];
-                    if inside.contains(',') || inside.contains("..") {
-                        return true;
+                    let parameter = s[..start].ends_with('$');
+                    if !parameter && (inside.contains(',') || inside.contains("..")) {
+                        lists.push((start, inside));
                     }
                 }
             }
             _ => {}
         }
     }
-    false
+    lists
+}
+
+/// A brace list after `before` that reads as part of a regex (see [`braces_may_expand`]).
+fn regex_braces(before: &str, inside: &str) -> bool {
+    let mut prev = before.chars().rev();
+    let repetition = inside.chars().filter(|&c| c == ',').count() == 1
+        && inside.chars().any(|c| c.is_ascii_digit())
+        && inside.chars().all(|c| c.is_ascii_digit() || c == ',');
+    match prev.next() {
+        Some('\\') => true,
+        Some(c) if c.is_ascii_punctuation() => repetition,
+        Some(c) if c.is_ascii_alphabetic() => repetition && prev.next() == Some('\\'),
+        _ => false,
+    }
 }
 
 /// The value of an option in the next word: `None` when there is none or the shell may
@@ -183,6 +213,13 @@ fn next_value<'a>(words: &'a [Word], i: &mut usize) -> Option<&'a Word> {
     let v = words.get(*i)?;
     *i += 1;
     (!may_split(v)).then_some(v)
+}
+
+/// A value attached to its option (`--glob=*.rs`, `-e{a,b}`): `None` when the shell
+/// may expand a brace list in the word (each value would be an option of its own). A
+/// glob stays: the shell would only expand it to files named like the option.
+fn attached_value(w: &Word, value: &str) -> Option<Word> {
+    (!braces_may_expand(w)).then(|| sub_word(w, value))
 }
 
 /// grep's options and operands, read as getopt_long does (see the module docs). `None` for
@@ -215,7 +252,7 @@ fn getopt(words: &[Word], posix: bool) -> Option<(Flags, Vec<&Word>)> {
             let e = lookup_abbreviated(GREP, &format!("--{name}"))?;
             let v = match (e.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
-                (_, Some(v)) => Some(sub_word(w, v)),
+                (_, Some(v)) => Some(attached_value(w, v)?),
                 (Takes::Value, None) => Some(next_value(words, &mut i)?.clone()),
                 (_, None) => None,
             };
@@ -238,7 +275,7 @@ fn getopt(words: &[Word], posix: bool) -> Option<(Flags, Vec<&Word>)> {
             let v = if rest.is_empty() {
                 next_value(words, &mut i)?.clone()
             } else {
-                sub_word(w, rest)
+                attached_value(w, rest)?
             };
             flags.push((e.canonical, Some(v)));
             break;
@@ -273,7 +310,7 @@ fn lexopt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
             let v = match (e.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
                 (Takes::Nothing, None) => None,
-                (_, Some(v)) => Some(sub_word(w, v)),
+                (_, Some(v)) => Some(attached_value(w, v)?),
                 (_, None) => Some(next_value(words, &mut i)?.clone()),
             };
             flags.push((e.canonical, v));
@@ -289,7 +326,7 @@ fn lexopt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
             let rest = &cluster[pos + c.len_utf8()..];
             let v = match rest.strip_prefix('=').unwrap_or(rest) {
                 "" if rest.is_empty() => next_value(words, &mut i)?.clone(),
-                v => sub_word(w, v),
+                v => attached_value(w, v)?,
             };
             flags.push((e.canonical, Some(v)));
             break;
@@ -357,34 +394,66 @@ fn grep(cx: &Cx) -> Option<Operation> {
         }
         matcher = Some(m);
     }
-    // An unknown `--color` value shows the help.
-    if let Some(c) = value(&flags, "--color") {
-        let known = [
-            "always", "yes", "force", "never", "no", "none", "auto", "tty", "if-tty",
-        ];
-        if c.dynamic || !known.iter().any(|k| k.eq_ignore_ascii_case(&c.text)) {
-            return None;
+    // Values grep rejects while reading its options; `-d` takes a prefix (argmatch).
+    let mut recursive = false;
+    let mut bad_color = false;
+    for (f, v) in &flags {
+        let Some(v) = v.as_ref() else {
+            if matches!(*f, "--recursive" | "--dereference-recursive") {
+                recursive = true;
+            }
+            continue;
+        };
+        let t = v.text.as_str();
+        match *f {
+            "--directories" if v.dynamic => return None,
+            "--directories" => {
+                let choices = ["read", "recurse", "skip"];
+                let found: Vec<&str> = match choices.iter().find(|c| **c == t) {
+                    Some(c) => vec![*c],
+                    None => choices
+                        .iter()
+                        .copied()
+                        .filter(|c| !t.is_empty() && c.starts_with(t))
+                        .collect(),
+                };
+                match found[..] {
+                    ["recurse"] => recursive = true,
+                    [_] => recursive = false,
+                    _ => return None,
+                }
+            }
+            _ if v.dynamic => {}
+            "--after-context" | "--before-context" | "--context" if !count(t, false) => {
+                return None;
+            }
+            "--max-count" if !count(t, true) => return None,
+            "--devices" if !matches!(t, "read" | "skip") => return None,
+            "--binary-files" if !matches!(t, "binary" | "text" | "without-match") => {
+                return None;
+            }
+            // An unknown `--color` value shows the help (after the options are read).
+            "--color" => {
+                let known = [
+                    "always", "yes", "force", "never", "no", "none", "auto", "tty", "if-tty",
+                ];
+                bad_color |= !known.iter().any(|k| k.eq_ignore_ascii_case(t));
+            }
+            _ => {}
         }
     }
+    if flags
+        .iter()
+        .any(|(f, v)| *f == "--color" && v.as_ref().is_some_and(|v| v.dynamic))
+    {
+        return None;
+    }
+    // `--version` wins over `--help`.
     if has(&flags, &["--version"]) {
         return Some(version_op(cx.name));
     }
-    if has(&flags, &["--help"]) {
+    if has(&flags, &["--help"]) || bad_color {
         return Some(help_op(cx.name));
-    }
-    // `-r`, `-R` and `-d recurse` recurse; `-d read` / `-d skip` after them don't.
-    let mut recursive = false;
-    for (f, v) in &flags {
-        match (*f, v) {
-            ("--recursive" | "--dereference-recursive", _) => recursive = true,
-            ("--directories", Some(v)) => match v.text.as_str() {
-                _ if v.dynamic => return None,
-                "recurse" => recursive = true,
-                "read" | "skip" => recursive = false,
-                _ => return None,
-            },
-            _ => {}
-        }
     }
     let output = if has(&flags, &["--quiet"]) {
         Output::Quiet
@@ -443,6 +512,15 @@ fn grep(cx: &Cx) -> Option<Operation> {
 
 // ------------------------------------------------------------------ ripgrep
 
+/// A count as the tools take it: digits after an optional `+` (and `-` for grep's `-m`).
+fn count(t: &str, negative: bool) -> bool {
+    let digits = t
+        .strip_prefix('+')
+        .or_else(|| t.strip_prefix('-').filter(|_| negative))
+        .unwrap_or(t);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 /// What ripgrep does; the last of the options choosing one wins.
 #[derive(Clone, PartialEq)]
 enum Mode {
@@ -454,6 +532,26 @@ enum Mode {
 
 fn rg(cx: &Cx) -> Option<Operation> {
     let (flags, operands) = lexopt(cx.args)?;
+    // Values ripgrep rejects while reading its options.
+    for (f, v) in &flags {
+        let Some(v) = v.as_ref().filter(|v| !v.dynamic) else {
+            continue;
+        };
+        let t = v.text.as_str();
+        let ok = match *f {
+            "--after-context" | "--before-context" | "--context" | "--max-count"
+            | "--max-depth" | "--max-columns" | "--threads" => count(t, false),
+            "--color" => matches!(t, "never" | "auto" | "always" | "ansi"),
+            "--sort" | "--sortr" => {
+                matches!(t, "none" | "path" | "modified" | "accessed" | "created")
+            }
+            "--engine" => matches!(t, "default" | "pcre2" | "auto"),
+            _ => true,
+        };
+        if !ok {
+            return None;
+        }
+    }
     // `-u` three times at most.
     if flags.iter().filter(|(f, _)| *f == "--unrestricted").count() > 3 {
         return None;
@@ -772,9 +870,50 @@ fn rg_files(cx: &Cx, flags: &Flags, operands: &[&Word]) -> Operation {
     } else {
         format!("list {} files under {dirs}", list(globs))
     };
+    // `--ignore-file` is read while walking; patterns are not read when nothing is searched.
+    let mut inputs: Vec<Target> = values(flags, "--ignore-file")
+        .iter()
+        .map(|w| cx.target(w))
+        .collect();
+    if !operands.is_empty() || cx.io.args_from_stdin {
+        inputs.extend(cx.inputs(operands));
+    } else {
+        inputs.push(cx.target(&here_word(cx)));
+    }
     op(Category::Find, &phrase, "list files")
-        .inputs(cx.targets(operands))
+        .inputs(inputs)
         .outputs(vec![Target::Stdout])
+}
+
+/// `.`, the folder a tool searches when given none.
+fn here_word(cx: &Cx) -> Word {
+    Word {
+        text: ".".into(),
+        dynamic: false,
+        glob: false,
+        span: cx.cmd.span,
+    }
+}
+
+/// Whether ripgrep reads a `< file` as its standard input: only a regular file (or a pipe
+/// or socket) is one; for a device (`/dev/null`, `/dev/tty`) or a folder it searches the
+/// current folder. `None` when that is not known: an expansion, `/dev/stdin`, `/dev/fd/N`.
+/// Any other path is taken as a file (a folder named without a trailing `/` is not seen).
+fn readable_stdin(f: &Word) -> Option<bool> {
+    let t = f.text.as_str();
+    if f.dynamic
+        || matches!(t, "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+        || t.starts_with("/dev/fd/")
+        || t.starts_with("/proc/")
+    {
+        return None;
+    }
+    let device = t
+        .strip_prefix("/dev/")
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+    let last = t.rsplit('/').next().unwrap_or(t);
+    let folder = t.ends_with('/') || matches!(last, "." | "..") || t == "~";
+    Some(!device && !folder)
 }
 
 // ------------------------------------------------------------------ the search
@@ -904,11 +1043,17 @@ impl Search<'_> {
             _ if !operands.is_empty() || cx.io.args_from_stdin => false,
             NoFiles::Stdin => true,
             NoFiles::Here => false,
-            NoFiles::StdinOrHere => {
-                !self.stdin_patterns
-                    && matches!(cx.io.stdin, Stdin::Pipe | Stdin::File(_) | Stdin::Text(_))
-            }
+            _ if self.stdin_patterns => false,
+            NoFiles::StdinOrHere => match &cx.io.stdin {
+                Stdin::Pipe | Stdin::Text(_) => true,
+                Stdin::File(f) => readable_stdin(f)?,
+                Stdin::Terminal => false,
+            },
         };
+        // ripgrep refuses to search the standard input it read the patterns from.
+        if self.stdin_patterns && operands.iter().any(|w| w.text == "-" && !w.dynamic) {
+            return None;
+        }
         let here = !reads_stdin && operands.is_empty() && !cx.io.args_from_stdin;
         let where_ = if reads_stdin {
             match &cx.io.stdin {
@@ -957,7 +1102,8 @@ impl Search<'_> {
             Output::Only => phrase.push_str(", print only the matches"),
             Output::Lines | Output::Json | Output::Quiet => {}
         }
-        if !quiet && let Some(m) = self.max_count {
+        // A negative count (grep) is no limit.
+        if !quiet && let Some(m) = self.max_count.filter(|m| !m.text.starts_with('-')) {
             phrase.push_str(&format!(
                 ", stop after {} per file",
                 if m.text == "1" {
@@ -978,13 +1124,7 @@ impl Search<'_> {
         let searched = if reads_stdin {
             vec![cx.stdin_target()]
         } else if here {
-            let dot = Word {
-                text: ".".into(),
-                dynamic: false,
-                glob: false,
-                span: cx.cmd.span,
-            };
-            vec![cx.target(&dot)]
+            vec![cx.target(&here_word(cx))]
         } else {
             cx.inputs(&operands)
         };
