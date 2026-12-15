@@ -24,6 +24,10 @@ Some operations have `details`, told apart by `details.kind`:
 | `ruff format`, oxfmt, `prettier --write`, `biome format --write`, `cargo fmt` | `edit`; `other` with `--check` | "format src with ruff", "check the formatting of src with oxfmt" |
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
 | `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
+| `cargo fetch` / `search` / `info`; `generate-lockfile` / `fix`; `metadata`; `new` / `init`; `package` (`--list`: `find`) | `fetch`; `edit`; `print`; `write`; `archive` | "search crates.io for `serde`", "create the Cargo package demo (library)" (only the options of `cargo SUB --help`) |
+| `uv pip compile` | `fetch` | "pin the requirements in requirements.in to requirements.txt" (inputs, `-o` output; unknown under `--directory`) |
+| `uv export`, `uv pip tree`, `uv cache dir`, `uv help` | `print`; `write` with `-o` | "export the locked dependencies to requirements.txt", "show the dependency tree of `httpx` (inverted)" |
+| `uv pip check` | `other` | "check that the installed packages have compatible dependencies" |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
 | `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
 | `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |

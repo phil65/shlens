@@ -897,3 +897,129 @@ fn option_tables_follow_the_help() {
     );
     assert_eq!(phrase("uv python install -f 3.14"), "install Python 3.14");
 }
+
+// ------------------------------------------------------------------ more cargo and uv
+
+fn unknown_dev(cmd: &str) {
+    assert_eq!(category(cmd), None, "{cmd}: {}", phrase(cmd));
+}
+
+fn files_at(cmd: &str) -> shlens::Files {
+    shlens::parse_with(cmd, Some("/w")).files()
+}
+
+#[test]
+fn more_cargo_subcommands() {
+    assert_eq!(phrase("cargo fetch -q"), "download the dependencies");
+    assert_eq!(category("cargo fetch -q"), Some(Category::Fetch));
+    assert_eq!(phrase("cargo generate-lockfile"), "generate Cargo.lock");
+    assert_eq!(category("cargo generate-lockfile"), Some(Category::Edit));
+    let cmd = "cargo metadata --no-deps --format-version 1";
+    assert_eq!(
+        phrase(cmd),
+        "print the package metadata as JSON (without dependencies)"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    assert_eq!(
+        phrase("cargo metadata --locked --offline --format-version 1"),
+        "print the package metadata as JSON"
+    );
+    assert_eq!(
+        phrase("cargo search serde --limit 3"),
+        "search crates.io for `serde`"
+    );
+    assert_eq!(category("cargo search serde"), Some(Category::Fetch));
+    assert_eq!(
+        phrase("cargo info -q aho-corasick"),
+        "show information about the crate `aho-corasick`"
+    );
+    assert_eq!(category("cargo info serde"), Some(Category::Fetch));
+    let cmd = "cargo new --lib demo -q --vcs none";
+    assert_eq!(phrase(cmd), "create the Cargo package demo (library)");
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files_at(cmd).written, ["/w/demo"]);
+    assert_eq!(
+        phrase("cargo init -q --name probe"),
+        "create a Cargo package in the current folder"
+    );
+    assert_eq!(
+        files_at("cargo init -q --name probe").written,
+        Vec::<String>::new()
+    );
+    assert_eq!(files_at("cargo init tools/x").written, ["/w/tools/x"]);
+    let cmd = "cargo fix -q --workspace --all-features --all-targets";
+    assert_eq!(
+        phrase(cmd),
+        "apply the compiler's fix suggestions to the workspace"
+    );
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(
+        phrase("cargo fix --edition --allow-dirty"),
+        "migrate the project to the next edition"
+    );
+    let cmd = "cargo package --list --allow-dirty";
+    assert_eq!(phrase(cmd), "list the files that would be packaged");
+    assert_eq!(category(cmd), Some(Category::Find));
+    assert_eq!(
+        phrase("cargo package -p core"),
+        "package the crate `core` into a .crate file"
+    );
+    assert_eq!(category("cargo package"), Some(Category::Archive));
+    // Options of these subcommands not in their `--help` leave them unknown.
+    unknown_dev("cargo fetch --frob");
+    unknown_dev("cargo new --frob x");
+    unknown_dev("cargo new");
+    unknown_dev("cargo metadata --manifest-path");
+    unknown_dev("cargo search");
+}
+
+#[test]
+fn more_uv_subcommands() {
+    assert_eq!(
+        phrase("uv pip check"),
+        "check that the installed packages have compatible dependencies"
+    );
+    assert_eq!(category("uv pip check"), Some(Category::Other));
+    let cmd = "uv pip tree --invert --package orjson";
+    assert_eq!(
+        phrase(cmd),
+        "show the dependency tree of `orjson` (inverted)"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    let cmd = "uv pip compile -q requirements.in -o requirements.txt --python-version 3.14";
+    assert_eq!(
+        phrase(cmd),
+        "pin the requirements in requirements.in to requirements.txt"
+    );
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    assert_eq!(files_at(cmd).read, ["/w/requirements.in"]);
+    assert_eq!(files_at(cmd).written, ["/w/requirements.txt"]);
+    assert_eq!(
+        phrase("uv pip compile -q --no-header pyproject.toml"),
+        "pin the requirements in pyproject.toml"
+    );
+    assert_eq!(
+        shlens::parse("printf 'httpx\\n' | uv pip compile -q - -p 3.14").steps()[1].phrase,
+        "pin the requirements in the input"
+    );
+    // uv has no `pip index` or `pip download`.
+    unknown_dev("uv pip index versions httpx");
+    unknown_dev("uv pip download httpx");
+    unknown_dev("uv --directory sub pip compile req.in -o req.txt");
+
+    let cmd = "uv export --all-extras --no-hashes -o requirements.txt";
+    assert_eq!(
+        phrase(cmd),
+        "export the locked dependencies to requirements.txt"
+    );
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files_at(cmd).written, ["/w/requirements.txt"]);
+    let cmd = "uv export --no-group dev";
+    assert_eq!(phrase(cmd), "print the locked dependencies as requirements");
+    assert_eq!(category(cmd), Some(Category::Print));
+    assert_eq!(phrase("uv help add"), "show the help of `uv add`");
+    assert_eq!(phrase("uv help"), "show the help of `uv`");
+    assert_eq!(category("uv help lock"), Some(Category::Print));
+    assert_eq!(phrase("uv cache dir"), "print the uv cache folder");
+    assert_eq!(category("uv cache dir"), Some(Category::Print));
+}

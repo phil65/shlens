@@ -951,6 +951,223 @@ fn cargo(cx: &Cx) -> Option<Operation> {
         )
         .outputs(vec![Target::Stdout]),
         "publish" => publish(&a, &["--dry-run", "-n"], &what()),
+        "fetch" | "generate-lockfile" | "metadata" | "search" | "info" | "init" | "new" | "fix"
+        | "package" => return cargo_more(cx, sub, own),
+        _ => return None,
+    })
+}
+
+/// Options every cargo subcommand takes (`cargo SUB --help`).
+const CARGO_COMMON_VALUE: &[&str] = &["--color", "--config", "-Z", "-m", "--manifest-path"];
+const CARGO_COMMON_SWITCHES: &[&str] = &[
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    "--locked",
+    "--offline",
+    "--frozen",
+];
+
+/// Options when all of them are known: the common ones and `values` / `switches` /
+/// `optional` (a value only when attached or followed by no option).
+fn strict<'a>(
+    words: &'a [Word],
+    values: &[&str],
+    switches: &[&str],
+    optional: &[&str],
+) -> Option<Args<'a>> {
+    let all: Vec<&str> = CARGO_COMMON_VALUE.iter().chain(values).copied().collect();
+    let a = Args::parse_optional(words, &all, optional);
+    a.flags
+        .iter()
+        .all(|(f, v)| {
+            let f = f.as_str();
+            all.contains(&f) && v.is_some()
+                || optional.contains(&f)
+                || (CARGO_COMMON_SWITCHES.contains(&f) || switches.contains(&f)) && v.is_none()
+        })
+        .then_some(a)
+}
+
+/// The cargo subcommands described with their own option tables.
+fn cargo_more(cx: &Cx, sub: &str, own: &[Word]) -> Option<Operation> {
+    const BUILD_VALUE: &[&str] = &[
+        "--exclude",
+        "-F",
+        "--features",
+        "-j",
+        "--jobs",
+        "--target-dir",
+        "--message-format",
+    ];
+    const PACKAGES: &[&str] = &["-p", "--package", "--target"];
+    let none: &[&str] = &[];
+    let (values, switches, optional): (Vec<&str>, Vec<&str>, &[&str]) = match sub {
+        "fetch" => (vec![], vec![], &["--target"]),
+        "generate-lockfile" => (vec!["--publish-time"], vec!["--ignore-rust-version"], none),
+        "metadata" => (
+            vec!["--filter-platform", "--format-version", "-F", "--features"],
+            vec!["--no-deps", "--all-features", "--no-default-features"],
+            none,
+        ),
+        "search" => (vec!["--limit", "--index", "--registry"], vec![], none),
+        "info" => (vec!["--index", "--registry"], vec![], none),
+        "init" | "new" => (
+            vec!["--vcs", "--edition", "--name", "--registry"],
+            vec!["--bin", "--lib"],
+            none,
+        ),
+        "fix" => (
+            BUILD_VALUE.iter().copied().chain(["--profile"]).collect(),
+            vec![
+                "--edition",
+                "--edition-idioms",
+                "--broken-code",
+                "--allow-no-vcs",
+                "--allow-dirty",
+                "--allow-staged",
+                "--workspace",
+                "--all",
+                "--lib",
+                "--bins",
+                "--examples",
+                "--tests",
+                "--benches",
+                "--all-targets",
+                "--all-features",
+                "--no-default-features",
+                "--keep-going",
+                "-r",
+                "--release",
+                "--timings",
+                "--ignore-rust-version",
+            ],
+            &[
+                "-p",
+                "--package",
+                "--bin",
+                "--example",
+                "--test",
+                "--bench",
+                "--target",
+            ],
+        ),
+        _ => (
+            BUILD_VALUE
+                .iter()
+                .copied()
+                .chain(["--index", "--registry"])
+                .collect(),
+            vec![
+                "-l",
+                "--list",
+                "--no-verify",
+                "--no-metadata",
+                "--allow-dirty",
+                "--exclude-lockfile",
+                "--workspace",
+                "--all-features",
+                "--no-default-features",
+                "--keep-going",
+            ],
+            PACKAGES,
+        ),
+    };
+    let a = strict(own, &values, &switches, optional)?;
+    let ops = &a.operands;
+    let crates = a.values(&["-p", "--package"]);
+    let what = match crates.as_slice() {
+        [] if a.has(&["--workspace", "--all"]) => "the workspace".to_string(),
+        [] => "the project".to_string(),
+        [one] => format!("the crate {}", q(&one.text)),
+        many => format!("the crates {}", list(quoted(many))),
+    };
+    let no_operands = ops.is_empty();
+    Some(match sub {
+        "fetch" if no_operands => op(Category::Fetch, "download the dependencies", "fetch"),
+        "generate-lockfile" if no_operands => {
+            op(Category::Edit, "generate Cargo.lock", "generate lock file")
+        }
+        "metadata" if no_operands => {
+            let notes = if a.has(&["--no-deps"]) {
+                " (without dependencies)"
+            } else {
+                ""
+            };
+            op(
+                Category::Print,
+                &format!("print the package metadata as JSON{notes}"),
+                "metadata",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "search" if !no_operands => {
+            let place = match a.value(&["--registry", "--index"]) {
+                Some(r) => format!("the registry {}", r.text),
+                None => "crates.io".to_string(),
+            };
+            op(
+                Category::Fetch,
+                &format!("search {place} for {}", q(&texts(ops).join(" "))),
+                "search crates",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "info" if ops.len() == 1 => op(
+            Category::Fetch,
+            &format!("show information about the crate {}", q(&ops[0].text)),
+            "crate info",
+        )
+        .outputs(vec![Target::Stdout]),
+        "init" | "new" if ops.len() <= 1 && (sub == "init" || ops.len() == 1) => {
+            let kind = if a.has(&["--lib"]) { " (library)" } else { "" };
+            match ops.first() {
+                Some(dir) if sub == "new" => op(
+                    Category::Write,
+                    &format!("create the Cargo package {}{kind}", cx.show(dir)),
+                    "create package",
+                )
+                .outputs(vec![cx.target(dir)]),
+                Some(dir) => op(
+                    Category::Write,
+                    &format!("create a Cargo package in {}{kind}", cx.show(dir)),
+                    "create package",
+                )
+                .outputs(vec![cx.target(dir)]),
+                None => op(
+                    Category::Write,
+                    &format!("create a Cargo package in {}{kind}", cx.here()),
+                    "create package",
+                ),
+            }
+        }
+        "fix" if no_operands => {
+            let phrase = if a.has(&["--edition"]) {
+                format!("migrate {what} to the next edition")
+            } else if a.has(&["--edition-idioms"]) {
+                format!("apply the edition idioms to {what}")
+            } else {
+                format!("apply the compiler's fix suggestions to {what}")
+            };
+            op(Category::Edit, &phrase, "fix")
+        }
+        "package" if no_operands => {
+            if a.has(&["-l", "--list"]) {
+                op(
+                    Category::Find,
+                    "list the files that would be packaged",
+                    "list package files",
+                )
+                .outputs(vec![Target::Stdout])
+            } else {
+                op(
+                    Category::Archive,
+                    &format!("package {what} into a .crate file"),
+                    "package",
+                )
+            }
+        }
         _ => return None,
     })
 }
@@ -1350,6 +1567,48 @@ fn uv(cx: &Cx) -> Option<Operation> {
             }
         }
         "pip" => uv_pip(cx, rest)?,
+        "help" => {
+            let topic: Vec<&str> = rest
+                .iter()
+                .map(|w| w.text.as_str())
+                .take_while(|t| !t.starts_with('-'))
+                .take(2)
+                .collect();
+            let what = std::iter::once("uv")
+                .chain(topic)
+                .collect::<Vec<_>>()
+                .join(" ");
+            op(
+                Category::Print,
+                &format!("show the help of {}", q(&what)),
+                "help",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "export" => {
+            // Paths are relative to the folder `--directory` moves to.
+            if has_directory(cx.args) {
+                return None;
+            }
+            let a = parse(UV_EXPORT_VALUE);
+            if !a.operands.is_empty() {
+                return None;
+            }
+            match a.value(&["-o", "--output-file"]) {
+                Some(out) => op(
+                    Category::Write,
+                    &format!("export the locked dependencies to {}", cx.show(out)),
+                    "export",
+                )
+                .outputs(vec![cx.target(out)]),
+                None => op(
+                    Category::Print,
+                    "print the locked dependencies as requirements",
+                    "export",
+                )
+                .outputs(vec![Target::Stdout]),
+            }
+        }
         "build" => {
             let a = parse(UV_BUILD_VALUE);
             let phrase = match a.value(&["--package"]) {
@@ -1434,6 +1693,8 @@ fn uv(cx: &Cx) -> Option<Operation> {
             }
         }
         "cache" => match rest.first()?.text.as_str() {
+            "dir" => op(Category::Print, "print the uv cache folder", "cache dir")
+                .outputs(vec![Target::Stdout]),
             "clean" => op(Category::Delete, "clear the uv cache", "clear cache"),
             "prune" => op(Category::Delete, "prune the uv cache", "prune cache"),
             _ => return None,
@@ -1489,6 +1750,12 @@ fn uv(cx: &Cx) -> Option<Operation> {
     })
 }
 
+/// `--directory` anywhere: uv runs in that folder, so paths are relative to it.
+fn has_directory(args: &[Word]) -> bool {
+    args.iter()
+        .any(|w| w.text == "--directory" || w.text.starts_with("--directory="))
+}
+
 fn suffix_space(s: &str) -> String {
     if s.is_empty() {
         String::new()
@@ -1504,6 +1771,9 @@ fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
         "install" => UV_PIP_INSTALL_VALUE,
         "sync" => UV_PIP_SYNC_VALUE,
         "uninstall" => UV_PIP_UNINSTALL_VALUE,
+        "compile" => UV_PIP_COMPILE_VALUE,
+        "tree" => UV_PIP_TREE_VALUE,
+        "check" => UV_PIP_CHECK_VALUE,
         _ => UV_PIP_SHOW_VALUE,
     };
     let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
@@ -1532,6 +1802,67 @@ fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
                 "install",
             )
             .inputs(inputs)
+        }
+        "check" if a.operands.is_empty() => op(
+            Category::Other,
+            "check that the installed packages have compatible dependencies",
+            "check packages",
+        ),
+        "tree" if a.operands.is_empty() => {
+            let of = match a.values(&["--package"]).as_slice() {
+                [] => "the installed packages".to_string(),
+                many => list(quoted(many)),
+            };
+            let notes = if a.has(&["--invert", "--reverse"]) {
+                " (inverted)"
+            } else {
+                ""
+            };
+            op(
+                Category::Print,
+                &format!("show the dependency tree of {of}{notes}"),
+                "dependency tree",
+            )
+            .outputs(vec![Target::Stdout])
+        }
+        "compile" => {
+            if has_directory(cx.args) || a.operands.is_empty() {
+                return None;
+            }
+            let sources = list(
+                a.operands
+                    .iter()
+                    .map(|w| {
+                        if w.text == "-" {
+                            "the input".to_string()
+                        } else {
+                            cx.show(w)
+                        }
+                    })
+                    .collect(),
+            );
+            let inputs = a
+                .operands
+                .iter()
+                .map(|w| {
+                    if w.text == "-" {
+                        cx.stdin_target()
+                    } else {
+                        cx.target(w)
+                    }
+                })
+                .collect();
+            let (to, outputs) = match a.value(&["-o", "--output-file"]) {
+                Some(out) => (format!(" to {}", cx.show(out)), vec![cx.target(out)]),
+                None => (String::new(), vec![Target::Stdout]),
+            };
+            op(
+                Category::Fetch,
+                &format!("pin the requirements in {sources}{to}"),
+                "compile requirements",
+            )
+            .inputs(inputs)
+            .outputs(outputs)
         }
         "uninstall" if !a.operands.is_empty() => op(
             Category::Other,
@@ -2181,6 +2512,158 @@ const BIOME_FLAGS: &[&str] = &[
 const CARGO_GLOBAL_VALUE: &[&str] = &["-C", "--config", "-Z", "--color", "--explain"];
 
 /// `cargo build|test|run|add|install --help`: `<value>`.
+/// `uv export --help`: `<value>` (uv 0.13).
+const UV_EXPORT_VALUE: &[&str] = &[
+    "--format",
+    "--package",
+    "--prune",
+    "--extra",
+    "--no-extra",
+    "--group",
+    "--no-group",
+    "--only-group",
+    "--no-editable-package",
+    "-o",
+    "--output-file",
+    "--no-emit-package",
+    "--script",
+    "--index",
+    "--default-index",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--index-strategy",
+    "--keyring-provider",
+    "-P",
+    "--upgrade-package",
+    "--upgrade-group",
+    "--resolution",
+    "--prerelease",
+    "--prerelease-package",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--no-sources-package",
+    "-C",
+    "--config-setting",
+    "--config-settings-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-binary-package",
+    "--link-mode",
+    "--cache-dir",
+    "--refresh-package",
+    "-p",
+    "--python",
+    "--color",
+    "--allow-insecure-host",
+    "--directory",
+    "--project",
+    "--config-file",
+];
+
+/// `uv pip compile --help`: `<value>` (uv 0.13).
+const UV_PIP_COMPILE_VALUE: &[&str] = &[
+    "-c",
+    "--constraints",
+    "--overrides",
+    "--excludes",
+    "-b",
+    "--build-constraints",
+    "--extra",
+    "--group",
+    "--cert",
+    "-o",
+    "--output-file",
+    "--format",
+    "--annotation-style",
+    "--custom-compile-command",
+    "--no-binary",
+    "--only-binary",
+    "--python-platform",
+    "--no-emit-package",
+    "--torch-backend",
+    "--index",
+    "--default-index",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--index-strategy",
+    "--keyring-provider",
+    "-P",
+    "--upgrade-package",
+    "--upgrade-group",
+    "--resolution",
+    "--prerelease",
+    "--prerelease-package",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--no-sources-package",
+    "-C",
+    "--config-setting",
+    "--config-settings-package",
+    "--no-build-isolation-package",
+    "--link-mode",
+    "--cache-dir",
+    "--refresh-package",
+    "-p",
+    "--python",
+    "--python-version",
+    "--color",
+    "--allow-insecure-host",
+    "--directory",
+    "--project",
+    "--config-file",
+];
+
+/// `uv pip tree --help`: `<value>` (uv 0.13).
+const UV_PIP_TREE_VALUE: &[&str] = &[
+    "-d",
+    "--depth",
+    "--prune",
+    "--package",
+    "--cert",
+    "--index",
+    "--default-index",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--index-strategy",
+    "--keyring-provider",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "-p",
+    "--python",
+    "--cache-dir",
+    "--color",
+    "--allow-insecure-host",
+    "--directory",
+    "--project",
+    "--config-file",
+];
+
+/// `uv pip check --help`: `<value>` (uv 0.13).
+const UV_PIP_CHECK_VALUE: &[&str] = &[
+    "--python-version",
+    "--python-platform",
+    "--cert",
+    "-p",
+    "--python",
+    "--cache-dir",
+    "--color",
+    "--allow-insecure-host",
+    "--directory",
+    "--project",
+    "--config-file",
+];
+
 const CARGO_VALUE: &[&str] = &[
     "-F",
     "--features",
