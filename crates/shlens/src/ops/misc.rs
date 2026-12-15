@@ -58,16 +58,55 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             op(Category::Navigate, &phrase, &phrase)
         }
         "set" => {
-            let opts: Vec<&str> = cx.args.iter().map(|w| w.text.as_str()).collect();
-            let phrase = if opts
+            // Options, then the arguments (`set -- a b`, `set a b`); each `o` of an
+            // option takes a name.
+            let mut opts: Vec<&str> = Vec::new();
+            let mut args: Option<&[Word]> = None;
+            let mut i = 0;
+            while let Some(w) = cx.args.get(i) {
+                let t = w.text.as_str();
+                if t == "--" || (t == "-" && i + 1 < cx.args.len()) {
+                    args = Some(&cx.args[i + 1..]);
+                    break;
+                }
+                if !t.starts_with(['-', '+']) {
+                    args = Some(&cx.args[i..]);
+                    break;
+                }
+                let names = t[1..].matches(['o', 'O']).count();
+                let end = (i + 1 + names).min(cx.args.len());
+                opts.extend(cx.args[i..end].iter().map(|w| w.text.as_str()));
+                i = end;
+            }
+            let options = if opts.is_empty() {
+                None
+            } else if opts
                 .iter()
                 .any(|o| o.starts_with('-') && (o.contains('e') || o.contains('u') || *o == "-o"))
             {
-                format!("set shell options {}", q(&opts.join(" ")))
+                Some(format!("set shell options {}", q(&opts.join(" "))))
             } else {
-                "set shell options".to_string()
+                Some("set shell options".to_string())
             };
-            op(Category::Navigate, &phrase, "shell options")
+            let arguments = args.map(|a| match a {
+                [] => "clear the arguments".to_string(),
+                a => format!(
+                    "set the arguments to {}",
+                    list(a.iter().map(|w| q(&w.text)).collect())
+                ),
+            });
+            let phrase = match (options, arguments) {
+                (Some(o), Some(a)) => format!("{o}, {a}"),
+                (None, Some(a)) => a,
+                (Some(o), None) => o,
+                (None, None) => "set shell options".to_string(),
+            };
+            let short = if args.is_some() {
+                "arguments"
+            } else {
+                "shell options"
+            };
+            op(Category::Navigate, &phrase, short)
         }
         "alias" | "unalias" => op(
             Category::Navigate,

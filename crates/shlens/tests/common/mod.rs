@@ -149,6 +149,13 @@ pub fn deep_shapes() -> Vec<String> {
         format!("f() {{ a; }}; {}", nest("$(f; ", ")", n)),
         format!("f() {{ a; }}; echo {}", nest("$(f; echo ", ")", n)),
         requote(7, |code| format!("f() {{ sh -c {code}; }}; f; f")),
+        // A definition that doesn't parse alone (its heredoc's body comes after it),
+        // called many times: each call costs its parse, charged to the call budget.
+        format!(
+            "f() {{ {}cat <<E; }}\nx\nE\n{}",
+            "echo x; ".repeat(600),
+            "( f ); ".repeat(n)
+        ),
         // Code handed to another command.
         requote(7, |code| format!("sh -c {code}")),
         requote(7, |code| format!("eval {code}")),

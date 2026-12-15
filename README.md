@@ -113,9 +113,10 @@ function `chk` with `a`:" followed by "fetch a" and "pretty-print JSON, save to
 out.json", then the same for `b`. The body runs in the calling shell: a `cd` or an
 assignment in it stays after the call (not a `local` or `declare` one, and not when the
 call runs in a subshell: `f | cat`, `f &`, `$(f)`, `( f )`, a body in `( … )`).
-`return` ends the body. A function shadows a command of the same name (`echo() { …; }`);
-`command f`, `builtin f` and wrappers that run a program (`sudo f`, `env f`, `xargs f`)
-don't call it, `time f` and `! f` do. `sh -c '…' NAME ARGS…` gets NAME as `$0` and ARGS as
+`return` ends the body (unless it may fail: several words, a redirect). A function
+shadows every command and builtin of its name (`echo() { …; }`, `sudo() { …; }`,
+`cd() { …; }`); `command f`, `builtin f` and wrappers that run a program (`sudo f`,
+`env f`, `xargs f`) don't call it, `time f` and `! f` do. `sh -c '…' NAME ARGS…` gets NAME as `$0` and ARGS as
 `$1`, …; a nested shell (`sh -c`, `bash <<EOF`, `ssh host '…'`) doesn't see the
 functions defined outside.
 

@@ -13,7 +13,7 @@ use crate::ir::{
     Word, Wrapper,
 };
 use crate::path;
-use crate::vars::{self, Defined, Function, Mark, Param, Params, VarFlags, Vars};
+use crate::vars::{self, Arg, Defined, Function, Mark, Param, Params, VarFlags, Vars};
 
 /// Counters shared by nested parses (ids and groups stay unique per flow).
 #[derive(Debug, Default)]
@@ -69,6 +69,9 @@ struct Frame {
     dirs_at_return: Vec<Dirs>,
     /// The variables made local in the call, with the caller's values.
     locals: Vec<(String, Option<std::rc::Rc<str>>)>,
+    /// Variables that may or may not be local (`local` in a branch, a loop, a subshell):
+    /// not known after the call.
+    maybe_locals: Vec<String>,
 }
 
 /// Bytes of the command text of `ssh` parsed as inner flows in one parse. Each hop of
@@ -446,13 +449,16 @@ impl<'a, 'c> Lower<'a, 'c> {
             .unwrap_or_default();
         let body = self.when_called(|s| s.function_body(n, span));
         if !name.is_empty() {
+            let changes = n
+                .child_by_field_name("body")
+                .map(|b| self.function_changes(b))
+                .unwrap_or_default();
             let f = Function {
                 text: self.text(n).to_string(),
                 offset: self.offset + self.start(n),
                 fixed_span: self.fixed_span,
-                may_define: n
-                    .child_by_field_name("body")
-                    .is_some_and(|b| self.may_define_functions(b)),
+                defines: changes.direct,
+                calls: changes.calls,
             };
             self.vars.define(&name, std::rc::Rc::new(f));
         }
@@ -505,43 +511,64 @@ impl<'a, 'c> Lower<'a, 'c> {
         out
     }
 
-    /// Whether code may define or unset a function, or run code that may: a definition,
-    /// `unset`, `eval`, `source`, a name only known at runtime, a function that may.
-    fn may_define_functions(&self, n: TsNode) -> bool {
+    /// What code may do to the functions: whether it defines or unsets one itself (a
+    /// definition, `unset`, `eval`, `source`, a command name only known at runtime), the
+    /// names of the commands it runs (functions among them may), and the functions it
+    /// defines.
+    fn function_changes(&self, n: TsNode) -> FunctionChanges {
+        let mut out = FunctionChanges::default();
         let mut stack = vec![n];
         let mut seen = 0;
         while let Some(k) = stack.pop() {
             seen += 1;
             if seen > MAX_LOOP_NODES {
-                return true;
+                out.direct = true;
+                return out;
             }
             match k.kind() {
-                "function_definition" | "unset_command" => return true,
-                "command" => {
+                "function_definition" => {
+                    out.direct = true;
                     if let Some(name) = k.child_by_field_name("name") {
-                        let mut text = self.text(name);
-                        let plain = name.named_child(0).is_some_and(|w| w.kind() == "word");
-                        // `command eval …`, `builtin source …`.
-                        if matches!(text, "command" | "builtin") {
-                            let mut c = k.walk();
-                            text = k
-                                .children_by_field_name("argument", &mut c)
-                                .map(|a| self.text(a))
-                                .find(|a| !a.starts_with('-'))
-                                .unwrap_or("");
+                        out.defined.push(self.text(name).to_string());
+                    }
+                }
+                "unset_command" => out.direct = true,
+                "command" => {
+                    // The name and the arguments, as bash reads them; `command` and
+                    // `builtin` run the next one (`command command eval …`).
+                    let mut c = k.walk();
+                    let mut words = k
+                        .children(&mut c)
+                        .filter(|w| {
+                            w.is_named()
+                                && !w.kind().ends_with("redirect")
+                                && !matches!(w.kind(), "variable_assignment" | "comment")
+                        })
+                        .map(|w| {
+                            self.word_parts(
+                                w.named_child(0)
+                                    .filter(|_| w.kind() == "command_name")
+                                    .unwrap_or(w),
+                            )
+                        });
+                    let mut name = words.next();
+                    while let Some((t, false, _)) = &name
+                        && matches!(t.as_str(), "command" | "builtin")
+                    {
+                        name = words.by_ref().find(|w| w.1 || !w.0.starts_with('-'));
+                    }
+                    match name {
+                        Some((_, true, _)) => out.direct = true,
+                        Some((t, false, _))
+                            if matches!(
+                                base_name(&t),
+                                "eval" | "source" | "." | "coproc" | "unset"
+                            ) =>
+                        {
+                            out.direct = true;
                         }
-                        let shell = matches!(
-                            base_name(text),
-                            "eval" | "source" | "." | "coproc" | "unset"
-                        );
-                        let function = match self.vars.function(text) {
-                            Some(Defined::Known(f)) => f.may_define,
-                            Some(Defined::Uncertain) => true,
-                            None => false,
-                        };
-                        if !plain || shell || function {
-                            return true;
-                        }
+                        Some((t, false, _)) => out.calls.push(t),
+                        None => {}
                     }
                 }
                 _ => {}
@@ -549,7 +576,36 @@ impl<'a, 'c> Lower<'a, 'c> {
             let mut c = k.walk();
             stack.extend(k.named_children(&mut c));
         }
-        false
+        out
+    }
+
+    /// Whether code may define or unset a function, or run code that may (see
+    /// [`Lower::function_changes`]), with the functions as they are now.
+    fn may_define_functions(&self, n: TsNode) -> bool {
+        let changes = self.function_changes(n);
+        let mut seen = std::collections::HashSet::new();
+        changes.direct
+            || changes
+                .calls
+                .iter()
+                .any(|c| self.function_may_define(c, &mut seen))
+    }
+
+    /// Whether calling `name` may define or unset a function: its body does, or a
+    /// function it calls as they are now (each looked at once).
+    fn function_may_define(
+        &self,
+        name: &str,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        match self.vars.function(name) {
+            Some(Defined::Known(f)) => {
+                seen.insert(name.to_string())
+                    && (f.defines || f.calls.iter().any(|c| self.function_may_define(c, seen)))
+            }
+            Some(Defined::Uncertain) => true,
+            None => false,
+        }
     }
 
     /// Lowers what may not run, or runs in a subshell: a `return` in it may not end the
@@ -585,6 +641,16 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// Unparsable input: keep the statements tree-sitter recovered inside the error.
     fn error(&mut self, n: TsNode) -> Node {
+        // `export() { …; }`: tree-sitter-bash can't read a function named like a
+        // declaration builtin; after it that name may be a function.
+        if self.text(n).trim_start().starts_with("()")
+            && let Some(p) = n.prev_sibling()
+            && matches!(p.kind(), "declaration_command" | "unset_command")
+            && p.named_child_count() == 0
+        {
+            let name = self.text(p).trim();
+            self.vars.maybe_function(name);
+        }
         let kids = named_children(n);
         if kids.iter().any(|k| is_statement(k.kind())) {
             let mut items = Vec::new();
@@ -680,14 +746,30 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn premise(&self, n: TsNode) -> bool {
         match n.kind() {
             "function_definition" => true,
+            // Without expansions (`${U:?}`, `$((1/0))` fail), to a name that isn't
+            // read-only.
             "variable_assignment" | "variable_assignments" => {
-                let mut subst = Vec::new();
-                collect_substitutions(n, &mut subst);
-                subst.is_empty()
+                let assignments = if n.kind() == "variable_assignment" {
+                    vec![n]
+                } else {
+                    named_children(n)
+                };
+                assignments.iter().all(|a| {
+                    a.kind() == "variable_assignment"
+                        && a.child_by_field_name("name").is_some_and(|name| {
+                            name.kind() == "variable_name"
+                                && vars::trackable(self.text(name))
+                                && !self.vflags.readonly.contains(self.text(name))
+                        })
+                        && a.child_by_field_name("value")
+                            .is_none_or(|v| !self.text(v).contains(['$', '`']))
+                })
             }
-            "command" => n
-                .child_by_field_name("name")
-                .is_some_and(|k| matches!(self.text(k), "cd" | "pushd")),
+            // The builtin, not a function of that name.
+            "command" => n.child_by_field_name("name").is_some_and(|k| {
+                let name = self.text(k);
+                matches!(name, "cd" | "pushd") && self.vars.function(name).is_none()
+            }),
             _ => false,
         }
     }
@@ -1613,7 +1695,17 @@ impl<'a, 'c> Lower<'a, 'c> {
             op: None,
             span,
         };
-        unwrap_wrappers(&mut cmd);
+        // `$P` with `P='f /x'`, `f` a function: the call is `f /x …`.
+        if let Some(first) = cmd.argv.first().filter(|w| w.dynamic)
+            && let Some(fields) = self.split_fields(first)
+            && self.vars.function(&fields[0]).is_some()
+        {
+            let span = first.span;
+            let words = fields.into_iter().map(|f| self.word_from_text(&f, span));
+            cmd.argv.splice(0..1, words);
+        }
+        // A function of the flow shadows a wrapper of that name (`sudo() { …; }`).
+        unwrap_wrappers_until(&mut cmd, |name| self.vars.function(name).is_some());
         match self.called(&cmd).filter(|_| !declaration) {
             None => {
                 self.specials(&mut cmd);
@@ -1622,7 +1714,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     self.effects(&cmd);
                 }
                 if self.frame.in_call && self.in_function == 0 && is_return(&cmd) {
-                    self.returning();
+                    let certain = self.certain_return(&cmd);
+                    self.returning(certain);
                 }
             }
             Some(defined) => {
@@ -1699,6 +1792,26 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// The command name `$P` stands for when the value of P is known but splits into
     /// several words (`P="docker exec db psql"; $P -c …`): its first word.
     fn split_name(&self, w: &Word) -> Option<String> {
+        let value = self.split_value(w)?;
+        let first = value.split([' ', '\t', '\n']).find(|f| !f.is_empty())?;
+        (!first.contains(['*', '?', '[', '~'])).then(|| first.to_string())
+    }
+
+    /// The words `$P` splits into when its value is known: each a plain word (no glob,
+    /// no `~`, which bash doesn't expand there).
+    fn split_fields(&self, w: &Word) -> Option<Vec<String>> {
+        let fields: Vec<String> = self
+            .split_value(w)?
+            .split([' ', '\t', '\n'])
+            .filter(|f| !f.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!fields.is_empty() && fields.iter().all(|f| !f.contains(['*', '?', '[', '~'])))
+            .then_some(fields)
+    }
+
+    /// The known value of a word that is just `$P` / `${P}`, when it splits on blanks.
+    fn split_value(&self, w: &Word) -> Option<std::rc::Rc<str>> {
         let name = w
             .text
             .strip_prefix("${")
@@ -1713,12 +1826,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         {
             return None;
         }
-        let first = self
-            .vars
-            .get(name)?
-            .split([' ', '\t', '\n'])
-            .find(|f| !f.is_empty())?;
-        (!first.contains(['*', '?', '[', '~'])).then(|| first.to_string())
+        self.vars.get(name).cloned()
     }
 
     /// Lowers the body of `f` for the call `cmd`, in this shell, as the command's inner
@@ -1733,6 +1841,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         {
             return false;
         }
+        // Charged before anything can fail: a definition that doesn't parse alone costs
+        // its parse at every call.
+        self.counters.called += f.text.len();
+        self.counters.calls_followed += 1;
         let prepared = heredoc::prepare(&f.text);
         let Some(tree) = parse_tree(&prepared.text) else {
             return false;
@@ -1748,8 +1860,6 @@ impl<'a, 'c> Lower<'a, 'c> {
         {
             return false;
         }
-        self.counters.called += f.text.len();
-        self.counters.calls_followed += 1;
         let name = cmd.argv[0].text.clone();
         let (args, exact) = self.call_args(&cmd.argv[1..]);
         // To go back to when the body doesn't fit after all.
@@ -1810,6 +1920,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.counters.next_group,
                 self.counters.error,
             ) = before;
+            // The calls in the body are undone with it: their ids go to later commands.
+            self.counters.calls.retain(|id, _| *id <= before.0);
             self.vars.restore(&snapshot);
             self.vflags = vflags;
             (self.cwd, self.dir_stack, self.oldpwd) = dirs;
@@ -1831,6 +1943,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 None => self.forget_var(&local),
             }
         }
+        for local in frame.maybe_locals {
+            self.forget_var(&local);
+        }
         self.vars.restore_params(caller);
         for a in &cmd.env {
             self.forget_var(&a.name);
@@ -1842,18 +1957,10 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// The arguments of a call as positional parameters, and whether they are all of
     /// them: a word only known at runtime is one parameter when it is quoted as a whole
     /// (`"$X"`); otherwise (`$X`, a glob, a brace list) the count is not known from there.
-    fn call_args(&self, words: &[Word]) -> (Vec<Option<std::rc::Rc<str>>>, bool) {
+    fn call_args(&self, words: &[Word]) -> (Vec<Arg>, bool) {
         let mut args = Vec::new();
         for w in words {
-            let raw = match self.fixed_span {
-                Some(_) => None,
-                None => w
-                    .span
-                    .start
-                    .checked_sub(self.offset)
-                    .zip(w.span.end.checked_sub(self.offset))
-                    .and_then(|(s, e)| self.orig.get(s..e)),
-            };
+            let raw = self.raw(w.span);
             // A brace list makes several words.
             let expands = match raw {
                 Some(r) => unquoted_expansion(r, false),
@@ -1864,32 +1971,38 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             if w.dynamic {
                 if raw.is_some_and(one_field) {
-                    args.push(None);
+                    args.push(Arg::Unknown(Some(w.text.as_str().into())));
                     continue;
                 }
                 return (args, false);
             }
-            // A quoted `~` is the character, an unquoted one the home folder.
+            // An unquoted `~` is the home folder (bash expands it before the call), as
+            // shlens writes it; a quoted one the character.
             if w.text.starts_with('~') && !raw.is_some_and(|r| r.starts_with('~')) {
-                args.push(None);
+                args.push(Arg::Unknown(None));
                 continue;
             }
-            args.push(Some(w.text.as_str().into()));
+            args.push(Arg::Value(w.text.as_str().into()));
         }
         (args, true)
     }
 
+    /// The source text of a span of this code; `None` when nested code doesn't map onto
+    /// the source (escapes).
+    fn raw(&self, span: Span) -> Option<&'a str> {
+        if self.fixed_span.is_some() {
+            return None;
+        }
+        let (s, e) = (
+            span.start.checked_sub(self.offset)?,
+            span.end.checked_sub(self.offset)?,
+        );
+        self.orig.get(s..e)
+    }
+
     /// A prefix assignment of a call (`X=1 f`): set while the body runs.
     fn prefix_for_call(&mut self, a: &Assignment) {
-        let raw = a.value.as_ref().and_then(|w| match self.fixed_span {
-            Some(_) => None,
-            None => w
-                .span
-                .start
-                .checked_sub(self.offset)
-                .zip(w.span.end.checked_sub(self.offset))
-                .and_then(|(s, e)| self.orig.get(s..e)),
-        });
+        let raw = a.value.as_ref().and_then(|w| self.raw(w.span));
         match raw {
             Some(raw) => self.set_var(&a.name, a.value.as_ref(), raw, false),
             None if a.value.is_none() => self.set_var(&a.name, None, "", false),
@@ -1932,8 +2045,8 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// `return` in the body of a call: unconditional, the rest of the body does not
     /// run; otherwise it may or may not have.
-    fn returning(&mut self) {
-        if self.frame.guarded == 0 {
+    fn returning(&mut self, certain: bool) {
+        if certain && self.frame.guarded == 0 {
             self.frame.returned = true;
             return;
         }
@@ -1942,6 +2055,32 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         let here = self.dirs();
         self.frame.dirs_at_return.push(here);
+    }
+
+    /// Whether `return` certainly returns: at most one word (more is an error: bash 5.3
+    /// stops the command line, older ones go on; an unquoted `$X` may be more), and no
+    /// redirect that can fail (bash then goes on with the next command).
+    fn certain_return(&self, cmd: &Command) -> bool {
+        let args = &cmd.argv[1..];
+        let args = match args.first() {
+            Some(w) if w.text == "--" && !w.dynamic => &args[1..],
+            _ => args,
+        };
+        let one_word = match args {
+            [] => true,
+            [w] => !w.glob && (!w.dynamic || self.raw(w.span).is_some_and(one_field)),
+            _ => false,
+        };
+        let safe = |r: &Redirect| {
+            matches!(
+                r.kind,
+                RedirectKind::Dup | RedirectKind::Heredoc | RedirectKind::Herestring
+            ) || r
+                .target
+                .as_ref()
+                .is_some_and(|t| !t.dynamic && t.text == "/dev/null")
+        };
+        one_word && cmd.redirects.iter().all(safe)
     }
 
     /// `$(…)` / `<(…)` as nested flows (they run in a subshell: `cd` doesn't leak).
@@ -2113,6 +2252,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut env = Vec::new();
         let mut subst = Vec::new();
         let builtin = self.text(n).split_whitespace().next().unwrap_or("");
+        // `export() { …; }`: a function shadows the builtin.
+        if self.vars.function(builtin).is_some() {
+            return self.shadowed_declaration(n);
+        }
         // A declaration is a command: all its words are expanded (and its `$(…)` run)
         // before it assigns anything. Its effects are applied after the command is built.
         let mut effects: Vec<DeclArg> = Vec::new();
@@ -2209,6 +2352,48 @@ impl<'a, 'c> Lower<'a, 'c> {
         node
     }
 
+    /// A declaration whose builtin a function of the flow shadows (`export() { …; };
+    /// export X=1`): a call with the words as arguments, no assignment.
+    fn shadowed_declaration(&mut self, n: TsNode) -> Node {
+        self.risky(n);
+        let mut argv = Vec::new();
+        let mut subst = Vec::new();
+        for (child, rest) in glued(&all_children(n)) {
+            self.collect_subst(child, &mut subst);
+            for k in &rest {
+                self.collect_subst(*k, &mut subst);
+            }
+            let mut word = match child.kind() {
+                "comment" => continue,
+                "variable_assignment" => {
+                    // `X=value`: one word.
+                    let name = child
+                        .child_by_field_name("name")
+                        .map_or("", |k| self.text(k));
+                    let mut w = self.word_from_text(&format!("{name}="), self.span(child));
+                    if let Some(v) = child.child_by_field_name("value") {
+                        let (dynamic, glob) = self.word_into(v, &mut w.text);
+                        w.dynamic = dynamic;
+                        w.glob = glob;
+                    }
+                    w
+                }
+                _ if !child.is_named() && argv.is_empty() => self.word(child),
+                _ if !child.is_named() => continue,
+                _ => match self.all_args(child).filter(|_| rest.is_empty()) {
+                    Some(words) => {
+                        argv.extend(words);
+                        continue;
+                    }
+                    None => self.glued_word(child, &[]),
+                },
+            };
+            rest.iter().for_each(|k| self.glue(&mut word, *k));
+            argv.push(word);
+        }
+        self.make_command(argv, Vec::new(), Vec::new(), subst, None, self.span(n))
+    }
+
     /// `[ … ]` / `[[ … ]]` as a `test` command with the expression's words as argv.
     fn test_command(&mut self, n: TsNode, group: Option<usize>) -> Node {
         let span = self.span(n);
@@ -2297,7 +2482,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                             Some(v) => out.push_str(&v),
                             None => {
                                 dynamic = true;
-                                out.push_str(self.text(child));
+                                match self.stand_in(child) {
+                                    Some(s) => out.push_str(&s),
+                                    None => out.push_str(self.text(child)),
+                                }
                             }
                         },
                         _ => out.push_str(self.text(child)),
@@ -2323,7 +2511,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                     (false, false)
                 }
                 None => {
-                    out.push_str(raw);
+                    match self.stand_in(n) {
+                        Some(s) => out.push_str(&s),
+                        None => out.push_str(raw),
+                    }
                     (true, false)
                 }
             },
@@ -2411,9 +2602,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             // Several arguments are several words: as one value only when there is one
             // (`"$@"` alone in a word becomes its words in [`Lower::all_args`]).
             ParamKind::All { star } => match params.all() {
+                // No arguments: unset (`${*-x}` is x); `"$@"` alone in a word is no word
+                // at all, which a value can't say.
+                Some(all) if all.is_empty() && (star || p.operator.is_some()) => Param::Unset,
                 Some(all) if all.len() == 1 => Param::Set(std::rc::Rc::clone(&all[0])),
                 // `"$*"` joins them with the first character of IFS.
-                Some(all) if star && quoted && !self.vars.ifs_changed() => {
+                Some(all)
+                    if star && quoted && !self.vars.ifs_changed() && self.vflags.ifs_loops == 0 =>
+                {
                     Param::Set(all.join(" ").into())
                 }
                 _ => Param::Unknown,
@@ -2433,7 +2629,10 @@ impl<'a, 'c> Lower<'a, 'c> {
             let Param::Set(v) = param else { return None };
             return Some(v);
         }
-        // The default: plain text only.
+        // The default: plain text only. In double quotes a `'` is a character.
+        if quoted && self.text(n).contains('\'') {
+            return None;
+        }
         let mut text = String::new();
         let mut c = n.walk();
         let mut after = false;
@@ -2452,6 +2651,25 @@ impl<'a, 'c> Lower<'a, 'c> {
                 .is_some_and(|op| op.id() == k.id());
         }
         Some(text.into())
+    }
+
+    /// What to show for `$N` when the argument is one word only known at runtime: the
+    /// caller's word (`$d` for `f "$d"`). The word stays dynamic.
+    fn stand_in(&self, n: TsNode) -> Option<String> {
+        if self.in_function > 0 {
+            return None;
+        }
+        let p = param_ref(n, self.src)?;
+        let ParamKind::Index(i) = p.kind else {
+            return None;
+        };
+        if p.operator.is_some() {
+            return None;
+        }
+        match self.vars.params().args.get(i - 1)? {
+            Arg::Unknown(Some(shown)) => Some(format!("{shown}{}", p.suffix)),
+            _ => None,
+        }
     }
 
     /// `"$@"`, `"${@}"`, `$@` or `$*` as a whole word in a call: one word per argument,
@@ -2482,7 +2700,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut out = Vec::new();
         for (i, a) in params.args.iter().enumerate() {
             let word = match a {
-                Some(v) if quoted || vars::safe_unquoted(v) => {
+                Arg::Value(v) if quoted || vars::safe_unquoted(v) => {
                     used += v.len();
                     Word {
                         text: v.to_string(),
@@ -2491,8 +2709,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                         span,
                     }
                 }
-                None if quoted => Word {
-                    text: format!("${{{}}}", i + 1),
+                Arg::Unknown(shown) if quoted => Word {
+                    text: shown
+                        .as_deref()
+                        .map_or_else(|| format!("${{{}}}", i + 1), str::to_string),
                     dynamic: true,
                     glob: false,
                     span,
@@ -2833,6 +3053,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             "export" | "readonly" if !decl.attributes && name.len() == text.len() => {}
             // `unset -f f` removes the function; `unset f` the variable, or the function
             // when there is no variable of that name.
+            // `unset -fv f` fails: bash unsets neither.
+            "unset" if decl.functions && decl.variables => {}
             "unset" if decl.functions => self.vars.undefine(name),
             "unset" if !decl.variables => {
                 self.vars.function_uncertain(name);
@@ -2844,11 +3066,15 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// `local P` in the body of a call: P gets the caller's value back after it.
     fn make_local(&mut self, decl: &Declaration, name: &str) {
-        if !self.frame.in_call
-            || self.in_function > 0
-            || !decl.local()
-            || self.frame.locals.iter().any(|(n, _)| n == name)
-        {
+        if !self.frame.in_call || self.in_function > 0 || !decl.local() {
+            return;
+        }
+        // In a branch, a loop or a subshell: maybe it is local after it, maybe not.
+        if self.frame.guarded > 0 {
+            self.frame.maybe_locals.push(name.to_string());
+            return;
+        }
+        if self.frame.locals.iter().any(|(n, _)| n == name) {
             return;
         }
         let value = self.vars.get(name).cloned();
@@ -2892,6 +3118,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         match name {
+            // The shell's own `shift` / `set` (not `./set`, `sudo shift`, `env set`).
+            "shift" | "set"
+                if first.text != name
+                    || !cmd
+                        .wrappers
+                        .iter()
+                        .all(|w| matches!(w.name.as_str(), "builtin" | "command")) => {}
             "shift" => self.shift(args),
             "set" => self.set_args(args),
             "read" | "mapfile" | "readarray" | "getopts" | "unset" | "export" | "declare"
@@ -3038,21 +3271,28 @@ impl<'a, 'c> Lower<'a, 'c> {
                 // Without words after it, the arguments stay.
                 "-" if i + 1 == args.len() => return,
                 "-" => break &args[i + 1..],
-                // `-o name`, `-eo pipefail`.
-                _ if t.starts_with(['-', '+']) && t[1..].contains('o') => i += 2,
-                _ if t.starts_with(['-', '+']) => i += 1,
+                // `-o name`, `-eo pipefail`, `-oo errexit pipefail`: each `o` takes the
+                // next word (an unquoted `$OPT` may be several).
+                _ if t.starts_with(['-', '+']) => {
+                    let names = t[1..].matches(['o', 'O']).count();
+                    if args[i + 1..]
+                        .iter()
+                        .take(names)
+                        .any(|w| w.dynamic || w.glob)
+                    {
+                        self.vars.forget_params();
+                        return;
+                    }
+                    i += 1 + names;
+                }
                 _ => break &args[i..],
             }
         };
-        if new.iter().any(|w| w.dynamic || w.glob) {
-            self.vars.forget_params();
-            return;
-        }
-        let params = self.vars.params();
+        let (words, exact) = self.call_args(new);
         let next = Params {
-            args: new.iter().map(|w| Some(w.text.as_str().into())).collect(),
-            exact: true,
-            ..params.clone()
+            args: words,
+            exact,
+            ..self.vars.params().clone()
         };
         self.vars.set_params(next);
     }
@@ -3180,8 +3420,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             self.vflags.ifs_loops += 1;
         }
         // A later round may call a function an earlier one defined or unset.
-        if self.in_function == 0 && self.vars.has_functions() && self.may_define_functions(n) {
-            self.vars.functions_uncertain();
+        if self.in_function == 0 {
+            // A function the loop defines: in a later round its name calls it.
+            for name in self.function_changes(n).defined {
+                self.vars.maybe_function(&name);
+            }
+            if self.vars.has_functions() && self.may_define_functions(n) {
+                self.vars.functions_uncertain();
+            }
         }
         let mut suspend = big;
         let mut risky = Vec::new();
@@ -3591,7 +3837,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         // Without a NAME after the code, `$0` is the shell's name as called.
         let zero = if args.code.is_some() && !words.is_empty() {
-            words.remove(0)
+            words.remove(0).value().cloned()
         } else if args.code.is_none() || exact {
             cmd.name().map(Into::into)
         } else {
@@ -3861,6 +4107,14 @@ struct Chain {
 const MAX_LOOP_TEXT: usize = 16 << 10;
 const MAX_LOOP_NODES: usize = 4096;
 
+/// See [`Lower::function_changes`].
+#[derive(Default)]
+struct FunctionChanges {
+    direct: bool,
+    calls: Vec<String>,
+    defined: Vec<String>,
+}
+
 /// Bash's special builtins: before them a prefix assignment stays in POSIX mode.
 const SPECIAL_BUILTINS: &[&str] = &[
     ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set",
@@ -3983,9 +4237,7 @@ impl<'s> Declaration<'s> {
 
     /// Makes the names local when it runs in a function.
     fn local(&self) -> bool {
-        !self.no_assign
-            && (self.builtin == "local"
-                || matches!(self.builtin, "declare" | "typeset") && !self.global)
+        !self.no_assign && !self.global && matches!(self.builtin, "local" | "declare" | "typeset")
     }
 
     fn option(&mut self, word: &str) {
@@ -4988,7 +5240,11 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
         ShellArgs {
             code: None,
             script,
-            rest: if script.is_some() { &[] } else { &args[i..] },
+            // A trailing option that takes a value (`bash -o`) leaves `i` past the end.
+            rest: match script {
+                Some(_) => &[],
+                None => args.get(i..).unwrap_or(&[]),
+            },
         }
     }
 }
@@ -5024,7 +5280,21 @@ pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
 /// Removes `xargs`, `timeout`, `time`, `env`, `nice`, `nohup`, `exec`, `command`,
 /// `builtin`, `sudo`, `sshpass` from the front of argv, recording them in `wrappers`.
 pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
+    unwrap_wrappers_until(cmd, |_| false);
+}
+
+/// [`unwrap_wrappers`], stopping at a name `function` says is a function of the flow,
+/// while the shell itself runs it (after `time`, not after `sudo`).
+pub(crate) fn unwrap_wrappers_until(cmd: &mut Command, function: impl Fn(&str) -> bool) {
     loop {
+        if cmd.wrappers.iter().all(|w| w.name == "time")
+            && cmd
+                .argv
+                .first()
+                .is_some_and(|w| !w.dynamic && function(&w.text))
+        {
+            return;
+        }
         let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
             return;
         };

@@ -485,7 +485,7 @@ fn all_arguments_as_separate_words() {
 fn arguments_only_known_at_runtime() {
     // Quoted: one word, its value unknown; the ones after it are known.
     let w = last("f() { rm \"$1\" \"$2\"; }; f \"$X\" b");
-    assert_eq!(w, v(&["rm", "$1", "b"]));
+    assert_eq!(w, v(&["rm", "$X", "b"]));
     // Unquoted or a glob: how many words is unknown.
     let w = last("f() { rm \"$1\" \"$2\"; }; f $X b");
     assert_eq!(w, v(&["rm", "$1", "$2"]));
@@ -515,7 +515,7 @@ fn shift_and_set() {
     assert_eq!(last("f() { set -e; rm \"$1\"; }; f a"), v(&["rm", "a"]));
     assert_eq!(
         last("f() { set -- \"$X\"; rm \"$1\"; }; f a"),
-        v(&["rm", "$1"])
+        v(&["rm", "$X"])
     );
     // A branch may have shifted.
     assert_eq!(
@@ -581,7 +581,7 @@ fn a_nested_shell_gets_its_arguments() {
     // `bash -s ARGS…`: the code comes from stdin.
     assert_eq!(last("bash -s a b <<'EOF'\nrm \"$2\"\nEOF"), v(&["rm", "b"]));
     // Arguments only known at runtime.
-    assert_eq!(last("sh -c 'rm \"$1\"' _ \"$X\""), v(&["rm", "$1"]));
+    assert_eq!(last("sh -c 'rm \"$1\"' _ \"$X\""), v(&["rm", "$X"]));
     // `xargs` adds the arguments; `find -exec` passes each found file.
     assert_eq!(last("ls | xargs sh -c 'rm \"$1\"' _"), v(&["rm", "$1"]));
     let s = run("find . -name '*.log' -exec sh -c 'rm \"$1\"' _ {} \\;");
@@ -597,4 +597,259 @@ fn a_nested_shell_gets_its_arguments() {
     // `ssh host CMD` runs a login shell there: no arguments.
     let s = run("ssh web1 'rm \"$1\"'");
     assert_eq!(s.last().unwrap().argv, v(&["rm", "$1"]));
+}
+
+// ------------------------------------------------------------------ checked against bash 5.3
+
+#[test]
+fn a_call_through_a_variable_that_splits() {
+    // `$P` is `f /x`: the call is `f /x /y`.
+    let cmd = "f() { rm \"$1\"; echo \"$FUNCNAME\" \"$#\"; }; P='f /x'; $P /y";
+    let s = run(cmd);
+    assert!(
+        s.iter().any(|s| s.argv == v(&["rm", "/x"])),
+        "{:?}",
+        phrases(cmd)
+    );
+    assert_eq!(last(cmd), v(&["echo", "f", "2"]));
+}
+
+#[test]
+fn a_function_shadows_wrappers_and_builtins() {
+    // Every builtin and wrapper name: the function runs, not the command.
+    for name in [
+        "sudo", "env", "command", "builtin", "xargs", "exec", "timeout", "nice", "nohup",
+    ] {
+        let cmd = format!("{name}() {{ rm x; }}; {name} echo hi");
+        assert_eq!(deleted(&cmd), v(&["/work/x"]), "{cmd}: {:?}", phrases(&cmd));
+    }
+    // Declarations: the builtin's effect doesn't happen either.
+    // (tree-sitter-bash reads `export() { …; }` as an error, `function export { …; }`
+    // right).
+    let cmd = "function export { rm x; }; export X=safe; rm \"$X\"";
+    assert_eq!(deleted(cmd), v(&["/work/x", "$X"]));
+    let cmd = "export() { rm x; }; export X=safe; rm \"$X\"";
+    assert_eq!(last(cmd), v(&["rm", "$X"]));
+    let cmd = "function local { :; }; f() { local X=a; }; X=b; f; rm \"$X\"";
+    assert_eq!(last(cmd), v(&["rm", "b"]));
+    let cmd = "function unset { rm x; }; Y=1; unset Y; rm \"$Y\"";
+    assert_eq!(deleted(cmd), v(&["/work/x", "/work/1"]));
+    let cmd = "set() { :; }; set -- a; rm \"$1\"";
+    assert_eq!(last(cmd), v(&["rm", "$1"]));
+    // The function gets the words as arguments.
+    let cmd = "function export { rm \"$1\"; }; export X=safe";
+    assert_eq!(deleted(cmd), v(&["/work/X=safe"]));
+    // `[`, `test`, `echo`, `read`, `return`: functions too.
+    assert_eq!(deleted("test() { rm x; }; test -f a"), v(&["/work/x"]));
+    assert_eq!(deleted("read() { rm x; }; read -r l"), v(&["/work/x"]));
+    // (tree-sitter-bash can't read `[() { …; }`: the flow is incomplete.)
+    assert!(!shlens::parse("[() { rm x; }; [ -f a ]").complete);
+    assert_eq!(
+        deleted("return() { rm x; }; f() { return; rm y; }; f"),
+        v(&["/work/x", "/work/y"])
+    );
+    // Uncertain: neither the command nor its effects are taken as certain.
+    let cmd = "c && function export { :; }; export X=safe; rm \"$X\"";
+    assert_eq!(last(cmd), v(&["rm", "$X"]));
+    let cmd = "c && sudo() { :; }; sudo rm x";
+    not_followed(cmd, "sudo");
+}
+
+#[test]
+fn a_return_that_does_not_return() {
+    // A redirect that fails: bash goes on with the next command.
+    let cmd = "f() { return > /no/such/dir/x; rm a; }; f";
+    assert_eq!(deleted(cmd), v(&["/work/a"]));
+    // More than one word (bash 5.3 stops the whole command line; other versions
+    // return): what follows may run.
+    for ret in ["return 1 2", "return $X"] {
+        let cmd = format!("f() {{ {ret}; rm a; }}; f");
+        assert_eq!(deleted(&cmd), v(&["/work/a"]), "{cmd}");
+    }
+    // These return (`-x` and `abc` with status 2).
+    for ret in [
+        "return",
+        "return 3",
+        "return -- 3",
+        "return \"$X\"",
+        "return abc",
+        "return 2>/dev/null",
+    ] {
+        let cmd = format!("f() {{ {ret}; rm a; }}; f");
+        assert!(deleted(&cmd).is_empty(), "{cmd}");
+    }
+}
+
+#[test]
+fn locals_that_may_not_be_locals() {
+    // In a subshell, a branch or a loop: maybe not local (bash: `important` in the
+    // first two, the caller's value after `if true` or a loop that ran).
+    for body in [
+        "( local X=tmp ); X=important",
+        "if c; then local X=tmp; fi; X=important",
+        "for i in 1; do local X=tmp; done; X=important",
+    ] {
+        let cmd = format!("X=safe; f() {{ {body}; }}; f; rm \"$X\"");
+        assert_eq!(last(&cmd), v(&["rm", "$X"]), "{cmd}");
+    }
+    // `-g`: global.
+    assert_eq!(
+        last("X=safe; f() { local -g X=important; }; f; rm \"$X\""),
+        v(&["rm", "important"])
+    );
+    // Without a value, twice, after an assignment.
+    assert_eq!(
+        last("X=safe; f() { local X; X=in; }; f; rm \"$X\""),
+        v(&["rm", "safe"])
+    );
+    assert_eq!(
+        last("X=safe; f() { local X=1; local X=2; }; f; rm \"$X\""),
+        v(&["rm", "safe"])
+    );
+    assert_eq!(
+        last("X=safe; f() { X=pre; local X=in; }; f; rm \"$X\""),
+        v(&["rm", "pre"])
+    );
+}
+
+#[test]
+fn a_body_past_the_depth_budget_leaves_no_trace() {
+    // Bodies that fit where they are defined but not where they are called.
+    for n in 20..30 {
+        let deep = format!("{}x{}", "( ".repeat(n), " )".repeat(n));
+        let cmd = format!("g() {{ echo ok; }}; f() {{ g; {deep}; }}; ( ( ( f ) ) ); rm -rf data");
+        let flow = shlens::parse_with(&cmd, Some("/work"));
+        let rm = flow
+            .steps()
+            .into_iter()
+            .find(|s| s.argv.first().is_some_and(|a| a == "rm"))
+            .unwrap();
+        assert_eq!(
+            rm.op.as_ref().unwrap().category,
+            Category::Delete,
+            "{n}: {}",
+            rm.phrase
+        );
+        assert_eq!(flow.files().deleted, v(&["/work/data"]), "{n}");
+    }
+}
+
+#[test]
+fn tilde_in_arguments() {
+    // Unquoted, bash expands it before the call: the home folder, wherever the body is.
+    assert_eq!(deleted("f() { cd /tmp; rm \"$1\"; }; f ~/x"), v(&["~/x"]));
+    // Quoted, a folder named `~`.
+    assert_eq!(last("f() { rm \"$1\"; }; f '~/x'"), v(&["rm", "$1"]));
+}
+
+#[test]
+fn loops_that_define_functions() {
+    // The second round runs the `cd` defined in the first.
+    let cmd = "for i in 1 2; do cd /a; rm f; cd() { builtin cd /b; }; done";
+    assert_eq!(deleted(cmd), v(&["$PWD/f"]));
+    // A function that calls one defined later, which defines functions.
+    let cmd = "target() { echo safe; }; wrap() { change; }; \
+               change() { target() { rm x; }; }; for i in 1 2; do target; wrap; done";
+    not_followed(cmd, "target");
+    for call in [
+        "command \"$X\"",
+        "command 'eval' x",
+        "builtin \"unset\" -f target",
+        "command command eval x",
+    ] {
+        let cmd = format!("target() {{ :; }}; for i in 1 2; do target; {call}; done");
+        not_followed(&cmd, "target");
+    }
+}
+
+#[test]
+fn star_and_defaults() {
+    assert_eq!(last("f() { rm \"${*-def}\"; }; f"), v(&["rm", "def"]));
+    assert_eq!(last("f() { rm \"${@-def}\"; }; f"), v(&["rm", "def"]));
+    assert_eq!(last("f() { echo \"$*\"; }; f"), v(&["echo", ""]));
+    let cmd = "f() { for i in 1 2; do rm \"$*\"; IFS=/; done; }; f a b";
+    let rm = run(cmd)
+        .into_iter()
+        .rfind(|s| s.argv.first().is_some_and(|a| a == "rm"))
+        .unwrap();
+    assert_eq!(rm.argv, v(&["rm", "$*"]));
+    // Single quotes are literal inside double quotes.
+    assert_eq!(
+        last("f() { rm \"${1:-'foo'}\"; }; f"),
+        v(&["rm", "${1:-'foo'}"])
+    );
+    assert_eq!(last("f() { rm ${1:-'foo'}; }; f"), v(&["rm", "foo"]));
+}
+
+#[test]
+fn set_and_shift_as_bash_reads_them() {
+    assert_eq!(last("set -- {a,b}; rm \"$1\""), v(&["rm", "$1"]));
+    assert_eq!(last("set -- ~/x; rm \"$1\""), v(&["rm", "~/x"]));
+    assert_eq!(last("set -o $OPT /x; rm \"$1\""), v(&["rm", "$1"]));
+    assert_eq!(
+        last("set -oo errexit pipefail x; rm \"$1\""),
+        v(&["rm", "x"])
+    );
+    // Not the builtin.
+    for cmd in [
+        "./set -- x",
+        "env set -- x",
+        "sudo set -- x",
+        "echo | xargs set -- x",
+    ] {
+        let src = format!("set -- a; {cmd}; rm \"$1\"");
+        assert_eq!(last(&src), v(&["rm", "a"]), "{src}");
+    }
+    assert_eq!(last("set -- a b; sudo shift; rm \"$1\""), v(&["rm", "a"]));
+    // What `set -- …` says.
+    let s = run("set -- a b");
+    assert_eq!(s[0].phrase, "set the arguments to `a` and `b`");
+    let s = run("set -e -- a");
+    assert_eq!(
+        s[0].phrase,
+        "set shell options `-e`, set the arguments to `a`"
+    );
+}
+
+#[test]
+fn links_that_may_fail() {
+    for cmd in [
+        "cd() { return 1; }; cd /tmp && P=x; rm \"$P\"",
+        "readonly X=1; X=2 && P=x; rm \"$P\"",
+        "cd /tmp && Q=${U:?msg} && P=x; rm \"$P\"",
+        "cd /tmp && Q=$((1/0)) && P=x; rm \"$P\"",
+    ] {
+        assert_eq!(last(cmd), v(&["rm", "$P"]), "{cmd}");
+    }
+}
+
+#[test]
+fn a_definition_with_a_heredoc_is_parsed_again_whole() {
+    let cmd = "f() { cat <<EOF > \"$1\"\nhi\nEOF\n}; f out.txt";
+    assert_eq!(written(cmd), v(&["/work/out.txt"]));
+}
+
+#[test]
+fn trailing_shell_options() {
+    for cmd in [
+        "bash -o",
+        "bash -c",
+        "bash --rcfile",
+        "sh -o pipefail -o",
+        "bash -s",
+    ] {
+        let flow = shlens::parse(cmd);
+        flow.steps();
+    }
+}
+
+#[test]
+fn unset_with_f_and_v_fails() {
+    assert_eq!(deleted("f() { rm x; }; unset -fv f; f"), v(&["/work/x"]));
+}
+
+#[test]
+fn an_unknown_argument_reads_as_the_callers_word() {
+    let s = run("f() { rm \"$1\"; }; for d in a b; do f \"$d\"; done");
+    assert_eq!(s.last().unwrap().argv, v(&["rm", "$d"]));
 }

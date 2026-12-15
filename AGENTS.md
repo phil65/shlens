@@ -171,11 +171,15 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   positional parameters (`Params`: `$1`…, `$#`, `"$@"` as one word per argument
   (`Lower::all_args`), `$0`, `$FUNCNAME`). A call parses the definition's text again and
   lowers its body in a `Lower` sharing the shell state (variables, directory, functions;
-  its own `Frame`: locals, `return`), as the call's `inner`; the steps' spans point into
+  its own `Frame`: locals, `return`), as the call's `inner`; a flow function's name wins
+  over wrapper removal (`unwrap_wrappers_until`), handlers and declaration builtins
+  (`shadowed_declaration`); which functions code may define is read from its syntax,
+  through the functions it calls (`function_changes`); the steps' spans point into
   the definition (several calls share them: never key anything by span alone). The call
   ids go to `annotate` through `Io::calls` (the phrase, and no handler of that name). A
-  call that is not followed (uncertain, past `CALL_BUDGET` / `MAX_CALLS` / the depth
-  budget, or a body that hits the depth budget, which is undone) forgets every variable
+  call that is not followed (uncertain, past `CALL_BUDGET` / `MAX_CALLS` (charged before
+  the definition is parsed again) / the depth budget, or a body that hits the depth
+  budget, which is undone with its entries in `Counters::calls`) forgets every variable
   and function and sets the directory to `$PWD` (`Lower::unknown_call`). `sh -c CODE
   NAME ARGS…` and `bash -s ARGS…` pass their parameters to the nested flow
   (`Lower::shell_params`).

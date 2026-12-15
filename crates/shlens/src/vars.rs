@@ -32,8 +32,10 @@ pub(crate) struct Function {
     /// The span every node of nested code gets when its text doesn't map onto the
     /// source (see `Lower::fixed_span`).
     pub fixed_span: Option<Span>,
-    /// Its body may define or unset functions (see `Lower::may_define_functions`).
-    pub may_define: bool,
+    /// Its body defines or unsets functions itself (see `Lower::function_changes`), and
+    /// the commands it runs (functions among them may).
+    pub defines: bool,
+    pub calls: Vec<String>,
 }
 
 /// What a name means as a command, as far as the flow defines it.
@@ -53,10 +55,28 @@ pub(crate) struct Params {
     pub zero: Option<Rc<str>>,
     /// `$FUNCNAME`: the function being called.
     pub function: Option<Rc<str>>,
-    /// `$1`, `$2`, …: a value, or `None` for one word whose value is not known.
-    pub args: Vec<Option<Rc<str>>>,
+    /// `$1`, `$2`, ….
+    pub args: Vec<Arg>,
     /// `args` are all of them (`$#` is their count); otherwise only the first ones.
     pub exact: bool,
+}
+
+/// An argument of a call.
+#[derive(Debug, Clone)]
+pub(crate) enum Arg {
+    Value(Rc<str>),
+    /// One word whose value is not known, as the caller wrote it (`$d` for `f "$d"`),
+    /// shown in its place, when that reads right.
+    Unknown(Option<Rc<str>>),
+}
+
+impl Arg {
+    pub(crate) fn value(&self) -> Option<&Rc<str>> {
+        match self {
+            Arg::Value(v) => Some(v),
+            Arg::Unknown(_) => None,
+        }
+    }
 }
 
 /// One positional parameter.
@@ -70,7 +90,7 @@ pub(crate) enum Param {
 
 impl Params {
     /// The parameters of a call (`$0` stays the caller's).
-    pub(crate) fn call(&self, function: &str, args: Vec<Option<Rc<str>>>, exact: bool) -> Self {
+    pub(crate) fn call(&self, function: &str, args: Vec<Arg>, exact: bool) -> Self {
         Self {
             zero: self.zero.clone(),
             function: Some(function.into()),
@@ -82,8 +102,8 @@ impl Params {
     /// `$n` (n ≥ 1).
     pub(crate) fn get(&self, n: usize) -> Param {
         match self.args.get(n.wrapping_sub(1)) {
-            Some(Some(v)) => Param::Set(Rc::clone(v)),
-            Some(None) => Param::Unknown,
+            Some(Arg::Value(v)) => Param::Set(Rc::clone(v)),
+            Some(Arg::Unknown(_)) => Param::Unknown,
             None if self.exact && n > 0 => Param::Unset,
             None => Param::Unknown,
         }
@@ -99,7 +119,7 @@ impl Params {
         if !self.exact {
             return None;
         }
-        self.args.iter().cloned().collect()
+        self.args.iter().map(|a| a.value().cloned()).collect()
     }
 
     fn forget_args(&mut self) {
@@ -205,6 +225,12 @@ impl Vars {
         if self.functions.contains_key(name) {
             Rc::make_mut(&mut self.functions).insert(name.to_string(), Defined::Uncertain);
         }
+        self.log.push(function_entry(name));
+    }
+
+    /// `name` may be a function now (one shlens couldn't read).
+    pub(crate) fn maybe_function(&mut self, name: &str) {
+        Rc::make_mut(&mut self.functions).insert(name.to_string(), Defined::Uncertain);
         self.log.push(function_entry(name));
     }
 
