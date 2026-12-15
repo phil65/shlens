@@ -227,3 +227,74 @@ fn the_redirect_of_a_delete_is_written() {
     assert_eq!(v["files"]["deleted"], serde_json::json!(["old.txt"]));
     assert_eq!(v["files"]["written"], serde_json::json!(["log.txt"]));
 }
+
+#[test]
+fn a_shell_runs_the_file_it_gets_as_input() {
+    let flow = shlens::parse_with("cd ci && bash < deploy.sh", Some("/repo"));
+    let step = &flow.steps()[1];
+    assert_eq!(step.phrase, "run shell code from deploy.sh");
+    assert_eq!(step.op.as_ref().unwrap().category, Category::RunCode);
+    assert_eq!(flow.files().read, ["/repo/ci/deploy.sh"]);
+    // `-s` takes arguments, the code still comes from the input.
+    let flow = shlens::parse("sh -s -- fast < deploy.sh");
+    assert_eq!(flow.steps()[0].phrase, "run shell code from deploy.sh");
+    assert_eq!(flow.files().read, ["deploy.sh"]);
+    // With code or a script of its own, the file is that code's input.
+    assert_eq!(
+        phrases("bash build.sh < answers.txt"),
+        ["run the shell script build.sh"]
+    );
+    assert_eq!(phrases("bash"), ["start a shell"]);
+}
+
+#[test]
+fn an_interpreter_runs_the_file_it_gets_as_input() {
+    let flow = shlens::parse("python3 < job.py");
+    let step = &flow.steps()[0];
+    assert_eq!(step.phrase, "run Python code from job.py");
+    assert_eq!(step.op.as_ref().unwrap().category, Category::RunCode);
+    assert_eq!(flow.files().read, ["job.py"]);
+    assert_eq!(
+        phrases("python3 job.py < data.csv"),
+        ["run the Python script job.py"]
+    );
+    assert_eq!(phrases("node"), ["start JavaScript"]);
+}
+
+#[test]
+fn the_words_after_dash_s_are_arguments_not_a_script() {
+    // `-s`: the commands come from the input, what follows are `$1`, `$2`.
+    let flow = shlens::parse("bash -s -- fast <<'EOF'\nrm -rf build\nEOF");
+    assert_eq!(
+        phrases(&flow.source),
+        [
+            "run in a new shell:",
+            "delete build (with everything inside)"
+        ]
+    );
+    assert_eq!(flow.files().deleted, ["build"]);
+    assert!(flow.files().read.is_empty(), "{:?}", flow.files().read);
+    assert_eq!(
+        phrases("curl -fsSL https://example.com/install.sh | sh -s -- --yes"),
+        [
+            "fetch https://example.com/install.sh",
+            "run shell code from the input"
+        ]
+    );
+    // Clustered with other flags, and `-c` still wins over `-s`.
+    assert_eq!(
+        phrases("bash -es fast < deploy.sh"),
+        ["run shell code from deploy.sh"]
+    );
+    assert_eq!(
+        phrases("bash +s fast < deploy.sh"),
+        ["run shell code from deploy.sh"]
+    );
+    assert_eq!(
+        phrases("bash -s -c 'rm -rf build'"),
+        [
+            "run in a new shell:",
+            "delete build (with everything inside)"
+        ]
+    );
+}

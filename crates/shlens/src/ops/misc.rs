@@ -612,12 +612,24 @@ pub(super) fn run_code(cx: &Cx) -> Operation {
     }
     let phrase = match &cx.io.stdin {
         Stdin::Pipe => format!("run {lang} code from the input"),
+        // `python3 < job.py`: the file is the program.
+        Stdin::File(file) => format!("run {lang} code from {}", cx.show(file)),
         _ => format!("start {lang}"),
     };
-    op(Category::RunCode, &phrase, &format!("run {lang}")).details(Details::Code {
-        language: lang_id,
-        source: None,
-    })
+    op(Category::RunCode, &phrase, &format!("run {lang}"))
+        .inputs(code_file(cx))
+        .details(Details::Code {
+            language: lang_id,
+            source: None,
+        })
+}
+
+/// The `< file` an interpreter or shell without code of its own reads its program from.
+fn code_file(cx: &Cx) -> Vec<Target> {
+    match &cx.io.stdin {
+        Stdin::File(file) => vec![cx.redirect_target(file)],
+        _ => Vec::new(),
+    }
 }
 
 fn shell(cx: &Cx) -> Operation {
@@ -647,12 +659,23 @@ fn shell(cx: &Cx) -> Operation {
         (None, _) if matches!(cx.io.stdin, Stdin::Pipe) => {
             "run shell code from the input".to_string()
         }
-        (None, _) => "start a shell".to_string(),
+        // `bash < deploy.sh`: the file is the script.
+        (None, _) => match &cx.io.stdin {
+            Stdin::File(file) => format!("run shell code from {}", cx.show(file)),
+            _ => "start a shell".to_string(),
+        },
     };
-    op(Category::RunCode, &phrase, "run shell").details(Details::Code {
-        language: "bash".into(),
-        source,
-    })
+    let inputs = if source.is_none() {
+        code_file(cx)
+    } else {
+        Vec::new()
+    };
+    op(Category::RunCode, &phrase, "run shell")
+        .inputs(inputs)
+        .details(Details::Code {
+            language: "bash".into(),
+            source,
+        })
 }
 
 fn test(cx: &Cx) -> Operation {

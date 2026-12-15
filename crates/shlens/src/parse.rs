@@ -4000,7 +4000,8 @@ fn part_of(w: &Word, text: &str) -> Word {
 }
 
 /// What `sh` / `bash` arguments mean: `-c CODE` (also clustered: `-ec`, `-lc`), a script
-/// file, or neither (commands from stdin).
+/// file, or neither (commands from stdin; with `-s` the words after the options are
+/// `$1`, `$2`, not a script).
 pub(crate) struct ShellArgs<'a> {
     pub code: Option<&'a Word>,
     pub script: Option<&'a Word>,
@@ -4008,6 +4009,7 @@ pub(crate) struct ShellArgs<'a> {
 
 pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
     let mut c_mode = false;
+    let mut s_mode = false;
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
@@ -4026,6 +4028,11 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
         if (t.starts_with('-') || t.starts_with('+')) && t.len() > 1 {
             if t[1..].contains('c') {
                 c_mode = true;
+            }
+            // bash reads the input for `+s` too (dash runs the script: the vaguer
+            // reading is taken).
+            if t[1..].contains('s') {
+                s_mode = true;
             }
             // `-o pipefail`, `+O extglob`: the option name is the next word.
             i += if t[1..].ends_with('o') || t[1..].ends_with('O') {
@@ -4046,7 +4053,7 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
     } else {
         ShellArgs {
             code: None,
-            script: first,
+            script: first.filter(|_| !s_mode),
         }
     }
 }
