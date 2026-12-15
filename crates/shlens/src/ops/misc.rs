@@ -278,6 +278,7 @@ fn fetch(cx: &Cx) -> Operation {
             "-b",
             "-c",
             "-K",
+            "-Q",
             "-r",
             "-E",
             "-U",
@@ -287,6 +288,9 @@ fn fetch(cx: &Cx) -> Operation {
             "--data-raw",
             "--data-binary",
             "--data-urlencode",
+            "--data-ascii",
+            "--form-string",
+            "--quote",
             "--json",
             "--header",
             "--user",
@@ -328,6 +332,9 @@ fn fetch(cx: &Cx) -> Operation {
             "--method",
             "--body-data",
             "--body-file",
+            "--config",
+            "-e",
+            "--execute",
             "--timeout",
             "--tries",
             "--user",
@@ -347,8 +354,12 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         a.value(&["--method"])
     };
-    // `-G` puts the data into the URL's query string: no body, and the method stays GET.
-    let data = a.has(CURL_DATA) && !(curl && a.has(&["-G", "--get"]));
+    // `-G` puts the `-d` data into the URL's query string: no body, and the method stays
+    // GET. A form is posted all the same, and with `--next` the options count per transfer,
+    // which isn't followed here.
+    let several = curl && a.has(&["-:", "--next"]);
+    let get = curl && a.on(&["-G", "--get"], "--no-get") && !several;
+    let data = a.has(CURL_DATA) && !get || curl && a.has(CURL_FORM);
     let method = if curl {
         if let Some(m) = method_word {
             m.text.to_uppercase()
@@ -468,9 +479,23 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
     };
-    let reads =
-        matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic);
-    let category = if reads && !body {
+    // Every method given has to be a reading one (`--next` starts another request).
+    let reads = matches!(method.as_str(), "GET" | "HEAD")
+        && a.values(if curl {
+            &["-X", "--request"]
+        } else {
+            &["--method"]
+        })
+        .iter()
+        .all(|m| !m.dynamic && matches!(m.text.to_uppercase().as_str(), "GET" | "HEAD"));
+    // Options from a file (`-K`, wget's `--config` and `-e`) and commands for the FTP
+    // server (`-Q`) can do anything.
+    let hidden = if curl {
+        a.has(&["-K", "--config", "-Q", "--quote"])
+    } else {
+        a.has(&["--config", "-e", "--execute"])
+    };
+    let category = if reads && !body && !hidden {
         Category::Fetch
     } else {
         Category::Send
@@ -481,17 +506,20 @@ fn fetch(cx: &Cx) -> Operation {
         .details(Details::Fetch { url, method })
 }
 
-/// The options that give curl a request body (and make the method POST).
+/// The options that give curl a request body (and make the method POST), unless `-G`
+/// moves it into the URL.
 const CURL_DATA: &[&str] = &[
     "-d",
     "--data",
     "--data-raw",
     "--data-binary",
     "--data-urlencode",
-    "-F",
-    "--form",
+    "--data-ascii",
     "--json",
 ];
+
+/// A multipart form: posted with or without `-G`.
+const CURL_FORM: &[&str] = &["-F", "--form", "--form-string"];
 
 fn language(name: &str) -> &'static str {
     match name {

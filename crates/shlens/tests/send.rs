@@ -328,3 +328,78 @@ fn a_publish_dry_run_sends_nothing() {
         "check what publishing the package would do"
     );
 }
+
+#[test]
+fn curl_options_that_bring_a_body_back_or_hide_the_request() {
+    check(&[
+        // -G moves only the -d data into the URL: a form is still posted.
+        ("curl -G -F f=@a.txt https://example.com/upload", Send),
+        ("curl -G --no-get -d x=1 https://example.com/api", Send),
+        ("curl --data-ascii x=1 https://example.com/api", Send),
+        ("curl --form-string a=1 https://example.com/api", Send),
+        // Options from a file: the request is not known.
+        ("curl -K req.cfg https://example.com/api", Send),
+        ("curl --config req.cfg https://example.com/api", Send),
+        // Commands for the FTP / SFTP server.
+        ("curl -Q 'DELE f' ftp://example.com/", Send),
+        ("curl -X GET -X DELETE https://example.com/api/1", Send),
+        ("wget --config=w.cfg https://example.com/api", Send),
+        ("wget -e method=DELETE https://example.com/api/1", Send),
+        // Several transfers: one of them changes something.
+        (
+            "curl -G https://example.com/a --next -d x=1 https://example.com/b",
+            Send,
+        ),
+        (
+            "curl -X POST https://example.com/a --next -X GET https://example.com/b",
+            Send,
+        ),
+        (
+            "curl https://example.com/a --next https://example.com/b",
+            Fetch,
+        ),
+        // Options per transfer are not followed: with data and `--next` it is `send`.
+        (
+            "curl -G -d q=x https://example.com/a -: -I https://example.com/b",
+            Send,
+        ),
+    ]);
+}
+
+#[test]
+fn a_dry_run_that_is_switched_off_again_sends() {
+    check(&[
+        ("npm publish --dry-run --no-dry-run", Send),
+        ("npm publish --dry-run false", Send),
+        ("pnpm publish --no-dry-run", Send),
+        ("npm publish --no-dry-run --dry-run", Other),
+        ("git push -n --no-dry-run origin main", Send),
+        ("git push --no-dry-run -n origin main", Other),
+        // The push option is `--dry-run`: it pushes.
+        ("git push -o --dry-run origin main", Send),
+    ]);
+}
+
+#[test]
+fn gh_requests_with_a_body_or_an_unknown_method_send() {
+    check(&[
+        ("gh gist create notes.md -w", Send),
+        ("gh api -X GET repos/owner/repo --input body.json", Send),
+        (
+            "gh api graphql -X \"$M\" -f query='{ viewer { login } }'",
+            Send,
+        ),
+        (
+            "gh api graphql --input doc.json -f query='query { viewer { login } }'",
+            Send,
+        ),
+        (
+            "gh api /graphql -f query='query { viewer { login } }'",
+            Fetch,
+        ),
+        (
+            "gh api https://api.github.com/graphql -f query='query { viewer { login } }'",
+            Fetch,
+        ),
+    ]);
+}

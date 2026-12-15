@@ -2658,18 +2658,25 @@ fn api(g: &G) -> Option<Operation> {
             .map_or(w.text.clone(), |(k, _)| k.to_string())
     };
     let mut notes = Vec::new();
-    let graphql = endpoint.text == "graphql";
+    // `/graphql` and the full URL reach the same endpoint.
+    let graphql = endpoint.text.trim_start_matches('/') == "graphql"
+        || endpoint.text.contains("://") && endpoint.text.ends_with("/graphql");
+    let get = matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic);
     // Only a GET (HEAD) or a GraphQL query just reads; a method known only at runtime
     // may change something.
     let (phrase, reads) = if graphql {
-        graphql_phrase(g, input, &mut notes)
+        // A query is posted; with any other method given the request is not known.
+        let posted = method_word.is_none_or(|m| !m.dynamic && method == "POST");
+        let (phrase, query) = graphql_phrase(g, input, &mut notes);
+        (phrase, query && posted)
     } else {
+        // `--input` is a request body, whatever the method.
         (
             format!(
                 "call the GitHub API: {method} {}",
                 trunc(&endpoint.text, 80)
             ),
-            matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic),
+            get && !input,
         )
     };
     if g.on(&["--paginate"]) {

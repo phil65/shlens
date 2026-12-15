@@ -664,17 +664,20 @@ fn next(cx: &Cx) -> Option<Operation> {
 }
 
 /// Publishing, or with a dry-run flag only checking what it would do: nothing is sent
-/// then. `--dry-run=false` and a value known only at runtime publish.
+/// then. `--dry-run=false`, a value known only at runtime, a later `--no-dry-run` and
+/// npm's `--dry-run false` publish.
 fn publish(a: &Args, dry_run: &[&str], what: &str) -> Operation {
     let dry = a
         .flags
         .iter()
         .rev()
-        .find(|(f, _)| dry_run.contains(&f.as_str()))
-        .is_some_and(|(_, v)| {
-            v.as_ref()
-                .is_none_or(|v| !v.dynamic && matches!(v.text.as_str(), "true" | "1"))
-        });
+        .find(|(f, _)| f == "--no-dry-run" || dry_run.contains(&f.as_str()))
+        .is_some_and(|(f, v)| {
+            f != "--no-dry-run"
+                && v.as_ref()
+                    .is_none_or(|v| !v.dynamic && matches!(v.text.as_str(), "true" | "1"))
+        })
+        && !a.operands.iter().any(|w| w.dynamic || w.text == "false");
     if dry {
         op(
             Category::Other,
@@ -2084,6 +2087,7 @@ const CARGO_VALUE: &[&str] = &[
     "--config",
     "-Z",
     "--registry",
+    "--token",
     "--index",
     "--git",
     "--branch",

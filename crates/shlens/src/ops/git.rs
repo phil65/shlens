@@ -1179,7 +1179,7 @@ fn reflog(cx: &Cx) -> Option<Operation> {
                 "reflog entries"
             };
             let s = format!("git reflog {action}");
-            Some(if a.has(&["-n", "--dry-run"]) {
+            Some(if a.on(&["-n", "--dry-run"], "--no-dry-run") {
                 printed(
                     Category::Read,
                     format!("list the {what} that would be deleted"),
@@ -1338,7 +1338,7 @@ fn add(cx: &Cx) -> Operation {
     }
     let tracked = a.has(&["-u", "--update"]);
     let files = shown(cx, &paths);
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
         let from = if paths.is_empty() {
             String::new()
         } else {
@@ -2308,7 +2308,7 @@ fn remote(cx: &Cx) -> Option<Operation> {
             format!("show details of the remote {}", name(0)),
             &s,
         ),
-        "prune" if a.has(&["-n", "--dry-run"]) => printed(
+        "prune" if a.on(&["-n", "--dry-run"], "--no-dry-run") => printed(
             Category::Read,
             format!("list the branches of {} that would be pruned", texts(ops)),
             &s,
@@ -2372,7 +2372,7 @@ fn rm(cx: &Cx) -> Operation {
             &s,
         );
     }
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
         return printed(
             Category::Find,
             format!("list which of {files} would be deleted"),
@@ -2415,7 +2415,7 @@ fn mv(cx: &Cx) -> Operation {
         && !dest.text.ends_with('/')
         && parent(&dest.text) == parent(&sources[0].text);
     let verb = if rename { "rename" } else { "move" };
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
         let gerund = if rename { "renaming" } else { "moving" };
         return printed(
             Category::Read,
@@ -2478,11 +2478,13 @@ fn worktree(cx: &Cx) -> Option<Operation> {
             .outputs(vec![cx.target(dir)])
         }
         "list" => printed(Category::Read, "list worktrees".into(), &s),
-        "prune" if Args::parse(rest, &["--expire"]).has(&["-n", "--dry-run"]) => printed(
-            Category::Read,
-            "list records of deleted worktrees that would be cleaned up".into(),
-            &s,
-        ),
+        "prune" if Args::parse(rest, &["--expire"]).on(&["-n", "--dry-run"], "--no-dry-run") => {
+            printed(
+                Category::Read,
+                "list records of deleted worktrees that would be cleaned up".into(),
+                &s,
+            )
+        }
         "prune" => op(Category::Other, "clean up records of deleted worktrees", &s),
         "move" => {
             let a = Args::parse(rest, &[]);
@@ -2579,7 +2581,7 @@ fn clean(cx: &Cx) -> Operation {
     };
     let where_ = shown(cx, &places);
     let s = short("clean");
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
         return printed(
             Category::Find,
             format!("list {what} that would be deleted in {where_}"),
@@ -2897,7 +2899,7 @@ fn push(cx: &Cx) -> Operation {
             ),
         }
     };
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
         return dry_run(&phrase, "push");
     }
     let mut notes = Vec::new();
@@ -2953,7 +2955,7 @@ fn pull(cx: &Cx) -> Operation {
     if rebase {
         notes.push("rebasing local commits");
     }
-    if a.has(&["--dry-run"]) {
+    if a.on(&["--dry-run"], "--no-dry-run") {
         return dry_run(&phrase, "pull");
     }
     if a.has(&["--ff-only"]) {
@@ -2998,7 +3000,7 @@ fn fetch(cx: &Cx) -> Operation {
             [r, refs @ ..] => format!("fetch {} from {}", texts(refs), r.text),
         }
     };
-    if a.has(&["--dry-run"]) {
+    if a.on(&["--dry-run"], "--no-dry-run") {
         return dry_run(&phrase, "fetch");
     }
     let mut notes = Vec::new();

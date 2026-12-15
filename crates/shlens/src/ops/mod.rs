@@ -471,6 +471,15 @@ impl<'a> Args<'a> {
         self.flags.iter().any(|(f, _)| names.contains(&f.as_str()))
     }
 
+    /// A switch that `off` (`--no-dry-run`) turns off again: the last one given counts.
+    pub fn on(&self, names: &[&str], off: &str) -> bool {
+        self.flags
+            .iter()
+            .rev()
+            .find(|(f, _)| f == off || names.contains(&f.as_str()))
+            .is_some_and(|(f, _)| f != off)
+    }
+
     /// The last value given for one of `names`.
     pub fn value(&self, names: &[&str]) -> Option<&Word> {
         self.flags
