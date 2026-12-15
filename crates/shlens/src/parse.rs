@@ -1227,10 +1227,14 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ if !child.is_named() && argv.is_empty() => {
                     argv.push(self.word(child));
                 }
-                // `$'P'`, `{P,Q}`, …: not read.
+                // `$'P'`, `{P,Q}`, …: not read, but shown.
                 _ if child.is_named() && kind != "comment" => {
                     collect_substitutions(child, &mut subst);
                     effects.push(DeclArg::Unknown);
+                    env.push(Assignment {
+                        name: self.word(child).text,
+                        value: None,
+                    });
                 }
                 _ => {}
             }

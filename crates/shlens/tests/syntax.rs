@@ -157,3 +157,10 @@ fn a_redirect_to_a_process_substitution_is_no_file() {
     assert_eq!(flow.files().read, ["src"]);
     assert_eq!(flow.steps()[1].phrase, "read a line from the input into l");
 }
+
+#[test]
+fn unset_names_what_it_unsets() {
+    assert_eq!(phrases("unset A B"), ["unset A and B"]);
+    assert_eq!(phrases("unset $'A'"), ["unset A"]);
+    assert_eq!(phrases("unset -f helper"), ["unset helper"]);
+}
