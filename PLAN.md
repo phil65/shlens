@@ -6,11 +6,18 @@ condition, and where data goes. Each command becomes an **operation** in plain t
 `sed -i 's/a/b/' f` is "search & replace in f", `jq '.items[]' x.json` is "query JSON",
 `grep -rn foo src` is "search src for foo".
 
-Status (2026-12-09): milestones 1–4 built (core, CLI, Python bindings, release workflows)
-plus the wasm/npm package. 0.1.0 released on PyPI, npm and crates.io (`shlens`,
-`shlens-cli`; crates.io by hand, later releases via `release_crates.yml`). First user:
-agentpool-rs (shell tool call summaries and hover cards). Next: milestone 5 (Claude Code
-hook, ACP `_meta` in acptui).
+Status (2026-12-15): milestones 1–4 are built, plus the wasm/npm package. Released on
+crates.io (`shlens`, `shlens-cli`), PyPI and npm (`release_crates.yml`,
+`release_python.yml`, `release_npm.yml`, started by a GitHub release). Beyond the
+just-bash set the registry covers git, gh, docker / podman, ssh / scp / rsync, the dev
+tools (cargo, uv, npm, pytest, …), media and browser tools, xan and the modern
+replacements (fd, bat, sd, …): see `docs/operations.md`. Calls to functions defined in
+the command are followed. Users: agentpool-rs, contexter, repodeck.
+
+The sections up to "Decisions" are the design of 2026-12-09. Where the code went
+another way, the code and `docs/` are right (the IR is `crates/shlens/src/ir.rs`).
+Milestone 5 (Claude Code hook, ACP `_meta` in acptui) is not started. What is left is
+in [Open work](#open-work-2026-12-15) at the end.
 
 ## Scope
 
@@ -192,3 +199,136 @@ Rich UIs (acptui, agentpool-rs, web) render the JSON themselves.
 - Describer phrases: English only, plain strings.
 - Scope: describe what the agent does, no security analysis / lints / policy rules.
 - Command coverage v1: the just-bash command set.
+
+## Open work (2026-12-15)
+
+What is left after 0.3.4, most useful first. The short checklist is
+[issue #1](https://github.com/phil65/shlens/issues/1); this section has the detail.
+
+The rule behind all of it: a description may be vaguer than the command, never more
+harmless. File targets, values and the working directory are never wrong, and an option
+a handler does not know leaves the command unknown.
+
+How work is picked and measured: a private set of about 64,000 real agent commands
+(`cargo run --release -p shlens --example corpus -- <file>`; the set is not in the repo
+and nothing from it goes into tests, docs or commit messages). After 0.3.4: 99.2 % of
+the steps get a description, 13 blocks are left unparsed, no panics.
+
+### 1. Strict options in the older handlers
+
+The first handlers take any unknown option as a switch, so a value option they don't
+know makes its value an operand (as `podman rm --time 5 web` once deleted the container
+`5`). Since 0.3.3 the newer ones are strict, each built from the real tool's option set
+and checked against the binary: ssh, scp, rsync, docker / podman / Compose, xan,
+grep / rg, the modern tools (`ops/modern/`), the wrappers and runners (`wrappers.rs`,
+`runner.rs`).
+
+Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
+unknown option is a switch). In the order to do them:
+
+1. `ops/files.rs` (20 uses): `cp`, `mv`, `ls`, `tar`, the compressors, …
+2. `ops/text.rs` (22): `cat`, `head`, `tail`, `cut`, `sort`, `uniq`, `tr`, `wc`, `sed`,
+   `jq`, `yq`, `sqlite3`
+3. `ops/misc.rs`: `curl` / `wget`
+4. `ops/git.rs` (40)
+5. `ops/dev.rs` (33): cargo, uv, pytest, ruff, the package managers, …
+6. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
+
+`gh.rs`, `media.rs`, `tools.rs` and `browser.rs` have readers of their own that were not
+looked at for this yet.
+
+Per family: the full option set from the real tool (getopt string or `--help`, checked
+by running every option), one table, and a run over the real commands to see that valid
+options don't turn commands unknown.
+
+### 2. Smaller known gaps
+
+Parser and views:
+- A block with several redirects (`{ a; } > f > g`) lists only `g`
+- `P=new > f` inside `sh -c` and after `&&` / `|` stays incomplete
+- `sh -c 'cd /x && …' > out.txt` resolves the outer redirect against the inner `cd`
+- `cat 0< f` still reads `0` as an argument in nested code whose text doesn't map onto
+  the source (`sh -c "cat 0< \"f\""`, the words `ssh` joins)
+- A word tree-sitter can't parse is dropped from its command, and the rest is still
+  described: `cp a ${x#{}{b,c}` reads "copy a to the current folder" (the flow is marked
+  incomplete). Such a command should stay unknown.
+- Code given to an interpreter (`python -c`, `node -e`) is not checked for words the
+  shell may split
+- `cd '~'` (quoted) still goes home; `z '~'` leaves the directory unknown but its phrase
+  says "go to ~"
+- `find -exec` repeated thousands of times is bounded in depth, not in output size
+  (`fd -x` counts against the budget for nested code)
+- Heredocs: a `<<` in backticks with a backslash, `name[…<<` outside the start of a
+  command, a delimiter with a substitution (all marked incomplete, not misread)
+
+Handlers:
+- `split big.txt part_` lists no written files
+- docker / podman `build`: `--secret src=`, `--ssh`, `--build-context`,
+  `--cache-from/to type=local` are no file targets; `docker run $OPTS …` with a variable
+  that may split is not refused
+- `nohup` writes `nohup.out` when stdout is a terminal: not listed
+- `xargs`: under `-I` the command's real input is `/dev/null`, shlens takes it for the
+  pipe; with `-a FILE` and no `-I`, a command that reads its input and also gets
+  arguments is shown reading the list
+- `xh --session NAME` (a bare name) writes into xh's config folder: no target
+- `ast-grep -p {}` behind `xargs` shows `{}` as the pattern
+- `fd -x` / `find -exec`: what the command reads or writes besides the found file is
+  not known per file; fd's `{.}`, `{/}`, `{//}`, `{/.}` leave the command as text
+- `watchexec` runs its command with `$SHELL`; shlens reads it as `sh` would (as for
+  `script -c`)
+- zoxide's `z#` prefix form is unknown
+- `chroot`, `strace` (`-o |cmd`, `-ff`) and `systemd-run` services are unknown;
+  `systemd-run --scope --setenv` too (not verified that the two combine)
+
+Read from source or documentation only, never run against a binary: sudo and sudo-rs,
+OpenDoas, sshpass, su, runuser, pkexec, systemd-run; the options of npm, pnpm, poetry,
+mise and bundler; the config-folder refusals of rga and xh (by analogy with bat and
+delta); the pager of procs (its config format has one, the binary never started it).
+
+### 3. Modern tools, second set
+
+Unknown today: `fzf` / `sk` (`--preview` and `--bind …execute(…)` run commands), `tldr`,
+`glow` / `mdcat`, `jless`, `htmlq`, `qsv` / `xsv`, `typos -w`, `taplo fmt`, `dprint fmt`,
+`nu -c`, `mise` / `fnm`, `git-cliff`, `btm`. Same way as the first set: binaries in a
+sandbox, every option probed, edits and written files as targets.
+
+### 4. Schema additions for 0.4.0
+
+0.3.x made no change to the IR or the JSON schema. Collected for one 0.4.0:
+
+- **Function calls**: a marker on commands that call a function of the flow (followed
+  or not) and a link to the definition, so views don't depend on the phrase or on
+  repeated spans
+- **Directory unknown**: a real state instead of the `$PWD` text (after a call that is
+  not followed, `sudo -i`, `z`)
+- **Words**: a "was quoted" mark; "expands by braces" apart from "glob" (both are
+  `Word.glob` today, and its doc comment still says "unquoted glob pattern")
+- **Remote**: a `remote` field on commands and steps instead of the synthetic `ssh`
+  wrapper; the host on path targets
+- `substitutions` on groups and loops
+- **Variables** of a command, for UIs and permission rules:
+  - `env` on steps: what the command sets for itself (`NODE_ENV=production npm run
+    build`, `env FOO=1 cmd`, `sudo FOO=1 cmd`); the flow tree has it, the steps view not
+  - the variables a command reads (`$API_TOKEN`, `${HOME}`), each marked as set earlier
+    in the flow (value known) or coming from the outside environment
+  - with it, a "resolved from a variable" mark on words (`X=build; rm -rf $X` shows
+    `build` today without a trace of `$X`)
+
+### 5. Ideas
+
+- **`shlens hook`** (milestone 5 above): a ready-made hook for agent CLIs (Claude Code
+  PreToolUse first) that shows the described flow before a Bash call runs. It describes;
+  allow / deny rules stay with whoever uses the output (categories, file targets and,
+  from 0.4.0, variables are what such rules need).
+- **Session view**: several commands of one session as one flow, with the directory and
+  the variables carried from one call to the next.
+- **Coverage command** in the CLI: the share of known steps over a file of commands and
+  the most frequent unknown ones (what `examples/corpus.rs` does today).
+- **Variables, a second pass** over what the first one leaves unknown.
+- **Git aliases.**
+
+### 6. Users
+
+- agentpool-rs pins 0.2.0 (`crates/agentpool-core`), contexter 0.3.1, repodeck `^0.3.1`:
+  bump them to 0.3.4. No schema change within 0.3.x; phrases and categories changed
+  (snapshot tests there may need new expectations).
