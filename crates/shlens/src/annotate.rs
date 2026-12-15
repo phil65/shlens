@@ -105,16 +105,16 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
 
 fn command(cmd: &mut Command, io: &Io) {
     let mut io = with_redirects(io, &cmd.redirects);
-    for w in &cmd.wrappers {
-        if let Some(r) = w.strip_prefix("xargs -I ") {
-            io.placeholder = Some((r.to_string(), "each input"));
-        } else if w == "xargs" {
-            io.args_from_stdin = true;
+    for w in cmd.wrappers.iter().filter(|w| w.name == "xargs") {
+        match w.placeholder() {
+            Some(r) => io.placeholder = Some((r.to_string(), "each input")),
+            None => io.args_from_stdin = true,
         }
     }
     let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
     if let Some(op) = op.as_mut() {
         apply_output(cmd, &io, op);
+        op.phrase = ops::with_notes(std::mem::take(&mut op.phrase), &cmd.wrappers);
     }
     cmd.op = op;
 

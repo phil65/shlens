@@ -5,7 +5,9 @@ use std::collections::{BTreeSet, HashMap};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{Category, Command, Flow, LoopKind, Matching, Node, Operation, Span, Target};
+use crate::ir::{
+    Category, Command, Flow, LoopKind, Matching, Node, Operation, Span, Target, Wrapper,
+};
 use crate::ops::{self, trunc};
 
 /// One command of the flow, flattened.
@@ -22,7 +24,7 @@ pub struct Step {
     /// The command name and arguments (after wrappers); empty for unparsed parts.
     pub argv: Vec<String>,
     /// Wrappers removed from the front (`xargs`, `timeout`, …).
-    pub wrappers: Vec<String>,
+    pub wrappers: Vec<Wrapper>,
     /// Working directory, relative to where the command starts (`None`: unchanged).
     pub cwd: Option<String>,
     /// What it does; `None` for unknown commands and unparsed parts.
@@ -53,7 +55,7 @@ impl Step {
         match &self.op {
             Some(op) => op.phrase.clone(),
             None if self.opaque => opaque_phrase(&self.text),
-            None => ops::unknown_phrase(&self.argv_refs()),
+            None => ops::with_notes(ops::unknown_phrase(&self.argv_refs()), &self.wrappers),
         }
     }
 

@@ -240,7 +240,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn duration(d: &str) -> String {
+pub(super) fn duration(d: &str) -> String {
     let (n, unit) = match d.char_indices().find(|(_, c)| c.is_alphabetic()) {
         Some((i, _)) => (&d[..i], &d[i..]),
         None => (d, "s"),

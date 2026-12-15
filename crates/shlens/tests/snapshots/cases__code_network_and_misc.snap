@@ -76,11 +76,11 @@ $ source .venv/bin/activate
   summary: source .venv/bin/activate
 
 $ timeout 10 curl -s localhost:8080
-① fetch localhost:8080
+① fetch localhost:8080, for at most 10 seconds
   summary: fetch localhost:8080
 
 $ time make build
-① run `make build`
+① run `make build`, timed
   summary: make build
 
 $ env DEBUG=1 python3 app.py

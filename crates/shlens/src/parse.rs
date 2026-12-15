@@ -9,7 +9,7 @@ use tree_sitter::Node as TsNode;
 
 use crate::ir::{
     Assignment, CaseArm, Command, Embedded, IfBranch, LoopKind, Node, Redirect, RedirectKind, Span,
-    Word,
+    Word, Wrapper,
 };
 use crate::path;
 
@@ -1928,6 +1928,7 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
             return;
         };
         let args = &cmd.argv[1..];
+        let mut env = Vec::new();
         let skip = match name.as_str() {
             "xargs" => skip_flags(
                 args,
@@ -1956,17 +1957,17 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                 }
                 skip_flags(args, &[])
             }
-            "sudo" | "doas" => skip_flags(args, &["-u", "-g", "-C", "-D", "-h", "-p", "-U"]),
+            "sudo" | "doas" => skip_flags(args, SUDO_VALUE_FLAGS),
             "env" => {
                 let mut i = 0;
                 while i < args.len() {
                     let t = &args[i].text;
-                    if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" {
+                    if ENV_VALUE_FLAGS.contains(&t.as_str()) {
                         i += 2;
                     } else if t.starts_with('-') {
                         i += 1;
                     } else if let Some((k, v)) = t.split_once('=') {
-                        cmd.env.push(Assignment {
+                        env.push(Assignment {
                             name: k.to_string(),
                             value: Some(Word {
                                 text: v.to_string(),
@@ -1985,55 +1986,53 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
             _ => return,
         };
         let Some(skip) = skip else { return };
-        if 1 + skip >= cmd.argv.len() {
-            // `xargs` alone runs echo; `env` alone prints the environment.
-            if name == "xargs" {
-                let span = cmd.argv[0].span;
-                let wrapper_args = std::mem::take(&mut cmd.argv);
-                cmd.wrappers.push(wrapper_spec(&name, &wrapper_args[1..]));
-                cmd.argv = vec![Word {
-                    text: "echo".into(),
-                    dynamic: false,
-                    glob: false,
-                    span,
-                }];
-            }
+        let alone = 1 + skip >= cmd.argv.len();
+        // `xargs` alone runs echo; the others do something else alone (`env` prints the
+        // environment, `exec 3>&1` only redirects).
+        if alone && name != "xargs" {
             return;
         }
-        let removed: Vec<Word> = cmd.argv.drain(..1 + skip).collect();
-        cmd.wrappers.push(wrapper_spec(&name, &removed[1..]));
+        let span = cmd.argv[0].span;
+        let mut removed: Vec<Word> = cmd.argv.drain(..(1 + skip).min(cmd.argv.len())).collect();
+        if alone {
+            cmd.argv = vec![Word {
+                text: "echo".into(),
+                dynamic: false,
+                glob: false,
+                span,
+            }];
+        }
+        let args: Vec<Word> = removed.drain(1..).collect();
+        if name == "env" {
+            // The assignments are the command's environment, not the wrapper's arguments.
+            cmd.env.extend(env);
+            // `env -C DIR cmd` runs the command there.
+            if let Some(dir) = value_of(&args, &["-C", "--chdir"]) {
+                cmd.cwd = Some(path::join(cmd.cwd.as_deref(), &dir));
+            }
+        }
+        let note = crate::ops::wrapper_note(&name, &args);
+        cmd.wrappers.push(Wrapper { name, args, note });
     }
 }
 
-/// The wrapper as recorded: its name, plus the `-I` replacement string for xargs.
-fn wrapper_spec(name: &str, args: &[Word]) -> String {
-    if name == "xargs" {
-        if let Some(pos) = args.iter().position(|w| w.text == "-I")
-            && let Some(r) = args.get(pos + 1)
-        {
-            return format!("xargs -I {}", r.text);
+const SUDO_VALUE_FLAGS: &[&str] = &["-u", "-g", "-C", "-D", "-h", "-p", "-U"];
+const ENV_VALUE_FLAGS: &[&str] = &["-u", "--unset", "-C", "--chdir"];
+
+/// The value of the first of `flags` among `args` (`-C dir`, `--chdir=dir`).
+pub(crate) fn value_of(args: &[Word], flags: &[&str]) -> Option<String> {
+    let mut it = args.iter();
+    while let Some(w) = it.next() {
+        if flags.contains(&w.text.as_str()) {
+            return it.next().map(|v| v.text.clone());
         }
-        if let Some(w) = args
-            .iter()
-            .find(|w| w.text.starts_with("-I") && w.text.len() > 2)
+        if let Some((k, v)) = w.text.split_once('=')
+            && flags.contains(&k)
         {
-            return format!("xargs -I {}", &w.text[2..]);
-        }
-        // `-i[R]` / `--replace[=R]`: an optional replacement string, `{}` by default.
-        for w in args {
-            if let Some(r) = w.text.strip_prefix("--replace=").or_else(|| {
-                w.text
-                    .strip_prefix("-i")
-                    .filter(|r| !r.is_empty() && !w.text.starts_with("--"))
-            }) {
-                return format!("xargs -I {r}");
-            }
-            if w.text == "-i" || w.text == "--replace" {
-                return "xargs -I {}".into();
-            }
+            return Some(v.to_string());
         }
     }
-    name.to_string()
+    None
 }
 
 /// Number of leading option words (with their values) before the wrapped command.

@@ -139,8 +139,8 @@ pub struct Command {
     pub group: usize,
     /// Name and arguments, after wrappers (`xargs`, `timeout`, `env`, …) are removed.
     pub argv: Vec<Word>,
-    /// Wrappers in front of the command, outermost first (e.g. `["xargs"]`).
-    pub wrappers: Vec<String>,
+    /// Wrappers in front of the command, outermost first (`sudo`, `timeout 30`, `xargs`).
+    pub wrappers: Vec<Wrapper>,
     /// `VAR=value` assignments in front of the command (or a bare assignment).
     pub env: Vec<Assignment>,
     pub redirects: Vec<Redirect>,
@@ -163,8 +163,52 @@ impl Command {
     }
 }
 
+/// A command that runs another one: `xargs`, `timeout 30`, `sudo -u www`, `env`, `nohup`,
+/// `time`, `nice`, `exec`, `command`, `builtin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct Wrapper {
+    /// `xargs`, `timeout`, `sudo`, …
+    pub name: String,
+    /// Its own options and arguments (`30` for `timeout 30`, `-u` and `www` for
+    /// `sudo -u www`).
+    pub args: Vec<Word>,
+    /// What it changes about the command, as the phrases say it: "as root", "for at most
+    /// 30 seconds". `None` when there is nothing to add (`command`, `env FOO=1`), and for
+    /// `xargs`, which the operation's own phrase covers ("each listed file").
+    pub note: Option<String>,
+}
+
+impl Wrapper {
+    /// The word `xargs` replaces with each input (`-I {}`, `-i`, `--replace=R`).
+    pub fn placeholder(&self) -> Option<&str> {
+        if self.name != "xargs" {
+            return None;
+        }
+        let mut args = self.args.iter().map(|w| w.text.as_str());
+        while let Some(t) = args.next() {
+            if t == "-I" {
+                return args.next();
+            }
+            if t == "-i" || t == "--replace" {
+                // An optional replacement string, `{}` by default.
+                return Some("{}");
+            }
+            if let Some(r) = t.strip_prefix("--replace=") {
+                return Some(r);
+            }
+            if !t.starts_with("--")
+                && let Some(r) = t.strip_prefix("-I").or_else(|| t.strip_prefix("-i"))
+            {
+                return Some(r);
+            }
+        }
+        None
+    }
+}
+
 /// A shell word.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Word {
     /// The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
     pub text: String,
