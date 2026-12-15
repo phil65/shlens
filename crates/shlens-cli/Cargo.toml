@@ -19,4 +19,4 @@ path = "src/main.rs"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shlens = { path = "../shlens", version = "0.3.2" }
+shlens = { path = "../shlens", version = "0.3.3" }
