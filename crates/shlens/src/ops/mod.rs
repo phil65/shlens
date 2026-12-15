@@ -7,7 +7,7 @@ mod files;
 mod gh;
 mod git;
 mod media;
-mod misc;
+pub(crate) mod misc;
 pub(crate) mod remote;
 mod rsync;
 mod search;
@@ -43,6 +43,8 @@ pub(crate) struct Io {
     /// Where the shell is when it runs the command: its redirects are opened there, also
     /// when a wrapper runs the command elsewhere (`env -C DIR cmd > out`).
     pub shell_cwd: Option<String>,
+    /// The commands that call a function of the flow, by id.
+    pub calls: std::rc::Rc<std::collections::HashMap<usize, crate::parse::Call>>,
 }
 
 #[derive(Debug, Clone, Default)]

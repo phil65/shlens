@@ -315,7 +315,7 @@ impl Builder<'_> {
                 .filter(|n| crate::parse::base_name(n) == "ssh")
                 .and_then(|_| crate::ops::remote::ssh_args(&cmd.argv[1..]))
                 .map(|s| crate::ops::remote::note(&s));
-            let label = if cmd.name() == Some("find") {
+            let label = if crate::views::runs_each(cmd) {
                 "for each found file".to_string()
             } else if let Some(note) = host {
                 format!("runs {note}")

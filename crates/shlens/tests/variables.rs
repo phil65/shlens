@@ -215,7 +215,9 @@ fn environment_and_special_variables_are_never_known() {
         unresolved(&format!("{name}=/x; echo ${name}"), &format!("${name}"));
     }
     unresolved("echo $HOME", "$HOME");
-    unresolved("set -- a; echo $1", "$1");
+    unresolved("echo $1", "$1");
+    // `set --` sets them.
+    resolved("set -- a; echo $1", "a");
     unresolved("echo $?", "$?");
     unresolved("echo $$", "$$");
 }
@@ -458,14 +460,28 @@ fn the_loop_variable_is_never_known() {
 fn functions() {
     // The body runs when the function is called: values may have changed by then.
     unresolved("P=x; f() { echo $P; }", "$P");
-    // A call can change any variable.
-    unresolved("f() { P=y; }; P=x; f; echo $P", "$P");
-    unresolved("f() { :; }; P=x; f; echo $P", "$P");
-    unresolved("f() { :; }; P=x; f arg | cat; echo $P", "$P");
+    // A call runs the body in this shell (see `tests/functions.rs`).
+    resolved("f() { P=y; }; P=x; f; echo $P", "y");
+    resolved("f() { :; }; P=x; f; echo $P", "x");
+    resolved("f() { :; }; P=x; f arg | cat; echo $P", "x");
+    // A call that is not followed can change any variable.
+    unresolved("c && f() { :; }; P=x; f; echo $P", "$P");
     // Defining it changes nothing.
     resolved("P=x; f() { P=y; }; echo $P", "x");
     // `local` outside a function fails.
     unresolved("local P=x; echo $P", "$P");
+}
+
+#[test]
+fn links_after_a_cd_ran() {
+    // The flow counts on `cd DIR` in `cd DIR && …` (the directory after it is DIR): what
+    // the links after it set, when only links that can't fail come between, stays.
+    resolved("cd /tmp && P=x; echo $P", "x");
+    resolved("cd /tmp && Q=1 && P=x\necho $P", "x");
+    unresolved("make && P=x; echo $P", "$P");
+    unresolved("cd /tmp && make && P=x; echo $P", "$P");
+    unresolved("cd /tmp || P=x; echo $P", "$P");
+    unresolved("cd /tmp && Q=$(a) && P=x; echo $P", "$P");
 }
 
 // ------------------------------------------------------------------ scopes
@@ -656,7 +672,8 @@ fn loops_that_change_how_values_are_read() {
 fn function_bodies_use_no_values() {
     // The body runs when called: IFS, attributes and other functions may differ then.
     unresolved("f() { local P=a/b; rm $P; }; IFS=/; f", "$P");
-    unresolved("f() { local P=x; g; echo $P; }; g() { P=y; }; f", "$P");
+    // A call follows the body with the values of the call: `g` sets the local of `f`.
+    resolved("f() { local P=x; g; echo $P; }; g() { P=y; }; f", "y");
     let flow = shlens::parse("f() { P=1+1; echo $P; }; declare -i P; f");
     let echo = flow
         .steps()
@@ -722,7 +739,8 @@ fn more_builtins_that_assign() {
     // `readonly` behind `builtin`: the next assignment fails.
     unresolved("builtin readonly P=x; P=y; echo $P", "$P");
     // A function name is matched as written.
-    unresolved("foo/bar() { P=y; }; P=x; foo/bar; echo $P", "$P");
+    resolved("foo/bar() { P=y; }; P=x; foo/bar; echo $P", "y");
+    resolved("foo/bar() { P=y; }; P=x; bar; echo $P", "x");
     // `+=` with a `~`: bash expands it.
     unresolved("P=a; P+=~/b; echo $P", "$P");
     // Assignments without a command are made before the redirect is opened.

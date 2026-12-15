@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Category, Flow, LoopKind, Span};
+use crate::ir::{Category, Flow, LoopKind};
 use crate::views::{Block, Condition, Step};
 
 const INDENT: &str = "   ";
@@ -35,12 +35,21 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
     }
     // Lay the lines out first: which steps carry a number is known only then.
     let mut lines: Vec<Line> = Vec::new();
-    // Blocks that are a stage of a pipeline (`a | while …; done`, `a | (b; c)`), as
-    // (depth, span): what is inside them is indented past the pipe arrow.
-    let mut piped: Vec<(usize, Span)> = Vec::new();
+    // Blocks that are a stage of a pipeline (`a | while …; done`, `a | (b; c)`), as the
+    // blocks down to them: what is inside them, and in the other parts of the same
+    // statement (a loop's condition and body share its span), is indented past the pipe
+    // arrow. Spans alone don't tell: each call of a function points into its definition.
+    let mut piped: Vec<&[Block]> = Vec::new();
     let mut prev: &[Block] = &[];
     for (i, step) in steps.iter().enumerate() {
-        piped.retain(|(d, span)| step.blocks.get(*d).is_some_and(|b| b.span() == *span));
+        piped.retain(|path| {
+            let (last, above) = path.split_last().expect("a piped block");
+            step.blocks.starts_with(above)
+                && step
+                    .blocks
+                    .get(above.len())
+                    .is_some_and(|b| b.span() == last.span())
+        });
         let common = prev
             .iter()
             .zip(&step.blocks)
@@ -55,7 +64,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
             let Some(header) = header(block, &flow.source) else {
                 continue;
             };
-            let shift = piped.iter().filter(|(d, _)| *d <= depth).count();
+            let shift = piped.iter().filter(|p| p.len() <= depth + 1).count();
             let pipe = matches!(cond, Condition::Pipe { .. });
             lines.push(Line {
                 indent: indent(depth, shift),
@@ -65,7 +74,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
             });
             // The block takes the pipe; its first step starts the block.
             if pipe {
-                piped.push((depth, block.span()));
+                piped.push(&step.blocks[..=depth]);
             }
         }
         let phrase = if step.negated {

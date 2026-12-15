@@ -1,7 +1,7 @@
 //! Network, running code, shell state and small utilities.
 
 use super::{Cx, OpExt, Stdin, line_count, list, op, plural, q, trunc};
-use crate::ir::{Category, Details, Operation, Target, Word};
+use crate::ir::{Category, Command, Details, Operation, Target, Word};
 use crate::parse::interpreter_args;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -630,6 +630,18 @@ fn code_file(cx: &Cx) -> Vec<Target> {
         Stdin::File(file) => vec![cx.redirect_target(file)],
         _ => Vec::new(),
     }
+}
+
+/// A call of a function the flow defines; the steps of its body follow.
+pub(crate) fn function_call(cmd: &Command) -> Operation {
+    let name = cmd.name().unwrap_or_default();
+    let args: Vec<String> = cmd.argv[1..].iter().map(|w| q(&w.text)).collect();
+    let phrase = if args.is_empty() {
+        format!("call the function {}:", q(name))
+    } else {
+        format!("call the function {} with {}:", q(name), list(args))
+    };
+    op(Category::RunCode, &phrase, &format!("call {}", q(name)))
 }
 
 fn shell(cx: &Cx) -> Operation {

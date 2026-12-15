@@ -3,6 +3,7 @@
 
 use crate::ir::{Category, Command, Node, Operation, RedirectKind, Span, Target, Word};
 use crate::ops::{self, Io, Stdin};
+use crate::parse::Call;
 use crate::path;
 
 pub(crate) fn annotate(node: &mut Node, io: &Io) {
@@ -138,17 +139,25 @@ fn command(cmd: &mut Command, io: &Io) {
             None => io.args_from_stdin = true,
         }
     }
-    let ssh = cmd
-        .argv
-        .first()
-        .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+    let call = io.calls.get(&cmd.id).copied();
+    let ssh = call.is_none()
+        && cmd
+            .argv
+            .first()
+            .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
     if ssh {
         drop_stale_stdin_code(cmd);
     }
-    let mut op = ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io));
+    let mut op = match call {
+        // A function of the flow: its steps follow.
+        Some(Call::Followed) => Some(ops::misc::function_call(cmd)),
+        // Maybe a function, maybe the command of that name.
+        Some(Call::Uncertain) => ops::unknown(cmd, &io),
+        None => ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io)),
+    };
     if let Some(op) = op.as_mut() {
         // "run on `web1`:" is followed by the steps there: what is added comes first.
-        let colon = ssh && op.phrase.ends_with(':');
+        let colon = (ssh || call.is_some()) && op.phrase.ends_with(':');
         if colon {
             op.phrase.pop();
         }
@@ -197,11 +206,24 @@ fn command(cmd: &mut Command, io: &Io) {
             },
         );
     }
-    let each_found = cmd.inner.as_ref().and_then(|_| ops::find_each(cmd, &io));
+    let each_found = cmd
+        .inner
+        .as_ref()
+        .filter(|_| call.is_none())
+        .and_then(|_| ops::find_each(cmd, &io));
     let ssh_io = (ssh && cmd.inner.is_some()).then(|| remote_io(cmd, &io));
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
-        let inner_io = if name == "find" {
+        let inner_io = if call.is_some() {
+            // The body runs in this shell, with the call's input and output.
+            Io {
+                stdin: io.stdin.clone(),
+                piped_out: io.piped_out,
+                stdout_to: io.stdout_to.clone(),
+                stderr_to: io.stderr_to.clone(),
+                ..fresh(&io)
+            }
+        } else if name == "find" {
             Io {
                 placeholder: Some(("{}".into(), "each found file")),
                 found: each_found,
@@ -358,6 +380,7 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
 fn fresh(io: &Io) -> Io {
     Io {
         base_cwd: io.base_cwd.clone(),
+        calls: std::rc::Rc::clone(&io.calls),
         ..Io::default()
     }
 }

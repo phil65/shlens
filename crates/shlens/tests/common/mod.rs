@@ -125,6 +125,30 @@ pub fn deep_shapes() -> Vec<String> {
         nest("P=x; f() { echo $P; ", "; }; f", n),
         format!("{}cmd $a", "a=$a ".repeat(n * 8)),
         format!("{}cmd", "a=1 b=$a ".repeat(n * 4)),
+        // Calls of the flow's functions: each runs the body again.
+        "f() { f; f; }; f".to_string(),
+        "f() { f \"$@\" \"$@\"; }; f a b c".to_string(),
+        "f() { cd a; f; cd ..; }; f; f".to_string(),
+        format!(
+            "{}f0",
+            (0..n)
+                .map(|i| format!("f{i}() {{ f{}; }}; ", i + 1))
+                .collect::<String>()
+        ),
+        format!(
+            "{}f{}",
+            (1..n)
+                .map(|i| format!("f{i}() {{ f{0}; f{0}; }}; ", i - 1))
+                .collect::<String>(),
+            n - 1
+        ),
+        nest("f() { a; ", "; }; f", n),
+        nest("f() { f; ", "; }; f", n),
+        format!("f() {{ {} }}; f", nest("( a; ", " )", n)),
+        format!("f() {{ a; }}; {}", nest("( f; ", " )", n)),
+        format!("f() {{ a; }}; {}", nest("$(f; ", ")", n)),
+        format!("f() {{ a; }}; echo {}", nest("$(f; echo ", ")", n)),
+        requote(7, |code| format!("f() {{ sh -c {code}; }}; f; f")),
         // Code handed to another command.
         requote(7, |code| format!("sh -c {code}")),
         requote(7, |code| format!("eval {code}")),

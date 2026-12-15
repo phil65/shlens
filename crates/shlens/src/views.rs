@@ -532,7 +532,7 @@ fn command(
         .with_phrases(),
     );
     if let Some(inner) = &cmd.inner {
-        let each = (cmd.name() == Some("find")).then(|| "each found file".to_string());
+        let each = runs_each(cmd).then(|| "each found file".to_string());
         nested(
             inner,
             src,
@@ -559,6 +559,16 @@ fn command(
             out,
         );
     }
+}
+
+/// `find … -exec`: the inner command runs once per found file (not the body of a
+/// function named `find`).
+pub(crate) fn runs_each(cmd: &Command) -> bool {
+    cmd.name() == Some("find")
+        && cmd
+            .argv
+            .iter()
+            .any(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
 }
 
 /// The groups whose result decides whether `&&` / `||` after `node` runs.
@@ -927,10 +937,11 @@ pub(crate) fn summary(steps: &[Step]) -> String {
     };
     // A step that runs code on another machine, when the steps there that are shown
     // say what (and where) it is, and it does nothing else (no forwarding, background,
-    // local file or wrapper: its phrase is "run on `host`:" alone).
+    // local file or wrapper: its phrase is "run on `host`:" alone). Likewise the call of
+    // a function of the flow ("call the function `f`:"), whose steps follow.
     let hops: BTreeSet<usize> = steps
         .iter()
-        .filter(|s| remote(s).is_some() && shown(s))
+        .filter(|s| shown(s))
         .flat_map(|s| {
             s.blocks.iter().filter_map(|b| match b {
                 Block::Inner { of, .. } => Some(*of),
@@ -939,13 +950,12 @@ pub(crate) fn summary(steps: &[Step]) -> String {
         })
         .collect();
     for s in steps.iter().filter(|s| shown(s)) {
-        if hops.contains(&s.id)
-            && s.argv
-                .first()
-                .is_some_and(|a| crate::parse::base_name(a) == "ssh")
-            && s.phrase.ends_with(':')
-            && !s.phrase.contains(", ")
-        {
+        let hop = s
+            .argv
+            .first()
+            .is_some_and(|a| crate::parse::base_name(a) == "ssh")
+            || s.phrase.starts_with("call the function ");
+        if hops.contains(&s.id) && hop && s.phrase.ends_with(':') && !s.phrase.contains(", ") {
             continue;
         }
         let short = s.short.clone();

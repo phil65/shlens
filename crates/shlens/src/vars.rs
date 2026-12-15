@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::ir::Span;
+
 /// Longer values are not kept (`A=$A$A` doubles the length each time).
 pub(crate) const MAX_VALUE: usize = 4096;
 
@@ -20,11 +22,109 @@ const MAX_NAMES: usize = 128;
 /// words stay as written (a word can repeat `$A` as often as the input is long).
 pub(crate) const SUBSTITUTION_BUDGET: usize = 256 << 10;
 
+/// A function the flow defined: its definition as written, parsed again at each call.
+#[derive(Debug)]
+pub(crate) struct Function {
+    /// The whole definition (`name() { …; } > f`).
+    pub text: String,
+    /// Where `text` starts in the outer source.
+    pub offset: usize,
+    /// The span every node of nested code gets when its text doesn't map onto the
+    /// source (see `Lower::fixed_span`).
+    pub fixed_span: Option<Span>,
+    /// Its body may define or unset functions (see `Lower::may_define_functions`).
+    pub may_define: bool,
+}
+
+/// What a name means as a command, as far as the flow defines it.
+#[derive(Debug, Clone)]
+pub(crate) enum Defined {
+    /// This function, for certain.
+    Known(Rc<Function>),
+    /// Maybe a function of the flow (defined or unset under a condition, by code shlens
+    /// doesn't read, …), maybe not.
+    Uncertain,
+}
+
+/// The positional parameters (`$1`, `$#`, `"$@"`), `$0` and the function running.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Params {
+    /// `$0`.
+    pub zero: Option<Rc<str>>,
+    /// `$FUNCNAME`: the function being called.
+    pub function: Option<Rc<str>>,
+    /// `$1`, `$2`, …: a value, or `None` for one word whose value is not known.
+    pub args: Vec<Option<Rc<str>>>,
+    /// `args` are all of them (`$#` is their count); otherwise only the first ones.
+    pub exact: bool,
+}
+
+/// One positional parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Param {
+    Set(Rc<str>),
+    /// Beyond `$#`.
+    Unset,
+    Unknown,
+}
+
+impl Params {
+    /// The parameters of a call (`$0` stays the caller's).
+    pub(crate) fn call(&self, function: &str, args: Vec<Option<Rc<str>>>, exact: bool) -> Self {
+        Self {
+            zero: self.zero.clone(),
+            function: Some(function.into()),
+            args,
+            exact,
+        }
+    }
+
+    /// `$n` (n ≥ 1).
+    pub(crate) fn get(&self, n: usize) -> Param {
+        match self.args.get(n.wrapping_sub(1)) {
+            Some(Some(v)) => Param::Set(Rc::clone(v)),
+            Some(None) => Param::Unknown,
+            None if self.exact && n > 0 => Param::Unset,
+            None => Param::Unknown,
+        }
+    }
+
+    /// `$#`.
+    pub(crate) fn count(&self) -> Option<usize> {
+        self.exact.then_some(self.args.len())
+    }
+
+    /// Every argument, when all of them are known.
+    pub(crate) fn all(&self) -> Option<Vec<Rc<str>>> {
+        if !self.exact {
+            return None;
+        }
+        self.args.iter().cloned().collect()
+    }
+
+    fn forget_args(&mut self) {
+        self.args.clear();
+        self.exact = false;
+    }
+}
+
+/// The log entry of a change to the function `name` (no variable name starts so).
+fn function_entry(name: &str) -> String {
+    format!("(){name}")
+}
+
+/// The log entry of a change to the positional parameters.
+const PARAMS_ENTRY: &str = "@";
+
 /// What is known at one point of the flow.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Vars {
     /// Shared between snapshots; copied when changed.
     known: Rc<HashMap<String, Rc<str>>>,
+    /// The functions the flow defined (or may have), by name.
+    functions: Rc<HashMap<String, Defined>>,
+    /// The positional parameters.
+    params: Rc<Params>,
     /// Every name that was set or forgotten, in order: what a construct may have changed
     /// is what was logged since it started.
     log: Vec<String>,
@@ -37,6 +137,8 @@ pub(crate) struct Vars {
 /// The state before a subshell, restored after it.
 pub(crate) struct Snapshot {
     known: Rc<HashMap<String, Rc<str>>>,
+    functions: Rc<HashMap<String, Defined>>,
+    params: Rc<Params>,
     log: usize,
     cleared: usize,
     ifs_changed: bool,
@@ -67,6 +169,80 @@ impl Vars {
         self.known.get(name)
     }
 
+    /// What `name` means as a command name, if the flow defines a function of that name.
+    pub(crate) fn function(&self, name: &str) -> Option<&Defined> {
+        self.functions.get(name)
+    }
+
+    pub(crate) fn has_functions(&self) -> bool {
+        !self.functions.is_empty()
+    }
+
+    /// `name() { …; }` ran.
+    pub(crate) fn define(&mut self, name: &str, f: Rc<Function>) {
+        Rc::make_mut(&mut self.functions).insert(name.to_string(), Defined::Known(f));
+        self.log.push(function_entry(name));
+    }
+
+    /// `unset -f name` ran.
+    pub(crate) fn undefine(&mut self, name: &str) {
+        if self.functions.contains_key(name) {
+            Rc::make_mut(&mut self.functions).remove(name);
+        }
+        self.log.push(function_entry(name));
+    }
+
+    /// `name` may or may not be a function of the flow now.
+    pub(crate) fn function_uncertain(&mut self, name: &str) {
+        if self.functions.contains_key(name) {
+            Rc::make_mut(&mut self.functions).insert(name.to_string(), Defined::Uncertain);
+        }
+        self.log.push(function_entry(name));
+    }
+
+    /// Any function may have been defined, changed or unset.
+    pub(crate) fn functions_uncertain(&mut self) {
+        if self
+            .functions
+            .values()
+            .any(|d| matches!(d, Defined::Known(_)))
+        {
+            let all = Rc::make_mut(&mut self.functions);
+            for d in all.values_mut() {
+                *d = Defined::Uncertain;
+            }
+        }
+    }
+
+    pub(crate) fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// Replaces the positional parameters (`set --`, `shift`), returning the old ones.
+    pub(crate) fn set_params(&mut self, p: Params) -> Rc<Params> {
+        self.log.push(PARAMS_ENTRY.to_string());
+        std::mem::replace(&mut self.params, Rc::new(p))
+    }
+
+    /// The parameters of a call, returning the caller's (not logged: the caller's are
+    /// back when the call returns).
+    pub(crate) fn swap_params(&mut self, p: Params) -> Rc<Params> {
+        std::mem::replace(&mut self.params, Rc::new(p))
+    }
+
+    /// Back to the parameters of the caller after a call.
+    pub(crate) fn restore_params(&mut self, p: Rc<Params>) {
+        self.params = p;
+    }
+
+    /// The arguments may have changed.
+    pub(crate) fn forget_params(&mut self) {
+        if !self.params.args.is_empty() || self.params.exact {
+            Rc::make_mut(&mut self.params).forget_args();
+        }
+        self.log.push(PARAMS_ENTRY.to_string());
+    }
+
     /// Sets a known value (too long a value, or too many names: forgotten instead).
     pub(crate) fn set(&mut self, name: &str, value: String) {
         if value.len() > MAX_VALUE
@@ -87,10 +263,13 @@ impl Vars {
         self.log.push(name.to_string());
     }
 
-    /// Any value may have changed.
+    /// Any value may have changed (the arguments too: `eval 'set -- x'`).
     pub(crate) fn clear(&mut self) {
         if !self.known.is_empty() {
             self.known = Rc::default();
+        }
+        if !self.params.args.is_empty() || self.params.exact {
+            Rc::make_mut(&mut self.params).forget_args();
         }
         self.cleared += 1;
     }
@@ -118,8 +297,25 @@ impl Vars {
     }
 
     /// Forgets every value set or forgotten since `mark`, and moves `mark` to now (what
-    /// was forgotten stays forgotten until it is set again, which logs it again).
+    /// was forgotten stays forgotten until it is set again, which logs it again). The
+    /// functions defined or unset since are uncertain, and changed arguments unknown.
     pub(crate) fn forget_since(&mut self, mark: &mut Mark) {
+        let from = mark.log.min(self.log.len());
+        let mut functions: Vec<String> = Vec::new();
+        let mut params = false;
+        for n in &self.log[from..] {
+            if let Some(f) = n.strip_prefix("()") {
+                functions.push(f.to_string());
+            } else if n == PARAMS_ENTRY {
+                params = true;
+            }
+        }
+        for f in functions {
+            Rc::make_mut(&mut self.functions).insert(f, Defined::Uncertain);
+        }
+        if params && (!self.params.args.is_empty() || self.params.exact) {
+            Rc::make_mut(&mut self.params).forget_args();
+        }
         if self.cleared != mark.cleared {
             self.clear();
         } else if !self.known.is_empty() {
@@ -140,6 +336,8 @@ impl Vars {
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             known: Rc::clone(&self.known),
+            functions: Rc::clone(&self.functions),
+            params: Rc::clone(&self.params),
             log: self.log.len(),
             cleared: self.cleared,
             ifs_changed: self.ifs_changed,
@@ -149,6 +347,8 @@ impl Vars {
     /// Back to `s`: what happened since did not happen in this shell (a subshell).
     pub(crate) fn restore(&mut self, s: &Snapshot) {
         self.known = Rc::clone(&s.known);
+        self.functions = Rc::clone(&s.functions);
+        self.params = Rc::clone(&s.params);
         self.log.truncate(s.log);
         self.cleared = s.cleared;
         self.ifs_changed = s.ifs_changed;
@@ -158,17 +358,20 @@ impl Vars {
     /// last one runs in this shell, so what it sets is forgotten after the pipeline).
     pub(crate) fn restore_values(&mut self, s: &Snapshot) {
         self.known = Rc::clone(&s.known);
+        self.functions = Rc::clone(&s.functions);
+        self.params = Rc::clone(&s.params);
     }
 
     /// No values, the log kept (a function body: it runs when called, with the values
-    /// of that time).
+    /// and arguments of that time).
     pub(crate) fn empty_scope(&mut self) {
         self.known = Rc::default();
+        self.params = Rc::default();
     }
 }
 
 /// What holds from its point to the end of the flow.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct VarFlags {
     /// A nameref (`declare -n`) or a declaration shlens can't read: an assignment may set
     /// another variable than it names, so no value is known anymore.
@@ -185,8 +388,6 @@ pub(crate) struct VarFlags {
     pub expressions: HashSet<String>,
     /// After `eval`, `source` and the like, any variable may hold an expression.
     pub all_expressions: bool,
-    /// Functions defined in the flow: a call may change any variable.
-    pub functions: HashSet<String>,
     /// Variables with an attribute that changes what an assignment stores (`-i`, `-l`,
     /// arrays, …).
     pub poisoned: HashSet<String>,

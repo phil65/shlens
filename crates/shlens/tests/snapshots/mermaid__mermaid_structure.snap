@@ -238,8 +238,10 @@ flowchart TD
     subgraph g1 ["define the function f"]
         s1["list the current folder"]
     end
-    s2["run #96;f#96;"]
+    s2["call the function #96;f#96;:"]
+    s3["list the current folder"]
     g1 --> s2
+    s2 -->|"runs"| s3
 
 $ { echo a; echo b; } > out.txt
 flowchart TD

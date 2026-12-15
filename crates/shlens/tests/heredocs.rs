@@ -314,8 +314,18 @@ fn heredocs_in_loops_and_functions() {
         argvs(cmd),
         [vec!["cat"], vec!["echo", "done"], vec!["echo", "end"]]
     );
+    // The definition's steps, the call, and the body it runs.
     let cmd = "f() { cat <<A; echo in\nx\nA\n}; f";
-    assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "in"], vec!["f"]]);
+    assert_eq!(
+        argvs(cmd),
+        [
+            vec!["cat"],
+            vec!["echo", "in"],
+            vec!["f"],
+            vec!["cat"],
+            vec!["echo", "in"]
+        ]
+    );
     spans_match(cmd);
 }
 

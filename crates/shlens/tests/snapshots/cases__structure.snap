@@ -104,8 +104,9 @@ otherwise:
 $ f() { ls; }; f
 define the function f:
    ① list the current folder
-② run `f`
-  summary: f
+② call the function `f`:
+   ③ list the current folder
+  summary: list the current folder
 
 $ X=1
 ① set X

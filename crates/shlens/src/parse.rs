@@ -13,7 +13,7 @@ use crate::ir::{
     Word, Wrapper,
 };
 use crate::path;
-use crate::vars::{self, Mark, VarFlags, Vars};
+use crate::vars::{self, Defined, Function, Mark, Param, Params, VarFlags, Vars};
 
 /// Counters shared by nested parses (ids and groups stay unique per flow).
 #[derive(Debug, Default)]
@@ -27,6 +27,48 @@ pub(crate) struct Counters {
     pub substituted: std::cell::Cell<usize>,
     /// Bytes of `ssh` command text parsed so far (see [`REMOTE_BUDGET`]).
     pub remote: usize,
+    /// Bytes of function definitions parsed again for calls so far, and the calls
+    /// followed (see [`CALL_BUDGET`]).
+    pub called: usize,
+    pub calls_followed: usize,
+    /// The commands that call a function of the flow, by id.
+    pub calls: std::collections::HashMap<usize, Call>,
+}
+
+/// How a command calls a function the flow defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Call {
+    /// The body runs as the command's inner flow.
+    Followed,
+    /// Maybe that function, maybe something else, or beyond a limit: not followed.
+    Uncertain,
+}
+
+/// Bytes of function definitions parsed again for calls in one parse, and the number of
+/// calls followed: recursion and calls that call several others grow the flow
+/// exponentially. Past either, a call is not followed.
+const CALL_BUDGET: usize = 64 << 10;
+const MAX_CALLS: usize = 256;
+
+/// The working directory and what `cd -` and `popd` go back to.
+type Dirs = (Option<String>, Vec<Option<String>>, Option<Option<String>>);
+
+/// The state of the function call whose body is being lowered.
+#[derive(Debug, Default)]
+struct Frame {
+    /// Lowering the body for a call (`local` works, `return` ends the body).
+    in_call: bool,
+    /// Constructs around the statement being lowered that make a `return` in it
+    /// uncertain: a branch, a loop, the right side of `&&` / `||`, a subshell.
+    guarded: usize,
+    /// An unconditional `return` ran: the rest of the body does not.
+    returned: bool,
+    /// A `return` that may have run: where in the variable log, and the directories
+    /// at each.
+    maybe_returned: Option<Mark>,
+    dirs_at_return: Vec<Dirs>,
+    /// The variables made local in the call, with the caller's values.
+    locals: Vec<(String, Option<std::rc::Rc<str>>)>,
 }
 
 /// Bytes of the command text of `ssh` parsed as inner flows in one parse. Each hop of
@@ -58,8 +100,10 @@ pub(crate) struct Lower<'a, 'c> {
     /// Variables with a known value at this point (see [`crate::vars`]).
     vars: Vars,
     vflags: VarFlags,
-    /// Inside a function body (`local` works only there).
+    /// Inside a function body lowered for its definition (no values are known there).
     in_function: usize,
+    /// The function call being lowered, if any.
+    frame: Frame,
     /// Names assigned by the prefix of the command being lowered: their old value is
     /// not what the later assignments of that prefix see.
     masked: std::collections::HashSet<String>,
@@ -126,6 +170,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             vars: Vars::default(),
             vflags: VarFlags::default(),
             in_function: 0,
+            frame: Frame::default(),
             masked: Default::default(),
             masking: false,
             in_declaration: false,
@@ -248,14 +293,21 @@ impl<'a, 'c> Lower<'a, 'c> {
             if skip.contains(&kind) || !child.is_named() || kind == "comment" {
                 continue;
             }
-            // A background job runs in a subshell: its variables don't leak.
+            // After a `return` the rest of the body does not run.
+            if self.frame.returned {
+                break;
+            }
+            // A background job runs in a subshell: its variables and directory don't leak.
             let background = children.get(i + 1).is_some_and(|k| k.kind() == "&");
-            let saved = background.then(|| self.vars.snapshot());
+            let saved = background.then(|| (self.vars.snapshot(), self.dirs()));
+            self.frame.guarded += usize::from(background);
             if let Some(n) = self.statement(*child) {
                 items.push(n);
             }
-            if let Some(s) = saved {
-                self.vars.restore(&s);
+            self.frame.guarded -= usize::from(background);
+            if let Some((vars, dirs)) = saved {
+                self.vars.restore(&vars);
+                (self.cwd, self.dir_stack, self.oldpwd) = dirs;
             }
         }
         match items.len() {
@@ -326,7 +378,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.opaque(n)
             }
             _ => {
-                self.forget_all();
+                self.forget_everything();
                 self.opaque(n)
             }
         })
@@ -358,7 +410,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.arithmetic(header, false);
         let mark = self.vars.mark();
         let guard = self.loop_start(n);
-        let body = body.map(|b| self.body(b)).unwrap_or_else(|| empty(span));
+        let body = self.guarded(|s| body.map(|b| s.body(b)).unwrap_or_else(|| empty(span)));
         self.loop_end(mark, guard);
         Node::Loop {
             kind: LoopKind::For,
@@ -374,7 +426,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn subshell(&mut self, n: TsNode) -> Node {
         let saved = self.cwd.clone();
         let vars = self.vars.snapshot();
-        let body = self.statements(n, &["(", ")"]);
+        let body = self.guarded(|s| s.statements(n, &["(", ")"]));
         self.cwd = saved;
         self.vars.restore(&vars);
         Node::Subshell {
@@ -383,39 +435,27 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
-    /// The body runs when the function is called, with the values of that time: it is
-    /// lowered without values, and a call forgets every value (see [`Lower::effects`]).
+    /// The body runs when the function is called, with the values of that time: here it
+    /// is lowered without values. From now on the name calls it (see [`Lower::call`]),
+    /// which lowers its text again with the values, arguments and directory of the call.
     fn function_definition(&mut self, n: TsNode) -> Node {
         let span = self.span(n);
         let name = n
             .child_by_field_name("name")
             .map(|w| self.text(w).to_string())
             .unwrap_or_default();
-        let body = self.when_called(|s| {
-            // `f() { …; } > file`: the redirect is opened on each call, around the body,
-            // with the values of that time.
-            let (redirects, subst) = s.redirects_of(n);
-            let extra = if redirects.is_empty() { 0 } else { 3 };
-            let jobs = s.deeper(2, |s| s.lower_substitutions(subst));
-            let mut body = s.deeper(extra, |s| {
-                n.child_by_field_name("body")
-                    .map(|b| s.body(b))
-                    .unwrap_or_else(|| empty(span))
-            });
-            if !redirects.is_empty() {
-                body = Node::Group {
-                    body: Box::new(body),
-                    redirects,
-                    span,
-                };
-            }
-            if jobs.is_empty() {
-                body
-            } else {
-                s.behind_jobs(jobs, body, n)
-            }
-        });
-        self.vflags.functions.insert(name.clone());
+        let body = self.when_called(|s| s.function_body(n, span));
+        if !name.is_empty() {
+            let f = Function {
+                text: self.text(n).to_string(),
+                offset: self.offset + self.start(n),
+                fixed_span: self.fixed_span,
+                may_define: n
+                    .child_by_field_name("body")
+                    .is_some_and(|b| self.may_define_functions(b)),
+            };
+            self.vars.define(&name, std::rc::Rc::new(f));
+        }
         Node::FunctionDef {
             name,
             body: Box::new(body),
@@ -423,17 +463,101 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
-    /// Lowers what runs when a function is called: where, and with which values, is
-    /// not known here.
+    /// The body of the function definition `n`, with its redirects.
+    fn function_body(&mut self, n: TsNode, span: Span) -> Node {
+        // `f() { …; } > file`: the redirect is opened on each call, around the body,
+        // with the values of that time.
+        let (redirects, subst) = self.redirects_of(n);
+        let extra = if redirects.is_empty() { 0 } else { 3 };
+        let jobs = self.deeper(2, |s| s.lower_substitutions(subst));
+        let mut body = self.deeper(extra, |s| {
+            n.child_by_field_name("body")
+                .map(|b| s.body(b))
+                .unwrap_or_else(|| empty(span))
+        });
+        if !redirects.is_empty() {
+            body = Node::Group {
+                body: Box::new(body),
+                redirects,
+                span,
+            };
+        }
+        if jobs.is_empty() {
+            body
+        } else {
+            self.behind_jobs(jobs, body, n)
+        }
+    }
+
+    /// Lowers what runs when a function is called: where, and with which values,
+    /// arguments and functions, is not known here.
     fn when_called<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.cwd.clone();
         let vars = self.vars.snapshot();
+        let frame = std::mem::take(&mut self.frame);
         self.vars.empty_scope();
         self.in_function += 1;
         let out = lower(self);
         self.in_function -= 1;
         self.cwd = saved;
+        self.frame = frame;
         self.vars.restore(&vars);
+        out
+    }
+
+    /// Whether code may define or unset a function, or run code that may: a definition,
+    /// `unset`, `eval`, `source`, a name only known at runtime, a function that may.
+    fn may_define_functions(&self, n: TsNode) -> bool {
+        let mut stack = vec![n];
+        let mut seen = 0;
+        while let Some(k) = stack.pop() {
+            seen += 1;
+            if seen > MAX_LOOP_NODES {
+                return true;
+            }
+            match k.kind() {
+                "function_definition" | "unset_command" => return true,
+                "command" => {
+                    if let Some(name) = k.child_by_field_name("name") {
+                        let mut text = self.text(name);
+                        let plain = name.named_child(0).is_some_and(|w| w.kind() == "word");
+                        // `command eval …`, `builtin source …`.
+                        if matches!(text, "command" | "builtin") {
+                            let mut c = k.walk();
+                            text = k
+                                .children_by_field_name("argument", &mut c)
+                                .map(|a| self.text(a))
+                                .find(|a| !a.starts_with('-'))
+                                .unwrap_or("");
+                        }
+                        let shell = matches!(
+                            base_name(text),
+                            "eval" | "source" | "." | "coproc" | "unset"
+                        );
+                        let function = match self.vars.function(text) {
+                            Some(Defined::Known(f)) => f.may_define,
+                            Some(Defined::Uncertain) => true,
+                            None => false,
+                        };
+                        if !plain || shell || function {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut c = k.walk();
+            stack.extend(k.named_children(&mut c));
+        }
+        false
+    }
+
+    /// Lowers what may not run, or runs in a subshell: a `return` in it may not end the
+    /// body of the call around it.
+    fn guarded<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        self.frame.guarded += 1;
+        let out = lower(self);
+        self.frame.guarded -= 1;
         out
     }
 
@@ -455,7 +579,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn too_deep(&mut self, n: TsNode) -> Node {
         self.counters.error = true;
         // Unread code may set anything.
-        self.forget_all();
+        self.forget_everything();
         self.opaque(n)
     }
 
@@ -470,7 +594,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                         items.push(s);
                     }
                 } else if k.kind() != "comment" {
-                    self.forget_all();
+                    self.forget_everything();
                     items.push(self.opaque(k));
                 }
             }
@@ -479,7 +603,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 span: self.span(n),
             };
         }
-        self.forget_all();
+        self.forget_everything();
         self.opaque(n)
     }
 
@@ -496,8 +620,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut result: Option<Node> = None;
         let mut chain = Chain {
             start: self.vars.mark(),
+            dirs: self.dirs(),
             cursor: None,
             all_and: true,
+            premise: true,
         };
         let room = (MAX_DEPTH + 1).saturating_sub(self.depth + STATEMENT);
         let over = spine.len().saturating_sub(room);
@@ -505,6 +631,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             let keep = spine.len() - over;
             result = Some(self.too_deep(spine[keep]));
             spine.truncate(keep);
+            chain.premise = false;
             // The unread head is the link that always runs.
             chain.cursor = Some(self.vars.mark());
         }
@@ -516,7 +643,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             result = self.list_level(*level, result, left_list(*level), &mut chain);
         }
         self.depth = saved;
-        if let Some(m) = &mut chain.cursor {
+        if let Some(m) = &mut chain.cursor
+            && !(chain.all_and && chain.premise)
+        {
             self.vars.forget_since(m);
         }
         result.unwrap_or_else(|| empty(self.span(n)))
@@ -532,13 +661,34 @@ impl<'a, 'c> Lower<'a, 'c> {
             Some("||") => chain.all_and = false,
             _ => {}
         }
-        if let Some(m) = &mut chain.cursor {
+        if let Some(m) = &mut chain.cursor
+            && !(chain.all_and && chain.premise)
+        {
             self.vars.forget_since(m);
         }
         if !matches!(op, Some("&&" | "||")) {
             // After `;` the next link always runs.
             chain.cursor = None;
             chain.all_and = true;
+            chain.premise = true;
+        }
+    }
+
+    /// A link the flow already counts on to succeed: `cd DIR` and `pushd DIR` (the
+    /// directory after `cd DIR && …` is DIR), and what can't fail (a plain assignment, a
+    /// function definition). What `cd DIR && P=x && f() { …; }` sets stays after it.
+    fn premise(&self, n: TsNode) -> bool {
+        match n.kind() {
+            "function_definition" => true,
+            "variable_assignment" | "variable_assignments" => {
+                let mut subst = Vec::new();
+                collect_substitutions(n, &mut subst);
+                subst.is_empty()
+            }
+            "command" => n
+                .child_by_field_name("name")
+                .is_some_and(|k| matches!(self.text(k), "cd" | "pushd")),
+            _ => false,
         }
     }
 
@@ -554,8 +704,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         // Operators are anonymous children.
         let mut result = left;
         let mut op: Option<&str> = None;
-        let mut c = n.walk();
-        for child in n.children(&mut c) {
+        let children = all_children(n);
+        // What comes before a `&` runs in the background.
+        let background = children.iter().rposition(|k| k.kind() == "&");
+        for (i, child) in children.into_iter().enumerate() {
             if below.is_some_and(|b| b.id() == child.id()) {
                 continue;
             }
@@ -564,6 +716,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 "&" => {
                     // In the background: what it set stays there.
                     self.vars.forget_since(&mut chain.start.clone());
+                    (self.cwd, self.dir_stack, self.oldpwd) = chain.dirs.clone();
                     if let Some(prev) = result.take() {
                         let span = prev.span();
                         result = Some(Node::Background {
@@ -573,10 +726,21 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                 }
                 _ if child.is_named() && child.kind() != "comment" => {
+                    // After a `return` the rest of the body does not run.
+                    if self.frame.returned {
+                        break;
+                    }
                     if result.is_some() {
                         self.chain_link(chain, op);
                     }
-                    let Some(node) = self.statement(child) else {
+                    chain.premise &= self.premise(child);
+                    // A `return` there may not run, or not in this shell.
+                    let guard =
+                        matches!(op, Some("&&" | "||")) || background.is_some_and(|b| i < b);
+                    self.frame.guarded += usize::from(guard);
+                    let node = self.statement(child);
+                    self.frame.guarded -= usize::from(guard);
+                    let Some(node) = node else {
                         continue;
                     };
                     if chain.cursor.is_none() {
@@ -627,7 +791,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // Every stage runs in its own subshell: `cd` doesn't leak.
                     let saved = self.cwd.clone();
                     let saved_vars = self.vars.snapshot();
-                    let stage = self.deeper(STAGE, |s| s.stage(child, group));
+                    let stage = self.guarded(|s| s.deeper(STAGE, |s| s.stage(child, group)));
                     // A list here is a tree-sitter quirk fixed below: most of its commands
                     // are not part of the pipeline, their `cd` does count.
                     let list = stage.as_ref().is_some_and(is_list);
@@ -702,7 +866,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.trailing.push(target.id());
             }
             let Some(node) = late.and_then(|b| self.statement(b)) else {
-                self.forget_all();
+                self.forget_everything();
                 return self.opaque(n);
             };
             return self.heredoc_line(n, node);
@@ -740,7 +904,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // is what they are); the sequence around both is two levels more.
             let jobs = self.deeper(2, |s| s.lower_substitutions(subst));
             let Some(mut node) = self.deeper(2, |s| s.statement(body)) else {
-                self.forget_all();
+                self.forget_everything();
                 return self.opaque(n);
             };
             attach_redirects(&mut node, redirects);
@@ -749,7 +913,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // A list ending in something else than a command; a block.
             let extra = if subst.is_empty() { 0 } else { 2 };
             let Some(mut node) = self.deeper(extra, |s| s.statement(body)) else {
-                self.forget_all();
+                self.forget_everything();
                 return self.opaque(n);
             };
             let substitutions = self.deeper(extra, |s| s.lower_substitutions(subst));
@@ -769,7 +933,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             // The redirects (a heredoc among them) arrived after the command was built.
             if let Some(Node::Command(cmd)) = rightmost_command_mut(&mut node) {
                 cmd.substitutions.extend(substitutions);
-                if cmd.inner.is_none() && cmd.embedded.is_none() {
+                if self.counters.calls.contains_key(&cmd.id) {
+                    // A function call: no program of that name runs.
+                } else if cmd.inner.is_none() && cmd.embedded.is_none() {
                     self.specials(cmd);
                 } else {
                     self.ssh_heredoc(cmd);
@@ -876,6 +1042,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             vars: std::mem::take(&mut self.vars),
             vflags: std::mem::take(&mut self.vflags),
             in_function: self.in_function,
+            frame: std::mem::take(&mut self.frame),
             masked: Default::default(),
             masking: false,
             in_declaration: false,
@@ -885,6 +1052,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
         self.vars = lower.vars;
         self.vflags = lower.vflags;
+        self.frame = lower.frame;
         let Some(slot) = leftmost_command_mut(&mut rest_node) else {
             *leaf = Node::Command(cmd);
             return node;
@@ -927,7 +1095,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // B=2`) more names, not read: any variable may have changed.
                     None => {
                         self.counters.error = true;
-                        self.forget_all();
+                        self.forget_everything();
                     }
                 }
             }
@@ -983,12 +1151,19 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
             if has_in {
                 values.iter().for_each(|v| self.risky(*v));
-                Some(
-                    glued(&values)
-                        .into_iter()
-                        .map(|(v, rest)| self.glued_word(v, &rest))
-                        .collect(),
-                )
+                let mut items = Vec::new();
+                for (v, rest) in glued(&values) {
+                    match self.all_args(v).filter(|_| rest.is_empty()) {
+                        Some(words) => items.extend(words),
+                        None => items.push(self.glued_word(v, &rest)),
+                    }
+                }
+                Some(items)
+            } else if let Some(all) = self.vars.params().all().filter(|_| {
+                !self.vflags.disabled && self.in_function == 0 && self.vflags.suspended == 0
+            }) {
+                // `for x; do`: the arguments.
+                Some(all.iter().map(|a| self.word_from_text(a, span)).collect())
             } else {
                 Some(vec![Word {
                     text: "\"$@\"".into(),
@@ -1004,10 +1179,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         if let Some(v) = &variable {
             self.forget_var(v);
         }
-        let body = n
-            .child_by_field_name("body")
-            .map(|b| self.body(b))
-            .unwrap_or_else(|| empty(span));
+        let body = self.guarded(|s| {
+            n.child_by_field_name("body")
+                .map(|b| s.body(b))
+                .unwrap_or_else(|| empty(span))
+        });
         self.loop_end(mark, ifs);
         if let Some(v) = &variable {
             self.forget_var(v);
@@ -1039,11 +1215,14 @@ impl<'a, 'c> Lower<'a, 'c> {
         };
         let mark = self.vars.mark();
         let ifs = self.loop_start(n);
-        let condition = self.statement_list(&cond_nodes, &[], span);
-        let body = n
-            .child_by_field_name("body")
-            .map(|b| self.body(b))
-            .unwrap_or_else(|| empty(span));
+        let (condition, body) = self.guarded(|s| {
+            let condition = s.statement_list(&cond_nodes, &[], span);
+            let body = n
+                .child_by_field_name("body")
+                .map(|b| s.body(b))
+                .unwrap_or_else(|| empty(span));
+            (condition, body)
+        });
         self.loop_end(mark, ifs);
         Node::Loop {
             kind,
@@ -1067,6 +1246,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // Values set in one branch are not known in the next one, nor after the `if`.
         let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
+        self.frame.guarded += 1;
         branches.push(IfBranch {
             condition: self.statement_list(&cond, &[], span),
             body: self.statement_list(&body, &[], span),
@@ -1096,6 +1276,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         self.depth -= BRANCH;
+        self.frame.guarded -= 1;
         // Which branch ran is unknown: continue from the directory before the `if`.
         self.cwd = saved;
         self.vars.forget_since(&mut vars_mark);
@@ -1118,6 +1299,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let saved = self.cwd.clone();
         let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
+        self.frame.guarded += 1;
         for item in named_children(n) {
             self.cwd = saved.clone();
             self.vars.forget_since(&mut vars_mark);
@@ -1158,6 +1340,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             arms.push(CaseArm { patterns, body });
         }
         self.depth -= BRANCH;
+        self.frame.guarded -= 1;
         self.cwd = saved;
         self.vars.forget_since(&mut vars_mark);
         Node::Case {
@@ -1198,7 +1381,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // The sequence doesn't fit, or doesn't belong where the grammar put it: read
             // as the grammar has it, not complete, and nothing known after it.
             self.counters.error = true;
-            self.forget_all();
+            self.forget_everything();
             return self.simple_command(
                 &children,
                 span,
@@ -1253,7 +1436,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // tree-sitter-bash reads `P=y > f && echo $P` as one command with an error in it:
         // what is in there is not certain.
         if children.iter().any(|k| k.is_error()) {
-            self.forget_all();
+            self.forget_everything();
         }
         let words = glued(children);
         // `P=x > f`: assignments without a command set the shell's variables, before
@@ -1306,7 +1489,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                     argv.extend(words);
                 }
                 "comment" => continue,
-                _ if child.is_named() => argv.push(self.glued_word(child, rest)),
+                _ if child.is_named() => match self.all_args(child).filter(|_| rest.is_empty()) {
+                    Some(words) => argv.extend(words),
+                    None => argv.push(self.glued_word(child, rest)),
+                },
                 _ => continue,
             }
             self.collect_subst(child, &mut subst_nodes);
@@ -1428,12 +1614,334 @@ impl<'a, 'c> Lower<'a, 'c> {
             span,
         };
         unwrap_wrappers(&mut cmd);
-        self.specials(&mut cmd);
-        self.track_cwd(&cmd);
-        if !declaration {
-            self.effects(&cmd);
+        match self.called(&cmd).filter(|_| !declaration) {
+            None => {
+                self.specials(&mut cmd);
+                self.track_cwd(&cmd);
+                if !declaration {
+                    self.effects(&cmd);
+                }
+                if self.frame.in_call && self.in_function == 0 && is_return(&cmd) {
+                    self.returning();
+                }
+            }
+            Some(defined) => {
+                let followed = match defined {
+                    Defined::Known(f) => self.call(&mut cmd, &f),
+                    Defined::Uncertain => false,
+                };
+                let call = if followed {
+                    Call::Followed
+                } else {
+                    self.unknown_call();
+                    Call::Uncertain
+                };
+                self.counters.calls.insert(cmd.id, call);
+            }
         }
         Node::Command(Box::new(cmd))
+    }
+
+    /// What the command name of `cmd` means when the flow defines a function of that
+    /// name: `f`, `time f`, `! f` call it; `command f`, `builtin f` and the other
+    /// wrappers (`sudo`, `env`, `xargs`, `exec`, …) run a program of that name. A name
+    /// only known at runtime may be any function.
+    fn called(&self, cmd: &Command) -> Option<Defined> {
+        let first = cmd.argv.first()?;
+        let name = if first.dynamic {
+            match self.split_name(first) {
+                Some(name) => name,
+                None => return self.vars.has_functions().then_some(Defined::Uncertain),
+            }
+        } else {
+            first.text.clone()
+        };
+        let defined = self.vars.function(&name)?;
+        // A body lowered for its definition: which functions there are when it runs is
+        // not known.
+        let defined = if self.in_function > 0 {
+            &Defined::Uncertain
+        } else {
+            defined
+        };
+        if cmd.wrappers.is_empty() {
+            return Some(defined.clone());
+        }
+        // `time` is a keyword only at the start of the command (`X=1 time f` runs the
+        // program `time`) and as written (not `/usr/bin/time`).
+        let keyword = cmd.env.is_empty()
+            && cmd.wrappers.iter().all(|w| {
+                w.name == "time"
+                    && w.args
+                        .iter()
+                        .all(|a| matches!(a.text.as_str(), "-p" | "--"))
+            });
+        if !keyword {
+            return None;
+        }
+        let written = match self.fixed_span {
+            Some(_) => None,
+            None => cmd
+                .span
+                .start
+                .checked_sub(self.offset)
+                .and_then(|s| self.orig.get(s..)),
+        };
+        match written {
+            Some(t) if t.starts_with("time") && t[4..].starts_with([' ', '\t']) => {
+                Some(defined.clone())
+            }
+            Some(_) => None,
+            None => Some(Defined::Uncertain),
+        }
+    }
+
+    /// The command name `$P` stands for when the value of P is known but splits into
+    /// several words (`P="docker exec db psql"; $P -c …`): its first word.
+    fn split_name(&self, w: &Word) -> Option<String> {
+        let name = w
+            .text
+            .strip_prefix("${")
+            .and_then(|t| t.strip_suffix('}'))
+            .or_else(|| w.text.strip_prefix('$'))?;
+        if !vars::trackable(name)
+            || self.vflags.disabled
+            || self.in_function > 0
+            || self.vflags.suspended > 0
+            || self.vars.ifs_changed()
+            || self.vflags.ifs_loops > 0
+        {
+            return None;
+        }
+        let first = self
+            .vars
+            .get(name)?
+            .split([' ', '\t', '\n'])
+            .find(|f| !f.is_empty())?;
+        (!first.contains(['*', '?', '[', '~'])).then(|| first.to_string())
+    }
+
+    /// Lowers the body of `f` for the call `cmd`, in this shell, as the command's inner
+    /// flow: with the variables and directory of now and the call's arguments as `$1`,
+    /// `$2`, …; what it changes stays (but its locals and arguments). False when the call
+    /// is not followed: past a limit, or when the body doesn't parse alone.
+    fn call(&mut self, cmd: &mut Command, f: &Function) -> bool {
+        // Room for the inner flow and a statement in it.
+        if self.depth + 1 + 2 * STATEMENT > MAX_DEPTH
+            || self.counters.called + f.text.len() > CALL_BUDGET
+            || self.counters.calls_followed >= MAX_CALLS
+        {
+            return false;
+        }
+        let prepared = heredoc::prepare(&f.text);
+        let Some(tree) = parse_tree(&prepared.text) else {
+            return false;
+        };
+        let root = tree.root_node();
+        let def = named_children(root);
+        let [def] = def.as_slice() else {
+            return false;
+        };
+        if def.kind() != "function_definition"
+            || has_real_error(root, &prepared.text)
+            || !prepared.complete()
+        {
+            return false;
+        }
+        self.counters.called += f.text.len();
+        self.counters.calls_followed += 1;
+        let name = cmd.argv[0].text.clone();
+        let (args, exact) = self.call_args(&cmd.argv[1..]);
+        // To go back to when the body doesn't fit after all.
+        let before = (
+            self.counters.next_id,
+            self.counters.next_group,
+            self.counters.error,
+        );
+        let snapshot = self.vars.snapshot();
+        let vflags = self.vflags.clone();
+        let dirs = self.dirs();
+        // `X=1 f`: the body sees X; afterwards its value is not certain.
+        for a in &cmd.env {
+            self.prefix_for_call(a);
+        }
+        let caller = self
+            .vars
+            .swap_params(self.vars.params().call(&name, args, exact));
+        let (offset, fixed_span) = match f.fixed_span {
+            Some(s) => (0, Some(s)),
+            None => (f.offset, None),
+        };
+        let mut lower = Lower {
+            src: &prepared.text,
+            orig: &f.text,
+            cuts: &prepared.cuts,
+            heredocs: &prepared.heredocs,
+            offset,
+            fixed_span,
+            counters: &mut *self.counters,
+            cwd: self.cwd.clone(),
+            dir_stack: self.dir_stack.clone(),
+            oldpwd: self.oldpwd.clone(),
+            depth: self.depth + 1,
+            // The same shell.
+            vars: std::mem::take(&mut self.vars),
+            vflags: std::mem::take(&mut self.vflags),
+            in_function: 0,
+            frame: Frame {
+                in_call: true,
+                ..Frame::default()
+            },
+            masked: Default::default(),
+            masking: false,
+            in_declaration: false,
+            trailing: Vec::new(),
+        };
+        let span = lower.span(*def);
+        let body = lower.function_body(*def, span);
+        let frame = std::mem::take(&mut lower.frame);
+        let end = (lower.cwd, lower.dir_stack, lower.oldpwd);
+        self.vars = lower.vars;
+        self.vflags = lower.vflags;
+        if self.counters.error && !before.2 {
+            // A part of the body lay beyond the depth budget: not followed.
+            (
+                self.counters.next_id,
+                self.counters.next_group,
+                self.counters.error,
+            ) = before;
+            self.vars.restore(&snapshot);
+            self.vflags = vflags;
+            (self.cwd, self.dir_stack, self.oldpwd) = dirs;
+            return false;
+        }
+        (self.cwd, self.dir_stack, self.oldpwd) = end;
+        // A `return` that may have run: what the body did after it may not have happened.
+        if let Some(mut mark) = frame.maybe_returned {
+            self.vars.forget_since(&mut mark);
+            let here = self.dirs();
+            if frame.dirs_at_return.iter().any(|d| *d != here) {
+                self.dirs_unknown();
+            }
+        }
+        // The caller's values of the locals come back.
+        for (local, value) in frame.locals {
+            match value {
+                Some(v) => self.vars.set(&local, v.to_string()),
+                None => self.forget_var(&local),
+            }
+        }
+        self.vars.restore_params(caller);
+        for a in &cmd.env {
+            self.forget_var(&a.name);
+        }
+        cmd.inner = Some(Box::new(body));
+        true
+    }
+
+    /// The arguments of a call as positional parameters, and whether they are all of
+    /// them: a word only known at runtime is one parameter when it is quoted as a whole
+    /// (`"$X"`); otherwise (`$X`, a glob, a brace list) the count is not known from there.
+    fn call_args(&self, words: &[Word]) -> (Vec<Option<std::rc::Rc<str>>>, bool) {
+        let mut args = Vec::new();
+        for w in words {
+            let raw = match self.fixed_span {
+                Some(_) => None,
+                None => w
+                    .span
+                    .start
+                    .checked_sub(self.offset)
+                    .zip(w.span.end.checked_sub(self.offset))
+                    .and_then(|(s, e)| self.orig.get(s..e)),
+            };
+            // A brace list makes several words.
+            let expands = match raw {
+                Some(r) => unquoted_expansion(r, false),
+                None => w.text.contains('{'),
+            };
+            if w.glob || expands {
+                return (args, false);
+            }
+            if w.dynamic {
+                if raw.is_some_and(one_field) {
+                    args.push(None);
+                    continue;
+                }
+                return (args, false);
+            }
+            // A quoted `~` is the character, an unquoted one the home folder.
+            if w.text.starts_with('~') && !raw.is_some_and(|r| r.starts_with('~')) {
+                args.push(None);
+                continue;
+            }
+            args.push(Some(w.text.as_str().into()));
+        }
+        (args, true)
+    }
+
+    /// A prefix assignment of a call (`X=1 f`): set while the body runs.
+    fn prefix_for_call(&mut self, a: &Assignment) {
+        let raw = a.value.as_ref().and_then(|w| match self.fixed_span {
+            Some(_) => None,
+            None => w
+                .span
+                .start
+                .checked_sub(self.offset)
+                .zip(w.span.end.checked_sub(self.offset))
+                .and_then(|(s, e)| self.orig.get(s..e)),
+        });
+        match raw {
+            Some(raw) => self.set_var(&a.name, a.value.as_ref(), raw, false),
+            None if a.value.is_none() => self.set_var(&a.name, None, "", false),
+            None => self.forget_var(&a.name),
+        }
+    }
+
+    /// A call that is not followed: it may have changed any variable, function or
+    /// directory.
+    fn unknown_call(&mut self) {
+        self.forget_everything();
+        self.dirs_unknown();
+    }
+
+    /// Anything may have changed, functions too (`eval`, `source`, unread code).
+    fn forget_everything(&mut self) {
+        self.forget_all();
+        // In a body lowered for its definition no function is followed anyway, and
+        // what it changes is undone after it.
+        if self.in_function == 0 {
+            self.vars.functions_uncertain();
+        }
+    }
+
+    fn dirs(&self) -> Dirs {
+        (
+            self.cwd.clone(),
+            self.dir_stack.clone(),
+            self.oldpwd.clone(),
+        )
+    }
+
+    /// The working directory may be any: `$PWD`, whatever it is when a later command
+    /// runs.
+    fn dirs_unknown(&mut self) {
+        self.cwd = Some("$PWD".into());
+        self.dir_stack.clear();
+        self.oldpwd = Some(Some("$OLDPWD".into()));
+    }
+
+    /// `return` in the body of a call: unconditional, the rest of the body does not
+    /// run; otherwise it may or may not have.
+    fn returning(&mut self) {
+        if self.frame.guarded == 0 {
+            self.frame.returned = true;
+            return;
+        }
+        if self.frame.maybe_returned.is_none() {
+            self.frame.maybe_returned = Some(self.vars.mark());
+        }
+        let here = self.dirs();
+        self.frame.dirs_at_return.push(here);
     }
 
     /// `$(…)` / `<(…)` as nested flows (they run in a subshell: `cd` doesn't leak).
@@ -1452,8 +1960,10 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// One `$(…)` / `<(…)` of the tree; `saved`: the directory around it.
     fn substitution(&mut self, s: TsNode, saved: &Option<String>) -> Node {
         let vars = self.vars.snapshot();
-        let body = self.deeper(SUBSTITUTION, |l| {
-            l.statements(s, &["$(", ")", "`", "<(", ">("])
+        let body = self.guarded(|l| {
+            l.deeper(SUBSTITUTION, |l| {
+                l.statements(s, &["$(", ")", "`", "<(", ">("])
+            })
         });
         self.cwd = saved.clone();
         self.vars.restore(&vars);
@@ -1543,6 +2053,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             vars: std::mem::take(&mut self.vars),
             vflags: std::mem::take(&mut self.vflags),
             in_function: self.in_function,
+            // A subshell: a `return` there ends it, not the body around it.
+            frame: Frame {
+                in_call: self.frame.in_call,
+                guarded: self.frame.guarded + 1,
+                ..Frame::default()
+            },
             masked: Default::default(),
             masking: false,
             in_declaration: false,
@@ -1686,7 +2202,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 DeclArg::Name(name) => self.declare_name(&decl, &name),
                 // `unset $V` unsets some variable; `declare $V` may also make a
                 // nameref (`-n`) or set an attribute.
-                DeclArg::Unknown if builtin == "unset" => self.forget_all(),
+                DeclArg::Unknown if builtin == "unset" => self.forget_everything(),
                 DeclArg::Unknown => self.vflags.disabled = true,
             }
         }
@@ -1834,29 +2350,33 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn value_of(&self, n: TsNode, quoted: bool, at_start: bool) -> Option<std::rc::Rc<str>> {
         // A function body runs when called, with the IFS, attributes and functions of
         // that time; in some loops a later round reads values differently.
-        if self.vflags.disabled
-            || self.vars.is_empty()
-            || self.in_function > 0
-            || self.vflags.suspended > 0
-        {
+        if self.vflags.disabled || self.in_function > 0 || self.vflags.suspended > 0 {
             return None;
         }
-        let name = expansion_name(n, self.src)?;
-        if self.masking && self.masked.contains(name) {
-            return None;
-        }
-        let value = self.vars.get(name)?;
-        if let Some(op) = n.child_by_field_name("operator") {
-            // `${P-x}` is the value when P is set, `${P:-x}` when it is not empty either.
-            let set = match self.text(op) {
-                "-" => true,
-                ":-" => !value.is_empty(),
-                _ => false,
-            };
-            if !set {
-                return None;
+        let value = match param_ref(n, self.src) {
+            Some(p) => self.param_value(n, &p, quoted)?,
+            None => {
+                let name = expansion_name(n, self.src)?;
+                if self.masking && self.masked.contains(name) {
+                    return None;
+                }
+                let value = self.vars.get(name)?;
+                if let Some(op) = n.child_by_field_name("operator") {
+                    // `${P-x}` is the value when P is set, `${P:-x}` when it is not empty
+                    // either.
+                    let set = match self.text(op) {
+                        "-" => true,
+                        ":-" => !value.is_empty(),
+                        _ => false,
+                    };
+                    if !set {
+                        return None;
+                    }
+                }
+                std::rc::Rc::clone(value)
             }
-        }
+        };
+        let value = &value;
         // Checked first: what follows reads the value.
         let used = self.counters.substituted.get() + value.len();
         if used > vars::SUBSTITUTION_BUDGET {
@@ -1875,6 +2395,117 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         self.counters.substituted.set(used);
         Some(std::rc::Rc::clone(value))
+    }
+
+    /// The value of a positional or special parameter (see [`param_ref`]), with its
+    /// default (`${2:-x}`, `${2-x}`) when that is plain text.
+    fn param_value(&self, n: TsNode, p: &ParamRef, quoted: bool) -> Option<std::rc::Rc<str>> {
+        let params = self.vars.params();
+        let param = match p.kind {
+            ParamKind::Index(i) => params.get(i),
+            ParamKind::Zero => params.zero.clone().map_or(Param::Unknown, Param::Set),
+            ParamKind::Function => params.function.clone().map_or(Param::Unknown, Param::Set),
+            ParamKind::Count => params
+                .count()
+                .map_or(Param::Unknown, |c| Param::Set(c.to_string().into())),
+            // Several arguments are several words: as one value only when there is one
+            // (`"$@"` alone in a word becomes its words in [`Lower::all_args`]).
+            ParamKind::All { star } => match params.all() {
+                Some(all) if all.len() == 1 => Param::Set(std::rc::Rc::clone(&all[0])),
+                // `"$*"` joins them with the first character of IFS.
+                Some(all) if star && quoted && !self.vars.ifs_changed() => {
+                    Param::Set(all.join(" ").into())
+                }
+                _ => Param::Unknown,
+            },
+        };
+        let use_default = match (p.operator, &param) {
+            (_, Param::Unknown) => return None,
+            (None, Param::Set(v)) => return Some(format!("{v}{}", p.suffix).into()),
+            // Unset, without a default: empty.
+            (None, Param::Unset) => return Some(p.suffix.into()),
+            (Some("-"), Param::Set(_)) => false,
+            (Some(":-"), Param::Set(v)) => v.is_empty(),
+            (Some("-" | ":-"), Param::Unset) => true,
+            _ => return None,
+        };
+        if !use_default {
+            let Param::Set(v) = param else { return None };
+            return Some(v);
+        }
+        // The default: plain text only.
+        let mut text = String::new();
+        let mut c = n.walk();
+        let mut after = false;
+        for k in n.children(&mut c) {
+            if k.kind() == "}" {
+                break;
+            }
+            if after {
+                let (dynamic, glob) = self.word_into(k, &mut text);
+                if dynamic || glob {
+                    return None;
+                }
+            }
+            after |= n
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.id() == k.id());
+        }
+        Some(text.into())
+    }
+
+    /// `"$@"`, `"${@}"`, `$@` or `$*` as a whole word in a call: one word per argument,
+    /// when their count is known (unquoted: when each stays one word).
+    fn all_args(&self, n: TsNode) -> Option<Vec<Word>> {
+        if self.vflags.disabled || self.in_function > 0 || self.vflags.suspended > 0 {
+            return None;
+        }
+        let (expansion, quoted) = match n.kind() {
+            "string" if n.child_count() == 3 => (n.named_child(0)?, true),
+            "simple_expansion" | "expansion" => (n, false),
+            _ => return None,
+        };
+        let p = param_ref(expansion, self.src)?;
+        let star = match p.kind {
+            ParamKind::All { star } if p.operator.is_none() => star,
+            _ => return None,
+        };
+        if quoted && star {
+            return None;
+        }
+        let params = self.vars.params();
+        if !params.exact || !quoted && (self.vars.ifs_changed() || self.vflags.ifs_loops > 0) {
+            return None;
+        }
+        let span = self.span(n);
+        let mut used = self.counters.substituted.get();
+        let mut out = Vec::new();
+        for (i, a) in params.args.iter().enumerate() {
+            let word = match a {
+                Some(v) if quoted || vars::safe_unquoted(v) => {
+                    used += v.len();
+                    Word {
+                        text: v.to_string(),
+                        dynamic: false,
+                        glob: false,
+                        span,
+                    }
+                }
+                None if quoted => Word {
+                    text: format!("${{{}}}", i + 1),
+                    dynamic: true,
+                    glob: false,
+                    span,
+                },
+                _ => return None,
+            };
+            out.push(word);
+        }
+        if used > vars::SUBSTITUTION_BUDGET {
+            return None;
+        }
+        self.counters.substituted.set(used);
+        Some(out)
     }
 
     fn redirect(&self, n: TsNode) -> Option<Redirect> {
@@ -2163,7 +2794,8 @@ impl<'a, 'c> Lower<'a, 'c> {
         if decl.nameref {
             self.vflags.disabled = true;
         }
-        let local_outside = decl.builtin == "local" && self.in_function == 0;
+        let local_outside = decl.builtin == "local" && self.in_function == 0 && !self.frame.in_call;
+        self.make_local(decl, &a.name);
         if decl.attributes || local_outside || decl.no_assign {
             // `declare -i N=1+1` stores 2; `local` outside a function fails.
             if decl.attributes {
@@ -2195,11 +2827,32 @@ impl<'a, 'c> Lower<'a, 'c> {
         if decl.readonly {
             self.vflags.readonly.insert(name.to_string());
         }
+        self.make_local(decl, name);
         match decl.builtin {
             // The value stays.
             "export" | "readonly" if !decl.attributes && name.len() == text.len() => {}
+            // `unset -f f` removes the function; `unset f` the variable, or the function
+            // when there is no variable of that name.
+            "unset" if decl.functions => self.vars.undefine(name),
+            "unset" if !decl.variables => {
+                self.vars.function_uncertain(name);
+                self.forget_var(name);
+            }
             _ => self.forget_var(name),
         }
+    }
+
+    /// `local P` in the body of a call: P gets the caller's value back after it.
+    fn make_local(&mut self, decl: &Declaration, name: &str) {
+        if !self.frame.in_call
+            || self.in_function > 0
+            || !decl.local()
+            || self.frame.locals.iter().any(|(n, _)| n == name)
+        {
+            return;
+        }
+        let value = self.vars.get(name).cloned();
+        self.frame.locals.push((name.to_string(), value));
     }
 
     /// What a command does to the shell's variables.
@@ -2208,16 +2861,19 @@ impl<'a, 'c> Lower<'a, 'c> {
             return;
         };
         if first.dynamic {
-            // Could be `eval`, `read`, a function, …
-            self.forget_all();
+            match self.split_name(first) {
+                // `P="docker exec db psql"; $P …`: a program can't change the shell.
+                Some(n) if !SHELL_STATE.contains(&base_name(&n)) => {}
+                // A builtin that may change anything, `cd` too.
+                Some(_) => self.unknown_call(),
+                // Could be `eval`, `read`, …
+                None => self.forget_all(),
+            }
             return;
         }
         let name = base_name(&first.text);
-        // A function is called by its name as written (`foo/bar`).
-        if matches!(name, "eval" | "source" | "." | "coproc")
-            || self.vflags.functions.contains(first.text.as_str())
-        {
-            self.forget_all();
+        if matches!(name, "eval" | "source" | "." | "coproc") {
+            self.forget_everything();
             return;
         }
         if SPECIAL_BUILTINS.contains(&name) {
@@ -2236,11 +2892,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         match name {
+            "shift" => self.shift(args),
+            "set" => self.set_args(args),
             "read" | "mapfile" | "readarray" | "getopts" | "unset" | "export" | "declare"
             | "typeset" | "local" | "readonly" => {
                 for w in args {
                     if w.dynamic {
-                        self.forget_all();
+                        self.forget_everything();
                         return;
                     }
                     // An option cluster may end in a value (`-raNAME`): every tail of it
@@ -2248,6 +2906,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                     let t = w.text.trim_start_matches(['-', '+']);
                     let n = t.split(['=', '[']).next().unwrap_or(t);
                     self.forget_var(n);
+                    if name == "unset" {
+                        self.vars.function_uncertain(n);
+                    }
                     if w.text.starts_with('-') {
                         for (i, _) in n.char_indices().skip(1) {
                             self.forget_var(&n[i..]);
@@ -2336,6 +2997,64 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             _ => {}
         }
+    }
+
+    /// `shift [n]`: the first n arguments go (none when there are fewer).
+    fn shift(&mut self, args: &[Word]) {
+        let n = match args {
+            [] => Some(1),
+            [w] if !w.dynamic => w.text.parse::<usize>().ok(),
+            _ => None,
+        };
+        let (known, exact) = (self.vars.params().args.len(), self.vars.params().exact);
+        let Some(n) = n.filter(|n| *n <= known || exact) else {
+            self.vars.forget_params();
+            return;
+        };
+        if n > known {
+            // Fails; nothing changes.
+            return;
+        }
+        let mut next = self.vars.params().clone();
+        next.args.drain(..n);
+        self.vars.set_params(next);
+    }
+
+    /// `set -- a b`, `set a b` (not `set -e`): new arguments.
+    fn set_args(&mut self, args: &[Word]) {
+        let mut i = 0;
+        let new = loop {
+            let Some(w) = args.get(i) else {
+                // Options only.
+                return;
+            };
+            if w.dynamic {
+                self.vars.forget_params();
+                return;
+            }
+            let t = w.text.as_str();
+            match t {
+                "--" => break &args[i + 1..],
+                // Without words after it, the arguments stay.
+                "-" if i + 1 == args.len() => return,
+                "-" => break &args[i + 1..],
+                // `-o name`, `-eo pipefail`.
+                _ if t.starts_with(['-', '+']) && t[1..].contains('o') => i += 2,
+                _ if t.starts_with(['-', '+']) => i += 1,
+                _ => break &args[i..],
+            }
+        };
+        if new.iter().any(|w| w.dynamic || w.glob) {
+            self.vars.forget_params();
+            return;
+        }
+        let params = self.vars.params();
+        let next = Params {
+            args: new.iter().map(|w| Some(w.text.as_str().into())).collect(),
+            exact: true,
+            ..params.clone()
+        };
+        self.vars.set_params(next);
     }
 
     /// Arithmetic text (`P++`, `$((P = 1))`, `a[i=0]`, `let`, `((…))`): what it assigns
@@ -2459,6 +3178,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         let ifs = big || vars::identifiers(text).any(|(_, t)| t == "IFS");
         if ifs {
             self.vflags.ifs_loops += 1;
+        }
+        // A later round may call a function an earlier one defined or unset.
+        if self.in_function == 0 && self.vars.has_functions() && self.may_define_functions(n) {
+            self.vars.functions_uncertain();
         }
         let mut suspend = big;
         let mut risky = Vec::new();
@@ -2622,7 +3345,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 base_name(&name),
                 "eval" | "source" | "." | "trap" | "coproc"
             )
-            || self.vflags.functions.contains(&name)
+            || self.vars.function(&name).is_some()
     }
 
     /// After a loop: what it set is not known (it may have run any number of times).
@@ -2890,6 +3613,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             vars: Vars::default(),
             vflags: VarFlags::default(),
             in_function: 0,
+            frame: Frame::default(),
             masked: Default::default(),
             masking: false,
             in_declaration: false,
@@ -3022,12 +3746,81 @@ fn expansion_name<'s>(n: TsNode, src: &'s str) -> Option<&'s str> {
     vars::trackable(text).then_some(text)
 }
 
+/// A parameter that is no variable: `$1`, `${10}`, `$#`, `$@`, `$*`, `$0`, `$FUNCNAME`.
+#[derive(Debug)]
+struct ParamRef<'s> {
+    kind: ParamKind,
+    /// `-` or `:-` (`${1:-x}`); `""` for other operators.
+    operator: Option<&'s str>,
+    /// `$10` is `$1` followed by `0`.
+    suffix: &'s str,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ParamKind {
+    Index(usize),
+    Zero,
+    Function,
+    Count,
+    All { star: bool },
+}
+
+/// The parameter `n` expands, when it is one of [`ParamRef`]'s and has no operator but
+/// `-` / `:-`.
+fn param_ref<'s>(n: TsNode, src: &'s str) -> Option<ParamRef<'s>> {
+    let text = |k: TsNode| src.get(k.byte_range()).unwrap_or("");
+    let (name, operator) = match n.kind() {
+        "simple_expansion" if n.child_count() == 2 => (n.child(1)?, None),
+        "expansion" => {
+            let name = n.child(1)?;
+            match n.child_by_field_name("operator") {
+                None if n.child_count() == 3 => (name, None),
+                Some(op) if n.child(2).is_some_and(|k| k.id() == op.id()) => match text(op) {
+                    o @ ("-" | ":-") => (name, Some(o)),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let t = text(name);
+    let braced = n.kind() == "expansion";
+    let (kind, suffix) = match (name.kind(), t) {
+        ("special_variable_name", "#") => (ParamKind::Count, ""),
+        ("special_variable_name", "@") => (ParamKind::All { star: false }, ""),
+        ("special_variable_name", "*") => (ParamKind::All { star: true }, ""),
+        ("variable_name", "FUNCNAME") => (ParamKind::Function, ""),
+        ("variable_name", _) if t.starts_with(|c: char| c.is_ascii_digit()) => {
+            // Unbraced, one digit only: `$10` is `${1}0`.
+            let len = if braced { t.len() } else { 1 };
+            if !t[..len].bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match t[..len].parse::<usize>().ok()? {
+                0 => (ParamKind::Zero, &t[len..]),
+                i => (ParamKind::Index(i), &t[len..]),
+            }
+        }
+        _ => return None,
+    };
+    Some(ParamRef {
+        kind,
+        operator,
+        suffix,
+    })
+}
+
 /// Where a chain (`a && b || c; d`) is: values set since `cursor` (after the link that
 /// always runs) are certain while only `&&` came after it.
 struct Chain {
     start: Mark,
+    /// The directories before the chain (a background chain doesn't change them).
+    dirs: Dirs,
     cursor: Option<Mark>,
     all_and: bool,
+    /// Every link so far is one the flow counts on to succeed (see [`Lower::premise`]).
+    premise: bool,
 }
 
 /// The size of a loop [`Lower::loop_start`] reads (bytes, syntax nodes); a larger loop
@@ -3039,6 +3832,49 @@ const MAX_LOOP_NODES: usize = 4096;
 const SPECIAL_BUILTINS: &[&str] = &[
     ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set",
     "shift", "times", "trap", "unset",
+];
+
+/// Builtins that may change variables, functions or the directory: a command name that
+/// expands to one of them is not followed.
+const SHELL_STATE: &[&str] = &[
+    "eval",
+    "source",
+    ".",
+    "coproc",
+    "unset",
+    "export",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+    "read",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "printf",
+    "wait",
+    "compgen",
+    "let",
+    "trap",
+    "set",
+    "shift",
+    "cd",
+    "pushd",
+    "popd",
+    "exec",
+    "builtin",
+    "command",
+    "time",
+    "enable",
+    "shopt",
+    "alias",
+    "unalias",
+    "hash",
+    "fc",
+    "return",
+    "exit",
+    "break",
+    "continue",
 ];
 
 /// `$((…))` alone: the value is a number.
@@ -3091,6 +3927,11 @@ struct Declaration<'s> {
     nameref: bool,
     /// `-p` prints, `-f` / `-F` name functions: a `NAME=value` is not assigned.
     no_assign: bool,
+    /// `-g`: global, also in a function.
+    global: bool,
+    /// `unset -f`: functions; `unset -v`: variables.
+    functions: bool,
+    variables: bool,
 }
 
 impl<'s> Declaration<'s> {
@@ -3101,7 +3942,17 @@ impl<'s> Declaration<'s> {
             attributes: false,
             nameref: false,
             no_assign: false,
+            global: false,
+            functions: false,
+            variables: false,
         }
+    }
+
+    /// Makes the names local when it runs in a function.
+    fn local(&self) -> bool {
+        !self.no_assign
+            && (self.builtin == "local"
+                || matches!(self.builtin, "declare" | "typeset") && !self.global)
     }
 
     fn option(&mut self, word: &str) {
@@ -3114,6 +3965,11 @@ impl<'s> Declaration<'s> {
         };
         for c in word.chars().skip(1) {
             match c {
+                'f' if self.builtin == "unset" => self.functions = true,
+                'v' if self.builtin == "unset" => self.variables = true,
+                'g' if matches!(self.builtin, "declare" | "typeset" | "local") => {
+                    self.global = true;
+                }
                 'p' | 'f' | 'F' if self.builtin != "unset" => self.no_assign = true,
                 'r' if !matches!(self.builtin, "export" | "unset") => self.readonly = true,
                 'n' if matches!(self.builtin, "declare" | "typeset" | "local") => {
@@ -3198,6 +4054,11 @@ fn mark_remote(node: &mut Node, wrapper: &Wrapper) {
 /// brace list (`{a,b}`, `{1..3}`). (Variables, `$(…)` and globs make a word dynamic
 /// already; tree-sitter-bash reads an unquoted extglob pattern as a syntax error.)
 fn expands_here(raw: &str) -> bool {
+    unquoted_expansion(raw, true)
+}
+
+/// [`expands_here`]; without `tilde`, only brace lists.
+fn unquoted_expansion(raw: &str, tilde: bool) -> bool {
     let mut quote: Option<char> = None;
     // Unquoted `{` not closed yet.
     let mut braces = 0usize;
@@ -3209,7 +4070,7 @@ fn expands_here(raw: &str) -> bool {
             }
             (None, '\'' | '"') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
-            (None, '~') => return true,
+            (None, '~') if tilde => return true,
             (None, '{') => braces += 1,
             (None, '}') => braces = braces.saturating_sub(1),
             (None, ',') if braces > 0 => return true,
@@ -3218,6 +4079,41 @@ fn expands_here(raw: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a word as written is one word whatever its expansions hold: every `$` and
+/// backtick inside double quotes, no `"$@"` or `${a[@]}`, no unquoted glob, brace or `~`.
+fn one_field(raw: &str) -> bool {
+    if raw.contains('@') {
+        return false;
+    }
+    let mut double = false;
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => double = !double,
+            '\'' if !double => {
+                if !chars.by_ref().any(|c| c == '\'') {
+                    return false;
+                }
+            }
+            '$' | '`' | '*' | '?' | '[' | '{' | '~' if !double => return false,
+            _ => {}
+        }
+    }
+    !double
+}
+
+/// `return`, also behind `builtin` / `command`.
+fn is_return(cmd: &Command) -> bool {
+    cmd.name() == Some("return")
+        && cmd
+            .wrappers
+            .iter()
+            .all(|w| matches!(w.name.as_str(), "builtin" | "command"))
 }
 
 /// The text a command reads on stdin when the last redirect of its stdin (`<`, `<<`,
