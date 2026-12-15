@@ -41,6 +41,10 @@ fn other_wrappers_with_something_to_say() {
         "run `./server`, keeps running when the shell exits"
     );
     assert_eq!(phrase("time make"), "run `make`, timed");
+    assert_eq!(
+        phrase("/usr/bin/time -f '%e s' -o t.txt make"),
+        "run `make`, timed"
+    );
     assert_eq!(phrase("nice -n 19 make"), "run `make`, with lower priority");
     assert_eq!(
         phrase("env -i make"),

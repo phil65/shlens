@@ -115,6 +115,12 @@ fn command(cmd: &mut Command, io: &Io) {
     if let Some(op) = op.as_mut() {
         apply_output(cmd, &io, op);
         op.phrase = ops::with_notes(std::mem::take(&mut op.phrase), &cmd.wrappers);
+        // An argument of several lines (a quoted string) must not break the phrase.
+        for text in [&mut op.phrase, &mut op.short] {
+            if text.contains('\n') {
+                *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+        }
     }
     cmd.op = op;
 
@@ -184,7 +190,8 @@ fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
         let target = file_target(cmd, err);
         if !op.outputs.contains(&target) {
             op.outputs.push(target);
-            op.phrase.push_str(&format!(", errors to {}", err.text));
+            op.phrase
+                .push_str(&format!(", errors to {}", ops::file_name(err)));
         }
     }
 }
@@ -203,7 +210,7 @@ fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
     if ops::is_device(&target) {
         return;
     }
-    let file = target.text.clone();
+    let file = ops::file_name(&target);
     op.outputs.retain(|t| *t != Target::Stdout);
     op.outputs.push(file_target(cmd, &target));
     if op.category == Category::Print {

@@ -103,3 +103,20 @@ fn output_to_the_terminal_is_not_a_file() {
         Category::Print
     );
 }
+
+#[test]
+fn a_phrase_stays_on_one_line() {
+    // A mis-parsed heredoc can leave a "file name" of many lines.
+    for cmd in [
+        "git log > \"a\nb\nc\"",
+        "git log 2> \"a\nb\"",
+        "mysql < \"a\nb\"",
+        "echo hi > \"a\nb\"",
+        "sort x >> \"a\nb\"",
+    ] {
+        for p in phrases(cmd) {
+            assert!(!p.contains('\n'), "{cmd:?}: {p:?}");
+            assert!(p.contains("a …"), "{cmd:?}: {p:?}");
+        }
+    }
+}

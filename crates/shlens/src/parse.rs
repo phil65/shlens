@@ -956,8 +956,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             "string" | "translated_string" => {
                 let mut text = String::new();
                 let mut dynamic = false;
+                // Line breaks (and the blanks after them) lie between the children, not
+                // in them: what no child covers is part of the string too.
+                let mut pos = n.start_byte();
                 let mut c = n.walk();
                 for child in n.children(&mut c) {
+                    text.push_str(&unescape_dq(&self.src[pos..child.start_byte()]));
+                    pos = child.end_byte();
                     match child.kind() {
                         "\"" | "$\"" => {}
                         "string_content" => text.push_str(&unescape_dq(self.text(child))),
@@ -968,6 +973,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                         _ => text.push_str(self.text(child)),
                     }
                 }
+                // An unfinished string has no closing quote.
+                text.push_str(&unescape_dq(&self.src[pos.min(n.end_byte())..n.end_byte()]));
                 (text, dynamic, false)
             }
             "concatenation" => {
@@ -1929,7 +1936,8 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
                 ],
             ),
             "timeout" => skip_flags(args, &["-s", "-k", "--signal", "--kill-after"]).map(|n| n + 1),
-            "time" | "nohup" | "exec" | "builtin" => skip_flags(args, &[]),
+            "time" => skip_flags(args, &["-f", "-o", "--format", "--output"]),
+            "nohup" | "exec" | "builtin" => skip_flags(args, &[]),
             "nice" => skip_flags(args, &["-n", "--adjustment"]),
             "command" => {
                 if args.iter().any(|w| w.text == "-v" || w.text == "-V") {

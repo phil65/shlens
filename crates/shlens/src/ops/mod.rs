@@ -113,7 +113,7 @@ pub(crate) fn unknown(cmd: &Command, io: &Io) -> Option<Operation> {
     let mut phrase = unknown_phrase(&argv);
     let mut o = op(Category::Other, "", &unknown_short(&argv));
     if let Some(f) = input {
-        phrase.push_str(&format!(", input from {}", f.text));
+        phrase.push_str(&format!(", input from {}", file_name(f)));
         o.inputs.push(cx.target(f));
     }
     o.phrase = phrase;
@@ -178,6 +178,11 @@ pub(crate) fn unknown_short(argv: &[&str]) -> String {
         [name, ..] => (*name).to_string(),
         [] => String::new(),
     }
+}
+
+/// The file of a redirect as shown in a phrase (one line, also when the name is not).
+pub(crate) fn file_name(w: &Word) -> String {
+    trunc(&w.text, 80)
 }
 
 /// `/dev/null`, `/dev/stderr`, `/dev/tty`, …: a redirect there writes no file.
