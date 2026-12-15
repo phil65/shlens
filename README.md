@@ -145,6 +145,12 @@ Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bas
 builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`, `env`,
 `sudo` and `time` are unwrapped and described by the command they run; one that changes
 how it runs adds a note (`sudo rm -rf x`: "delete x (with everything inside), as root").
+Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
+`dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --` and
+`bundle exec` ("search src for `foo`, via uv"). Their own options are skipped,
+`uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
+are described like `python script.py`, and the note names extra packages and the Python
+version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").
 `sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows. Unknown commands
 keep their argv and no operation (shown as "run `docker ps`"); when a redirect names a file
 (`docker ps > out.txt`), they get an operation with that file as output. Code in heredocs

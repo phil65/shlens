@@ -1978,6 +1978,15 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
         let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
             return;
         };
+        // tree-sitter-bash drops the `-` of `uv run - <<EOF`: a heredoc can be the program.
+        let stdin_text = cmd
+            .redirects
+            .iter()
+            .any(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring));
+        if let Some(r) = crate::runner::runner(&name, &cmd.argv[1..], stdin_text) {
+            unwrap_runner(cmd, name, r);
+            continue;
+        }
         let args = &cmd.argv[1..];
         let mut env = Vec::new();
         // Where the `VAR=value` words of `env` are (among `args`).
@@ -2074,6 +2083,29 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
         let note = crate::ops::wrapper_note(&name, &args);
         cmd.wrappers.push(Wrapper { name, args, note });
     }
+}
+
+/// Moves a runner (`uv run`, `npx`, …) from `argv` to the wrappers. The words it puts in
+/// front of the command (`python` for `uv run script.py`) point at the runner's name.
+fn unwrap_runner(cmd: &mut Command, name: String, r: crate::runner::Runner) {
+    let span = cmd.argv[0].span;
+    let mut removed: Vec<Word> = cmd.argv.drain(..(1 + r.skip).min(cmd.argv.len())).collect();
+    let prefix = r.prefix.iter().map(|text| Word {
+        text: (*text).to_string(),
+        dynamic: false,
+        glob: false,
+        span,
+    });
+    cmd.argv.splice(0..0, prefix);
+    if let Some(dir) = &r.dir {
+        cmd.cwd = Some(path::join(cmd.cwd.as_deref(), dir));
+    }
+    let args = removed.drain(1..).collect();
+    cmd.wrappers.push(Wrapper {
+        name,
+        args,
+        note: Some(r.note),
+    });
 }
 
 const SUDO_VALUE_FLAGS: &[&str] = &[

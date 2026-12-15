@@ -20,9 +20,9 @@ $ for r in api web; do (cd $r && uv run pytest -q) || echo "broken $r"; done
 for each r in api web:
    in a subshell:
       ① go to $r
-      ② then run `uv run pytest -q`
+      ② then run `pytest -q`, via uv
    ③ if ① or ② fails: print `broken $r`
-  summary: uv run, print
+  summary: pytest, print
 
 $ ls -la ~/.config/app/ 2>/dev/null; cat ~/.config/app/settings.json 2>/dev/null | head -50
 ① list ~/.config/app/ (with details, including hidden files)

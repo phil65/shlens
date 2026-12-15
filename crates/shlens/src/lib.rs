@@ -14,6 +14,7 @@ mod ops;
 mod parse;
 pub mod path;
 mod render;
+mod runner;
 mod views;
 
 pub use ir::*;
