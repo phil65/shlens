@@ -37,7 +37,10 @@ pub(crate) struct Lower<'a, 'c> {
     depth: usize,
 }
 
-const MAX_DEPTH: usize = 16;
+/// How deep the flow tree may get. Nested blocks and each link of an `&&` / `||` chain
+/// count (a chain is a left-nested tree); what lies deeper stays unparsed. Bounds the
+/// recursion of everything that walks the tree, also on a small stack.
+const MAX_DEPTH: usize = 128;
 
 pub(crate) fn parse_tree(src: &str) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
@@ -130,8 +133,8 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     fn statement(&mut self, n: TsNode) -> Option<Node> {
-        if self.depth > MAX_DEPTH {
-            return Some(self.opaque(n));
+        if self.depth >= MAX_DEPTH {
+            return Some(self.too_deep(n));
         }
         self.depth += 1;
         let out = self.statement_inner(n);
@@ -235,6 +238,12 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
+    /// A part beyond [`MAX_DEPTH`]: kept as text, and the flow is not complete.
+    fn too_deep(&mut self, n: TsNode) -> Node {
+        self.counters.error = true;
+        self.opaque(n)
+    }
+
     /// Unparsable input: keep the statements tree-sitter recovered inside the error.
     fn error(&mut self, n: TsNode) -> Node {
         let kids = named_children(n);
@@ -257,12 +266,45 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.opaque(n)
     }
 
+    /// `a && b || c; d`. tree-sitter-bash nests lists left-associatively (`((a && b) || c)`),
+    /// so a chain of n commands is n lists deep: they are lowered in a loop, innermost
+    /// first, and a chain longer than the depth left keeps its head as one unparsed part.
     fn list(&mut self, n: TsNode) -> Node {
-        // tree-sitter-bash nests lists left-associatively; operators are anonymous children.
+        let mut spine = vec![n];
+        while let Some(inner) = left_list(spine[spine.len() - 1]) {
+            spine.push(inner);
+        }
+        // The list itself is counted already; every further level adds one.
         let mut result: Option<Node> = None;
+        let over = spine
+            .len()
+            .saturating_sub(MAX_DEPTH.saturating_sub(self.depth));
+        if over > 0 {
+            let keep = spine.len() - over;
+            result = Some(self.too_deep(spine[keep]));
+            spine.truncate(keep);
+        }
+        let saved = self.depth;
+        self.depth += spine.len().saturating_sub(1);
+        for level in spine.iter().rev() {
+            // The level below (lowered already, or cut off) is this level's first child.
+            result = self.list_level(*level, result, left_list(*level));
+        }
+        self.depth = saved;
+        result.unwrap_or_else(|| empty(self.span(n)))
+    }
+
+    /// One level of a list: `left` (the level below, already lowered, whose node is
+    /// `below`) joined with this level's own statements.
+    fn list_level(&mut self, n: TsNode, left: Option<Node>, below: Option<TsNode>) -> Option<Node> {
+        // Operators are anonymous children.
+        let mut result = left;
         let mut op: Option<&str> = None;
         let mut c = n.walk();
         for child in n.children(&mut c) {
+            if below.is_some_and(|b| b.id() == child.id()) {
+                continue;
+            }
             match child.kind() {
                 "&&" | "||" | ";" | "\n" => op = Some(child.kind()),
                 "&" => {
@@ -307,7 +349,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ => {}
             }
         }
-        result.unwrap_or_else(|| empty(self.span(n)))
+        result
     }
 
     fn pipeline(&mut self, n: TsNode, negated: bool) -> Node {
@@ -1269,18 +1311,32 @@ fn leftmost_command_mut(n: &mut Node) -> Option<&mut Node> {
 }
 
 /// Syntax errors outside heredoc lines (those are parsed again, see `heredoc_line`).
-pub(crate) fn has_real_error(n: TsNode) -> bool {
-    if !n.has_error() {
-        return false;
+pub(crate) fn has_real_error(root: TsNode) -> bool {
+    // A stack of our own: the syntax tree can be as deep as the input is long.
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if !n.has_error() {
+            continue;
+        }
+        if n.is_error() || n.is_missing() {
+            return true;
+        }
+        if n.kind() == "heredoc_redirect" {
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
     }
-    if n.is_error() || n.is_missing() {
-        return true;
-    }
-    if n.kind() == "heredoc_redirect" {
-        return false;
-    }
+    false
+}
+
+/// The list a list starts with (`(a && b) || c`), if it does.
+fn left_list(n: TsNode) -> Option<TsNode> {
     let mut c = n.walk();
-    n.children(&mut c).any(has_real_error)
+    let first = n
+        .children(&mut c)
+        .find(|k| k.is_named() && k.kind() != "comment")?;
+    (first.kind() == "list").then_some(first)
 }
 
 fn is_list(n: &Node) -> bool {
