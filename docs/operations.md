@@ -506,13 +506,28 @@ commands, leave the command unknown.
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
-`--import`, `procs --load-config`), the files it writes are outputs (`dua --log-file` /
-`--export`, `bat cache --target`). `BAT_CONFIG_PATH`, `BAT_CONFIG_DIR`, `BAT_OPTS`,
-`BAT_PAGER` and `PAGER` (bat), `PAGER` (procs), every `DUA_*` variable (dua), and
-`DELTA_*`, `GIT_CONFIG*`, `BAT_PAGER` and `PAGER` (delta) leave the command unknown;
-`DFT_*` (difft) only change how a diff looks. Files read through options: `jaq -f` (the
-filter operand is the file), `--slurpfile`, `--rawfile`, `-L`; `choose -i`; `delta
---config`. `jaq -o` writes its output to a file. A `delta` whose first operand is a
+`--import`), the files it writes are outputs (`dua --log-file` / `--export`, `bat cache
+--target`). A configuration that can name a pager or another program leaves the command
+unknown (checked with a marker pager): `BAT_CONFIG_PATH`, `BAT_CONFIG_DIR`, `BAT_OPTS`,
+`BAT_PAGER` and `PAGER` (bat), `PAGER` and `--load-config` (procs: `[pager] command`),
+`DELTA_*`, `GIT_CONFIG*`, `BAT_PAGER`, `PAGER` and `--config` (delta: a gitconfig with
+`[delta] pager`), and `HOME` / `XDG_CONFIG_HOME` for bat, delta, procs, rga and xh (where
+they find their configuration); git-delta doesn't read `GIT_PAGER`. Every `DUA_*`
+variable (dua) leaves it unknown too; `DFT_*` (difft) only change how a diff looks. A
+pager runs for `bat --list-languages`, `--list-themes` and `--diagnostic` as for a file;
+delta's `--show-*` / `--list-*` modes print without one. `VISUAL` / `EDITOR` set for `just
+--edit` or `ast-grep -i` (which can open an editor) leave them unknown. Files read through
+options: `jaq -f` (the filter operand is the file), `--slurpfile`, `--rawfile`, `-L`;
+`choose -i`. `jaq -o` writes its output to a file.
+
+Words `xargs` appends are read where they go (`xargs fd main`: "find files matching
+`main` under each listed file"); where they would fill a slot that changes the meaning (a
+pattern, the arguments of an unterminated `fd -x`, keywords of `procs` or `zoxide query`,
+files of `delta`, `rip -u`), and where the `{}` of `find -exec` / `xargs -I` stands in
+such a slot (a pattern, a subcommand, a recipe, the method or URL of xh), the command is
+unknown; so is a word only known at runtime, or one the shell may split, where a
+subcommand stands (`dua "$mode"`, `dua {i,src}`). After `--` there is no subcommand:
+`dua -- interactive` measures the folder `interactive`. A `delta` whose first operand is a
 subcommand of another program named `delta` (`blame`, `note`, `thread`, …) stays
 unknown, and so do `delta --tui` and `--diff-args`, `difft` called as git's external diff
 (seven or nine operands), and `jaq -i` without files.
@@ -531,19 +546,23 @@ terminal and `-I` is not given (a POST then): without `-I` and without a redirec
 pipe, it is `send` ("send a request to example.com (a POST of the input, unless it is a
 terminal)", no `details`). A first word of letters before another is the method; items
 `k=v`, `k:=json` and `@file` are a body (POST), `k==v` and `Header:v` are not; files
-named by items (`f@file`, `k=@file`, `Header:@file`) are read, `-o` and `-d -o` written,
-a `--session` path read and written. `XH_CONFIG_DIR` (its config can add options) leaves
+named by items (`f@file`, `k=@file`, `Header:@file`) are read, `-o` written (with
+`--offline` too: the request), `-d` without `-o` writes a file in the current folder (named
+after the URL or the response: the folder is the output), a `--session` path is read and
+written. A first word only known at runtime before another may be the method: unknown. `XH_CONFIG_DIR` (its config can add options) leaves
 the command unknown.
 
 hyperfine, watchexec and just run commands the flow doesn't parse yet: they are
 `run_code` and name the command text. hyperfine's `--setup`, `--prepare`, `--conclude`,
 `--cleanup` and `--reference` run commands too; `--export-*` and `--output` (a path with a
-`/`) are written, `--input` read. watchexec takes every word from the first operand on as
+`/`) are written, `--input` read; `--prepare`, `--conclude` and `--output` may be given
+once per command, and each is read. watchexec takes every word from the first operand on as
 its command (also options), and an optional value (`-c`, `-N`, `--poll`, `--log-file`)
 takes the next word when it is no option: `watchexec -c make` is an invalid `--clear`
-mode, unknown. just takes the words from the first argument on as recipes and their
+mode, unknown. `--log-file` without a path writes a file in the current folder. just takes the words from the first argument on as recipes and their
 arguments (`NAME=VALUE` before them are overrides); `--dotenv-command` runs a command, `-f`
-and `--dotenv-path` are read. `WATCHEXEC_*` and `JUST_*` variables leave the command
+and `--dotenv-path` are read. A dry run (`-n`) evaluates nothing (checked: no backtick or
+`shell()` runs); `--evaluate` runs the backticks. `WATCHEXEC_*` and `JUST_*` variables leave the command
 unknown.
 
 `z` changes to a folder only zoxide's database knows; `zi` and `zoxide query -i` / `edit`

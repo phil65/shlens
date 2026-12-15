@@ -7,7 +7,7 @@
 
 use super::super::search::may_split;
 use super::super::{Cx, OpExt, Stdin, dash_files, list, op, q};
-use super::{Parsed, clap, lookup};
+use super::{Parsed, clap, has_placeholder, lookup};
 use crate::ir::{Category, Details, Operation, Target, Word};
 
 // ------------------------------------------------------------------ sd
@@ -25,7 +25,11 @@ pub(super) fn sd(cx: &Cx) -> Option<Operation> {
         return None;
     };
     // The two words decide where the files start.
-    if may_split(find) || may_split(replace) {
+    if may_split(find)
+        || may_split(replace)
+        || has_placeholder(cx, find)
+        || has_placeholder(cx, replace)
+    {
         return None;
     }
     let mut notes = Vec::new();
@@ -130,7 +134,7 @@ pub(super) fn choose(cx: &Cx) -> Option<Operation> {
         i += 1;
         let t = w.text.as_str();
         // A word only known at runtime may be an option or a choice.
-        if w.dynamic || may_split(w) {
+        if w.dynamic || may_split(w) || has_placeholder(cx, w) {
             return None;
         }
         if only_choices || !t.starts_with('-') || t == "-" {
@@ -359,7 +363,7 @@ pub(super) fn jaq(cx: &Cx) -> Option<Operation> {
     }
     // The filter is the first operand; words xargs appends would be files (or args).
     let filter = match operands.first() {
-        Some(f) if may_split(f) => return None,
+        Some(f) if may_split(f) || has_placeholder(cx, f) => return None,
         Some(_) => Some(operands.remove(0)),
         None if cx.io.args_from_stdin => return None,
         None => None,
@@ -629,6 +633,7 @@ pub(super) fn delta(cx: &Cx) -> Option<Operation> {
         a.name.starts_with("DELTA_")
             || a.name.starts_with("GIT_CONFIG")
             || matches!(a.name.as_str(), "BAT_PAGER" | "PAGER")
+            || super::CONFIG_HOME.contains(&a.name.as_str())
     }) {
         return None;
     }
@@ -636,10 +641,16 @@ pub(super) fn delta(cx: &Cx) -> Option<Operation> {
     if let Some(o) = a.special("delta") {
         return Some(o);
     }
-    if a.operands
-        .first()
-        .is_some_and(|w| w.dynamic || OTHER_DELTA.contains(&w.text.as_str()))
-    {
+    // `--config FILE` is a gitconfig: its `[delta] pager` runs (checked with a marker).
+    if a.has(&["--config"]) || cx.io.args_from_stdin {
+        return None;
+    }
+    if a.operands.first().is_some_and(|w| {
+        w.dynamic
+            || may_split(w)
+            || has_placeholder(cx, w)
+            || OTHER_DELTA.contains(&w.text.as_str())
+    }) {
         return None;
     }
     let modes: Vec<String> = a
@@ -679,7 +690,7 @@ pub(super) fn delta(cx: &Cx) -> Option<Operation> {
                 .is_none_or(|v| v.dynamic || !matches!(v.text.as_str(), "false" | "never"))
         });
     let note = if side { " (side by side)" } else { "" };
-    let mut inputs: Vec<Target> = a.values("--config").iter().map(|w| cx.target(w)).collect();
+    let mut inputs: Vec<Target> = Vec::new();
     let (mut phrase, short, mut category) = match a.operands.as_slice() {
         [] => {
             inputs.push(cx.stdin_target());

@@ -329,22 +329,36 @@ pub(super) fn joined(words: &[Word]) -> Option<Word> {
     Some(w)
 }
 
+/// Where the tools find their configuration files (`~/.config/…`): set for the command,
+/// they point it to a configuration shlens can't see.
+pub(super) const CONFIG_HOME: &[&str] = &["HOME", "XDG_CONFIG_HOME"];
+
+/// Whether a word stands for what `find -exec` / `xargs -I` put in (`{}`): a different
+/// word each time, where the handler needs to know which word it is.
+pub(super) fn has_placeholder(cx: &Cx, w: &Word) -> bool {
+    cx.io
+        .placeholder
+        .as_ref()
+        .is_some_and(|(token, _)| w.text.contains(token.as_str()))
+}
+
 /// Whether a prefix assignment (or `env`) sets one of `names` for the command: a
 /// configuration shlens can't see.
 pub(super) fn env_set(cx: &Cx, names: &[&str]) -> bool {
     cx.cmd.env.iter().any(|a| names.contains(&a.name.as_str()))
 }
 
-/// Where the first operand stands (`words.len()` when there is none), reading the options
-/// before it with `table` as [`clap`] does: where a subcommand would be. `None` for an
-/// option not in the table or a missing value.
+/// Where the first operand stands (`words.len()` when there is none, or only after `--`:
+/// clap takes no subcommand there), reading the options before it with `table` as
+/// [`clap`] does: where a subcommand would be. `None` for an option not in the table or a
+/// missing value.
 pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize> {
     let mut i = 0;
     let mut flags = Vec::new();
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" {
-            return Some(i + 1);
+            return Some(words.len());
         }
         if t == "-" || !t.starts_with('-') {
             return Some(i);

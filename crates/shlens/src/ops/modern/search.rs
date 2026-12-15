@@ -15,9 +15,9 @@
 //! xh (0.26.3) reads the standard input as the request body when it is no terminal and
 //! `-I` is not given: a POST then, whatever it looked like.
 
-use super::super::search::{lexopt, may_split};
+use super::super::search::{here_word, lexopt, may_split};
 use super::super::{Cx, OpExt, Stdin, list, op, q, sub_word, trunc};
-use super::{Parsed, clap};
+use super::{Parsed, clap, has_placeholder};
 use crate::ir::{Category, Details, Operation, Target, Word};
 
 // ------------------------------------------------------------------ rga
@@ -29,7 +29,7 @@ const RGA: &str = "--rga-accurate --rga-no-cache --rga-list-adapters --rga-no-pr
     --rga-cache-max-blob-len= --rga-cache-path= --rga-fzf-path=";
 
 pub(super) fn rga(cx: &Cx) -> Option<Operation> {
-    if super::env_set(cx, &["RGA_CONFIG"]) {
+    if super::env_set(cx, &["RGA_CONFIG", "HOME", "XDG_CONFIG_HOME"]) {
         return None;
     }
     let mut own: Vec<(&str, Option<&str>)> = Vec::new();
@@ -337,6 +337,10 @@ fn sg_run(cx: &Cx, a: &Parsed) -> Option<Operation> {
     if stdin && (update || interactive) {
         return None;
     }
+    // The interactive session can open the editor the environment names.
+    if interactive && super::env_set(cx, &["VISUAL", "EDITOR"]) {
+        return None;
+    }
     let edits = (update && rewrite.is_some()) || interactive;
     if edits {
         let outputs: Vec<Target> = super::files_or_here(cx, &a.operands);
@@ -412,6 +416,9 @@ fn sg_scan(cx: &Cx, a: &Parsed) -> Option<Operation> {
     if stdin && (update || interactive) {
         return None;
     }
+    if interactive && super::env_set(cx, &["VISUAL", "EDITOR"]) {
+        return None;
+    }
     if update || interactive {
         let how = if interactive { " interactively" } else { "" };
         return Some(
@@ -475,7 +482,16 @@ fn xh_on(a: &Parsed, name: &str) -> bool {
 
 pub(super) fn xh(cx: &Cx) -> Option<Operation> {
     // The config file there can add default options.
-    if super::env_set(cx, &["XH_CONFIG_DIR", "XH_HTTPIE_COMPAT_MODE"]) || cx.io.args_from_stdin {
+    if super::env_set(
+        cx,
+        &[
+            "XH_CONFIG_DIR",
+            "XH_HTTPIE_COMPAT_MODE",
+            "HOME",
+            "XDG_CONFIG_HOME",
+        ],
+    ) || cx.io.args_from_stdin
+    {
         return None;
     }
     // `xh help` prints the full documentation.
@@ -498,6 +514,10 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
     }
     // `[METHOD] URL [ITEM…]`: a first word of letters before another is the method.
     let ops = &a.operands;
+    // A first word only known at runtime before another may be the method.
+    if ops.len() >= 2 && (ops[0].dynamic || has_placeholder(cx, ops[0])) {
+        return None;
+    }
     let (method_word, url, items) = match ops.as_slice() {
         [m, u, rest @ ..] if !m.dynamic && m.text.chars().all(|c| c.is_ascii_alphabetic()) => {
             (Some(*m), *u, rest)
@@ -505,7 +525,8 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
         [u, rest @ ..] => (None, *u, rest),
         [] => return None,
     };
-    if may_split(url) || method_word.is_some_and(|m| m.text.is_empty()) {
+    if may_split(url) || has_placeholder(cx, url) || method_word.is_some_and(|m| m.text.is_empty())
+    {
         return None;
     }
     let mut inputs = Vec::new();
@@ -588,15 +609,23 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
     };
     let request = format!("the {method} request to {short_url}");
     if xh_on(&a, "--offline") {
-        return Some(
-            op(
+        // `-o` writes the request there (checked); nothing is downloaded.
+        return Some(match xh_value(&a, "--output") {
+            Some(o) => op(
+                Category::Write,
+                &format!("write {request} to {} without sending it", cx.show(o)),
+                "write request",
+            )
+            .inputs(inputs)
+            .outputs(vec![cx.target(o)]),
+            None => op(
                 Category::Print,
                 &format!("show {request} without sending it"),
                 "show request",
             )
             .inputs(inputs)
             .outputs(vec![Target::Stdout]),
-        );
+        });
     }
     if xh_on(&a, "--curl") || xh_on(&a, "--curl-long") {
         return Some(
@@ -672,10 +701,14 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
         };
     } else if let Some(o) = out {
         phrase.push_str(&format!(", save the response to {}", cx.show(o)));
+    } else if download {
+        phrase.push_str(", save the body to a file in the current folder");
     }
-    if let Some(o) = out {
+    // `-d` without `-o`: a file named after the URL or the response, in the current folder.
+    let written = out.cloned().or_else(|| download.then(|| here_word(cx)));
+    if let Some(o) = written {
         outputs.retain(|t| *t != Target::Stdout);
-        outputs.insert(0, cx.target(o));
+        outputs.insert(0, cx.target(&o));
     }
     if unsure && !(method_word.is_none() && !body) {
         phrase.push_str(" (and the input as body, unless it is a terminal)");

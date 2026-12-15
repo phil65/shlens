@@ -4,9 +4,9 @@
 //! `run_code`, with the command text in the phrase (as `xargs` and `time` name what they
 //! run).
 
-use super::super::search::may_split;
+use super::super::search::{here_word, may_split};
 use super::super::{Cx, OpExt, list, op, q};
-use super::{clap, clap_with, files_or_here, joined};
+use super::{clap, clap_with, env_set, files_or_here, has_placeholder, joined};
 use crate::ir::{Category, Operation, Target, Word};
 
 // ------------------------------------------------------------------ hyperfine
@@ -27,7 +27,11 @@ pub(super) fn hyperfine(cx: &Cx) -> Option<Operation> {
     if let Some(o) = a.special("hyperfine") {
         return Some(o);
     }
-    if a.operands.is_empty() || a.operands.iter().any(|w| may_split(w)) {
+    if a.operands.is_empty()
+        || a.operands
+            .iter()
+            .any(|w| may_split(w) || has_placeholder(cx, w))
+    {
         return None;
     }
     let commands = list(a.operands.iter().map(|w| q(&w.text)).collect());
@@ -62,25 +66,31 @@ pub(super) fn hyperfine(cx: &Cx) -> Option<Operation> {
     if !notes.is_empty() {
         phrase.push_str(&format!(" ({})", notes.join(", ")));
     }
-    // The other commands it runs.
-    let around = |before: Option<&Word>, after: Option<&Word>, each: &str| -> String {
-        match (before, after) {
-            (Some(b), Some(a)) => format!(
+    // The other commands it runs; `--prepare` and `--conclude` may be given once per
+    // command (checked: each runs), `--setup` and `--cleanup` once.
+    let around = |before: Vec<&Word>, after: Vec<&Word>, each: &str| -> String {
+        let shown = |ws: &[&Word]| list(ws.iter().map(|w| q(&w.text)).collect());
+        match (before.is_empty(), after.is_empty()) {
+            (false, false) => format!(
                 ", running {} before each {each} and {} after it",
-                q(&b.text),
-                q(&a.text)
+                shown(&before),
+                shown(&after)
             ),
-            (Some(b), None) => format!(", running {} before each {each}", q(&b.text)),
-            (None, Some(a)) => format!(", running {} after each {each}", q(&a.text)),
-            (None, None) => String::new(),
+            (false, true) => format!(", running {} before each {each}", shown(&before)),
+            (true, false) => format!(", running {} after each {each}", shown(&after)),
+            (true, true) => String::new(),
         }
     };
     phrase.push_str(&around(
-        a.value("--setup"),
-        a.value("--cleanup"),
+        a.values("--setup"),
+        a.values("--cleanup"),
         "benchmark",
     ));
-    phrase.push_str(&around(a.value("--prepare"), a.value("--conclude"), "run"));
+    phrase.push_str(&around(
+        a.values("--prepare"),
+        a.values("--conclude"),
+        "run",
+    ));
     let mut outputs = vec![Target::Stdout];
     let exports: Vec<&Word> = a
         .flags
@@ -96,7 +106,8 @@ pub(super) fn hyperfine(cx: &Cx) -> Option<Operation> {
         outputs.extend(exports.iter().map(|w| cx.target(w)));
     }
     // Where the commands' output goes: `null`, `pipe`, `inherit`, or a path with a `/`.
-    if let Some(o) = a.value("--output") {
+    // `--output` too, once per command.
+    for o in a.values("--output") {
         match o.text.as_str() {
             _ if o.dynamic => return None,
             "null" | "pipe" | "inherit" => {}
@@ -205,9 +216,16 @@ pub(super) fn watchexec(cx: &Cx) -> Option<Operation> {
             list(filters.iter().map(|w| q(&w.text)).collect())
         )
     };
-    let mut outputs = Vec::new();
-    if let Some(log) = a.value("--log-file") {
-        outputs.push(cx.target(log));
+    // Log files: the path given (a folder gets a file in it), else one in the current
+    // folder (checked).
+    let mut outputs: Vec<Target> = Vec::new();
+    for (f, v) in &a.flags {
+        if *f == "--log-file" {
+            outputs.push(match v {
+                Some(path) => cx.target(path),
+                None => cx.target(&here_word(cx)),
+            });
+        }
     }
     if a.has(&["--only-emit-events"]) {
         if !a.operands.is_empty() {
@@ -220,7 +238,7 @@ pub(super) fn watchexec(cx: &Cx) -> Option<Operation> {
                 "watch",
             )
             .inputs(inputs)
-            .outputs(vec![Target::Stdout]),
+            .outputs([vec![Target::Stdout], outputs].concat()),
         );
     }
     let command = joined(&a.operands.iter().map(|w| (*w).clone()).collect::<Vec<_>>())?;
@@ -325,7 +343,10 @@ pub(super) fn just(cx: &Cx) -> Option<Operation> {
         [] => {
             // Overrides (`NAME=VALUE`) come first, then recipes and their arguments.
             let mut args: Vec<&Word> = a.operands.clone();
-            if args.iter().any(|w| may_split(w) || w.dynamic) {
+            if args
+                .iter()
+                .any(|w| may_split(w) || w.dynamic || has_placeholder(cx, w))
+            {
                 return None;
             }
             let mut overrides: Vec<String> = Vec::new();
@@ -451,6 +472,8 @@ pub(super) fn just(cx: &Cx) -> Option<Operation> {
                     .outputs(file.iter().map(|f| cx.target(f)).collect()),
                 "--init" => op(Category::Write, "create a justfile", "create justfile")
                     .outputs(file.iter().map(|f| cx.target(f)).collect()),
+                // The editor from the environment runs.
+                "--edit" if env_set(cx, &["VISUAL", "EDITOR"]) => return None,
                 "--edit" => op(
                     Category::Edit,
                     &format!("open {justfile} in an editor"),

@@ -649,10 +649,9 @@ fn procs_lists_like_ps() {
         outputs("procs --gen-completion zsh"),
         ["/home/me/proj/_procs"]
     );
-    assert_eq!(
-        inputs("procs --load-config p.toml"),
-        ["/home/me/proj/p.toml"]
-    );
+    // A config file can name the pager.
+    unknown("procs --load-config p.toml");
+    assert_eq!(inputs("procs --procfs /proc2"), ["/proc2"]);
     unknown("procs --gen-completion bogus");
     // procs checks its modes in a fixed order.
     assert_eq!(

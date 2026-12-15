@@ -6,7 +6,7 @@
 
 use super::super::search::may_split;
 use super::super::{Cx, OpExt, Stdin, list, op, q};
-use super::{Parsed, clap};
+use super::{Parsed, clap, has_placeholder};
 use crate::ir::{Category, Details, Operation, Target, Word};
 use crate::path;
 
@@ -33,15 +33,18 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
     }
     let mut operands = a.operands.clone();
     let search_paths = a.values("--search-path");
-    // Words appended by xargs would be the pattern, or paths next to `--search-path`.
-    if cx.io.args_from_stdin && (operands.is_empty() || !search_paths.is_empty()) {
+    // Words appended by xargs would be the pattern, paths next to `--search-path`, or
+    // arguments of a command `-x` / `-X` runs up to the end.
+    if cx.io.args_from_stdin
+        && (operands.is_empty() || !search_paths.is_empty() || a.has(&["--exec", "--exec-batch"]))
+    {
         return None;
     }
     let pattern = if operands.is_empty() {
         None
     } else {
         let p = operands.remove(0);
-        if may_split(p) {
+        if may_split(p) || has_placeholder(cx, p) {
             return None;
         }
         Some(p)
@@ -56,7 +59,12 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
     };
     let base = a.value("--base-directory");
     let named = fd_named(&a, pattern)?;
-    let under = if paths.is_empty() {
+    let under = if paths.is_empty() && cx.io.args_from_stdin {
+        if base.is_some() {
+            return None;
+        }
+        cx.files_phrase(&[])?
+    } else if paths.is_empty() {
         base.map_or_else(|| cx.here(), |b| b.text.clone())
     } else {
         list(
@@ -81,7 +89,16 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
         .map(|w| cx.target(w))
         .collect();
     let here = super::super::search::here_word(cx);
-    let roots: Vec<&Word> = if paths.is_empty() { vec![&here] } else { paths };
+    if paths.is_empty() && cx.io.args_from_stdin {
+        inputs.push(cx.stdin_target());
+    }
+    let roots: Vec<&Word> = if !paths.is_empty() {
+        paths
+    } else if cx.io.args_from_stdin {
+        Vec::new()
+    } else {
+        vec![&here]
+    };
     for w in roots {
         inputs.push(match base {
             Some(b) => Target::Path {
@@ -475,7 +492,7 @@ pub(super) fn eza(cx: &Cx) -> Option<Operation> {
         return Some(o);
     }
     let what = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
-    Some(listing(&l, what).inputs(cx.targets(&a.operands)))
+    Some(listing(&l, what).inputs(listed(cx, &a.operands)))
 }
 
 pub(super) fn lsd(cx: &Cx) -> Option<Operation> {
@@ -517,8 +534,18 @@ pub(super) fn lsd(cx: &Cx) -> Option<Operation> {
         .iter()
         .map(|w| cx.target(w))
         .collect();
-    inputs.extend(cx.targets(&a.operands));
+    inputs.extend(listed(cx, &a.operands));
     Some(listing(&l, what).inputs(inputs))
+}
+
+/// What a listing reads: the operands (none: no input, as for `ls`), or the paths `xargs`
+/// appends.
+fn listed(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
+    if operands.is_empty() && cx.io.args_from_stdin {
+        vec![cx.stdin_target()]
+    } else {
+        cx.targets(operands)
+    }
 }
 
 /// "list src (with details, including hidden files)", "show the folder tree of src (2
@@ -601,6 +628,8 @@ const BAT_ENV: &[&str] = &[
     "BAT_OPTS",
     "BAT_PAGER",
     "PAGER",
+    "HOME",
+    "XDG_CONFIG_HOME",
 ];
 
 pub(super) fn bat(cx: &Cx) -> Option<Operation> {
@@ -619,6 +648,16 @@ pub(super) fn bat(cx: &Cx) -> Option<Operation> {
     let a = clap(cx.args, BAT)?;
     if let Some(o) = a.special("bat") {
         return Some(o);
+    }
+    // A first word only known at runtime may be `cache`: `cache --acknowledgements`
+    // builds a file.
+    if cx
+        .args
+        .first()
+        .is_some_and(|w| w.dynamic || may_split(w) || has_placeholder(cx, w))
+        && a.has(&["--acknowledgements"])
+    {
+        return None;
     }
     let modes: Vec<Operation> = a
         .flags
@@ -669,7 +708,12 @@ pub(super) fn bat(cx: &Cx) -> Option<Operation> {
     if mode_flags > 1 || mode_flags != modes.len() {
         return None;
     }
-    if let Some(o) = modes.into_iter().next() {
+    if let Some(mut o) = modes.into_iter().next() {
+        // These page their output like a file (checked with a marker pager); the others
+        // print it.
+        if a.has(&["--list-languages", "--list-themes", "--diagnostic"]) {
+            bat_pager(cx, &a, &mut o);
+        }
         return Some(o);
     }
     let mut operands = a.operands.clone();
@@ -730,25 +774,26 @@ pub(super) fn bat(cx: &Cx) -> Option<Operation> {
     if numbers && !diff && ranges.is_empty() && !phrase.starts_with("pass") {
         phrase.push_str(" with line numbers");
     }
-    let mut category = Category::Read;
-    if let Some(p) = a
-        .value("--pager")
-        .filter(|p| p.dynamic || p.text != "builtin")
-        && bat_pages(cx, &a)
-    {
-        phrase.push_str(&format!(", paged with {}", q(&p.text)));
-        category = Category::RunCode;
-    }
+    let mut o = op(Category::Read, &phrase, &short);
+    bat_pager(cx, &a, &mut o);
     let inputs = if operands.is_empty() && !cx.io.args_from_stdin {
         vec![cx.stdin_target()]
     } else {
         cx.inputs(&operands)
     };
-    Some(
-        op(category, &phrase, &short)
-            .inputs(inputs)
-            .outputs(vec![Target::Stdout]),
-    )
+    Some(o.inputs(inputs).outputs(vec![Target::Stdout]))
+}
+
+/// A `--pager` that runs: named in the phrase, and the command runs code.
+fn bat_pager(cx: &Cx, a: &Parsed, o: &mut Operation) {
+    if let Some(p) = a
+        .value("--pager")
+        .filter(|p| p.dynamic || p.text != "builtin")
+        && bat_pages(cx, a)
+    {
+        o.phrase.push_str(&format!(", paged with {}", q(&p.text)));
+        o.category = Category::RunCode;
+    }
 }
 
 /// Whether bat may start its pager: `--paging=always`, or `auto` (the default) with the
@@ -990,7 +1035,15 @@ pub(super) fn dua(cx: &Cx) -> Option<Operation> {
     }
     // The subcommand is the first operand; the options before it are dua's own.
     let at = super::first_operand(cx.args, DUA)?;
-    let first = cx.args.get(at).filter(|w| !w.dynamic);
+    // A word only known at runtime, or one the shell may split, may be a subcommand.
+    if cx
+        .args
+        .get(at)
+        .is_some_and(|w| w.dynamic || may_split(w) || has_placeholder(cx, w))
+    {
+        return None;
+    }
+    let first = cx.args.get(at);
     let sub = first.and_then(|w| match w.text.as_str() {
         "aggregate" | "a" => Some("aggregate"),
         "interactive" | "i" => Some("interactive"),
@@ -1143,12 +1196,16 @@ const PROCS: &str = "--text --regex --smart -a|--and -o|--or -d|--nand -r|--nor 
 
 pub(super) fn procs(cx: &Cx) -> Option<Operation> {
     // The pager comes from `PAGER`; a config file can name another one.
-    if super::env_set(cx, &["PAGER"]) {
+    if super::env_set(cx, &["PAGER", "HOME", "XDG_CONFIG_HOME"]) || cx.io.args_from_stdin {
         return None;
     }
     let a = clap(cx.args, PROCS)?;
     if let Some(o) = a.special("procs") {
         return Some(o);
+    }
+    // A config file can name the pager (`[pager] command`).
+    if a.has(&["--load-config"]) {
+        return None;
     }
     let shell = |v: Option<&Word>| -> Option<String> {
         let v = v.filter(|v| !v.dynamic)?;
@@ -1248,7 +1305,7 @@ pub(super) fn procs(cx: &Cx) -> Option<Operation> {
     };
     let mut inputs: Vec<Target> = Vec::new();
     for (f, v) in &a.flags {
-        if let ("--load-config" | "--procfs", Some(w)) = (*f, v) {
+        if let ("--procfs", Some(w)) = (*f, v) {
             inputs.push(cx.target(w));
         }
     }

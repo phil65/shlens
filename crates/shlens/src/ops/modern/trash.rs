@@ -8,7 +8,7 @@
 
 use super::super::search::{here_word, may_split};
 use super::super::{Cx, OpExt, list, op, q};
-use super::{Parsed, clap, env_set, first_operand};
+use super::{Parsed, clap, env_set, first_operand, has_placeholder};
 use crate::ir::{Category, Operation, Target, Word};
 
 // ------------------------------------------------------------------ zoxide, z
@@ -23,6 +23,10 @@ const ZOXIDE_INIT: &str = "--cmd= --hook= --no-cmd -h|--help -V|--version";
 const FZF_ENV: &[&str] = &["_ZO_FZF_OPTS", "FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE"];
 
 pub(super) fn zoxide(cx: &Cx) -> Option<Operation> {
+    // Appended words would be keywords or paths of a subcommand.
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let first = cx.args.first()?;
     if first.dynamic {
         return None;
@@ -202,7 +206,7 @@ pub(super) fn trash(cx: &Cx) -> Option<Operation> {
     } else if a
         .operands
         .first()
-        .is_some_and(|w| w.dynamic || TRASHY.contains(&w.text.as_str()))
+        .is_some_and(|w| w.dynamic || has_placeholder(cx, w) || TRASHY.contains(&w.text.as_str()))
     {
         return None;
     }
@@ -241,8 +245,14 @@ pub(super) fn rip(cx: &Cx) -> Option<Operation> {
     }
     // rip2's subcommands are files for rip.
     if a.operands.first().is_some_and(|w| {
-        w.dynamic || matches!(w.text.as_str(), "completions" | "graveyard" | "help")
+        w.dynamic
+            || has_placeholder(cx, w)
+            || matches!(w.text.as_str(), "completions" | "graveyard" | "help")
     }) {
+        return None;
+    }
+    // Appended words would be files to restore, or no files at all.
+    if cx.io.args_from_stdin && a.has(&["--decompose", "--unbury", "--seance"]) {
         return None;
     }
     let graveyard = a.value("--graveyard");
