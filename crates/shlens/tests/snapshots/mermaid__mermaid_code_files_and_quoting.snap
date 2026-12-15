@@ -19,11 +19,11 @@ EOF
 python3 /tmp/patch.py && rm /tmp/patch.py
 flowchart TD
     s1["write 1 line of text to /tmp/patch.py"]
-    s3["run the Python script /tmp/patch.py"]
-    s4["delete /tmp/patch.py"]
-    s1 --> s3
-    s1 -.->|"/tmp/patch.py"| s3
-    s3 -->|"then"| s4
+    s2["run the Python script /tmp/patch.py"]
+    s3["delete /tmp/patch.py"]
+    s1 --> s2
+    s1 -.->|"/tmp/patch.py"| s2
+    s2 -->|"then"| s3
 
 $ echo x > a.txt && sort a.txt | uniq > b.txt; cat $(ls b.txt)
 flowchart TD

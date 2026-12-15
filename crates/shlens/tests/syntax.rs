@@ -655,8 +655,9 @@ fn words_after_a_redirect_of_a_declaration_forget_the_variables() {
     let flow = shlens::parse("F=safe.txt; unset X 2>/dev/null F; echo $F");
     assert!(!flow.complete);
     assert!(command_named(&flow, "echo").argv[1].dynamic);
-    // A heredoc's line: the assignment is the prefix of the command after it.
+    // A heredoc's line: the assignment is the prefix of the command after it, the
+    // shell's value stays.
     let flow = shlens::parse("P=old; P=new <<EOF 2>/dev/null rm x\nhi\nEOF\necho $P");
     assert_eq!(flow.files().deleted, ["x"]);
-    assert!(command_named(&flow, "echo").argv[1].dynamic);
+    assert_eq!(command_named(&flow, "echo").argv[1].text, "old");
 }

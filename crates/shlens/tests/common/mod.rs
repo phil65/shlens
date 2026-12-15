@@ -99,6 +99,13 @@ pub fn deep_shapes() -> Vec<String> {
         nest("echo ${a:-$(", ")}", n),
         nest("a=($(", "))", n),
         format!("cat <<EOF\n{}\nEOF", nest("$(echo ", ")", n)),
+        // Heredocs: in substitutions in bodies, many on one line, bodies of `${…}`.
+        nest("cat <<EOF\n$(", ")\nEOF", n),
+        nest("$(cat <<E\n", "\nE\n)", n),
+        format!("{}\n{}", "cat <<A; ".repeat(n), "x\nA\n".repeat(n)),
+        format!("cat <<EOF\n{}\nEOF", nest("${a:-", "}", n)),
+        format!("cat <<EOF\n{}\nEOF", nest("$(( ", " ))", n)),
+        nest("bash <<'E'\n", "\nE", n),
         nest("if a && b; then c; echo $(d && ", "); fi", n),
         nest("a | echo $(b; c | echo ", ")", n),
         // Words and expressions.

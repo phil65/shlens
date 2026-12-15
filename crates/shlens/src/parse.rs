@@ -7,6 +7,7 @@
 
 use tree_sitter::Node as TsNode;
 
+use crate::heredoc::{self, Cut, ExpansionKind, Heredoc};
 use crate::ir::{
     Assignment, CaseArm, Command, Embedded, IfBranch, LoopKind, Node, Redirect, RedirectKind, Span,
     Word, Wrapper,
@@ -34,7 +35,15 @@ pub(crate) struct Counters {
 const REMOTE_BUDGET: usize = 64 << 10;
 
 pub(crate) struct Lower<'a, 'c> {
+    /// What tree-sitter-bash parsed: `orig` without its heredoc bodies (see
+    /// [`crate::heredoc`]). Positions of the tree are mapped to `orig` with `cuts`
+    /// ([`Lower::start`], [`Lower::end`]).
     src: &'a str,
+    orig: &'a str,
+    cuts: &'a [Cut],
+    /// The heredocs found in `orig` (see [`crate::heredoc`]), by the position of
+    /// their `<<`.
+    heredocs: &'a [Heredoc<'a>],
     /// Added to every byte position (nested code inside a word or heredoc).
     offset: usize,
     /// When nested code doesn't map 1:1 onto the outer source (escapes), every span
@@ -96,9 +105,17 @@ pub(crate) fn parse_tree(src: &str) -> Option<tree_sitter::Tree> {
 }
 
 impl<'a, 'c> Lower<'a, 'c> {
-    pub(crate) fn new(src: &'a str, counters: &'c mut Counters, cwd: Option<String>) -> Self {
+    pub(crate) fn new(
+        prepared: &'a heredoc::Prepared<'a>,
+        orig: &'a str,
+        counters: &'c mut Counters,
+        cwd: Option<String>,
+    ) -> Self {
         Self {
-            src,
+            src: &prepared.text,
+            orig,
+            cuts: &prepared.cuts,
+            heredocs: &prepared.heredocs,
             offset: 0,
             fixed_span: None,
             counters,
@@ -126,18 +143,64 @@ impl<'a, 'c> Lower<'a, 'c> {
             return s;
         }
         Span {
-            start: n.start_byte() + self.offset,
-            end: n.end_byte() + self.offset,
+            start: self.start(n) + self.offset,
+            end: self.end(n) + self.offset,
         }
     }
 
-    fn text(&self, n: TsNode) -> &'a str {
-        &self.src[n.byte_range()]
+    /// Where `n` starts in `orig`.
+    fn start(&self, n: TsNode) -> usize {
+        heredoc::start(self.cuts, n.start_byte())
     }
 
-    /// The source between two positions; empty when they don't form a range.
+    /// Where `n` ends in `orig` (where it starts when it is empty).
+    fn end(&self, n: TsNode) -> usize {
+        if n.byte_range().is_empty() {
+            return self.start(n);
+        }
+        heredoc::end(self.cuts, n.end_byte())
+    }
+
+    /// The text of `n` as written (with the heredoc bodies in it).
+    fn text(&self, n: TsNode) -> &'a str {
+        self.between(n.start_byte(), n.end_byte())
+    }
+
+    /// The heredoc whose opener `n` is (an input redirect in the parsed source).
+    fn heredoc_at(&self, n: TsNode) -> Option<&'a Heredoc<'a>> {
+        if self.heredocs.is_empty() || n.kind() != "file_redirect" {
+            return None;
+        }
+        let mut c = n.walk();
+        let op = self.start(n.children(&mut c).find(|k| k.kind() == "<")?);
+        let heredocs = self.heredocs;
+        let i = heredocs.binary_search_by_key(&op, |h| h.op).ok()?;
+        Some(&heredocs[i])
+    }
+
+    /// The `$(…)` / `<(…)` in `n` (see [`collect_substitutions`]); a heredoc opener
+    /// whose body runs commands stands for them.
+    fn collect_subst<'t>(&self, n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
+        match self.heredoc_at(n) {
+            Some(h) => {
+                if h.expansions
+                    .iter()
+                    .any(|e| matches!(e.kind, ExpansionKind::Command | ExpansionKind::Backtick))
+                {
+                    out.push(n);
+                }
+            }
+            None => collect_substitutions(n, out),
+        }
+    }
+
+    /// The source between two positions of the tree; empty when they don't form a range.
     fn between(&self, start: usize, end: usize) -> &'a str {
-        self.src.get(start..end).unwrap_or("")
+        let (start, end) = (
+            heredoc::start(self.cuts, start),
+            heredoc::end(self.cuts, end),
+        );
+        self.orig.get(start..end).unwrap_or("")
     }
 
     fn next_id(&mut self) -> usize {
@@ -276,7 +339,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let inner = strip(self.text(n), "((", "))").trim();
         self.risky(n);
         let mut subst = Vec::new();
-        collect_substitutions(n, &mut subst);
+        self.collect_subst(n, &mut subst);
         let mut expression = self.word_from_text(inner, span);
         expression.dynamic = inner.contains(['$', '`']);
         let argv = vec![self.word_from_text("((", span), expression];
@@ -748,6 +811,22 @@ impl<'a, 'c> Lower<'a, 'c> {
             return node;
         }
         let code = format!(":{rest}");
+        // On one line: no body was cut out in there.
+        let (orig_from, orig_end) = (
+            heredoc::start(self.cuts, from),
+            heredoc::end(self.cuts, line_end),
+        );
+        let orig = format!(":{}", self.orig.get(orig_from..orig_end).unwrap_or(""));
+        if orig.len() != code.len() {
+            return node;
+        }
+        // Heredocs found before parsing that open in the rest of the line.
+        let heredocs: Vec<Heredoc> = self
+            .heredocs
+            .iter()
+            .filter(|h| (orig_from..orig_end).contains(&h.op))
+            .map(|h| h.shifted_back(orig_from - 1))
+            .collect();
         let Some(tree) = parse_tree(&code) else {
             return node;
         };
@@ -763,8 +842,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         };
         let placeholder_span = Span {
-            start: from,
-            end: from,
+            start: orig_from,
+            end: orig_from,
         };
         let Node::Command(mut cmd) = std::mem::replace(leaf, empty(placeholder_span)) else {
             unreachable!("rightmost_command_mut returns commands");
@@ -779,10 +858,13 @@ impl<'a, 'c> Lower<'a, 'c> {
         // `:` stands on the byte before `rest`; spans starting there are fixed below.
         let (offset, fixed_span) = match self.fixed_span {
             Some(s) => (0, Some(s)),
-            None => (self.offset + from - 1, None),
+            None => (self.offset + orig_from - 1, None),
         };
         let mut lower = Lower {
             src: &code,
+            orig: &orig,
+            cuts: &[],
+            heredocs: &heredocs,
             offset,
             fixed_span,
             counters: &mut *self.counters,
@@ -879,10 +961,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                 .into_iter()
                 .filter(|k| k.kind() == "heredoc_body")
             {
-                collect_substitutions(body, subst);
+                self.collect_subst(body, subst);
             }
         } else {
-            collect_substitutions(r, subst);
+            self.collect_subst(r, subst);
         }
         self.redirect(r)
     }
@@ -1139,8 +1221,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let part_span = match s.fixed_span {
                     Some(f) => f,
                     None => Span {
-                        start: first.start_byte() + s.offset,
-                        end: end.end_byte() + s.offset,
+                        start: s.start(*first) + s.offset,
+                        end: s.end(*end) + s.offset,
                     },
                 };
                 let (g, r, x) = extra.take_if(|_| i == last).unwrap_or_default();
@@ -1227,9 +1309,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 _ if child.is_named() => argv.push(self.glued_word(child, rest)),
                 _ => continue,
             }
-            collect_substitutions(child, &mut subst_nodes);
+            self.collect_subst(child, &mut subst_nodes);
             for k in rest {
-                collect_substitutions(*k, &mut subst_nodes);
+                self.collect_subst(*k, &mut subst_nodes);
             }
         }
         self.masked = outer;
@@ -1291,7 +1373,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if gap == 0 || next.len() == tail.len() || !(next.starts_with("<<") || numbered) {
             return None;
         }
-        let start = n.end_byte() + gap + self.offset;
+        let start = self.end(n) + gap + self.offset;
         Some(Word {
             text: "-".into(),
             dynamic: false,
@@ -1357,22 +1439,119 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// `$(…)` / `<(…)` as nested flows (they run in a subshell: `cd` doesn't leak).
     fn lower_substitutions(&mut self, nodes: Vec<TsNode>) -> Vec<Node> {
         let saved = self.cwd.clone();
-        nodes
-            .into_iter()
-            .map(|s| {
-                let vars = self.vars.snapshot();
-                let body = self.deeper(SUBSTITUTION, |l| {
-                    l.statements(s, &["$(", ")", "`", "<(", ">("])
-                });
-                self.cwd = saved.clone();
-                self.vars.restore(&vars);
-                // Keep the span of the whole `$(…)`.
-                Node::Seq {
-                    items: vec![body],
-                    span: self.span(s),
-                }
-            })
-            .collect()
+        let mut out = Vec::new();
+        for s in nodes {
+            match self.heredoc_at(s) {
+                Some(h) => out.extend(self.heredoc_substitutions(h)),
+                None => out.push(self.substitution(s, &saved)),
+            }
+        }
+        out
+    }
+
+    /// One `$(…)` / `<(…)` of the tree; `saved`: the directory around it.
+    fn substitution(&mut self, s: TsNode, saved: &Option<String>) -> Node {
+        let vars = self.vars.snapshot();
+        let body = self.deeper(SUBSTITUTION, |l| {
+            l.statements(s, &["$(", ")", "`", "<(", ">("])
+        });
+        self.cwd = saved.clone();
+        self.vars.restore(&vars);
+        // Keep the span of the whole `$(…)`.
+        Node::Seq {
+            items: vec![body],
+            span: self.span(s),
+        }
+    }
+
+    /// The `$(…)` and `` `…` `` of an unquoted heredoc body: commands that run in a
+    /// subshell when the redirect is opened.
+    fn heredoc_substitutions(&mut self, h: &Heredoc) -> Vec<Node> {
+        let saved = self.cwd.clone();
+        let mut out = Vec::new();
+        for e in &h.expansions {
+            let Some(code) = h.code_of(e) else {
+                continue;
+            };
+            let outer = self.fixed_span.unwrap_or(Span {
+                start: e.range.start + self.offset,
+                end: e.range.end + self.offset,
+            });
+            let text = h.text_of(&code);
+            // In backticks `\\`, `\$` and `` \` `` stand for the character.
+            let (code_text, fixed) = if e.kind == ExpansionKind::Backtick && text.contains('\\') {
+                (
+                    std::borrow::Cow::Owned(unescape_backticks(text)),
+                    Some(outer),
+                )
+            } else {
+                (std::borrow::Cow::Borrowed(text), self.fixed_span)
+            };
+            let vars = self.vars.snapshot();
+            let mut body = self.deeper(SUBSTITUTION, |l| {
+                l.subshell_code(&code_text, code.start, fixed)
+            });
+            self.cwd = saved.clone();
+            self.vars.restore(&vars);
+            if let Node::Seq { span, .. } = &mut body {
+                *span = outer;
+            }
+            out.push(Node::Seq {
+                items: vec![body],
+                span: outer,
+            });
+        }
+        out
+    }
+
+    /// Code found in this source at `start` (a `$(…)` in a heredoc body) that runs in a
+    /// subshell of this shell: it sees the variables.
+    fn subshell_code(&mut self, code: &str, start: usize, fixed_span: Option<Span>) -> Node {
+        let prepared = heredoc::prepare(code);
+        let outer = fixed_span.unwrap_or(Span {
+            start: start + self.offset,
+            end: start + self.offset + code.len(),
+        });
+        let Some(tree) = parse_tree(&prepared.text) else {
+            self.counters.error = true;
+            self.forget_all();
+            return Node::Opaque {
+                text: code.to_string(),
+                span: outer,
+            };
+        };
+        let root = tree.root_node();
+        if has_real_error(root, &prepared.text) || !prepared.complete() {
+            self.counters.error = true;
+        }
+        let mut lower = Lower {
+            src: &prepared.text,
+            orig: code,
+            cuts: &prepared.cuts,
+            heredocs: &prepared.heredocs,
+            offset: if fixed_span.is_some() {
+                0
+            } else {
+                self.offset + start
+            },
+            fixed_span,
+            counters: &mut *self.counters,
+            cwd: self.cwd.clone(),
+            dir_stack: self.dir_stack.clone(),
+            oldpwd: self.oldpwd.clone(),
+            depth: self.depth,
+            vars: std::mem::take(&mut self.vars),
+            vflags: std::mem::take(&mut self.vflags),
+            in_function: self.in_function,
+            masked: Default::default(),
+            masking: false,
+            in_declaration: false,
+            trailing: Vec::new(),
+        };
+        let node = lower.program(root);
+        self.vars = lower.vars;
+        self.vflags = lower.vflags;
+        node
     }
 
     fn assignment(&mut self, n: TsNode) -> Assignment {
@@ -1402,7 +1581,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 // runs before the assignments after it.
                 let asg = self.assignment(a);
                 let mut subst = Vec::new();
-                collect_substitutions(a, &mut subst);
+                self.collect_subst(a, &mut subst);
                 substitutions.extend(self.lower_substitutions(subst));
                 self.assign_var(a, &asg);
                 env.push(asg);
@@ -1425,7 +1604,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         for (child, rest) in glued(&all_children(n)) {
             let kind = child.kind();
             for k in &rest {
-                collect_substitutions(*k, &mut subst);
+                self.collect_subst(*k, &mut subst);
             }
             match kind {
                 "variable_assignment" => {
@@ -1439,7 +1618,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                     effects.push(DeclArg::Assign(child, a.clone()));
                     env.push(a);
-                    collect_substitutions(child, &mut subst);
+                    self.collect_subst(child, &mut subst);
                 }
                 "variable_name"
                 | "word"
@@ -1449,7 +1628,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 | "concatenation"
                 | "raw_string"
                 | "expansion" => {
-                    collect_substitutions(child, &mut subst);
+                    self.collect_subst(child, &mut subst);
                     let w = self.glued_word(child, &rest);
                     effects.push(if w.dynamic {
                         DeclArg::Unknown
@@ -1481,7 +1660,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
                 // `$'P'`, `{P,Q}`, …: not read, but shown.
                 _ if child.is_named() && kind != "comment" => {
-                    collect_substitutions(child, &mut subst);
+                    self.collect_subst(child, &mut subst);
                     effects.push(DeclArg::Unknown);
                     env.push(Assignment {
                         name: self.glued_word(child, &rest).text,
@@ -1534,7 +1713,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     stack.extend(kids);
                 }
                 _ => {
-                    collect_substitutions(k, &mut subst);
+                    self.collect_subst(k, &mut subst);
                     argv.push(self.word(k));
                 }
             }
@@ -1700,6 +1879,9 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     fn redirect(&self, n: TsNode) -> Option<Redirect> {
         let span = self.span(n);
+        if let Some(h) = self.heredoc_at(n) {
+            return Some(self.heredoc_redirect(n, h));
+        }
         match n.kind() {
             "file_redirect" => {
                 let fd = n
@@ -1777,6 +1959,27 @@ impl<'a, 'c> Lower<'a, 'c> {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// A heredoc found before parsing (see [`crate::heredoc`]); `n` is its opener.
+    fn heredoc_redirect(&self, n: TsNode, h: &Heredoc) -> Redirect {
+        let at = |start: usize, end: usize| {
+            self.fixed_span.unwrap_or(Span {
+                start: start + self.offset,
+                end: end + self.offset,
+            })
+        };
+        Redirect {
+            fd: None,
+            kind: RedirectKind::Heredoc,
+            target: Some(Word {
+                text: h.body.to_string(),
+                dynamic: !h.expansions.is_empty(),
+                glob: false,
+                span: at(h.body_start, h.body_start + h.body.len()),
+            }),
+            span: at(self.start(n), h.end.max(self.end(n))),
         }
     }
 
@@ -2181,6 +2384,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         let mut stack = vec![n];
         while let Some(k) = stack.pop() {
+            if let Some(h) = self.heredoc_at(k) {
+                self.risky_body(h);
+                continue;
+            }
             match k.kind() {
                 "command_substitution" | "process_substitution" => {}
                 "arithmetic_expansion" => self.arithmetic(self.text(k), false),
@@ -2207,6 +2414,30 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
+    /// [`Lower::risky`] for the expansions of an unquoted heredoc body.
+    fn risky_body(&mut self, h: &Heredoc) {
+        for e in &h.expansions {
+            let text = h.text_of(&e.range);
+            match e.kind {
+                ExpansionKind::Arithmetic => self.arithmetic(text, false),
+                ExpansionKind::Variable if text.starts_with("${") => {
+                    // `${P:off:len}` and `${a[i]}` evaluate arithmetic.
+                    let rest = text[2..].trim_start_matches(|c: char| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '#' | '!')
+                    });
+                    let offset = rest.starts_with('[')
+                        || (rest.starts_with(':') && !rest[1..].starts_with(['-', '=', '?', '+']));
+                    if offset {
+                        self.arithmetic(text, true);
+                    } else {
+                        self.assignments_in(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Before a loop: the second round sees what the first one set at its end, so a
     /// value is known inside only if nothing in the loop can change it. A loop that may
     /// change how a later round reads values (a function defined in it, an attribute,
@@ -2226,6 +2457,14 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut seen = 0;
         while !suspend && let Some(k) = stack.pop() {
             seen += 1;
+            if let Some(h) = self.heredoc_at(k) {
+                risky.push(k);
+                suspend = h.expansions.iter().any(|e| {
+                    e.kind == ExpansionKind::Arithmetic
+                        && self.loop_arithmetic_unsafe(h.text_of(&e.range))
+                });
+                continue;
+            }
             suspend = seen > MAX_LOOP_NODES
                 || match k.kind() {
                     "function_definition" => true,
@@ -2603,7 +2842,8 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// Parses shell code found inside a word or heredoc as a nested flow.
     fn nested(&mut self, code: &Word, cwd: Option<String>) -> Node {
-        let Some(tree) = parse_tree(&code.text) else {
+        let prepared = heredoc::prepare(&code.text);
+        let Some(tree) = parse_tree(&prepared.text) else {
             return Node::Opaque {
                 text: code.text.clone(),
                 span: code.span,
@@ -2620,12 +2860,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
         };
-        if tree.root_node().has_error() {
+        if tree.root_node().has_error() || !prepared.complete() {
             self.counters.error = true;
         }
         let counters = &mut *self.counters;
         let mut lower = Lower {
-            src: &code.text,
+            src: &prepared.text,
+            orig: &code.text,
+            cuts: &prepared.cuts,
+            heredocs: &prepared.heredocs,
             offset,
             fixed_span,
             counters,
@@ -2649,7 +2892,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn full_source_slice(&self, span: Span) -> String {
         let start = span.start.saturating_sub(self.offset);
         let end = span.end.saturating_sub(self.offset);
-        self.src.get(start..end).unwrap_or("").to_string()
+        self.orig.get(start..end).unwrap_or("").to_string()
     }
 
     /// `find … -exec cmd {} \;` → the exec'd command as a nested flow.
@@ -3495,6 +3738,22 @@ fn unescape_dq(s: &str) -> String {
             out.push(chars.next().unwrap());
         } else {
             out.push(c);
+        }
+    }
+    out
+}
+
+/// The code of `` `…` ``: a backslash before `\\`, `$` or `` ` `` stands for that character.
+fn unescape_backticks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&n @ ('\\' | '$' | '`'))) => {
+                out.push(n);
+                chars.next();
+            }
+            _ => out.push(c),
         }
     }
     out

@@ -49,8 +49,8 @@ flowchart TD
 $ python3 - <<'EOF'
 import json
 flowchart TD
-    s1["start Python"]
-    u1["(could not parse #96;#lt;#lt;'EOF' …#96;)"]
-    s1 --> u1
+    s1["run Python: #96;import json#96;"]
+    more["… (incomplete)"]
+    s1 -.-> more
     classDef opaque stroke-dasharray:4 3,color:#888
-    class u1 opaque
+    class more opaque
