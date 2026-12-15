@@ -603,6 +603,29 @@ impl<'a, 'c> Lower<'a, 'c> {
         };
         let node = if body.kind() == "command" {
             self.command(body, group, redirects, subst)
+        } else if !subst.is_empty() && is_compound(body.kind()) {
+            // A block or loop with a `<(…)` in its redirect: bash opens the redirect,
+            // and starts what feeds it, before the body runs. Only a command can hold
+            // substitutions, so they are background jobs in front of the block (which
+            // is what they are); the sequence around both is two levels more.
+            let jobs = self.deeper(2, |s| s.lower_substitutions(subst));
+            let Some(mut node) = self.deeper(2, |s| s.statement(body)) else {
+                self.forget_all();
+                return self.opaque(n);
+            };
+            attach_redirects(&mut node, redirects);
+            let mut items: Vec<Node> = jobs
+                .into_iter()
+                .map(|job| Node::Background {
+                    span: job.span(),
+                    body: Box::new(job),
+                })
+                .collect();
+            items.push(node);
+            Node::Seq {
+                items,
+                span: self.span(n),
+            }
         } else {
             // tree-sitter-bash puts a list's trailing redirect on the whole list; bash
             // opens it for the last command, after the ones before it ran.
@@ -2653,6 +2676,20 @@ fn collect_substitutions<'t>(n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
 
 /// Puts the redirects of `{ …; } > f`, `a && b > f`, `while …; done < f` where bash
 /// applies them.
+/// A statement that holds other statements and takes a redirect as a whole.
+fn is_compound(kind: &str) -> bool {
+    matches!(
+        kind,
+        "compound_statement"
+            | "subshell"
+            | "while_statement"
+            | "for_statement"
+            | "c_style_for_statement"
+            | "if_statement"
+            | "case_statement"
+    )
+}
+
 fn attach_redirects(node: &mut Node, redirects: Vec<Redirect>) {
     if redirects.is_empty() {
         return;

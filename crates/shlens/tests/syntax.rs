@@ -108,3 +108,52 @@ fn an_arithmetic_command_is_a_step() {
     // A block in braces is still a block.
     assert_eq!(phrases("{ echo a; }"), ["print `a`"]);
 }
+
+/// A `<(…)` in the redirect of a block or loop runs too: it is a step of the flow.
+#[test]
+fn a_process_substitution_on_a_block_is_kept() {
+    for cmd in [
+        "while read l; do echo $l; done < <(ls src)",
+        "{ cat; } < <(ls src)",
+        "if read x; then echo $x; fi < <(ls src)",
+        "for i in 1 2; do read x; done < <(ls src)",
+        "( cat ) < <(ls src)",
+        "case $x in a) cat;; esac < <(ls src)",
+        "{ echo a; } > >(ls src)",
+    ] {
+        let flow = shlens::parse(cmd);
+        assert!(flow.complete, "{cmd}");
+        let all = flow.steps();
+        assert!(
+            all.iter().any(|s| s.argv == ["ls", "src"]),
+            "{cmd}: {:?}",
+            all.iter().map(|s| &s.phrase).collect::<Vec<_>>()
+        );
+        assert!(all.iter().all(|s| !s.opaque), "{cmd}");
+    }
+    // What it deletes shows up in the files.
+    let files = shlens::parse("while read l; do echo $l; done < <(rm -v old.txt)").files();
+    assert_eq!(files.deleted, ["old.txt"]);
+    // bash opens the redirect before the body runs: it sees the old value.
+    let files = shlens::parse("A=old; { A=new; } < <(cat $A)").files();
+    assert_eq!(files.read, ["old"]);
+}
+
+/// A redirect from `<(…)` or to `>(…)` is a pipe to that command, not a file.
+#[test]
+fn a_redirect_to_a_process_substitution_is_no_file() {
+    let flow = shlens::parse("cat < <(ls src)");
+    assert_eq!(flow.files().read, ["src"]);
+    assert_eq!(flow.steps()[0].phrase, "pass the input through");
+
+    let flow = shlens::parse("echo a > >(tee log.txt)");
+    assert_eq!(flow.files().written, ["log.txt"]);
+    assert_eq!(flow.steps()[0].phrase, "print `a`");
+
+    let flow = shlens::parse("make 2> >(tee err.log) > out.txt");
+    assert_eq!(flow.files().written, ["out.txt", "err.log"]);
+
+    let flow = shlens::parse("while read l; do echo $l; done < <(ls src)");
+    assert_eq!(flow.files().read, ["src"]);
+    assert_eq!(flow.steps()[1].phrase, "read a line from the input into l");
+}

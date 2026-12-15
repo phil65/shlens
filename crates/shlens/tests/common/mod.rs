@@ -58,6 +58,11 @@ pub fn deep_shapes() -> Vec<String> {
         nest("{ a; ", "; }", n),
         nest("{ ", " & }", n),
         nest("{ ", "; } > f", n),
+        // A `<(…)` on a block is a background job in front of it.
+        nest("{ ", "; } < <(a)", n),
+        nest("while read l; do ", "; done < <(a; b)", n),
+        nest("{ a; } < <(", ")", n),
+        nest("(( ", " + $(( 1 )) ))", n),
         nest("! ( ", " )", n),
         nest("( a; ", " ) 2>&1 | tee f", n),
         nest("f() { a; ", "; }", n),

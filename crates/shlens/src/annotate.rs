@@ -88,7 +88,23 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
     let mut inner = io.clone();
     for r in redirects {
         let Some(t) = &r.target else { continue };
+        // `< <(cmd)` and `> >(cmd)` are pipes to that command, not files.
+        let process = t.text.starts_with("<(") || t.text.starts_with(">(");
         match r.kind {
+            RedirectKind::Read if process => inner.stdin = Stdin::Pipe,
+            RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append if process => {
+                match r.fd {
+                    None | Some(1) => {
+                        inner.stdout_to = None;
+                        inner.piped_out = true;
+                    }
+                    Some(2) => inner.stderr_to = None,
+                    _ => {}
+                }
+                if r.kind == RedirectKind::WriteAll {
+                    inner.stderr_to = None;
+                }
+            }
             RedirectKind::Read => inner.stdin = Stdin::File(t.clone()),
             RedirectKind::Heredoc | RedirectKind::Herestring => {
                 inner.stdin = Stdin::Text(t.clone())
