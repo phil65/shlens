@@ -1,6 +1,6 @@
 //! Commands that run on another machine: `ssh host '…'` runs its command string in a
 //! shell on the host, described step by step as an inner flow whose steps carry an `ssh`
-//! wrapper ("on `web1`"). Paths on the
+//! wrapper ("on `web1`"); `scp` copies between this machine and others. Paths on the
 //! other machine are never files of this one: `files()` leaves them out, and they are not
 //! resolved against the local working directory.
 
@@ -700,4 +700,62 @@ fn inner_spans_point_into_the_source() {
             assert_eq!(&src[s.span.start..s.span.end], s.text, "{src}");
         }
     }
+}
+
+// ------------------------------------------------------------------ scp
+
+#[test]
+fn scp_uploads_and_downloads() {
+    let cmd = "scp app.tar.gz deploy@build-host:/srv/releases/";
+    assert_eq!(
+        phrase(cmd),
+        "upload app.tar.gz to `deploy@build-host:/srv/releases/`"
+    );
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(files(cmd), read(&["/home/me/proj/app.tar.gz"]));
+
+    let cmd = "scp web1:/var/log/app.log logs/";
+    assert_eq!(phrase(cmd), "download `web1:/var/log/app.log` to logs/");
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    assert_eq!(files(cmd), written(&["/home/me/proj/logs/"]));
+
+    let cmd = "scp -r -P 2222 web1:/srv/app/config .";
+    assert_eq!(
+        phrase(cmd),
+        "download `web1:/srv/app/config` to the current folder (with everything inside)"
+    );
+    assert_eq!(files(cmd), written(&["/home/me/proj"]));
+
+    let cmd = "scp -i key -o BatchMode=yes a.txt b.txt web1:";
+    assert_eq!(phrase(cmd), "upload a.txt and b.txt to `web1:`");
+    assert_eq!(
+        files(cmd),
+        read(&["/home/me/proj/a.txt", "/home/me/proj/b.txt"])
+    );
+
+    let cmd = "scp -3 a:/x b:/y";
+    assert_eq!(phrase(cmd), "copy `a:/x` to `b:/y`");
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(files(cmd), none());
+
+    let cmd = "scp scp://deploy@web1:2222/etc/app.conf .";
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    // A colon after a slash is part of a local name.
+    let cmd = "scp ./a:b web1:/tmp/";
+    assert_eq!(files(cmd), read(&["/home/me/proj/a:b"]));
+    // Both local: a copy.
+    let cmd = "scp a.txt b.txt";
+    assert_eq!(phrase(cmd), "copy a.txt to b.txt");
+    assert_eq!(category(cmd), Some(Category::Write));
+}
+
+#[test]
+fn scp_unknown() {
+    unknown("scp -Z a web1:");
+    unknown("scp -S myssh a web1:");
+    unknown("scp -o ProxyCommand=x a web1:");
+    unknown("scp a");
+    // Local or remote: not known.
+    unknown("scp $SRC web1:/tmp/");
+    unknown("scp a.txt $DEST");
 }

@@ -1,11 +1,11 @@
-//! `ssh`: commands that run on another machine.
+//! `ssh` and `scp`: commands that run or copy on another machine.
 //!
 //! `ssh host CMD…` joins its command words with blanks and the shell on the host parses
 //! the result again: [`crate::parse`] lowers that text as an inner flow, and every command
 //! in it carries an `ssh` wrapper (its args: ssh's options and the destination; its note:
 //! "on `host`"). Paths there are not files of this machine: the files view leaves them
-//! out. The option table follows `man ssh` (OpenSSH 10.2); an option not in
-//! it, or one that runs a command of its own (`-o ProxyCommand=…`), leaves the command
+//! out. The option tables follow `man ssh` and `man scp` (OpenSSH 10.2); an option not in
+//! them, or one that runs a command of its own (`-o ProxyCommand=…`), leaves the command
 //! unknown.
 
 use super::{Cx, OpExt, Stdin, list, op, q, trunc};
@@ -14,6 +14,7 @@ use crate::ir::{Category, Details, Operation, Target, Word};
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     match cx.name {
         "ssh" => ssh(cx),
+        "scp" => scp(cx),
         _ => None,
     }
 }
@@ -487,4 +488,151 @@ fn forward(kind: char, text: &str, host: &str, along: bool) -> String {
         'R' => format!("{verb} {} from {host}", q(text)),
         _ => format!("{verb} {}", q(text)),
     }
+}
+
+/// Options of `scp` with a value and without (`man scp`); `-S` and `-D` (another program
+/// instead of ssh or the sftp server) are left out.
+const SCP_VALUE: &str = "cFiJloPX";
+const SCP_SWITCHES: &str = "346ABCOpqRrsTv";
+
+/// A remote operand of scp: `[user@]host:[path]` or `scp://…`. As scp reads it: a colon
+/// before any slash (not the first character; `[…]` around an IPv6 address).
+pub(crate) fn scp_remote(text: &str) -> bool {
+    if text.starts_with("scp://") {
+        return true;
+    }
+    if text.starts_with(':') {
+        return false;
+    }
+    let mut bracket = text.starts_with('[');
+    let b = text.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c == b'@' && b.get(i + 1) == Some(&b'[') {
+            bracket = true;
+        }
+        if c == b']' && b.get(i + 1) == Some(&b':') && bracket {
+            return true;
+        }
+        if c == b':' && !bracket {
+            return true;
+        }
+        if c == b'/' {
+            return false;
+        }
+    }
+    false
+}
+
+/// The host of a remote operand: "`web1`" for `deploy@web1:/x`, the URI's host for
+/// `scp://`.
+fn scp_host(text: &str) -> String {
+    let rest = text.strip_prefix("scp://").unwrap_or(text);
+    let end = if text.starts_with("scp://") {
+        rest.find(['/', ':']).unwrap_or(rest.len())
+    } else {
+        rest.find(':').unwrap_or(rest.len())
+    };
+    q(&rest[..end])
+}
+
+fn scp(cx: &Cx) -> Option<Operation> {
+    let mut i = 0;
+    let mut recursive = false;
+    while let Some(w) = cx.args.get(i) {
+        let t = w.text.as_str();
+        if w.dynamic && t.starts_with('-') {
+            return None;
+        }
+        if t == "-" || !t.starts_with('-') {
+            break;
+        }
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        for (pos, c) in t[1..].char_indices() {
+            if SCP_SWITCHES.contains(c) {
+                recursive |= c == 'r';
+                continue;
+            }
+            if !SCP_VALUE.contains(c) {
+                return None;
+            }
+            let rest = &t[1 + pos + c.len_utf8()..];
+            let value = if rest.is_empty() {
+                i += 1;
+                let v = cx.args.get(i - 1)?;
+                if v.dynamic {
+                    return None;
+                }
+                v.text.as_str()
+            } else {
+                rest
+            };
+            if c == 'o' {
+                let mut s = SshArgs::new();
+                if !s.config(value) || s.no_command {
+                    return None;
+                }
+            }
+            break;
+        }
+    }
+    let operands = cx.args.get(i..)?;
+    let (target, sources) = operands.split_last()?;
+    // A word only known at runtime may name either side.
+    if sources.is_empty() || operands.iter().any(|w| w.dynamic) {
+        return None;
+    }
+    let remote = |w: &Word| scp_remote(&w.text);
+    let show = |w: &Word| {
+        if remote(w) { q(&w.text) } else { cx.show(w) }
+    };
+    let rec = if recursive {
+        " (with everything inside)"
+    } else {
+        ""
+    };
+    let src = list(sources.iter().map(show).collect());
+    let dst = show(target);
+    let local: Vec<&Word> = sources.iter().filter(|w| !remote(w)).collect();
+    let inputs = cx.targets(&local);
+    let (category, phrase, short) = match (remote(target), sources.iter().any(remote)) {
+        (true, false) => (
+            Category::Send,
+            format!("upload {src} to {dst}{rec}"),
+            format!("upload to {}", scp_host(&target.text)),
+        ),
+        (true, true) => (
+            Category::Send,
+            format!("copy {src} to {dst}{rec}"),
+            format!("copy to {}", scp_host(&target.text)),
+        ),
+        (false, true) => {
+            let from = sources
+                .iter()
+                .find(|w| remote(w))
+                .map_or(String::new(), |w| scp_host(&w.text));
+            (
+                Category::Fetch,
+                format!("download {src} to {dst}{rec}"),
+                format!("download from {from}"),
+            )
+        }
+        (false, false) => (
+            Category::Write,
+            format!("copy {src} to {dst}{rec}"),
+            format!("copy {src}"),
+        ),
+    };
+    let outputs = if remote(target) {
+        Vec::new()
+    } else {
+        vec![cx.target(target)]
+    };
+    Some(
+        op(category, &phrase, &short)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }

@@ -219,7 +219,7 @@ cp` (read when copying into the container, written when copying out), `save -o`,
 -i`, and Compose's `-f` and `--env-file`. Compose (`docker compose`, `docker-compose`)
 names the services ("restart the service `web`"; without names "the services").
 
-## ssh
+## ssh and scp
 
 `ssh host CMD…` joins its command words with blanks, and the shell on the host parses the
 text again: shlens does the same and describes the result as a flow on the host, one step
@@ -240,6 +240,9 @@ step there is known and only reads (`read`, `search`, `find`, `transform`, `quer
 | `ssh host` | `send` | "open a shell on `web1`" |
 | `ssh -N -L 8080:localhost:80 host`, `-R`, `-D` | `send` | "forward local port 8080 to `localhost:80` via `web1`", "open a SOCKS proxy on local port 1080 via `web1`" |
 | `ssh -G host`, `ssh -V`, `ssh -Q what` | `print` | "print the ssh configuration for `web1`" |
+| `scp FILE… host:DIR` | `send` | "upload app.tar.gz to `deploy@build-host:/srv/releases/`" |
+| `scp host:FILE DIR` | `fetch` | "download `web1:/var/log/app.log` to logs/" |
+| `scp a:FILE b:DIR`; only local operands | `send`; `write` | "copy `a:/x` to `b:/y`"; "copy a.txt to b.txt" |
 
 What runs where:
 
@@ -267,7 +270,10 @@ What runs where:
 - `sshpass -p … ssh …` is a wrapper; a further hop (`ssh bastion ssh web1 '…'`) is
   parsed again, its steps run on the last host. Each hop parses the rest of the line
   again: past 64 KiB of such text in one command, the command is quoted, not parsed.
-- `scp`, `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
+- `scp` operands are remote as scp reads them: `[user@]host:[path]` (a colon before any
+  slash) or `scp://…`. Local sources are read, a local target is written; a dynamic
+  operand (local or remote is not known), `-S` and `-D` (another program) leave scp
+  unknown. `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
 
 ## Media
 

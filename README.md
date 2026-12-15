@@ -212,8 +212,9 @@ version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`
 `sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows, and so is
 `ssh host '…'`: the text the shell there parses, with each step marked as running there
 ("delete cache (with everything inside), on `web1`"; a wrapper named `ssh`). Its paths are
-not files of this machine: `files()` leaves them out (see
-[Operations](https://phil65.github.io/shlens/operations/#ssh)). Unknown commands
+not files of this machine: `files()` leaves them out; `scp` uploads (`send`, the local
+files read) and downloads (`fetch`, the local target written) (see
+[Operations](https://phil65.github.io/shlens/operations/#ssh-and-scp)). Unknown commands
 keep their argv and no operation (shown as "run `mytool status`"); when a redirect names a file
 (`mytool status > out.txt`), they get an operation with that file as output. Code in heredocs
 and `python -c` is kept as embedded code with its language. `git` is described per
