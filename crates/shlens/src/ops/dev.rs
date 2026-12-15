@@ -817,7 +817,7 @@ fn cargo(cx: &Cx) -> Option<Operation> {
             "dependency tree",
         )
         .outputs(vec![Target::Stdout]),
-        "publish" => op(Category::Fetch, &format!("publish {}", what()), "publish"),
+        "publish" => op(Category::Send, &format!("publish {}", what()), "publish"),
         _ => return None,
     })
 }
@@ -929,7 +929,7 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
                 &format!("look up {}", q(&pkg.text)),
             )
         }
-        "publish" => op(Category::Fetch, "publish the package", "publish"),
+        "publish" => op(Category::Send, "publish the package", "publish"),
         "pack" => op(Category::Archive, "pack the package", "pack"),
         "version" => {
             // yarn 1: `--new-version 1.2.3`, `--major`; npm: `version patch`.
@@ -1242,7 +1242,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
                     .outputs(vec![Target::Stdout])
             }
         }
-        "publish" => op(Category::Fetch, "publish the package", "publish"),
+        "publish" => op(Category::Send, "publish the package", "publish"),
         "tree" => op(
             Category::Print,
             "show the dependency tree",

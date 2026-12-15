@@ -132,13 +132,18 @@ Every known command maps to an `Operation`:
 
 ```text
 category   read | search | find | edit | transform | query | compare | write | print
-           | move | delete | archive | fetch | run_code | navigate | other
+           | move | delete | archive | fetch | send | run_code | navigate | other
 phrase     "replace `a` with `b` in main.rs"
 short      "replace `a`"                      (for summaries)
 inputs     files, dirs, stdin, URLs
 outputs    files written (incl. in-place edits and redirects), stdout
 details    per-category fields: pattern, replacement, query, language, …
 ```
+
+`fetch` gets something from the network or reads from a remote (`curl URL`, `git pull`,
+`gh pr view`, installs); `send` changes something outside this machine (`git push`,
+`gh pr merge`, `curl -X POST`, `npm publish`). When that cannot be told (`curl -X "$M"`,
+a GraphQL document from a file), it is `send`.
 
 Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bash)
 (grep, rg, sed, awk, jq, yq, xan, sqlite3, find, xargs, tar, curl, python3, …), plus shell

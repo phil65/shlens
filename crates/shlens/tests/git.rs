@@ -331,7 +331,7 @@ fn commit() {
 fn push_pull_fetch_are_network_operations() {
     assert_eq!(phrase("git push"), "push the current branch");
     assert_eq!(short("git push origin main"), "git push");
-    assert_eq!(category("git push"), Some(Category::Fetch));
+    assert_eq!(category("git push"), Some(Category::Send));
     assert_eq!(
         phrase("git push origin"),
         "push the current branch to origin"

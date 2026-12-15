@@ -1,9 +1,10 @@
 //! `gh` (the GitHub CLI) and its subcommands.
 //!
 //! Each subcommand is a flat function over its arguments, with the options it takes from
-//! `gh <command> <subcommand> --help` (gh 2.97). Everything that talks to GitHub is
-//! `fetch`, like curl and `git push`: reading (view, list) and changing (create, merge,
-//! delete) alike; the phrase says which. Opening the browser (`--web`) is `other`.
+//! `gh <command> <subcommand> --help` (gh 2.97). Reading from GitHub (view, list) and
+//! downloading from it (clone, `release download`, `pr checkout`) is `fetch`; changing
+//! something there (create, merge, delete, `api` with another method than GET) is `send`,
+//! like `git push`. Opening the browser (`--web`) is `other`.
 
 use super::git::{clone_dir, is_url, message, noted, printed};
 use super::{Args, Cx, OpExt, Stdin, list, op, q, trunc};
@@ -1158,6 +1159,11 @@ impl<'a> G<'_, 'a> {
 
     /// A change on GitHub.
     fn changes(&self, phrase: String, notes: &[String]) -> Operation {
+        op(Category::Send, &with(phrase, notes), &self.short)
+    }
+
+    /// Something downloaded from GitHub to this machine (clone, release assets).
+    fn downloads(&self, phrase: String, notes: &[String]) -> Operation {
         op(Category::Fetch, &with(phrase, notes), &self.short)
     }
 
@@ -1484,7 +1490,7 @@ fn pr_create(g: &G) -> Option<Operation> {
     let (category, phrase) = if g.on(&["--dry-run"]) {
         (Category::Other, format!("preview a new {noun}"))
     } else {
-        (Category::Fetch, format!("create a {noun}"))
+        (Category::Send, format!("create a {noun}"))
     };
     Some(
         op(
@@ -1528,7 +1534,7 @@ fn pr_merge(g: &G) -> Option<Operation> {
     let (_, inputs) = body(g, &["-b", "--body"], &["-F", "--body-file"]);
     Some(
         op(
-            Category::Fetch,
+            Category::Send,
             &format!("{}{subject}", with(phrase, &notes)),
             &g.short,
         )
@@ -1603,7 +1609,7 @@ fn pr_checkout(g: &G) -> Option<Operation> {
     if g.on(&["--recurse-submodules"]) {
         notes.push("with submodules".into());
     }
-    Some(g.changes(phrase, &notes))
+    Some(g.downloads(phrase, &notes))
 }
 
 /// `pr comment`, `issue comment`.
@@ -1625,7 +1631,7 @@ fn comment(g: &G, what: &str, repo: Option<String>) -> Operation {
     if text.is_empty() && g.on(&["-e", "--editor"]) {
         phrase.push_str(" (in an editor)");
     }
-    op(Category::Fetch, &phrase, &g.short).inputs(inputs)
+    op(Category::Send, &phrase, &g.short).inputs(inputs)
 }
 
 fn pr_comment(g: &G) -> Option<Operation> {
@@ -1646,7 +1652,7 @@ fn pr_review(g: &G) -> Option<Operation> {
     } else {
         format!("review {what}{at}")
     };
-    Some(op(Category::Fetch, &format!("{phrase}{text}"), &g.short).inputs(inputs))
+    Some(op(Category::Send, &format!("{phrase}{text}"), &g.short).inputs(inputs))
 }
 
 /// What `pr edit` / `issue edit` change.
@@ -1934,7 +1940,7 @@ fn run_download(g: &G) -> Option<Operation> {
         phrase.push_str(&format!(" into {}", g.cx.show(d)));
         outputs.push(g.cx.target(d));
     }
-    Some(g.changes(phrase, &[]).outputs(outputs))
+    Some(g.downloads(phrase, &[]).outputs(outputs))
 }
 
 // ------------------------------------------------------------------ gh issue
@@ -1972,7 +1978,7 @@ fn issue_create(g: &G) -> Option<Operation> {
     let title = titled(g, &["-t", "--title"]);
     Some(
         op(
-            Category::Fetch,
+            Category::Send,
             &format!(
                 "{}{title}",
                 with(format!("create an issue{}", g.at(None)), &notes)
@@ -2181,7 +2187,7 @@ fn release_create(g: &G) -> Option<Operation> {
     let title = release_title(g, tag);
     Some(
         op(
-            Category::Fetch,
+            Category::Send,
             &format!("{}{title}", with(phrase, &notes)),
             &g.short,
         )
@@ -2223,7 +2229,7 @@ fn release_download(g: &G) -> Option<Operation> {
     } else if g.on(&["--skip-existing"]) {
         notes.push("skipping existing files".into());
     }
-    Some(g.changes(phrase, &notes).outputs(outputs))
+    Some(g.downloads(phrase, &notes).outputs(outputs))
 }
 
 fn release_upload(g: &G) -> Option<Operation> {
@@ -2289,7 +2295,7 @@ fn release_edit(g: &G) -> Option<Operation> {
     let title = release_title(g, tag);
     Some(
         op(
-            Category::Fetch,
+            Category::Send,
             &format!("{}{title}", with(phrase, &notes)),
             &g.short,
         )
@@ -2353,7 +2359,7 @@ fn repo_view(g: &G) -> Option<Operation> {
 fn repo_clone(g: &G) -> Option<Operation> {
     // Words after `--` go to `git clone`.
     let Some(repo) = g.a.operands.first().copied() else {
-        return Some(g.changes("clone a repository".into(), &[]));
+        return Some(g.downloads("clone a repository".into(), &[]));
     };
     let derived = clone_dir(repo).map(|d| part(repo, &d));
     let dir = g.a.operands.get(1).copied().or(derived.as_ref());
@@ -2369,7 +2375,7 @@ fn repo_clone(g: &G) -> Option<Operation> {
         Vec::new()
     };
     Some(
-        g.changes(phrase, &[])
+        g.downloads(phrase, &[])
             .inputs(inputs)
             .outputs(dir.map(|d| vec![g.cx.target(d)]).unwrap_or_default()),
     )
@@ -2542,8 +2548,11 @@ fn repo_rename(g: &G) -> Option<Operation> {
     Some(g.changes(format!("rename {what}{to}"), &[]))
 }
 
+/// `repo sync owner/fork` updates a repository on GitHub; without one, the local
+/// repository is updated from its remote.
 fn repo_sync(g: &G) -> Option<Operation> {
-    let what = match g.arg(0) {
+    let remote = g.arg(0);
+    let what = match remote {
         Some(d) => format!("the repository {}", d.text),
         None => "the local repository".into(),
     };
@@ -2557,7 +2566,12 @@ fn repo_sync(g: &G) -> Option<Operation> {
     if g.on(&["--force"]) {
         notes.push("discarding diverging changes".into());
     }
-    Some(g.changes(format!("update {what} from {from}"), &notes))
+    let phrase = format!("update {what} from {from}");
+    Some(if remote.is_some() {
+        g.changes(phrase, &notes)
+    } else {
+        g.downloads(phrase, &notes)
+    })
 }
 
 fn repo_read_file(g: &G) -> Option<Operation> {
@@ -2571,7 +2585,7 @@ fn repo_read_file(g: &G) -> Option<Operation> {
     }
     match g.val(&["-o", "--output"]).filter(|o| o.text != "-") {
         Some(o) => Some(
-            g.changes(format!("save {what} to {}", g.cx.show(o)), &[])
+            g.downloads(format!("save {what} to {}", g.cx.show(o)), &[])
                 .outputs(vec![g.cx.target(o)]),
         ),
         None => Some(g.shows(format!("show {what}"), &format_notes(g))),
@@ -2632,8 +2646,9 @@ fn api(g: &G) -> Option<Operation> {
     };
     let fields = g.a.values(&["-f", "--raw-field", "-F", "--field"]);
     let input = g.has(&["--input"]);
-    let method = match g.text(&["-X", "--method"]) {
-        Some(m) => m.to_uppercase(),
+    let method_word = g.val(&["-X", "--method"]);
+    let method = match method_word {
+        Some(m) => m.text.to_uppercase(),
         None if !fields.is_empty() || input => "POST".into(),
         None => "GET".into(),
     };
@@ -2644,12 +2659,17 @@ fn api(g: &G) -> Option<Operation> {
     };
     let mut notes = Vec::new();
     let graphql = endpoint.text == "graphql";
-    let phrase = if graphql {
+    // Only a GET (HEAD) or a GraphQL query just reads; a method known only at runtime
+    // may change something.
+    let (phrase, reads) = if graphql {
         graphql_phrase(g, input, &mut notes)
     } else {
-        format!(
-            "call the GitHub API: {method} {}",
-            trunc(&endpoint.text, 80)
+        (
+            format!(
+                "call the GitHub API: {method} {}",
+                trunc(&endpoint.text, 80)
+            ),
+            matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic),
         )
     };
     if g.on(&["--paginate"]) {
@@ -2689,7 +2709,12 @@ fn api(g: &G) -> Option<Operation> {
     if silent {
         notes.push("without printing the response".into());
     }
-    let o = op(Category::Fetch, &with(phrase, &notes), &g.short).inputs(inputs);
+    let category = if reads {
+        Category::Fetch
+    } else {
+        Category::Send
+    };
+    let o = op(category, &with(phrase, &notes), &g.short).inputs(inputs);
     Some(if silent {
         o
     } else {
@@ -2715,8 +2740,9 @@ fn field_files(g: &G) -> Vec<Target> {
 }
 
 /// `gh api graphql`: a query only when its text says so; a text from a file, stdin or a
-/// variable, or one that mentions `mutation` past its start, is just a request.
-fn graphql_phrase(g: &G, input: bool, notes: &mut Vec<String>) -> String {
+/// variable, or one that mentions `mutation` past its start, is just a request. True
+/// with the phrase for a query (it only reads).
+fn graphql_phrase(g: &G, input: bool, notes: &mut Vec<String>) -> (String, bool) {
     // Raw fields are set first, typed ones after them; the last `query` wins.
     let field =
         g.a.values(&["-f", "--raw-field"])
@@ -2747,18 +2773,21 @@ fn graphql_phrase(g: &G, input: bool, notes: &mut Vec<String>) -> String {
     }
     let request = "send a GraphQL request to the GitHub API";
     let Some(text) = text else {
-        return request.into();
+        return (request.into(), false);
     };
     let start = graphql_start(text);
     if start.is_empty() {
-        return request.into();
+        return (request.into(), false);
     }
     if start.starts_with("mutation") && !start[8..].starts_with(is_name_char) {
-        format!("send a GraphQL mutation to the GitHub API: {}", q(start))
+        (
+            format!("send a GraphQL mutation to the GitHub API: {}", q(start)),
+            false,
+        )
     } else if mentions_mutation(text) || start.starts_with("subscription") {
-        format!("{request}: {}", q(start))
+        (format!("{request}: {}", q(start)), false)
     } else {
-        format!("query the GitHub GraphQL API: {}", q(start))
+        (format!("query the GitHub GraphQL API: {}", q(start)), true)
     }
 }
 
@@ -3260,7 +3289,7 @@ fn gist_delete(g: &G) -> Option<Operation> {
 fn gist_clone(g: &G) -> Option<Operation> {
     // Words after `--` go to `git clone`.
     let Some(id) = g.a.operands.first().copied() else {
-        return Some(g.changes("clone a gist".into(), &[]));
+        return Some(g.downloads("clone a gist".into(), &[]));
     };
     let derived = clone_dir(id).map(|d| part(id, &d));
     let dir = g.a.operands.get(1).copied().or(derived.as_ref());
@@ -3269,7 +3298,7 @@ fn gist_clone(g: &G) -> Option<Operation> {
         phrase.push_str(&format!(" into {}", g.cx.show(d)));
     }
     Some(
-        g.changes(phrase, &[])
+        g.downloads(phrase, &[])
             .outputs(dir.map(|d| vec![g.cx.target(d)]).unwrap_or_default()),
     )
 }
@@ -3392,7 +3421,7 @@ fn extension_install(g: &G) -> Option<Operation> {
         .map(|p| format!("pinned to {p}"))
         .into_iter()
         .collect();
-    Some(g.changes(format!("install {}", extension_name(g)), &notes))
+    Some(g.downloads(format!("install {}", extension_name(g)), &notes))
 }
 
 fn extension_remove(g: &G) -> Option<Operation> {
@@ -3416,7 +3445,7 @@ fn extension_upgrade(g: &G) -> Option<Operation> {
             &g.short,
         ));
     }
-    Some(g.changes(format!("upgrade {what}"), &[]))
+    Some(g.downloads(format!("upgrade {what}"), &[]))
 }
 
 fn extension_search(g: &G) -> Option<Operation> {

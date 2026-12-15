@@ -327,6 +327,7 @@ fn fetch(cx: &Cx) -> Operation {
             "--post-file",
             "--method",
             "--body-data",
+            "--body-file",
             "--timeout",
             "--tries",
             "--user",
@@ -341,19 +342,15 @@ fn fetch(cx: &Cx) -> Operation {
         .collect();
     let url = urls.first().map_or(String::new(), |w| w.text.clone());
     let short_url = trunc(&url, 60);
+    let method_word = if curl {
+        a.value(&["-X", "--request"])
+    } else {
+        a.value(&["--method"])
+    };
     let method = if curl {
-        if let Some(m) = a.value(&["-X", "--request"]) {
+        if let Some(m) = method_word {
             m.text.to_uppercase()
-        } else if a.has(&[
-            "-d",
-            "--data",
-            "--data-raw",
-            "--data-binary",
-            "--data-urlencode",
-            "-F",
-            "--form",
-            "--json",
-        ]) {
+        } else if a.has(CURL_DATA) {
             "POST".into()
         } else if a.has(&["-T", "--upload-file"]) {
             "PUT".into()
@@ -362,7 +359,7 @@ fn fetch(cx: &Cx) -> Operation {
         } else {
             "GET".into()
         }
-    } else if let Some(m) = a.value(&["--method"]) {
+    } else if let Some(m) = method_word {
         m.text.to_uppercase()
     } else if a.has(&["--post-data", "--post-file"]) {
         "POST".into()
@@ -462,11 +459,37 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         format!("{method} {host}")
     };
-    op(Category::Fetch, &phrase, &short)
+    // A body or an upload counts as a change whatever the method (`-X GET -d x`), and so
+    // does a method known only at runtime (`-X "$M"`).
+    let body = if curl {
+        a.has(CURL_DATA) || a.has(&["-T", "--upload-file"])
+    } else {
+        a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
+    };
+    let reads =
+        matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic);
+    let category = if reads && !body {
+        Category::Fetch
+    } else {
+        Category::Send
+    };
+    op(category, &phrase, &short)
         .inputs(inputs)
         .outputs(outputs)
         .details(Details::Fetch { url, method })
 }
+
+/// The options that give curl a request body (and make the method POST).
+const CURL_DATA: &[&str] = &[
+    "-d",
+    "--data",
+    "--data-raw",
+    "--data-binary",
+    "--data-urlencode",
+    "-F",
+    "--form",
+    "--json",
+];
 
 fn language(name: &str) -> &'static str {
     match name {

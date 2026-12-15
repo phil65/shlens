@@ -2916,7 +2916,7 @@ fn push(cx: &Cx) -> Operation {
     if a.has(&["--no-verify"]) {
         notes.push("skipping hooks");
     }
-    op(Category::Fetch, &noted(phrase, &notes), &short("push")).outputs(url_targets(remote))
+    op(Category::Send, &noted(phrase, &notes), &short("push")).outputs(url_targets(remote))
 }
 
 fn pull(cx: &Cx) -> Operation {

@@ -199,7 +199,7 @@ fn pr_create() {
         phrase("gh pr create --title 'Fix it' --body x"),
         "create a pull request: `Fix it`"
     );
-    assert_eq!(category("gh pr create -t x -b y"), Some(Category::Fetch));
+    assert_eq!(category("gh pr create -t x -b y"), Some(Category::Send));
     assert_eq!(short("gh pr new -t x"), "gh pr create");
     assert_eq!(
         phrase("gh pr create -R owner/repo -B main -H fix -t 'Fix it' --body-file body.md"),
@@ -243,7 +243,7 @@ fn pr_merge() {
         phrase("gh pr merge 12 --squash"),
         "merge pull request 12 (squash)"
     );
-    assert_eq!(category("gh pr merge 12 --squash"), Some(Category::Fetch));
+    assert_eq!(category("gh pr merge 12 --squash"), Some(Category::Send));
     assert_eq!(
         phrase("gh pr merge 12 -R owner/repo --squash --delete-branch"),
         "merge pull request 12 in owner/repo (squash, delete the branch)"
@@ -448,7 +448,7 @@ fn run_changes() {
         phrase("gh run rerun 123 --failed"),
         "rerun the failed jobs of run 123"
     );
-    assert_eq!(category("gh run rerun 123"), Some(Category::Fetch));
+    assert_eq!(category("gh run rerun 123"), Some(Category::Send));
     assert_eq!(phrase("gh run rerun 123"), "rerun all jobs of run 123");
     assert_eq!(phrase("gh run rerun --job 456"), "rerun job 456");
     assert_eq!(
@@ -542,7 +542,7 @@ fn releases() {
     );
     assert_eq!(
         category("gh release create v1.2 --generate-notes"),
-        Some(Category::Fetch)
+        Some(Category::Send)
     );
     assert_eq!(
         phrase("gh release create v1.2 dist/a.whl --notes-file notes.md -t 'Big one'"),
@@ -700,7 +700,7 @@ fn repositories() {
     );
     assert_eq!(
         category("gh repo delete owner/repo --yes"),
-        Some(Category::Fetch)
+        Some(Category::Send)
     );
     assert_eq!(
         phrase("gh repo rename tool2 -R owner/tool --yes"),
@@ -803,7 +803,7 @@ fn workflows_and_auth() {
         phrase("gh workflow run release.yml -R owner/repo --ref main"),
         "start the workflow release.yml in owner/repo on main"
     );
-    assert_eq!(category("gh workflow run ci.yml"), Some(Category::Fetch));
+    assert_eq!(category("gh workflow run ci.yml"), Some(Category::Send));
     assert_eq!(
         phrase("gh workflow run ci.yml -f level=debug -F n=2"),
         "start the workflow ci.yml (inputs level and n)"
@@ -884,7 +884,7 @@ fn secrets_variables_labels() {
         phrase("gh secret set TOKEN -R owner/repo"),
         "set the secret TOKEN in owner/repo"
     );
-    assert_eq!(category("gh secret set TOKEN"), Some(Category::Fetch));
+    assert_eq!(category("gh secret set TOKEN"), Some(Category::Send));
     assert_eq!(
         phrase("printf x | gh secret set TOKEN"),
         "set the secret TOKEN (value from the input)"
@@ -1143,7 +1143,7 @@ fn help_only_where_gh_reads_the_flag() {
     );
     assert_eq!(
         category("gh pr comment 12 --body --help"),
-        Some(Category::Fetch)
+        Some(Category::Send)
     );
     assert_eq!(
         phrase("gh issue create -t --help -b x"),
@@ -1224,7 +1224,7 @@ fn switches_read_like_pflag_booleans() {
     }
     assert_eq!(
         category("gh pr create --dry-run=0 -t Ship"),
-        Some(Category::Fetch)
+        Some(Category::Send)
     );
     assert_eq!(
         phrase("gh pr create -w=false -t x"),

@@ -34,7 +34,8 @@ export type CommandNode = Command & {
  * - `write`: Create or write files (> file, tee, touch, mkdir, cp).
  * - `print`: Print text (echo, printf, date, …).
  * - `archive`: Pack, unpack, encode (tar, gzip, base64).
- * - `fetch`: Network (curl, wget).
+ * - `fetch`: Get something from the network (curl, wget, git fetch, installs).
+ * - `send`: Change something outside this machine (git push, gh pr merge, curl -X POST, npm publish).
  * - `run_code`: Run code (python, node, sh scripts).
  * - `navigate`: Change directory or shell state (cd, export).
  *
@@ -56,6 +57,7 @@ export type Category =
   | "print"
   | "archive"
   | "fetch"
+  | "send"
   | "run_code"
   | "navigate";
 /**

@@ -13,7 +13,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh |
-| `fetch` | `url`, `method` | curl, wget |
+| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …) |
 
 ## Dev tools
 
@@ -23,9 +23,10 @@ Some operations have `details`, told apart by `details.kind`:
 | ruff, oxlint, eslint, `biome lint`, `cargo clippy`, `next lint` | `other`; `edit` with `--fix` | "lint src with ruff", "lint and fix src with oxlint" (the paths are inputs, and outputs when fixed) |
 | `ruff format`, oxfmt, `prettier --write`, `biome format --write`, `cargo fmt` | `edit`; `other` with `--check` | "format src with ruff", "check the formatting of src with oxfmt" |
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
-| `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` | `other`, `run_code`, `edit`, `fetch` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
+| `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
 | `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch` | "install `zod` as a dev dependency", "look up `zod` in the npm registry" |
+| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send` | "publish the package" |
 | `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
 | duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
 
@@ -60,12 +61,13 @@ skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase
 | ls-files, ls-tree, check-ignore, `clean -n` | `find` | `git ls-files '*.py'`: "list tracked files matching `*.py`" |
 | add, commit, merge, rebase, reset, cherry-pick, revert, stash, apply, restore and `checkout -- FILES`; creating branches and tags, config and remote changes | `edit` | `git checkout -- a.txt`: "discard changes to a.txt" |
 | checkout / switch to a branch | `navigate` | `git switch main`: "switch to main" |
-| push, pull, fetch, clone, ls-remote, `submodule update` | `fetch` | `git push origin main`: "push main to origin" |
+| pull, fetch, clone, ls-remote, `submodule update` | `fetch` | `git pull --rebase origin main`: "pull main from origin (rebasing local commits)" |
+| push (also `--delete`, `--tags`, `--force`) | `send` | `git push origin main`: "push main to origin" |
 | rm, clean; deleting branches, tags, remotes, stashes, worktrees | `delete` | `git rm a.txt`: "delete a.txt and stop tracking it" |
 | mv, `worktree move` | `move` | `git mv a.txt docs/`: "move a.txt to docs/" |
 | init, `worktree add`, format-patch | `write` | `git worktree add ../wt`: "create a worktree at ../wt" |
 | rev-parse, describe, merge-base, `rev-list --count`, `branch --show-current`, `config KEY`, `remote get-url` | `print` | `git rev-parse --short HEAD`: "print the short hash of the current commit" |
-| bisect, `merge-base --is-ancestor`, `apply --check`, `worktree prune`, gc | `other` | `git bisect bad`: "mark the current commit as bad" |
+| bisect, `merge-base --is-ancestor`, `apply --check`, `worktree prune`, gc; `push` / `pull` / `fetch` with `--dry-run` | `other` | `git bisect bad`: "mark the current commit as bad" |
 
 Whether an operand is a revision or a path is something git decides by looking into the
 repository; shlens goes by its shape (`main..HEAD`, `HEAD~2`, `origin/x`, a hash, `v1.2`
@@ -93,21 +95,23 @@ no `-h` of its own, shows help and changes nothing. The repository of `-R/--repo
 
 | Subcommands | Category | Example |
 |---|---|---|
-| reading from GitHub: `pr view/list/checks/diff/status`, `run list/view/watch`, `issue view/list/status`, `release view/list`, `repo view/list`, `api` with GET, `search`, `workflow list/view`, `secret/variable list`, `variable get`, `label list`, `gist list/view`, `cache list`, `status` | `fetch` | `gh run view 123 --log-failed`: "show the failed log of run 123" |
-| changing something there: `pr create/merge/comment/review/edit/close/reopen/ready/checkout`, `run rerun/cancel/delete`, `issue create/comment/close/edit/delete`, `release create/upload/edit/delete`, `repo create/fork/edit/archive/delete/rename/sync`, `api` with another method, `workflow run/enable/disable`, `secret/variable set/delete`, `label create/edit/delete`, `gist create/edit/delete`, `cache delete`, `extension install/upgrade` | `fetch` | `gh pr merge 12 --squash`: "merge pull request 12 (squash)" |
-| downloading: `release download`, `run download`, `repo clone`, `gist clone`, `repo read-file -o` | `fetch` | `gh release download v1.2 -p '*.whl' -D dist`: "download the assets matching `*.whl` of release v1.2 into dist" |
+| reading from GitHub: `pr view/list/checks/diff/status`, `run list/view/watch`, `issue view/list/status`, `release view/list`, `repo view/list/read-file/read-dir`, `api` with GET, a GraphQL query, `search`, `workflow list/view`, `secret/variable list`, `variable get`, `secret set --no-store`, `label list`, `gist list/view`, `cache list`, `status` | `fetch` | `gh run view 123 --log-failed`: "show the failed log of run 123" |
+| downloading: `pr checkout`, `release download`, `run download`, `repo clone`, `gist clone`, `repo read-file -o`, `repo sync` without a repository (updates the local one), `extension install/upgrade` | `fetch` | `gh release download v1.2 -p '*.whl' -D dist`: "download the assets matching `*.whl` of release v1.2 into dist" |
+| changing something there: `pr create/merge/comment/review/edit/close/reopen/ready/update-branch/revert/lock`, `run rerun/cancel/delete`, `issue create/comment/close/reopen/edit/delete/transfer/develop/pin/lock`, `release create/upload/edit/delete/delete-asset`, `repo create/fork/edit/archive/delete/rename`, `repo sync owner/fork`, `repo deploy-key add/delete`, `api` with another method or a GraphQL mutation, `workflow run/enable/disable`, `secret/variable set/delete`, `label create/edit/delete/clone`, `gist create/edit/rename/delete`, `cache delete` | `send` | `gh pr merge 12 --squash`: "merge pull request 12 (squash)" |
 | `--web`, `browse`, `extension browse`; `pr create --dry-run`, `extension upgrade --dry-run`; `auth login/logout/refresh/switch` | `other` | `gh pr view 12 --web`: "open pull request 12 in the browser" |
 | `auth status`, `auth token`, `browse -n`, `repo set-default -v`, `extension list`, `--version`, help | `print` | `gh auth token`: "print the GitHub token" |
 | `repo set-default`, `auth setup-git` (local git settings) | `edit` | `gh repo set-default o/r`: "set o/r as the default repository" |
 | `extension remove` | `delete` | `gh extension remove dash`: "remove the gh extension dash" |
 | `extension create` | `write` | `gh extension create tool`: "create the gh extension tool" |
 
-Everything that talks to GitHub is `fetch`, like curl and `git push`: reading and changing
-alike, the phrase says which ("show", "list" or "merge", "delete", "publish"). `gh api`
-names the method (`GET`, `POST` once fields `-f/-F` or `--input` are given, or `-X`) and
-the endpoint as written (`{owner}/{repo}` placeholders stay). `gh api graphql` is "query"
-only when the text of the last `query` field is known and never says `mutation`; a
-mutation is named, and a text from a file, stdin or a variable is just a request.
+Reading from GitHub and downloading from it is `fetch`, like `curl URL` and `git pull`;
+changing something there is `send`, like `curl -X POST` and `git push`. The phrase says
+what ("show", "list", "download" or "merge", "delete", "publish"). `gh api` names the
+method (`GET`, `POST` once fields `-f/-F` or `--input` are given, or `-X`) and the
+endpoint as written (`{owner}/{repo}` placeholders stay); it is `fetch` only with GET or
+HEAD (a method from a variable is `send`). `gh api graphql` is "query" (`fetch`) only
+when the text of the last `query` field is known and never says `mutation`; a mutation is
+named, and a text from a file, stdin or a variable is just a request (both `send`).
 Targets are only what is certain: the files gh reads (`--body-file`, `-F` of
 `pr`/`issue` subcommands, `--notes-file`, release assets, `gh api --input` and
 `-F key=@file` (also of `workflow run`; `-f` sends `@file` as text), `secret set -f`,

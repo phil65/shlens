@@ -374,8 +374,10 @@ pub enum Category {
     Delete,
     /// Pack, unpack, encode (tar, gzip, base64).
     Archive,
-    /// Network (curl, wget).
+    /// Get something from the network (curl, wget, git fetch, installs).
     Fetch,
+    /// Change something outside this machine (git push, gh pr merge, curl -X POST, npm publish).
+    Send,
     /// Run code (python, node, sh scripts).
     RunCode,
     /// Change directory or shell state (cd, export).
