@@ -37,7 +37,7 @@ command unknown: the wrapper stays and nothing behind it is described.
 | `time` | the bash keyword takes `-p` only (`time -o f cmd` runs `-o`); the program (`/usr/bin/time`, `X=1 time`, `command time`) writes its report with `-o FILE` (a file written, "timed (written to t.txt)") |
 | `nice` | "with lower priority" / "with higher priority" (`-n`, `-NUM`, `--NUM`, the last one counts) |
 | `nohup`, `exec`, `command`, `builtin` | "keeps running when the shell exits", "in place of the shell" (`exec -c`: "with an empty environment"); `command -v` / `-V` look the name up |
-| `xargs` | the inputs become arguments ("each listed file"); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read); `-p`: "asking before each run" |
+| `xargs` | the inputs become arguments ("each listed file"); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read), and the command keeps xargs' stdin; `-p`: "asking before each run" |
 | `sshpass` | `-f FILE` is read |
 | `stdbuf`, `setsid`, `taskset`, `chrt` | nothing to say; `taskset -p`, `chrt -p` (a running process) stay unknown |
 | `ionice` | `-c 3`: "with idle I/O priority"; `-p` / `-P` / `-u` stay unknown |
@@ -51,7 +51,10 @@ command unknown: the wrapper stays and nothing behind it is described.
 A `cd` behind a wrapper that runs a program (`sudo cd /srv`, `env cd x`) does not move
 the shell; behind `builtin`, `command` and the `time` keyword it does. The files a
 wrapper opens (`time -o`, `flock`, `xargs -a`, `sshpass -f`) are resolved where that
-wrapper runs, the redirects where the shell is. A function of the flow with a wrapper's
+wrapper runs, the redirects where the shell is. A word the shell makes several (`env {A=1,rm} …`, `flock lk -c *`) is no assignment,
+value or code of a wrapper: the command stays unknown. Runner options that run the
+command elsewhere leave it unknown too: `pnpm -w` / `-r` / `--filter`, `npm exec -w` /
+`--workspaces` / `--prefix`, `bun --filter`, `hatch -p`. A function of the flow with a wrapper's
 name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not a function
 (`sudo f`).
 

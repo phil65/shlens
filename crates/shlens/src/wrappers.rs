@@ -573,6 +573,10 @@ fn sudo_assignment(w: &Word) -> Option<bool> {
     let Some((name, _)) = w.text.split_once('=') else {
         return Some(false);
     };
+    // `{A=1,rm}`: an assignment and a command.
+    if w.glob {
+        return None;
+    }
     if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Some(true);
     }
@@ -595,7 +599,7 @@ fn env(args: &[Word]) -> Option<Parsed> {
         if !last || opts.count("--split-string") > 1 {
             return None;
         }
-        if s.dynamic || s.text.contains(['\'', '"', '\\', '$', '#']) {
+        if s.dynamic || s.glob || s.text.contains(['\'', '"', '\\', '$', '#']) {
             return None;
         }
         for part in s.text.split([' ', '\t', '\n', '\x0b', '\x0c', '\r']) {
@@ -615,7 +619,11 @@ fn env(args: &[Word]) -> Option<Parsed> {
         }
     }
     let mut env = Vec::new();
-    if prefix.is_empty() {
+    if let Some(split) = opts.flags.last().filter(|_| !prefix.is_empty()) {
+        // env reads its options again from the split words: the first is the command, and
+        // every word after the string is an argument (a `--` too).
+        i = split.at.0 + 1;
+    } else {
         // A mere `-` is `-i`.
         if !opts.dashdash && args.get(i).is_some_and(|w| w.text == "-") {
             i += 1;
@@ -623,6 +631,10 @@ fn env(args: &[Word]) -> Option<Parsed> {
         while let Some(w) = args.get(i) {
             if !w.text.contains('=') {
                 break;
+            }
+            // `{A=1,rm}` is two words: an assignment and the command.
+            if w.glob {
+                return None;
             }
             env.push(i);
             i += 1;
@@ -1131,6 +1143,12 @@ pub(crate) struct ShellCode {
 /// The shell code `name` with the arguments `args` runs; `None` for other commands and
 /// forms not read.
 pub(crate) fn shell_code(name: &str, args: &[Word]) -> Option<ShellCode> {
+    // Code the shell makes several words of (`flock lk -c *`, `-c echo\ {a,b}`) is not
+    // the code that runs.
+    shell_code_of(name, args).filter(|sc| !sc.code.glob)
+}
+
+fn shell_code_of(name: &str, args: &[Word]) -> Option<ShellCode> {
     match name {
         "sudo" => sudo_shell(args),
         "su" => su(args, SU),
@@ -1245,7 +1263,8 @@ fn sudo_shell(args: &[Word]) -> Option<ShellCode> {
     if words.first().is_some_and(|w| w.text == "-") {
         return None;
     }
-    let dynamic = words.iter().any(|w| w.dynamic || w.glob);
+    let dynamic = words.iter().any(|w| w.dynamic);
+    let glob = words.iter().any(|w| w.glob);
     // An empty word disappears, a line break is a line continuation.
     if words
         .iter()
@@ -1275,7 +1294,7 @@ fn sudo_shell(args: &[Word]) -> Option<ShellCode> {
         code: Word {
             text,
             dynamic,
-            glob: false,
+            glob,
             span,
         },
         words,
@@ -1384,7 +1403,7 @@ pub(crate) fn env_prints(args: &[Word]) -> bool {
     }
     args[i.min(args.len())..]
         .iter()
-        .all(|w| w.text.contains('='))
+        .all(|w| w.text.contains('=') && !w.glob)
 }
 
 /// `command -v NAME…` / `-V`: the names looked up; `None` for other forms.

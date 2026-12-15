@@ -148,3 +148,23 @@ fn brace_lists_where_bash_expands_them() {
     let flow = shlens::parse_with("rm build/{a,b}.log", Some("/work"));
     assert!(flow.files().deleted.is_empty(), "{:?}", flow.files());
 }
+
+/// Checked against bash 5.3 (`printf '[%s]'` with and without `set +B`): inside `"…"`
+/// a `$(…)` is read whole, a `${…}` is not; a bare `{` nests inside `${…}`.
+#[test]
+fn brace_lists_after_quoted_expansions() {
+    for w in [
+        "a\"$(echo \"'\")\"{b,c}",
+        "\"$(echo \"}\")\"{b,c}",
+        "\"$(echo \")\")\"{b,c}",
+        "${x:-\"'\"}{b,c}",
+        "\"${x:-a\"b\"c}\"{b,c}",
+        "${x:-}}{b,c}",
+        "<(echo x){c,d}",
+    ] {
+        assert!(args(&format!("echo {w}"))[0].glob, "{w}");
+    }
+    for w in ["\"${x:-\"'\"}\"{b,c}", "${a:-{}{b,c}", "<(echo {a,b})"] {
+        assert!(!args(&format!("echo {w}"))[0].glob, "{w}");
+    }
+}

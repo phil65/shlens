@@ -296,13 +296,13 @@ fn options_of_other_runners_are_skipped() {
         ("npx -y mytool a", "via npx"),
         ("npx --yes mytool a", "via npx"),
         ("npx --no-install mytool a", "via npx"),
-        ("npx -w web mytool a", "via npx"),
+        ("npx --prefer-offline mytool a", "via npx"),
         ("npm exec --yes -- mytool a", "via npm"),
         ("bunx --bun mytool a", "via bunx"),
         ("bunx --no-install --env-file .env mytool a", "via bunx"),
         ("bun --bun x mytool a", "via bunx"),
-        ("pnpm --filter web exec mytool a", "via pnpm"),
-        ("pnpm -r exec mytool a", "via pnpm"),
+        ("pnpm --reporter silent exec mytool a", "via pnpm"),
+        ("pnpm -s exec mytool a", "via pnpm"),
         ("pnpm dlx --allow-build esbuild mytool a", "via pnpm"),
         ("yarn dlx -q mytool a", "via yarn"),
         (
@@ -1147,5 +1147,123 @@ fn runner_options_they_dont_know_leave_the_command_unknown() {
         "uvx --native-tls mytool a",
     ] {
         assert_eq!(argv(cmd), ["mytool", "a"], "{cmd}");
+    }
+}
+
+// ------------------------------------------------------------------ review findings
+
+/// A word the shell makes several (`{A=1,rm}` is `A=1` and `rm`) is no assignment, no
+/// value and no code of a wrapper.
+#[test]
+fn a_word_that_expands_is_no_assignment_value_or_code() {
+    for cmd in [
+        "env {A=1,rm} echo hi",
+        "env {A=1,reboot}",
+        "env -S{rm,x} y",
+        "sudo {A=1,rm} echo hi",
+        "sudo -u{a,b} rm x",
+        "flock lk -c *",
+        "flock lk -c echo\\ {a,b}",
+        "su -c{a,b}",
+        "su --command=* www",
+        "script -c{a,b}",
+        "pkexec -u {a,b} rm x",
+    ] {
+        stays_unknown(cmd);
+    }
+}
+
+/// GNU env and uutils env pass a `--` after `-S` on to the command
+/// (`env -S 'echo' -- -f x` prints `-- -f x`).
+#[test]
+fn env_split_string_keeps_a_later_dashdash() {
+    assert_eq!(
+        argv("env -S 'rm' -- -f secret"),
+        ["rm", "--", "-f", "secret"]
+    );
+    assert_eq!(
+        files("env -S 'rm' -- -f secret").deleted,
+        ["/work/-f", "/work/secret"]
+    );
+}
+
+/// `mv -t {d1,d2} src` is `mv -t d1 d2 src`: a value the shell makes several moves the
+/// other words.
+#[test]
+fn copy_and_move_values_that_expand() {
+    for cmd in [
+        "mv -t {dir1,dir2} src",
+        "mv -S {.bak,extra} src dst",
+        "cp --target-directory {a,b} src",
+        "ln -t * src",
+    ] {
+        let step = &shlens::parse(cmd).steps()[0];
+        assert!(step.op.is_none(), "{cmd}: {}", step.phrase);
+    }
+    assert_eq!(phrase("mv -t dst a b"), "move a and b to dst");
+}
+
+/// A file a wrapper reads and the command moves is read and moved; compared where
+/// each one opens it.
+#[test]
+fn a_file_the_wrapper_reads_and_the_command_moves() {
+    let f = files("xargs -a list.txt mv list.txt archive/");
+    assert_eq!(f.read, ["/work/list.txt"]);
+    assert_eq!(f.deleted, ["/work/list.txt"]);
+    let f = files("xargs -a list env -C sub mv list dst");
+    assert_eq!(f.read, ["/work/list"]);
+    assert_eq!(f.deleted, ["/work/sub/list"]);
+}
+
+/// pnpm `-w` runs the command in the workspace root, `-r` and `--filter` in packages
+/// (tried with pnpm 10); npm's and bun's workspace options alike.
+#[test]
+fn runner_options_that_move_the_command_leave_it_unknown() {
+    for cmd in [
+        "pnpm -w exec rm file",
+        "pnpm --workspace-root exec rm file",
+        "pnpm -r exec rm dist",
+        "pnpm --recursive exec rm dist",
+        "pnpm --filter web exec rm dist",
+        "pnpm -F web exec rm dist",
+        "npm exec -w web -- rm dist",
+        "npm exec --workspaces -- rm dist",
+        "npx --prefix sub rm dist",
+        "bun --filter web x rm dist",
+        "hatch -p other run rm dist",
+    ] {
+        let step = &shlens::parse(cmd).steps()[0];
+        assert!(step.wrappers.is_empty(), "{cmd}: {:?}", step.wrappers);
+    }
+    // Those that only pick the environment keep the directory (tried with uv 0.13 and
+    // hatch 1.18).
+    for cmd in [
+        "uv run --package b rm x",
+        "uv run --project sub rm x",
+        "hatch -e other run rm x",
+    ] {
+        assert_eq!(files(cmd).deleted, ["/work/x"], "{cmd}");
+    }
+}
+
+/// GNU xargs gives the command `/dev/null` as stdin when it reads the inputs from it,
+/// its own stdin with `-a` (checked with `sh -c cat`).
+#[test]
+fn xargs_arg_file_keeps_the_commands_stdin() {
+    let flow = shlens::parse_with(
+        "xargs -a patterns.txt -I {} grep {} < data.txt",
+        Some("/work"),
+    );
+    let step = &flow.steps()[0];
+    assert_eq!(step.phrase, "search data.txt for `{}`");
+    assert_eq!(flow.files().read, ["/work/data.txt", "/work/patterns.txt"]);
+}
+
+/// `sh -c echo\ {a,b}` runs `echo a` (`echo b` is its `$0`): code the shell makes
+/// several words of is not parsed.
+#[test]
+fn shell_code_that_expands_is_not_parsed() {
+    for cmd in ["sh -c echo\\ {a,b}", "bash -c *"] {
+        assert_eq!(shlens::parse(cmd).steps().len(), 1, "{cmd}");
     }
 }

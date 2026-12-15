@@ -153,8 +153,9 @@ fn command(cmd: &mut Command, io: &Io) {
             Some(r) => io.placeholder = Some((r.to_string(), "each input")),
             None => io.args_from_stdin = true,
         }
-        // `xargs -a FILE`: the inputs come from the file (opened where xargs runs).
-        if let Some(mut f) = crate::wrappers::xargs_input(&w.args) {
+        // `xargs -a FILE`: the inputs come from the file (opened where xargs runs). The
+        // command keeps xargs' stdin: only the words it is given come from the file.
+        if let Some(mut f) = crate::wrappers::xargs_input(&w.args).filter(|_| io.args_from_stdin) {
             if let Some(d) = crate::parse::wrapper_cwd(None, &cmd.wrappers[..k]) {
                 f.text = path::join(Some(&d), &f.text);
             }
@@ -188,8 +189,10 @@ fn command(cmd: &mut Command, io: &Io) {
         ));
     }
     if let Some(op) = op.as_mut() {
+        // The inputs of a move are what it moves: a file it moves is read first all the
+        // same (`xargs -a list mv list dst`).
         for t in read {
-            if !op.inputs.contains(&t) {
+            if op.category == Category::Move || !op.inputs.contains(&t) {
                 op.inputs.push(t);
             }
         }

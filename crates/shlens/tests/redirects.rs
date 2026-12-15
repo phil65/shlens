@@ -354,3 +354,21 @@ fn stdin_from_another_descriptor() {
     assert_eq!(phrases("cat <&3"), ["show /dev/fd/3"]);
     assert_eq!(phrases("cat <&-"), ["pass the input through"]);
 }
+
+/// `0<&3`, `0<&-`, `1>&2`, `1>&-`: the number is the descriptor (bash 5.3: `rm 0<&-`
+/// says "missing operand").
+#[test]
+fn a_descriptor_number_before_a_duplication() {
+    for (cmd, argv, fd) in [
+        ("cat 0<&3", vec!["cat"], 0),
+        ("rm 0<&-", vec!["rm"], 0),
+        ("exec 0<&3", vec!["exec"], 0),
+        ("echo hi 1>&2", vec!["echo", "hi"], 1),
+        ("echo hi 1>&-", vec!["echo", "hi"], 1),
+        ("cat 3<&-", vec!["cat"], 3),
+    ] {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        assert_eq!(argv_and_fds(cmd), (argv, vec![Some(fd)]), "{cmd}");
+    }
+    assert!(shlens::parse("rm 0<&-").files().deleted.is_empty());
+}

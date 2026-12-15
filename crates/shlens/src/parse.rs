@@ -2470,7 +2470,14 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// ends where a redirect without a descriptor starts is its descriptor. (In nested code
     /// that doesn't map onto the source the word stays.)
     fn descriptor_words(&self, argv: &mut Vec<Word>, redirects: &mut [Redirect]) {
-        for r in redirects.iter_mut().filter(|r| r.fd.is_none()) {
+        // `<&3` got descriptor 0 already: `0<&3` is the same.
+        let open = |r: &Redirect| {
+            r.fd.is_none()
+                || (r.kind == RedirectKind::Dup
+                    && r.fd == Some(0)
+                    && self.raw(r.span).is_some_and(|t| t.starts_with("<&")))
+        };
+        for r in redirects.iter_mut().filter(|r| open(r)) {
             let Some(i) = argv
                 .iter()
                 .position(|w| !w.dynamic && w.span.end == r.span.start)
@@ -3703,6 +3710,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 };
                 if let Some(code) = code
                     && !code.dynamic
+                    && !code.glob
                 {
                     let params = self.shell_params(cmd, &args);
                     let cwd = run_cwd(cmd);
@@ -5093,11 +5101,21 @@ fn brace_expands(raw: &str) -> bool {
 }
 
 /// The index after what starts at `b[i]` when it is quoted or an expansion bash keeps
-/// whole (`'…'`, `"…"`, `$'…'`, `\x`, `$(…)`, `${…}`, `` `…` ``); else `i + 1`.
+/// whole (`'…'`, `"…"`, `$'…'`, `\\x`, `$(…)`, `<(…)`, `>(…)`, `${…}`, `` `…` ``); else
+/// `i + 1`.
 ///
-/// Inside a `$(…)` or `${…}` its own bracket nests by depth and what is quoted is
-/// skipped. No recursion: a command can nest these thousands deep.
+/// As bash's `brace_gobbler`: inside `"…"` a `$(…)` is read whole (its quotes are its
+/// own), a `${…}` is not (`"${x:-"'"}"` ends at the second `"`), a backtick is a plain
+/// character; inside `${…}` a bare `{` nests and quotes are read; inside `$(…)` its
+/// parentheses nest and quotes are read. One pass with the open contexts on a list: a
+/// command can nest these thousands deep.
 fn skip_quoted(b: &[u8], i: usize) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ctx {
+        Double,
+        Paren,
+        Brace,
+    }
     let close = |from: usize, end: u8, escapes: bool| {
         let mut j = from;
         while j < b.len() {
@@ -5112,34 +5130,59 @@ fn skip_quoted(b: &[u8], i: usize) -> usize {
         }
         b.len()
     };
-    // The brackets still open, innermost last: the byte that nests one and the byte that
-    // closes it.
-    let mut open: Vec<(u8, u8)> = Vec::new();
+    let mut open: Vec<Ctx> = Vec::new();
     let mut j = i;
     while j < b.len() {
-        j = match (b[j], b.get(j + 1)) {
-            (b'\\', _) => j + 2,
-            (b'\'', _) => close(j + 1, b'\'', false),
-            (b'"', _) => close(j + 1, b'"', true),
-            (b'`', _) => close(j + 1, b'`', true),
-            (b'$', Some(b'\'')) => close(j + 2, b'\'', true),
-            (b'$', Some(b'(')) => {
-                open.push((b'(', b')'));
-                j + 2
-            }
-            (b'$', Some(b'{')) => {
-                open.push((b'{', b'}'));
-                j + 2
-            }
-            (c, _) => {
-                match open.last().copied() {
-                    Some((nests, _)) if c == nests => open.push((nests, closing(nests))),
-                    Some((_, closes)) if c == closes => {
-                        open.pop();
-                    }
-                    _ => {}
+        let next = b.get(j + 1).copied();
+        let top = open.last().copied();
+        j = if top == Some(Ctx::Double) {
+            match (b[j], next) {
+                (b'\\', _) => j + 2,
+                (b'"', _) => {
+                    open.pop();
+                    j + 1
                 }
-                j + 1
+                (b'$', Some(b'(')) => {
+                    open.push(Ctx::Paren);
+                    j + 2
+                }
+                _ => j + 1,
+            }
+        } else {
+            match (b[j], next) {
+                (b'\\', _) => j + 2,
+                (b'\'', _) => close(j + 1, b'\'', false),
+                (b'"', _) => {
+                    open.push(Ctx::Double);
+                    j + 1
+                }
+                (b'`', _) => close(j + 1, b'`', true),
+                (b'$', Some(b'\'')) => close(j + 2, b'\'', true),
+                (b'$' | b'<' | b'>', Some(b'(')) => {
+                    open.push(Ctx::Paren);
+                    j + 2
+                }
+                (b'$', Some(b'{')) => {
+                    open.push(Ctx::Brace);
+                    j + 2
+                }
+                (b'(', _) if top == Some(Ctx::Paren) => {
+                    open.push(Ctx::Paren);
+                    j + 1
+                }
+                (b'{', _) if top == Some(Ctx::Brace) => {
+                    open.push(Ctx::Brace);
+                    j + 1
+                }
+                (b')', _) if top == Some(Ctx::Paren) => {
+                    open.pop();
+                    j + 1
+                }
+                (b'}', _) if top == Some(Ctx::Brace) => {
+                    open.pop();
+                    j + 1
+                }
+                _ => j + 1,
             }
         };
         if open.is_empty() {
@@ -5147,11 +5190,6 @@ fn skip_quoted(b: &[u8], i: usize) -> usize {
         }
     }
     j.min(b.len())
-}
-
-/// The byte closing a `(` or a `{`.
-fn closing(open: u8) -> u8 {
-    if open == b'(' { b')' } else { b'}' }
 }
 
 /// `x..y` or `x..y..incr` as bash's `expand_seqterm` takes it: integers (a sign allowed)
@@ -5181,16 +5219,26 @@ fn is_sequence(s: &str) -> bool {
 /// Whether a word's text, its quotes no longer known, may hold a brace list: a `{…}`
 /// with a `,` or `..` inside. For nested code whose words don't map onto the source.
 fn may_hold_brace_list(s: &str) -> bool {
-    let mut opens = Vec::new();
-    for (i, c) in s.char_indices() {
+    // The `{` still open, innermost last, and whether a `,` or `..` stood inside it (one
+    // pass: an inner list is found when it closes itself).
+    let mut open: Vec<bool> = Vec::new();
+    let b = s.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
         match c {
-            '{' => opens.push(i),
-            '}' => {
-                if let Some(start) = opens.pop() {
-                    let inside = &s[start + 1..i];
-                    if inside.contains(',') || inside.contains("..") {
-                        return true;
-                    }
+            b'{' => open.push(false),
+            b'}' => {
+                if open.pop() == Some(true) {
+                    return true;
+                }
+            }
+            b',' => {
+                if let Some(seen) = open.last_mut() {
+                    *seen = true;
+                }
+            }
+            b'.' if b.get(i + 1) == Some(&b'.') => {
+                if let Some(seen) = open.last_mut() {
+                    *seen = true;
                 }
             }
             _ => {}

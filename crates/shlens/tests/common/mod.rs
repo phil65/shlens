@@ -117,6 +117,8 @@ pub fn deep_shapes() -> Vec<String> {
         // Braces that make no list: a word is read in one pass, however many it holds.
         format!("echo {}", "{".repeat(n * 16)),
         format!("echo {}", nest("{a", "}", n * 8)),
+        // Nested code whose words don't map onto the source: braces without a list.
+        format!("sh -c 'echo {}'", nest("{", "}", n * 16)),
         format!("echo {}", "\"a\"'b'".repeat(n)),
         // Variables: values that double, a value used n times, values in nested blocks.
         format!("A=aaaaaaaa; {}echo $A", "A=$A$A; ".repeat(n)),

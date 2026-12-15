@@ -48,6 +48,10 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             if global.has(&["-e", "--eval", "-p", "--print"]) || global.dashdash {
                 return None;
             }
+            // In the workspace packages it selects, not here.
+            if global.has(&["-F", "--filter", "--workspaces"]) {
+                return None;
+            }
             match word(args, global.end)? {
                 "x" => {
                     let start = global.end + 1;
@@ -199,8 +203,16 @@ fn uv_tool_run(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
 /// `npx …`, `npm exec …`: options from `start`.
 fn npm_exec(args: &[Word], global: Scan, start: usize, via: &str) -> Option<Runner> {
     let opts = global.merge(scan(args, start, &NPM)?);
-    // `-c '<cmd>'` runs a shell string.
-    if opts.has(&["-c", "--call"]) {
+    // `-c '<cmd>'` runs a shell string; in workspaces (`-w`, `--workspaces`) the command
+    // runs in their folders, with `--prefix` npm takes another folder for the project.
+    let elsewhere = [
+        "-w",
+        "--workspace",
+        "--workspaces",
+        "--include-workspace-root",
+        "--prefix",
+    ];
+    if opts.has(&["-c", "--call"]) || opts.has(&elsewhere) {
         return None;
     }
     Some(finish(args, &opts, &[])?.note(via, opts.values(&["-p", "--package"]), Vec::new(), None))
@@ -221,8 +233,17 @@ fn pnpm(args: &[Word]) -> Option<Runner> {
     }
     let own = scan(args, global.end + 1, &PNPM)?;
     let opts = global.merge(own);
-    // `-c`: the command is a shell string.
-    if opts.has(&["-c", "--shell-mode"]) {
+    // `-c`: the command is a shell string. `-w` runs it in the workspace root, `-r` and
+    // `--filter` in each package they select (tried with pnpm 10).
+    let elsewhere = [
+        "-w",
+        "--workspace-root",
+        "-r",
+        "--recursive",
+        "-F",
+        "--filter",
+    ];
+    if opts.has(&["-c", "--shell-mode"]) || opts.has(&elsewhere) {
         return None;
     }
     let dir = opts.value(&["-C", "--dir"]);
@@ -233,6 +254,11 @@ fn pnpm(args: &[Word]) -> Option<Runner> {
 fn hatch(args: &[Word]) -> Option<Runner> {
     let global = scan(args, 0, &HATCH)?;
     if global.dashdash || word(args, global.end)? != "run" {
+        return None;
+    }
+    // `-p NAME` works on another project (`-e` only picks the environment: the command
+    // runs here, tried with hatch 1.18).
+    if global.has(&["-p", "--project"]) {
         return None;
     }
     // Matrix selectors (`+py=3.14`, `-version=9000`) come before the command.

@@ -749,12 +749,22 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 }
             }
             Category::Move => {
-                for t in &op.inputs {
-                    if let Target::Path { path, resolved, .. } = t {
-                        let read = wrapper_read.contains(path);
-                        push(if read { &mut f.read } else { &mut f.deleted }, resolved);
-                    }
+                // The files the wrappers read come last among the inputs (`xargs -a list
+                // mv list dst` moves the list it read: it is there twice).
+                let mut open = wrapper_read;
+                let mut moved = op.inputs.len();
+                while let Some(Target::Path { path, .. }) = op.inputs[..moved].last()
+                    && let Some(i) = open.iter().position(|t| t == path)
+                {
+                    open.swap_remove(i);
+                    moved -= 1;
                 }
+                paths(&op.inputs[..moved])
+                    .iter()
+                    .for_each(|p| push(&mut f.deleted, p));
+                paths(&op.inputs[moved..])
+                    .iter()
+                    .for_each(|p| push(&mut f.read, p));
                 outs.iter()
                     .filter(|p| !ins.contains(p))
                     .for_each(|p| push(&mut f.written, p));

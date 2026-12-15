@@ -664,6 +664,12 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
     if target_dir.is_none() && a.operands.last().is_some_and(|w| super::may_split(w)) {
         return None;
     }
+    // A value the shell makes several (`-t {d1,d2}`, `-S {.bak,x}`): the other words
+    // become operands.
+    let values = a.values(&["-t", "--target-directory", "-S", "--suffix"]);
+    if values.iter().any(|w| super::may_split(w)) {
+        return None;
+    }
     let (sources, dest): (Vec<&Word>, Option<&Word>) = match target_dir {
         Some(t) => (a.operands.clone(), Some(t)),
         None if a.operands.len() >= 2 => {
