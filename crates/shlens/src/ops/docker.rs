@@ -4,8 +4,8 @@
 //! inside the container, not files of this machine. Local files are the build context
 //! and Dockerfile, bind mounts, env files, Compose files and the local side of `docker cp`.
 
-use super::system::{help_op, shown, signal, split_known, version_op};
-use super::{Args, Cx, OpExt, Stdin, file_name, list, op, q};
+use super::system::{help_op, shown, signal, version_op};
+use super::{Args, Cx, OpExt, Stdin, file_name, list, op, q, sub_word};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -17,7 +17,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let remote = cx.cmd.env.iter().any(|a| {
         matches!(
             a.name.as_str(),
-            "DOCKER_HOST" | "DOCKER_CONTEXT" | "CONTAINER_HOST"
+            "DOCKER_HOST" | "DOCKER_CONTEXT" | "CONTAINER_HOST" | "CONTAINER_CONNECTION"
         )
     });
     let d = D {
@@ -42,369 +42,553 @@ struct D<'a> {
     inputs: Vec<Target>,
 }
 
-const GLOBAL_VALUE: &[&str] = &[
-    "--config",
-    "-c",
-    "--context",
-    "-H",
-    "--host",
-    "-l",
-    "--log-level",
-    "--tlscacert",
-    "--tlscert",
-    "--tlskey",
-];
+// ------------------------------------------------------------------ option tables
 
-const GLOBAL_SWITCHES: &[&str] = &[
-    "-D",
-    "--debug",
-    "--tls",
-    "--tlsverify",
-    "-v",
-    "--version",
-    "-h",
-    "--help",
-];
+/// The options of one command as its `--help` lists them (Docker 28.5, Compose 2.40,
+/// Podman 5.7, plus hidden aliases they accept): each word names one option, its short
+/// and long names joined with `|` (`-f|--force`); `=` after it: it takes a value, `?`:
+/// an optional one (given with `=` only). An option not in the table leaves the command
+/// unknown: whether it takes a value decides which words are the operands.
+type Table = &'static str;
 
-const COMPOSE_SWITCHES: &[&str] = &[
-    "--all-resources",
-    "--compatibility",
-    "--dry-run",
-    "-v",
-    "--version",
-    "-h",
-    "--help",
-];
+/// `-h` is `--help` where the command has no `-h` of its own.
+const HELP: Table = "-h|--help";
 
-/// The switches of `run`, `create` and `exec` (`docker run --help`).
-fn docker_switches(sub: &str) -> &'static [&'static str] {
-    match sub {
-        "run" | "create" => &[
-            "-d",
-            "--detach",
-            "--disable-content-trust",
-            "--help",
-            "--init",
-            "-i",
-            "--interactive",
-            "--no-healthcheck",
-            "--oom-kill-disable",
-            "--privileged",
-            "-P",
-            "--publish-all",
-            "-q",
-            "--quiet",
-            "--read-only",
-            "--rm",
-            "--sig-proxy",
-            "-t",
-            "--tty",
-            "--use-api-socket",
-        ],
-        _ => &[
-            "-d",
-            "--detach",
-            "-i",
-            "--interactive",
-            "--privileged",
-            "-t",
-            "--tty",
-            "-h",
-            "--help",
-        ],
+const DOCKER_GLOBAL: Table = "--config= -c|--context= -D|--debug -H|--host= -l|--log-level= --tls \
+    --tlscacert= --tlscert= --tlskey= --tlsverify -v|--version";
+
+/// `podman --help`, without the options that run another program or load one
+/// (`--conmon`, `--runtime`, `--runtime-flag`, `--network-cmd-path`, `--hooks-dir`,
+/// `--cdi-spec-dir`), load further configuration (`--module`), write the output to a file
+/// (`--out`) or read the files of a remote connection (`--identity`, `--tls-*`).
+const PODMAN_GLOBAL: Table = "--cgroup-manager= --config= -c|--connection= --events-backend= \
+    --imagestore= --log-level= --network-config-dir= -r|--remote --root= --runroot= --ssh= \
+    --storage-driver= --storage-opt= --syslog --tmpdir= --transient-store --url= --volumepath= \
+    -v|--version";
+
+/// The global options of podman that may also follow the subcommand (and are in
+/// [`PODMAN_GLOBAL`]).
+const PODMAN_PERSISTENT: Table = "--cgroup-manager= --events-backend= --imagestore= --log-level= \
+    --network-config-dir= --root= --runroot= --storage-driver= --storage-opt= --syslog --tmpdir= \
+    --transient-store --volumepath=";
+
+/// The options of a docker or podman subcommand (by its canonical name), for the tool that
+/// was typed; `None` for a subcommand the tool doesn't have. Left out, so the command stays
+/// unknown: docker's `rm --link` (removes a link, not the container); podman's
+/// `--latest`, `--cidfile` and `--filter` where they pick the containers to act on (which
+/// ones is not known here), `--all` of `port` and `volume inspect`, options that read or
+/// write files this handler doesn't name (`--authfile`, `--cert-dir`, `--digestfile`,
+/// `--iidfile` of `commit`, signing keys, `--health-log-destination`, build volumes and
+/// SBOM outputs), `run --rootfs` (the image is a directory here), `run --replace` and
+/// `--rmi` (delete another container or the image), `login --get-login` (logs in to
+/// nothing) and `build --hooks-dir`, `--runtime-flag`, `--cw`, `--sbom-scanner-command`.
+fn options(tool: &str, sub: &str) -> Option<Table> {
+    Some(match (tool, sub) {
+        ("docker", "ps") => {
+            "-a|--all -f|--filter= --format= -n|--last= -l|--latest --no-trunc -q|--quiet \
+            -s|--size"
+        }
+        ("podman", "ps") => {
+            "-a|--all --external -f|--filter= --format= -n|--last= -l|--latest --no-trunc \
+            --noheading --ns -p|--pod -q|--quiet -s|--size --sort= --sync -w|--watch="
+        }
+        ("docker", "images") => {
+            "-a|--all --digests -f|--filter= --format= --no-trunc -q|--quiet --tree"
+        }
+        ("podman", "images") => {
+            "-a|--all --digests -f|--filter= --format= --history --no-trunc -n|--noheading \
+            -q|--quiet --sort="
+        }
+        ("docker", "network ls") => "-f|--filter= --format= --no-trunc -q|--quiet",
+        ("podman", "network ls") => "-f|--filter= --format= --no-trunc -n|--noheading -q|--quiet",
+        ("docker", "volume ls") => "-f|--filter= --format= -q|--quiet",
+        ("podman", "volume ls") => "-f|--filter= --format= -n|--noheading -q|--quiet",
+        ("docker", "context ls") => "--format= -q|--quiet",
+        ("podman", "context ls") => "-f|--format= -q|--quiet",
+        ("docker", "buildx ls") => "-D|--debug --format= --no-trunc",
+        (_, "top") => "",
+        ("docker", "logs") => "--details -f|--follow --since= -n|--tail= -t|--timestamps --until=",
+        ("podman", "logs") => {
+            "--color -f|--follow -n|--names --since= --tail= -t|--timestamps --until="
+        }
+        ("docker", "inspect") => "-f|--format= -s|--size --type=",
+        ("podman", "inspect") => "-f|--format= -s|--size -t|--type=",
+        ("docker", "image inspect") => "-f|--format= --platform=",
+        ("podman", "image inspect") => "-f|--format=",
+        (_, "container inspect") => "-f|--format= -s|--size",
+        ("docker", "network inspect") => "-f|--format= -v|--verbose",
+        ("podman", "network inspect") => "-f|--format=",
+        (_, "volume inspect") => "-f|--format=",
+        ("docker", "context inspect") => "-f|--format=",
+        ("podman", "context inspect") => "-f|--format= -q|--quiet",
+        ("docker", "stats") => "-a|--all --format= --no-stream --no-trunc",
+        ("podman", "stats") => {
+            "-a|--all --format= -i|--interval= --no-reset --no-stream --no-trunc"
+        }
+        (_, "info") => "-f|--format=",
+        (_, "system df") => "--format= -v|--verbose",
+        ("docker", "buildx du") => "--builder= -D|--debug --filter= --format= --verbose",
+        ("docker", "events") => "-f|--filter= --format= --since= --until=",
+        ("podman", "events") => "-f|--filter= --format= --no-trunc --since= --stream --until=",
+        (_, "port") => "",
+        ("docker", "diff") => "",
+        ("podman", "diff") => "--format=",
+        ("docker", "history") => "--format= -H|--human --no-trunc --platform= -q|--quiet",
+        ("podman", "history") => "--format= -H|--human --no-trunc -q|--quiet",
+        (_, "version") => "-f|--format=",
+        ("docker", "buildx version") => "-D|--debug",
+        ("podman", "buildx version") => "",
+        ("docker", "context show") => "",
+        (_, "context use") => "",
+        ("docker", "start") => "-a|--attach --detach-keys= -i|--interactive",
+        ("podman", "start") => "--all -a|--attach --detach-keys= -i|--interactive --sig-proxy",
+        ("docker", "stop") => "-s|--signal= -t|--timeout=",
+        ("podman", "stop") => "-a|--all -i|--ignore -t|--time=",
+        ("docker", "restart") => "-s|--signal= -t|--timeout=",
+        ("podman", "restart") => "-a|--all --running -t|--time=",
+        ("docker", "pause") => "",
+        ("podman", "pause") => "-a|--all",
+        ("docker", "unpause") => "",
+        ("podman", "unpause") => "-a|--all",
+        ("docker", "kill") => "-s|--signal=",
+        ("podman", "kill") => "-a|--all -s|--signal=",
+        ("docker", "wait") => "",
+        ("podman", "wait") => "--condition= --exit-first-match --ignore -i|--interval=",
+        (_, "attach") => "--detach-keys= --no-stdin --sig-proxy",
+        (_, "rename") => "",
+        ("docker", "commit") => "-a|--author= -c|--change= -m|--message= -p|--pause",
+        ("podman", "commit") => {
+            "-a|--author= -c|--change= -f|--format= --include-volumes -m|--message= -p|--pause \
+            -q|--quiet -s|--squash"
+        }
+        (_, "tag") => "",
+        ("docker", "login") => "-p|--password= --password-stdin -u|--username=",
+        ("podman", "login") => {
+            "-p|--password= --password-stdin --secret= --tls-verify -u|--username= -v|--verbose"
+        }
+        ("docker", "logout") => "",
+        ("podman", "logout") => "-a|--all",
+        ("docker", "network create") => {
+            "--attachable --aux-address= --config-from= --config-only -d|--driver= --gateway= \
+            --ingress --internal --ip-range= --ipam-driver= --ipam-opt= --ipv4 --ipv6 --label= \
+            -o|--opt= --scope= --subnet="
+        }
+        ("podman", "network create") => {
+            "--disable-dns --dns= -d|--driver= --gateway= --ignore --interface-name= --internal \
+            --ip-range= --ipam-driver= --ipv6 --label= -o|--opt= --route= --subnet="
+        }
+        ("docker", "volume create") => "-d|--driver= --label= -o|--opt=",
+        ("podman", "volume create") => "-d|--driver= --gid= --ignore -l|--label= -o|--opt= --uid=",
+        ("docker", "network connect") => {
+            "--alias= --driver-opt= --gw-priority= --ip= --ip6= --link= --link-local-ip="
+        }
+        ("podman", "network connect") => "--alias= --ip= --ip6= --mac-address=",
+        (_, "network disconnect") => "-f|--force",
+        ("docker", "rm") => "-f|--force -v|--volumes",
+        ("podman", "rm") => "-a|--all --depend -f|--force -i|--ignore -t|--time= -v|--volumes",
+        ("docker", "rmi") => "-f|--force --no-prune --platform=",
+        ("podman", "rmi") => "-a|--all -f|--force -i|--ignore --no-prune",
+        ("docker", "network rm") => "-f|--force",
+        ("podman", "network rm") => "-f|--force -t|--time=",
+        ("docker", "volume rm") => "-f|--force",
+        ("podman", "volume rm") => "-a|--all -f|--force -t|--time=",
+        ("docker", "system prune") => "-a|--all --filter= -f|--force --volumes",
+        ("podman", "system prune") => "-a|--all --build --external --filter= -f|--force --volumes",
+        ("docker", "image prune") => "-a|--all --filter= -f|--force",
+        ("podman", "image prune") => "-a|--all --build-cache --external --filter= -f|--force",
+        (_, "container prune") => "--filter= -f|--force",
+        (_, "network prune") => "--filter= -f|--force",
+        ("docker", "volume prune") => "-a|--all --filter= -f|--force",
+        ("podman", "volume prune") => "--filter= -f|--force",
+        ("docker", "builder prune") => {
+            "-a|--all --builder= -D|--debug --filter= -f|--force --max-used-space= \
+            --min-free-space= --reserved-space= --verbose"
+        }
+        ("docker", "pull") => "-a|--all-tags --disable-content-trust --platform= -q|--quiet",
+        ("podman", "pull") => {
+            "-a|--all-tags --arch= --creds= --disable-content-trust --os= --platform= --policy= \
+            -q|--quiet --retry= --retry-delay= --tls-verify --variant="
+        }
+        ("docker", "push") => "-a|--all-tags --disable-content-trust --platform= -q|--quiet",
+        ("podman", "push") => {
+            "--compress --compression-format= --compression-level= --creds= \
+            --disable-content-trust --encrypt-layer= --force-compression -f|--format= -q|--quiet \
+            --remove-signatures --retry= --retry-delay= --sign-by= --sign-by-sq-fingerprint= \
+            --tls-verify"
+        }
+        ("docker", "manifest inspect") => "--insecure -v|--verbose",
+        ("podman", "manifest inspect") => "--tls-verify",
+        ("docker", "imagetools inspect") => "--builder= -D|--debug --format= --raw",
+        ("docker", "search") => "-f|--filter= --format= --limit= --no-trunc",
+        ("podman", "search") => {
+            "--compatible --creds= -f|--filter= --format= --limit= --list-tags --no-trunc \
+            --tls-verify"
+        }
+        ("docker", "save") => "-o|--output= --platform=",
+        ("podman", "save") => {
+            "--compress --format= -m|--multi-image-archive -o|--output= -q|--quiet --uncompressed"
+        }
+        ("docker", "load") => "-i|--input= --platform= -q|--quiet",
+        ("podman", "load") => "-i|--input= -q|--quiet",
+        (_, "export") => "-o|--output=",
+        ("docker", "run") => {
+            "--add-host= --annotation= -a|--attach= --blkio-weight= --blkio-weight-device= \
+            --cap-add= --cap-drop= --cgroup-parent= --cgroupns= --cidfile= --cpu-period= \
+            --cpu-quota= --cpu-rt-period= --cpu-rt-runtime= -c|--cpu-shares= --cpus= \
+            --cpuset-cpus= --cpuset-mems= -d|--detach --detach-keys= --device= \
+            --device-cgroup-rule= --device-read-bps= --device-read-iops= --device-write-bps= \
+            --device-write-iops= --disable-content-trust --dns= --dns-option= --dns-search= \
+            --domainname= --entrypoint= -e|--env= --env-file= --expose= --gpus= --group-add= \
+            --health-cmd= --health-interval= --health-retries= --health-start-interval= \
+            --health-start-period= --health-timeout= -h|--hostname= --init -i|--interactive \
+            --ip= --ip6= --ipc= --isolation= --kernel-memory= -l|--label= --label-file= --link= \
+            --link-local-ip= --log-driver= --log-opt= --mac-address= -m|--memory= \
+            --memory-reservation= --memory-swap= --memory-swappiness= --mount= --name= \
+            --network= --network-alias= --no-healthcheck --oom-kill-disable --oom-score-adj= \
+            --pid= --pids-limit= --platform= --privileged -p|--publish= -P|--publish-all --pull= \
+            -q|--quiet --read-only --restart= --rm --runtime= --security-opt= --shm-size= \
+            --sig-proxy --stop-signal= --stop-timeout= --storage-opt= --sysctl= --tmpfs= \
+            -t|--tty --ulimit= --use-api-socket -u|--user= --userns= --uts= -v|--volume= \
+            --volume-driver= --volumes-from= -w|--workdir= --net= --net-alias= --dns-opt= \
+            --cpu-count= --cpu-percent= --io-maxbandwidth= --io-maxiops="
+        }
+        ("podman", "run") => {
+            "--add-host= --annotation= --arch= -a|--attach= --authfile= --blkio-weight= \
+            --blkio-weight-device= --cap-add= --cap-drop= --cert-dir= --cgroup-conf= \
+            --cgroup-parent= --cgroupns= --cgroups= --chrootdirs= --cidfile= --conmon-pidfile= \
+            --cpu-period= --cpu-quota= --cpu-rt-period= --cpu-rt-runtime= -c|--cpu-shares= \
+            --cpus= --cpuset-cpus= --cpuset-mems= --creds= --decryption-key= -d|--detach \
+            --detach-keys= --device= --device-cgroup-rule= --device-read-bps= \
+            --device-read-iops= --device-write-bps= --device-write-iops= --disable-content-trust \
+            --dns= --dns-option= --dns-search= --entrypoint= -e|--env= --env-file= --env-host \
+            --env-merge= --expose= --gidmap= --gpus= --group-add= --group-entry= --health-cmd= \
+            --health-interval= --health-max-log-count= --health-max-log-size= \
+            --health-on-failure= --health-retries= --health-start-period= --health-startup-cmd= \
+            --health-startup-interval= --health-startup-retries= --health-startup-success= \
+            --health-startup-timeout= --health-timeout= -h|--hostname= --hosts-file= --hostuser= \
+            --http-proxy --image-volume= --init --init-path= -i|--interactive --ip= --ip6= \
+            --ipc= -l|--label= --label-file= --log-driver= --log-opt= --mac-address= \
+            -m|--memory= --memory-reservation= --memory-swap= --memory-swappiness= --mount= \
+            --name= --network= --network-alias= --no-healthcheck --no-hostname --no-hosts \
+            --oom-kill-disable --oom-score-adj= --os= --passwd --passwd-entry= --personality= \
+            --pid= --pidfile= --pids-limit= --platform= --pod= --pod-id-file= --preserve-fd= \
+            --preserve-fds= --privileged -p|--publish= -P|--publish-all --pull= -q|--quiet \
+            --rdt-class= --read-only --read-only-tmpfs --requires= --restart= --retry= \
+            --retry-delay= --rm --sdnotify= --seccomp-policy= --secret= --security-opt= \
+            --shm-size= --shm-size-systemd= --sig-proxy --stop-signal= --stop-timeout= \
+            --subgidname= --subuidname= --sysctl= --systemd= --timeout= --tls-verify --tmpfs= \
+            -t|--tty --tz= --uidmap= --ulimit= --umask= --unsetenv= --unsetenv-all -u|--user= \
+            --userns= --uts= --variant= -v|--volume= --volumes-from= -w|--workdir= --net= \
+            --dns-opt= --kernel-memory="
+        }
+        ("docker", "create") => {
+            "--add-host= --annotation= -a|--attach= --blkio-weight= --blkio-weight-device= \
+            --cap-add= --cap-drop= --cgroup-parent= --cgroupns= --cidfile= --cpu-period= \
+            --cpu-quota= --cpu-rt-period= --cpu-rt-runtime= -c|--cpu-shares= --cpus= \
+            --cpuset-cpus= --cpuset-mems= --device= --device-cgroup-rule= --device-read-bps= \
+            --device-read-iops= --device-write-bps= --device-write-iops= --disable-content-trust \
+            --dns= --dns-option= --dns-search= --domainname= --entrypoint= -e|--env= --env-file= \
+            --expose= --gpus= --group-add= --health-cmd= --health-interval= --health-retries= \
+            --health-start-interval= --health-start-period= --health-timeout= -h|--hostname= \
+            --init -i|--interactive --ip= --ip6= --ipc= --isolation= --kernel-memory= \
+            -l|--label= --label-file= --link= --link-local-ip= --log-driver= --log-opt= \
+            --mac-address= -m|--memory= --memory-reservation= --memory-swap= \
+            --memory-swappiness= --mount= --name= --network= --network-alias= --no-healthcheck \
+            --oom-kill-disable --oom-score-adj= --pid= --pids-limit= --platform= --privileged \
+            -p|--publish= -P|--publish-all --pull= -q|--quiet --read-only --restart= --rm \
+            --runtime= --security-opt= --shm-size= --stop-signal= --stop-timeout= --storage-opt= \
+            --sysctl= --tmpfs= -t|--tty --ulimit= --use-api-socket -u|--user= --userns= --uts= \
+            -v|--volume= --volume-driver= --volumes-from= -w|--workdir= --net= --net-alias= \
+            --dns-opt= --cpu-count= --cpu-percent= --io-maxbandwidth= --io-maxiops="
+        }
+        ("podman", "create") => {
+            "--add-host= --annotation= --arch= -a|--attach= --authfile= --blkio-weight= \
+            --blkio-weight-device= --cap-add= --cap-drop= --cert-dir= --cgroup-conf= \
+            --cgroup-parent= --cgroupns= --cgroups= --chrootdirs= --cidfile= --conmon-pidfile= \
+            --cpu-period= --cpu-quota= --cpu-rt-period= --cpu-rt-runtime= -c|--cpu-shares= \
+            --cpus= --cpuset-cpus= --cpuset-mems= --creds= --decryption-key= --device= \
+            --device-cgroup-rule= --device-read-bps= --device-read-iops= --device-write-bps= \
+            --device-write-iops= --disable-content-trust --dns= --dns-option= --dns-search= \
+            --entrypoint= -e|--env= --env-file= --env-host --env-merge= --expose= --gidmap= \
+            --gpus= --group-add= --group-entry= --health-cmd= --health-interval= \
+            --health-max-log-count= --health-max-log-size= --health-on-failure= \
+            --health-retries= --health-start-period= --health-startup-cmd= \
+            --health-startup-interval= --health-startup-retries= --health-startup-success= \
+            --health-startup-timeout= --health-timeout= -h|--hostname= --hosts-file= --hostuser= \
+            --http-proxy --image-volume= --init --init-ctr= --init-path= -i|--interactive --ip= \
+            --ip6= --ipc= -l|--label= --label-file= --log-driver= --log-opt= --mac-address= \
+            -m|--memory= --memory-reservation= --memory-swap= --memory-swappiness= --mount= \
+            --name= --network= --network-alias= --no-healthcheck --no-hostname --no-hosts \
+            --oom-kill-disable --oom-score-adj= --os= --passwd-entry= --personality= --pid= \
+            --pidfile= --pids-limit= --platform= --pod= --pod-id-file= --privileged \
+            -p|--publish= -P|--publish-all --pull= -q|--quiet --rdt-class= --read-only \
+            --read-only-tmpfs --requires= --restart= --retry= --retry-delay= --rm --sdnotify= \
+            --seccomp-policy= --secret= --security-opt= --shm-size= --shm-size-systemd= \
+            --stop-signal= --stop-timeout= --subgidname= --subuidname= --sysctl= --systemd= \
+            --timeout= --tls-verify --tmpfs= -t|--tty --tz= --uidmap= --ulimit= --umask= \
+            --unsetenv= --unsetenv-all -u|--user= --userns= --uts= --variant= -v|--volume= \
+            --volumes-from= -w|--workdir= --net= --dns-opt= --kernel-memory="
+        }
+        ("docker", "exec") => {
+            "-d|--detach --detach-keys= -e|--env= --env-file= -i|--interactive --privileged \
+            -t|--tty -u|--user= -w|--workdir="
+        }
+        ("podman", "exec") => {
+            "-d|--detach --detach-keys= -e|--env= --env-file= -i|--interactive --preserve-fd= \
+            --preserve-fds= --privileged -t|--tty -u|--user= -w|--workdir="
+        }
+        ("docker", "build") => {
+            "--add-host= --allow= --annotation= --attest= --build-arg= --build-context= \
+            --builder= --cache-from= --cache-to= --call= --cgroup-parent= --check -D|--debug \
+            -f|--file= --iidfile= --label= --load --metadata-file= --network= --no-cache \
+            --no-cache-filter= -o|--output= --platform= --progress= --provenance= --pull --push \
+            -q|--quiet --sbom= --secret= --shm-size= --ssh= -t|--tag= --target= --ulimit="
+        }
+        ("podman", "build") => {
+            "--add-host= --all-platforms --annotation= --arch= --authfile= --build-arg= \
+            --build-arg-file= --build-context= --cache-from= --cache-to= --cache-ttl= --cap-add= \
+            --cap-drop= --cert-dir= --cgroup-parent= --cgroupns= --compat-volumes --compress \
+            --cpp-flag= --cpu-period= --cpu-quota= -c|--cpu-shares= --cpuset-cpus= \
+            --cpuset-mems= --created-annotation --creds= --decryption-key= --device= \
+            -D|--disable-compression --disable-content-trust --dns= --dns-option= --dns-search= \
+            --env= -f|--file= --force-rm --format= --from= --group-add= --http-proxy \
+            --identity-label --ignorefile= --iidfile= --inherit-annotations --inherit-labels \
+            --ipc= --isolation= --jobs= --label= --layer-label= --layers --logfile= --logsplit \
+            --manifest= -m|--memory= --memory-swap= --network= --no-cache --no-hostname \
+            --no-hosts --omit-history --os= --os-feature= --os-version= -o|--output= --pid= \
+            --platform= --pull? -q|--quiet --retry= --retry-delay= --rewrite-timestamp --rm \
+            --secret= --security-opt= --shm-size= --sign-by= --skip-unused-stages \
+            --source-date-epoch= --squash --squash-all --ssh= --stdin -t|--tag= --target= \
+            --timestamp= --tls-verify --ulimit= --unsetannotation= --unsetenv= --unsetlabel= \
+            --userns= --userns-gid-map= --userns-gid-map-group= --userns-uid-map= \
+            --userns-uid-map-user= --uts= --variant="
+        }
+        ("docker", "legacy build") => {
+            "--add-host= --build-arg= --cache-from= --cgroup-parent= --compress --cpu-period= \
+            --cpu-quota= -c|--cpu-shares= --cpuset-cpus= --cpuset-mems= --disable-content-trust \
+            -f|--file= --force-rm --iidfile= --isolation= --label= -m|--memory= --memory-swap= \
+            --network= --no-cache --platform= --pull -q|--quiet --rm --security-opt= --shm-size= \
+            -t|--tag= --target= --ulimit="
+        }
+        ("docker", "cp") => "-a|--archive -L|--follow-link -q|--quiet",
+        ("podman", "cp") => "-a|--archive --overwrite",
+        _ => return None,
+    })
+}
+
+/// The options of a Compose subcommand (`docker compose <sub> --help`, and the hidden
+/// ones Compose still accepts).
+fn compose_options(sub: &str) -> Option<Table> {
+    Some(match sub {
+        "up" => {
+            "--abort-on-container-exit --abort-on-container-failure --always-recreate-deps \
+            --attach= --attach-dependencies --build -d|--detach --dry-run --exit-code-from= \
+            --force-recreate --menu --no-attach= --no-build --no-color --no-deps --no-log-prefix \
+            --no-recreate --no-start --pull= --quiet-build --quiet-pull --remove-orphans \
+            -V|--renew-anon-volumes --scale= -t|--timeout= --timestamps --wait --wait-timeout= \
+            -w|--watch -y|--yes"
+        }
+        "down" => "--dry-run --remove-orphans --rmi= -t|--timeout= -v|--volumes",
+        "ps" => {
+            "-a|--all --dry-run --filter= --format= --no-trunc --orphans -q|--quiet --services \
+            --status="
+        }
+        "logs" => {
+            "--dry-run -f|--follow --index= --no-color --no-log-prefix --since= -n|--tail= \
+            -t|--timestamps --until="
+        }
+        "build" => {
+            "--build-arg= --builder= --check --dry-run -m|--memory= --no-cache --print \
+            --provenance= --pull --push -q|--quiet --sbom= --ssh= --with-dependencies --compress \
+            --force-rm --no-rm --parallel --progress="
+        }
+        "exec" => {
+            "-d|--detach --dry-run -e|--env= --index= -T|--no-TTY|--no-tty --privileged \
+            -u|--user= -w|--workdir= -i|--interactive -t|--tty"
+        }
+        "run" => {
+            "--build --cap-add= --cap-drop= -d|--detach --dry-run --entrypoint= -e|--env= \
+            --env-from-file= -i|--interactive -l|--label= --name= -T|--no-TTY --no-deps \
+            -p|--publish= --pull= -q|--quiet --quiet-build --quiet-pull --remove-orphans --rm \
+            -P|--service-ports --use-aliases -u|--user= -v|--volume= -w|--workdir= -t|--tty"
+        }
+        "restart" => "--dry-run --no-deps -t|--timeout=",
+        "pull" => {
+            "--dry-run --ignore-buildable --ignore-pull-failures --include-deps --policy= \
+            -q|--quiet --parallel --no-parallel"
+        }
+        "push" => "--dry-run --ignore-push-failures --include-deps -q|--quiet",
+        "start" => "--dry-run",
+        "stop" => "--dry-run -t|--timeout=",
+        "rm" => "--dry-run -f|--force -s|--stop -v|--volumes -a|--all",
+        "config" => {
+            "--dry-run --environment --format= --hash= --images --lock-image-digests --models \
+            --networks --no-consistency --no-env-resolution --no-interpolate --no-normalize \
+            --no-path-resolution -o|--output= --profiles -q|--quiet --resolve-image-digests \
+            --services --variables --volumes"
+        }
+        "ls" => "-a|--all --dry-run --filter= --format= -q|--quiet",
+        "images" => "--dry-run --format= -q|--quiet",
+        "top" => "--dry-run",
+        "kill" => "--dry-run --remove-orphans -s|--signal=",
+        "create" => {
+            "--build --dry-run --force-recreate --no-build --no-recreate --pull= --quiet-pull \
+            --remove-orphans --scale= -y|--yes"
+        }
+        "cp" => "--all -a|--archive --dry-run -L|--follow-link --index=",
+        "version" => "--dry-run -f|--format= --short",
+        "pause" => "--dry-run",
+        "unpause" => "--dry-run",
+        "port" => "--dry-run --index= --protocol=",
+        "events" => "--dry-run --json --since= --until=",
+        _ => return None,
+    })
+}
+
+/// `docker compose --help` and its hidden options.
+const COMPOSE_GLOBAL: Table = "--all-resources --ansi= --compatibility --dry-run --env-file= \
+    -f|--file= --parallel= --profile= --progress= --project-directory= -p|--project-name= \
+    -v|--version --no-ansi --verbose --workdir=";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Switch,
+    Value,
+    /// A value only when attached with `=`.
+    Optional,
+}
+
+/// An option in the tables: its canonical name (the long one) and kind.
+fn lookup(tables: &[Table], name: &str) -> Option<(&'static str, Kind)> {
+    tables
+        .iter()
+        .flat_map(|t| t.split_ascii_whitespace())
+        .find_map(|entry| {
+            let (names, kind) = if let Some(n) = entry.strip_suffix('=') {
+                (n, Kind::Value)
+            } else if let Some(n) = entry.strip_suffix('?') {
+                (n, Kind::Optional)
+            } else {
+                (entry, Kind::Switch)
+            };
+            let canonical = names.rsplit('|').next().unwrap_or(names);
+            names
+                .split('|')
+                .any(|n| n == name)
+                .then_some((canonical, kind))
+        })
+}
+
+/// A boolean as Go's `strconv.ParseBool` reads it.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
+        "0" | "f" | "F" | "FALSE" | "false" | "False" => Some(false),
+        _ => None,
     }
 }
 
-const COMPOSE_RUN_SWITCHES: &[&str] = &[
-    "--build",
-    "-d",
-    "--detach",
-    "--dry-run",
-    "-i",
-    "--interactive",
-    "-T",
-    "--no-TTY",
-    "--no-deps",
-    "-q",
-    "--quiet",
-    "--quiet-build",
-    "--quiet-pull",
-    "--remove-orphans",
-    "--rm",
-    "-P",
-    "--service-ports",
-    "--use-aliases",
-    "-h",
-    "--help",
-];
+/// The flag a switch given as false (`--force=false`) leaves: `--force=false`, so that a
+/// switch on by default can be asked for being off.
+fn off(name: &str) -> String {
+    format!("{name}=false")
+}
 
-const COMPOSE_EXEC_SWITCHES: &[&str] = &[
-    "-d",
-    "--detach",
-    "--dry-run",
-    "-T",
-    "--no-tty",
-    "--privileged",
-    "-h",
-    "--help",
-];
+/// `--force=true` / `--force=false`: the last one given counts.
+fn set_switch(flags: &mut Vec<(String, Option<Word>)>, name: &str, value: &str) -> Option<()> {
+    let on = parse_bool(value)?;
+    let negated = off(name);
+    flags.retain(|(f, _)| f != name && *f != negated);
+    flags.push((if on { name.to_string() } else { negated }, None));
+    Some(())
+}
 
-const COMPOSE_VALUE: &[&str] = &[
-    "--ansi",
-    "--env-file",
-    "-f",
-    "--file",
-    "--parallel",
-    "--profile",
-    "--progress",
-    "--project-directory",
-    "-p",
-    "--project-name",
-];
-
-const RUN_VALUE: &[&str] = &[
-    "--add-host",
-    "--annotation",
-    "-a",
-    "--attach",
-    "--blkio-weight",
-    "--blkio-weight-device",
-    "--cap-add",
-    "--cap-drop",
-    "--cgroup-parent",
-    "--cgroupns",
-    "--cidfile",
-    "--cpu-period",
-    "--cpu-quota",
-    "--cpu-rt-period",
-    "--cpu-rt-runtime",
-    "-c",
-    "--cpu-shares",
-    "--cpus",
-    "--cpuset-cpus",
-    "--cpuset-mems",
-    "--detach-keys",
-    "--device",
-    "--device-cgroup-rule",
-    "--device-read-bps",
-    "--device-read-iops",
-    "--device-write-bps",
-    "--device-write-iops",
-    "--dns",
-    "--dns-option",
-    "--dns-search",
-    "--domainname",
-    "--entrypoint",
-    "-e",
-    "--env",
-    "--env-file",
-    "--expose",
-    "--gpus",
-    "--group-add",
-    "--health-cmd",
-    "--health-interval",
-    "--health-retries",
-    "--health-start-interval",
-    "--health-start-period",
-    "--health-timeout",
-    "-h",
-    "--hostname",
-    "--ip",
-    "--ip6",
-    "--ipc",
-    "--isolation",
-    "--kernel-memory",
-    "-l",
-    "--label",
-    "--label-file",
-    "--link",
-    "--link-local-ip",
-    "--log-driver",
-    "--log-opt",
-    "--mac-address",
-    "-m",
-    "--memory",
-    "--memory-reservation",
-    "--memory-swap",
-    "--memory-swappiness",
-    "--mount",
-    "--name",
-    "--network",
-    "--network-alias",
-    "--oom-score-adj",
-    "--pid",
-    "--pids-limit",
-    "--platform",
-    "-p",
-    "--publish",
-    "--pull",
-    "--restart",
-    "--runtime",
-    "--security-opt",
-    "--shm-size",
-    "--stop-signal",
-    "--stop-timeout",
-    "--storage-opt",
-    "--sysctl",
-    "--tmpfs",
-    "--ulimit",
-    "-u",
-    "--user",
-    "--userns",
-    "--uts",
-    "-v",
-    "--volume",
-    "--volume-driver",
-    "--volumes-from",
-    "-w",
-    "--workdir",
-    // Hidden aliases and Windows-only options (docker/cli `opts.go`).
-    "--net",
-    "--net-alias",
-    "--dns-opt",
-    "--cpu-count",
-    "--cpu-percent",
-    "--io-maxbandwidth",
-    "--io-maxiops",
-];
-
-const EXEC_VALUE: &[&str] = &[
-    "--detach-keys",
-    "-e",
-    "--env",
-    "--env-file",
-    "-u",
-    "--user",
-    "-w",
-    "--workdir",
-];
-
-const BUILD_VALUE: &[&str] = &[
-    "--add-host",
-    "--allow",
-    "--annotation",
-    "--attest",
-    "--build-arg",
-    "--build-context",
-    "--builder",
-    "--cache-from",
-    "--cache-to",
-    "--call",
-    "--cgroup-parent",
-    "-f",
-    "--file",
-    "--iidfile",
-    "--label",
-    "--metadata-file",
-    "--network",
-    "--no-cache-filter",
-    "-o",
-    "--output",
-    "--platform",
-    "--progress",
-    "--provenance",
-    "--sbom",
-    "--secret",
-    "--shm-size",
-    "--ssh",
-    "-t",
-    "--tag",
-    "--target",
-    "--ulimit",
-];
-
-const COMPOSE_RUN_VALUE: &[&str] = &[
-    "--cap-add",
-    "--cap-drop",
-    "--entrypoint",
-    "-e",
-    "--env",
-    "--env-from-file",
-    "-l",
-    "--label",
-    "--name",
-    "-p",
-    "--publish",
-    "--pull",
-    "-u",
-    "--user",
-    "-v",
-    "--volume",
-    "-w",
-    "--workdir",
-];
-
-const COMPOSE_EXEC_VALUE: &[&str] = &["-e", "--env", "--index", "-u", "--user", "-w", "--workdir"];
-
-/// The value options of a docker subcommand (by its canonical name).
-fn docker_table(sub: &str) -> &'static [&'static str] {
-    match sub {
-        "run" | "create" => RUN_VALUE,
-        "exec" => EXEC_VALUE,
-        "build" => BUILD_VALUE,
-        "ps" => &["-f", "--filter", "--format", "-n", "--last"],
-        "images" | "network ls" | "volume ls" | "context ls" => &["-f", "--filter", "--format"],
-        "logs" => &["--since", "-n", "--tail", "--until"],
-        "inspect" => &["-f", "--format", "--type"],
-        "image inspect" | "container inspect" | "network inspect" | "volume inspect" | "info"
-        | "version" | "context inspect" => &["-f", "--format"],
-        "stats" | "system df" => &["--format"],
-        "manifest inspect" => &["--builder", "--format"],
-        "events" => &["-f", "--filter", "--format", "--since", "--until"],
-        "history" => &["--format", "--platform"],
-        "kill" => &["-s", "--signal"],
-        "stop" | "restart" => &["-s", "--signal", "-t", "--timeout"],
-        "start" | "attach" => &["--detach-keys"],
-        "rmi" | "pull" | "push" => &["--platform"],
-        "save" => &["-o", "--output", "--platform"],
-        "load" => &["-i", "--input", "--platform"],
-        "export" => &["-o", "--output"],
-        "commit" => &["-a", "--author", "-c", "--change", "-m", "--message"],
-        "login" => &["-p", "--password", "-u", "--username"],
-        "search" => &["-f", "--filter", "--format", "--limit"],
-        "network create" => &[
-            "--aux-address",
-            "--config-from",
-            "-d",
-            "--driver",
-            "--gateway",
-            "--ip-range",
-            "--ipam-driver",
-            "--ipam-opt",
-            "--label",
-            "-o",
-            "--opt",
-            "--scope",
-            "--subnet",
-        ],
-        "network connect" => &[
-            "--alias",
-            "--driver-opt",
-            "--gw-priority",
-            "--ip",
-            "--ip6",
-            "--link",
-            "--link-local-ip",
-        ],
-        "volume create" => &["-d", "--driver", "--label", "-o", "--opt"],
-        "system prune" | "image prune" | "container prune" | "network prune" | "volume prune" => {
-            &["--filter"]
+/// Reads options as docker, podman and Compose do (Go's pflag): `-abc` clusters,
+/// `-n5` / `-n=5` / `-n 5`, `--name=v` / `--name v`, `--force=false`, `--`. Every option
+/// must be in `tables`; flags are stored by their canonical (long) name. `interspersed`:
+/// options may follow operands; otherwise the first operand ends them and is returned with
+/// everything after it (`run IMAGE CMD…`, `exec CONTAINER CMD…`). `None` for an unknown
+/// option, a missing value or a switch whose value is no boolean.
+fn pflag<'a>(
+    words: &'a [Word],
+    tables: &[Table],
+    interspersed: bool,
+) -> Option<(Args<'a>, &'a [Word])> {
+    let mut flags: Vec<(String, Option<Word>)> = Vec::new();
+    let mut operands: Vec<&'a Word> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let t = w.text.as_str();
+        if t == "--" {
+            let rest = words.get(i + 1..).unwrap_or_default();
+            if interspersed {
+                operands.extend(rest);
+                break;
+            }
+            return Some((Args { flags, operands }, rest));
         }
-        "builder prune" => &[
-            "--builder",
-            "--filter",
-            "--max-used-space",
-            "--min-free-space",
-            "--reserved-space",
-            "--keep-storage",
-        ],
-        _ => &[],
+        if t == "-" || !t.starts_with('-') {
+            if !interspersed {
+                return Some((Args { flags, operands }, &words[i..]));
+            }
+            operands.push(w);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let (canonical, kind) = lookup(tables, &format!("--{name}"))?;
+            match (kind, value) {
+                (Kind::Switch, Some(v)) => set_switch(&mut flags, canonical, v)?,
+                (Kind::Switch | Kind::Optional, None) => flags.push((canonical.into(), None)),
+                (_, Some(v)) => flags.push((canonical.into(), Some(sub_word(w, v)))),
+                (Kind::Value, None) => {
+                    flags.push((canonical.into(), Some(words.get(i)?.clone())));
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let cluster = &t[1..];
+        for (pos, c) in cluster.char_indices() {
+            let (canonical, kind) = lookup(tables, &format!("-{c}"))?;
+            let rest = &cluster[pos + c.len_utf8()..];
+            // `-f=v`: the value after `=` (not with nothing after it).
+            let attached = rest.strip_prefix('=').filter(|v| !v.is_empty());
+            match (kind, attached) {
+                (Kind::Switch, Some(v)) => {
+                    set_switch(&mut flags, canonical, v)?;
+                    break;
+                }
+                (Kind::Switch | Kind::Optional, None) => flags.push((canonical.into(), None)),
+                (_, Some(v)) => {
+                    flags.push((canonical.into(), Some(sub_word(w, v))));
+                    break;
+                }
+                (Kind::Value, None) => {
+                    let value = if rest.is_empty() {
+                        i += 1;
+                        words.get(i - 1)?.clone()
+                    } else {
+                        sub_word(w, rest)
+                    };
+                    flags.push((canonical.into(), Some(value)));
+                    break;
+                }
+            }
+        }
     }
+    Some((Args { flags, operands }, &[]))
 }
 
 /// `docker container ls` → `ps`, `docker image rm` → `rmi`: the canonical subcommand and
-/// the words it consumed.
-fn resolve(words: &[Word]) -> Option<(&'static str, usize)> {
+/// the words it consumed. podman's `builder prune` and `buildx prune` are its
+/// `image prune`.
+fn resolve(tool: &str, words: &[Word]) -> Option<(&'static str, usize)> {
     let first = words.first()?.text.as_str();
     let second = words.get(1).map(|w| w.text.as_str());
     let two = |name: &'static str| Some((name, 2));
@@ -436,13 +620,14 @@ fn resolve(words: &[Word]) -> Option<(&'static str, usize)> {
         ("system", Some("info")) => two("info"),
         ("system", Some("prune")) => two("system prune"),
         ("builder", Some("build")) | ("buildx", Some("build" | "b")) => two("build"),
+        ("builder" | "buildx", Some("prune")) if tool == "podman" => two("image prune"),
         ("builder" | "buildx", Some("prune")) => two("builder prune"),
         ("buildx", Some("version")) => two("buildx version"),
         ("buildx", Some("ls")) => two("buildx ls"),
         ("buildx", Some("du")) => two("buildx du"),
         ("manifest", Some("inspect")) => two("manifest inspect"),
         ("buildx", Some("imagetools")) if words.get(2).is_some_and(|w| w.text == "inspect") => {
-            Some(("manifest inspect", 3))
+            Some(("imagetools inspect", 3))
         }
         ("context", Some("ls" | "list")) => two("context ls"),
         ("context", Some("show")) => two("context show"),
@@ -467,13 +652,6 @@ fn top_level(s: &str) -> Option<&'static str> {
         "pause", "unpause", "rename", "wait", "attach", "commit", "search",
     ];
     TOP.iter().copied().find(|t| *t == s)
-}
-
-/// `--help`, or `-h` where it isn't an option of the subcommand.
-fn asks_help(a: &Args, table: &[&str]) -> bool {
-    a.flags
-        .iter()
-        .any(|(f, _)| f == "--help" || (f == "-h" && !table.contains(&"-h")))
 }
 
 /// "the container `web`", "the containers `web` and `db`".
@@ -561,36 +739,39 @@ fn joined(words: &[Word]) -> String {
 
 fn docker(mut d: D) -> Option<Operation> {
     let cx = d.cx;
-    let (globals, rest) = split_known(cx.args, GLOBAL_VALUE, GLOBAL_SWITCHES)?;
-    let g = Args::parse(globals, GLOBAL_VALUE);
-    if asks_help(&g, &[]) {
+    let podman = d.tool == "podman";
+    let global = if podman { PODMAN_GLOBAL } else { DOCKER_GLOBAL };
+    let (g, rest) = pflag(cx.args, &[global, HELP], false)?;
+    if g.has(&["--help"]) {
         return Some(help_op(d.tool));
     }
     if rest.is_empty() {
-        return g.has(&["-v", "--version"]).then(|| version_op(d.tool));
+        return g.has(&["--version"]).then(|| version_op(d.tool));
     }
-    d.remote |= g.has(&["-H", "--host", "-c", "--context"]);
+    d.remote |= g.has(&["--host", "--context", "--remote", "--url", "--connection"]);
     if rest[0].text == "compose" {
         return compose(d, &rest[1..]);
     }
-    let (sub, used) = resolve(rest)?;
+    let (sub, used) = resolve(d.tool, rest)?;
     let args = &rest[used..];
     let typed: Vec<&str> = std::iter::once(d.tool)
         .chain(rest[..used].iter().map(|w| w.text.as_str()))
         .collect();
     let typed = typed.join(" ");
-    let table = docker_table(sub);
-    // run/create/exec: options end at the image or container (the rest is the command's).
-    let interspersed = !matches!(sub, "run" | "create" | "exec");
-    // Their options must all be known: one with a value missing from the table would
-    // make that value the image.
-    let (opts, after) = if interspersed {
-        (args, &[][..])
-    } else {
-        split_known(args, table, docker_switches(sub))?
+    let table = match sub {
+        "build" if !podman && legacy_builder(cx)? => options(d.tool, "legacy build")?,
+        _ => options(d.tool, sub)?,
     };
-    let a = Args::parse(opts, table);
-    if asks_help(&a, table) {
+    let tables: &[Table] = if podman {
+        &[table, PODMAN_PERSISTENT, HELP]
+    } else {
+        &[table, HELP]
+    };
+    // run/create/exec: options end at the image or container (the rest is the command's);
+    // so do those of top (the rest are options of ps).
+    let interspersed = !matches!(sub, "run" | "create" | "exec" | "top");
+    let (mut a, after) = pflag(args, tables, interspersed)?;
+    if a.has(&["--help"]) {
         return Some(help_op(&typed));
     }
     let short = format!("{} {sub}", d.tool);
@@ -599,7 +780,29 @@ fn docker(mut d: D) -> Option<Operation> {
         "exec" => exec(&d, &a, after, &short, "the container"),
         "build" => build(&d, &a, &short),
         "cp" => cp(&d, &a, "the container", &short),
-        _ => simple(&d, sub, &a, &short),
+        _ => {
+            a.operands.extend(after.first());
+            simple(&d, sub, &a, &short)
+        }
+    }
+}
+
+/// `DOCKER_BUILDKIT=0 docker build`: the legacy builder, with options of its own. `None`
+/// when the value is only known at runtime, or no boolean.
+fn legacy_builder(cx: &Cx) -> Option<bool> {
+    let Some(a) = cx
+        .cmd
+        .env
+        .iter()
+        .rev()
+        .find(|a| a.name == "DOCKER_BUILDKIT")
+    else {
+        return Some(false);
+    };
+    match &a.value {
+        Some(v) if !v.dynamic => parse_bool(&v.text).map(|on| !on),
+        Some(_) => None,
+        None => Some(false),
     }
 }
 
@@ -634,7 +837,23 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             what
         }
     };
-    let containers = || named("container", ops);
+    let podman = d.tool == "podman";
+    // podman's `--all` of the commands that change containers: every container.
+    let all = podman
+        && matches!(
+            sub,
+            "start" | "stop" | "restart" | "pause" | "unpause" | "kill" | "rm"
+        )
+        && a.has(&["--all"]);
+    let containers = || {
+        if all {
+            "all containers".to_string()
+        } else {
+            named("container", ops)
+        }
+    };
+    // "it" / "them": the operands, or all of them.
+    let them = || if ops.len() == 1 && !all { "it" } else { "them" };
     let first = || ops.first().map(|w| q(&w.text));
     match sub {
         "ps" => {
@@ -718,6 +937,10 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             "show the port mappings of {}",
             named("container", &ops[..1])
         )),
+        // podman's diff takes a container or an image.
+        "diff" if ops.len() == 1 && podman => {
+            read(format!("show the changed files of {}", first()?))
+        }
         "diff" if ops.len() == 1 => read(format!("show the changed files of {}", containers())),
         "history" if ops.len() == 1 => read(format!("show the layers of {}", named("image", ops))),
         "version" => Some(version_op(d.tool)),
@@ -730,14 +953,22 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
         "context use" if ops.len() == 1 => {
             other(format!("switch to the {brand} context {}", first()?))
         }
-        "start" | "stop" | "restart" | "pause" | "unpause" if !ops.is_empty() => {
+        "start" | "stop" | "restart" | "pause" | "unpause" if !ops.is_empty() || all => {
             other(format!("{sub} {}", containers()))
         }
-        "kill" if !ops.is_empty() => {
+        "kill" if !ops.is_empty() || all => {
             let verb = signal_verb(a);
             other(format!("{verb} {}", containers()))
         }
-        "wait" if !ops.is_empty() => other(format!("wait for {} to stop", containers())),
+        "wait" if !ops.is_empty() => {
+            let state = a.values(&["--condition"]);
+            if state.is_empty() {
+                other(format!("wait for {} to stop", containers()))
+            } else {
+                let states = list(state.iter().map(|w| q(&w.text)).collect());
+                other(format!("wait for {} to be {states}", containers()))
+            }
+        }
         "attach" if ops.len() == 1 => other(format!("attach to {}", containers())),
         "rename" if ops.len() == 2 => other(format!(
             "rename the container {} to {}",
@@ -755,6 +986,7 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             q(&ops[0].text),
             q(&ops[1].text)
         )),
+        "logout" if a.has(&["--all"]) => other("log out of all registries".into()),
         "login" | "logout" => {
             let place = match ops.first() {
                 Some(server) => server.text.clone(),
@@ -784,10 +1016,13 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
                 q(&ops[0].text)
             ))
         }
-        "rm" if !ops.is_empty() => {
+        "rm" if !ops.is_empty() || all => {
             let mut phrase = format!("delete {}", containers());
+            if a.has(&["--depend"]) {
+                phrase.push_str(&format!(" and the containers that depend on {}", them()));
+            }
             if a.has(&["-v", "--volumes"]) {
-                let its = if ops.len() == 1 { "its" } else { "their" };
+                let its = if them() == "it" { "its" } else { "their" };
                 phrase.push_str(&format!(" and {its} anonymous volumes"));
             }
             if a.has(&["-f", "--force"]) {
@@ -795,10 +1030,37 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             }
             delete(phrase)
         }
+        "rmi" if podman && a.has(&["--all"]) => delete("delete all images".into()),
         "rmi" if !ops.is_empty() => delete(format!("delete {}", named("image", ops))),
+        "volume rm" if podman && a.has(&["--all"]) => delete("delete all Podman volumes".into()),
         "network rm" | "volume rm" if !ops.is_empty() => {
             let noun = sub.split(' ').next().unwrap_or(sub);
-            delete(format!("delete {}", named(&format!("{brand} {noun}"), ops)))
+            let mut phrase = format!("delete {}", named(&format!("{brand} {noun}"), ops));
+            // podman's `-f` deletes the containers that use them first (docker's only
+            // ignores missing ones).
+            if podman && a.has(&["--force"]) {
+                phrase.push_str(&format!(" and the containers that use {}", them()));
+            }
+            delete(phrase)
+        }
+        "system prune" if podman => {
+            let mut what = vec![
+                "stopped containers",
+                "unused pods",
+                "unused networks",
+                if a.has(&["--all"]) {
+                    "unused images"
+                } else {
+                    "dangling images"
+                },
+            ];
+            if a.has(&["--build"]) {
+                what.push("build containers");
+            }
+            if a.has(&["--volumes"]) {
+                what.push("unused volumes");
+            }
+            delete(format!("delete unused Podman data ({})", what.join(", ")))
         }
         "system prune" => {
             let images = if a.has(&["-a", "--all"]) {
@@ -841,7 +1103,7 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             };
             Some(op(category, &format!("{sub} {what}"), short))
         }
-        "manifest inspect" if ops.len() == 1 => Some(shown(
+        "manifest inspect" | "imagetools inspect" if ops.len() == 1 => Some(shown(
             Category::Fetch,
             format!(
                 "show the manifest of {} from its registry",
@@ -849,11 +1111,19 @@ fn simple(d: &D, sub: &str, a: &Args, short: &str) -> Option<Operation> {
             ),
             short,
         )),
-        "search" if ops.len() == 1 => Some(shown(
-            Category::Fetch,
-            format!("search Docker Hub for {}", first()?),
-            short,
-        )),
+        "search" if ops.len() == 1 => {
+            // podman searches the registries it is configured with.
+            let place = if podman {
+                "the image registries"
+            } else {
+                "Docker Hub"
+            };
+            Some(shown(
+                Category::Fetch,
+                format!("search {place} for {}", first()?),
+                short,
+            ))
+        }
         "save" if !ops.is_empty() => {
             let images = named("image", ops);
             match a.value(&["-o", "--output"]) {
@@ -973,8 +1243,22 @@ fn run(d: &D, sub: &str, a: &Args, after: &[Word], short: &str) -> Option<Operat
         command.push(e.clone());
     }
     command.extend(after[1..].iter().cloned());
-    let (mut inputs, mut outputs, mounts) = container_files(d, a, &["--env-file", "--label-file"]);
-    if let Some(f) = a.value(&["--cidfile"]) {
+    // podman reads and writes more files of this machine.
+    let (mut inputs, mut outputs, mounts) = container_files(
+        d,
+        a,
+        &[
+            "--env-file",
+            "--label-file",
+            "--authfile",
+            "--cert-dir",
+            "--decryption-key",
+            "--hosts-file",
+            "--init-path",
+            "--pod-id-file",
+        ],
+    );
+    for f in a.values(&["--cidfile", "--conmon-pidfile", "--pidfile"]) {
         outputs.push(cx.target(f));
     }
     let container = match a.value(&["--name"]) {
@@ -1035,10 +1319,10 @@ fn exec(d: &D, a: &Args, after: &[Word], short: &str, noun: &str) -> Option<Oper
     }
     let mut inputs: Vec<Target> = d.inputs.clone();
     inputs.extend(a.values(&["--env-file"]).into_iter().map(|w| cx.target(w)));
-    // docker exec passes stdin with `-i`; compose exec unless `-T` / `--no-tty`… and
-    // always unless detached.
+    // docker exec passes stdin with `-i`; compose exec unless detached or given
+    // `--interactive=false` (`-T` only turns off the terminal).
     let passes = if noun == "the service" {
-        !a.has(&["-d", "--detach"])
+        !a.has(&["-d", "--detach"]) && !a.has(&[&off("--interactive")])
     } else {
         a.has(&["-i", "--interactive"])
     };
@@ -1058,6 +1342,16 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     if let Some(f) = a.value(&["-f", "--file"]).filter(|f| f.text != "-") {
+        inputs.push(cx.target(f));
+    }
+    // podman's.
+    for f in a.values(&[
+        "--authfile",
+        "--build-arg-file",
+        "--cert-dir",
+        "--decryption-key",
+        "--ignorefile",
+    ]) {
         inputs.push(cx.target(f));
     }
     let remote_context = context.text.contains("://") || context.text.starts_with("git@");
@@ -1081,7 +1375,7 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
             None => {}
         }
     }
-    for f in a.values(&["--iidfile", "--metadata-file"]) {
+    for f in a.values(&["--iidfile", "--metadata-file", "--logfile"]) {
         outputs.push(cx.target(f));
     }
     let push = a.has(&["--push"])
@@ -1196,48 +1490,6 @@ fn cp(d: &D, a: &Args, noun: &str, short: &str) -> Option<Operation> {
 
 // ------------------------------------------------------------------ compose
 
-/// The value options of a Compose subcommand.
-fn compose_table(sub: &str) -> &'static [&'static str] {
-    match sub {
-        "build" => &[
-            "--build-arg",
-            "--builder",
-            "-m",
-            "--memory",
-            "--provenance",
-            "--sbom",
-            "--ssh",
-        ],
-        "config" => &["--format", "--hash", "-o", "--output"],
-        "cp" => &["--index"],
-        "create" => &["--pull", "--scale"],
-        "down" => &["--rmi", "-t", "--timeout"],
-        "events" => &["--since", "--until"],
-        "exec" => COMPOSE_EXEC_VALUE,
-        "images" => &["--format"],
-        "kill" => &["-s", "--signal"],
-        "logs" => &["--index", "--since", "-n", "--tail", "--until"],
-        "ls" => &["--filter", "--format"],
-        "port" => &["--index", "--protocol"],
-        "ps" => &["--filter", "--format", "--status"],
-        "pull" => &["--policy"],
-        "restart" | "stop" => &["-t", "--timeout"],
-        "run" => COMPOSE_RUN_VALUE,
-        "up" => &[
-            "--attach",
-            "--exit-code-from",
-            "--no-attach",
-            "--pull",
-            "--scale",
-            "-t",
-            "--timeout",
-            "--wait-timeout",
-        ],
-        "version" => &["-f", "--format"],
-        _ => &[],
-    }
-}
-
 fn services(words: &[&Word]) -> String {
     if words.is_empty() {
         "the services".to_string()
@@ -1246,16 +1498,21 @@ fn services(words: &[&Word]) -> String {
     }
 }
 
+/// `docker compose …`, `docker-compose …`. `podman compose` runs whichever provider is
+/// installed (docker-compose or podman-compose, whose options differ) and `podman-compose`
+/// has options of its own: not described.
 fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
+    if d.tool == "podman" {
+        return None;
+    }
     let cx = d.cx;
-    let (globals, rest) = split_known(args, COMPOSE_VALUE, COMPOSE_SWITCHES)?;
-    let g = Args::parse(globals, COMPOSE_VALUE);
+    let (g, rest) = pflag(args, &[COMPOSE_GLOBAL, HELP], false)?;
     let typed = format!("{} compose", d.tool);
-    if asks_help(&g, &[]) {
+    if g.has(&["--help"]) {
         return Some(help_op(&typed));
     }
     let Some((first, sub_args)) = rest.split_first() else {
-        return g.has(&["-v", "--version"]).then(|| version_op(&typed));
+        return g.has(&["--version"]).then(|| version_op(&typed));
     };
     d.inputs = g
         .values(&["-f", "--file", "--env-file"])
@@ -1269,19 +1526,10 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
         | "create" | "cp" | "version" | "pause" | "unpause" | "port" | "events") => s,
         _ => return None,
     };
-    let table = compose_table(sub);
-    let (opts, after) = if matches!(sub, "exec" | "run") {
-        let switches = if sub == "run" {
-            COMPOSE_RUN_SWITCHES
-        } else {
-            COMPOSE_EXEC_SWITCHES
-        };
-        split_known(sub_args, table, switches)?
-    } else {
-        (sub_args, &[][..])
-    };
-    let a = Args::parse(opts, table);
-    if asks_help(&a, table) {
+    // exec/run: options end at the service (the rest is the command's).
+    let interspersed = !matches!(sub, "exec" | "run");
+    let (a, after) = pflag(sub_args, &[compose_options(sub)?, HELP], interspersed)?;
+    if a.has(&["--help"]) {
         return Some(help_op(&format!("{typed} {sub}")));
     }
     let short = format!("{typed} {sub}");
@@ -1305,7 +1553,21 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
     let find = |phrase: String| with(shown(Category::Find, phrase, &short));
     let read = |phrase: String| with(shown(Category::Read, phrase, &short));
     let other = |phrase: String| with(op(Category::Other, &phrase, &short));
+    // `--remove-orphans`: the containers of services no longer in the Compose file go too.
+    let orphans = if a.has(&["--remove-orphans"]) {
+        ", deleting the containers of services not in the Compose file"
+    } else {
+        ""
+    };
     match sub {
+        "up" if a.has(&["--no-start"]) => {
+            let verb = if a.has(&["--build"]) {
+                "build and create"
+            } else {
+                "create"
+            };
+            other(format!("{verb} the containers of {these}{orphans}"))
+        }
         "up" => {
             let verb = if a.has(&["--build"]) {
                 "build and start"
@@ -1316,6 +1578,10 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             if a.has(&["-d", "--detach"]) {
                 phrase.push_str(" in the background");
             }
+            if a.has(&["--renew-anon-volumes"]) {
+                phrase.push_str(", with new anonymous volumes");
+            }
+            phrase.push_str(orphans);
             with(op(Category::RunCode, &phrase, &short))
         }
         "down" => {
@@ -1332,9 +1598,14 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
                 Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
                 None => String::new(),
             };
+            let orphans = if a.has(&["--remove-orphans"]) {
+                ", and the containers of services not in the Compose file"
+            } else {
+                ""
+            };
             with(op(
                 Category::Delete,
-                &format!("stop {these} and delete their {what}"),
+                &format!("stop {these} and delete their {what}{orphans}"),
                 &short,
             ))
         }
@@ -1379,6 +1650,8 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
                 read("show the Compose configuration".into())
             }
         }
+        "build" if a.has(&["--print"]) => read(format!("show the build definition of {these}")),
+        "build" if a.has(&["--check"]) => other(format!("check the build of {these}")),
         "build" => {
             if a.has(&["--push"]) {
                 with(op(
@@ -1403,16 +1676,30 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
         "start" | "stop" | "restart" | "pause" | "unpause" => other(format!("{sub} {these}")),
         "kill" => {
             let verb = signal_verb(&a);
-            other(format!("{verb} {these}"))
+            let category = if orphans.is_empty() {
+                Category::Other
+            } else {
+                Category::Delete
+            };
+            with(op(category, &format!("{verb} {these}{orphans}"), &short))
         }
-        "create" => other(format!("create the containers of {these}")),
+        "create" => other(format!("create the containers of {these}{orphans}")),
         "rm" => {
             let verb = if a.has(&["-s", "--stop"]) {
                 "stop and delete the containers"
             } else {
                 "delete the stopped containers"
             };
-            with(op(Category::Delete, &format!("{verb} of {these}"), &short))
+            let volumes = if a.has(&["--volumes"]) {
+                " and their anonymous volumes"
+            } else {
+                ""
+            };
+            with(op(
+                Category::Delete,
+                &format!("{verb} of {these}{volumes}"),
+                &short,
+            ))
         }
         "exec" => exec(&d, &a, after, &short, "the service"),
         "run" => {
@@ -1439,6 +1726,7 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
                     list(mounts.iter().map(|w| cx.show(w)).collect())
                 ));
             }
+            phrase.push_str(orphans);
             Some(
                 op(Category::RunCode, &phrase, &short)
                     .inputs(run_inputs)

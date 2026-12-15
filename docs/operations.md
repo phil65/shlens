@@ -187,12 +187,22 @@ are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D` and `pg
 
 ## docker
 
-`docker` (and `podman`, which takes the same descriptions) is described per subcommand,
-with the options of each from `docker <command> --help`; the group forms (`docker
+`docker` and `podman` are described per subcommand, with the options of each from
+`<tool> <command> --help` of the tool that was typed (Docker 28.5, Podman 5.7, Compose 2.40;
+`podman rm -t 5 web` waits 5 seconds, `docker rm` has no `-t`); the group forms (`docker
 container ls`, `docker image rm`, `docker buildx build`) are the same as the short ones.
-Global options before the subcommand are skipped. `--help`, or `-h` where the subcommand
-has no `-h` of its own (`docker run -h NAME` sets the host name), shows help. An unknown
-subcommand stays unknown.
+Every option must be in the table: an unknown one may take a value, so the operands can't
+be told and the command stays unknown. Options are read as the tools read them (`-fv`,
+`-n5`, `-n=5`, `--tail=5`, `--force=false`, `--` before operands, options after operands
+except for `run`, `create`, `exec` and `top`); a value missing at the end leaves the
+command unknown. Global options go before the subcommand (podman's storage and logging
+options also after it). `--help`, or `-h` where the subcommand has no `-h` of its own
+(`docker run -h NAME` sets the host name), shows help. An unknown subcommand stays
+unknown, and so do podman's options that pick containers by a file, a filter or
+`--latest`, options that run another program, and `podman compose` / `podman-compose`
+(whose options depend on the provider). podman's `--all` ("delete all containers") and
+its `-f` of `volume rm` and `network rm` (which deletes the containers that use them) are
+in the phrase.
 
 | Subcommands | Category | Example |
 |---|---|---|

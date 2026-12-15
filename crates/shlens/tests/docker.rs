@@ -634,7 +634,13 @@ fn options_of_run_must_all_be_known() {
         "run `ls /host` in a new container from `alpine`, with /etc mounted"
     );
     // An option not in the table: the image can't be told, so no description.
-    unknown("podman run --pod web -v /srv/data:/data alpine sh");
+    unknown("podman run --frobnicate web -v /srv/data:/data alpine sh");
+    // podman's own options are in its table.
+    assert_eq!(
+        phrase("podman run --pod web -v /srv/data:/data alpine sh"),
+        "run `sh` in a new container from `alpine`, with /srv/data mounted"
+    );
+    unknown("docker run --pod web -v /srv/data:/data alpine sh");
     unknown("docker exec --frobnicate x web ls");
     unknown("docker compose run --frobnicate x web ls");
 }
@@ -685,4 +691,344 @@ fn build_exports_with_key_value_outputs() {
         category("docker buildx build --output type=image,name=r.example.com/app,push=true ."),
         Some(Category::Send)
     );
+}
+
+// ------------------------------------------------------------------ option tables
+
+#[test]
+fn every_option_must_be_known() {
+    // An option outside the subcommand's table may take a value: the operands can't be
+    // told apart.
+    unknown("docker rm --bogus 5 web");
+    unknown("docker compose logs --bogus 5 web");
+    unknown("docker volume rm --bogus x data");
+    unknown("docker ps --bogus");
+    unknown("docker compose up --bogus");
+    unknown("docker inspect web --bogus");
+    // `-t` is podman's `--time`; docker's rm has none.
+    unknown("docker rm -t 5 web");
+    // Options of the tool go before the subcommand.
+    unknown("docker ps -H tcp://192.0.2.5:2375");
+    unknown("docker compose up -f deploy/compose.yml");
+}
+
+#[test]
+fn podman_has_options_of_its_own() {
+    assert_eq!(
+        phrase("podman rm --time 5 web"),
+        "delete the container `web`"
+    );
+    assert_eq!(phrase("podman rm -t 5 web"), "delete the container `web`");
+    assert_eq!(phrase("podman stop -t 5 web"), "stop the container `web`");
+    // podman's stop has no `--signal`, docker's has.
+    unknown("podman stop -s KILL web");
+    assert_eq!(
+        phrase("docker stop -s KILL web"),
+        "stop the container `web`"
+    );
+    // podman's `-n` of logs is `--names`; its `--tail` has no short form.
+    assert_eq!(
+        phrase("podman logs -n web"),
+        "show the logs of the container `web`"
+    );
+    unknown("podman logs -n 5 web");
+    assert_eq!(
+        phrase("podman logs --tail 5 web"),
+        "show the last 5 log lines of the container `web`"
+    );
+    assert_eq!(
+        phrase("docker logs -n 5 web"),
+        "show the last 5 log lines of the container `web`"
+    );
+    // podman's `images -n` is `--noheading`.
+    assert_eq!(phrase("podman images -n"), "list the images");
+    assert_eq!(
+        phrase("podman ps --sort names"),
+        "list the running containers"
+    );
+    assert_eq!(
+        phrase("podman inspect -t image app"),
+        "show the details of the image `app`"
+    );
+    unknown("docker inspect -t image app");
+}
+
+#[test]
+fn podman_options_that_widen_what_is_changed() {
+    assert_eq!(
+        phrase("podman rm -af"),
+        "delete all containers (even if running)"
+    );
+    assert_eq!(category("podman rm -a"), Some(Category::Delete));
+    assert_eq!(
+        phrase("podman rm --depend web"),
+        "delete the container `web` and the containers that depend on it"
+    );
+    assert_eq!(phrase("podman stop -a"), "stop all containers");
+    assert_eq!(phrase("podman start --all"), "start all containers");
+    assert_eq!(phrase("podman kill --all"), "kill all containers");
+    assert_eq!(phrase("podman rmi -a"), "delete all images");
+    assert_eq!(phrase("podman volume rm -a"), "delete all Podman volumes");
+    assert_eq!(
+        phrase("podman volume rm -f data"),
+        "delete the Podman volume `data` and the containers that use it"
+    );
+    assert_eq!(
+        phrase("podman network rm -f backend"),
+        "delete the Podman network `backend` and the containers that use it"
+    );
+    // docker's `-f` only ignores a missing network.
+    assert_eq!(
+        phrase("docker network rm -f backend"),
+        "delete the Docker network `backend`"
+    );
+    assert_eq!(phrase("podman logout -a"), "log out of all registries");
+    assert_eq!(
+        phrase("podman wait --condition running web"),
+        "wait for the container `web` to be `running`"
+    );
+    // Which containers `--latest`, `--cidfile` and `--filter` select is not read.
+    unknown("podman rm -l");
+    unknown("podman stop --latest");
+    unknown("podman rm --cidfile web.cid");
+    unknown("podman stop --filter name=web");
+    unknown("podman exec -l ls");
+    // `docker rm -l` removes a link, not the container.
+    unknown("docker rm -l web/db");
+    // `ps -l` lists the latest container.
+    assert_eq!(phrase("podman ps -l"), "list the latest created container");
+}
+
+#[test]
+fn podman_commands_that_differ() {
+    // `podman builder prune` is `podman image prune`.
+    assert_eq!(
+        phrase("podman builder prune -f"),
+        "delete the dangling images"
+    );
+    assert_eq!(phrase("podman buildx prune -a"), "delete all unused images");
+    assert_eq!(
+        phrase("podman system prune -f"),
+        "delete unused Podman data (stopped containers, unused pods, unused networks, dangling images)"
+    );
+    assert_eq!(
+        phrase("podman system prune -a --volumes --build"),
+        "delete unused Podman data (stopped containers, unused pods, unused networks, unused images, build containers, unused volumes)"
+    );
+    // podman searches the registries it is configured with.
+    assert_eq!(
+        phrase("podman search alpine"),
+        "search the image registries for `alpine`"
+    );
+    // podman's diff compares containers or images.
+    assert_eq!(phrase("podman diff web"), "show the changed files of `web`");
+    // Commands podman doesn't have.
+    unknown("podman buildx ls");
+    unknown("podman buildx du");
+    unknown("podman context show");
+    // The compose provider podman runs (docker-compose or podman-compose) is not known.
+    unknown("podman compose up -d");
+    unknown("podman-compose up -d");
+}
+
+#[test]
+fn podman_options_naming_files() {
+    // Files read or written here are file targets; options this handler doesn't read
+    // leave the command unknown.
+    let f = files("podman run --rm --pidfile app.pid --env-file .env --hosts-file hosts app");
+    assert_eq!(f.read, ["/srv/app/.env", "/srv/app/hosts"]);
+    assert_eq!(f.written, ["/srv/app/app.pid"]);
+    let f = files("podman build --ignorefile .ignore --logfile build.log -t app .");
+    assert_eq!(f.read, ["/srv/app/.ignore", "/srv/app"]);
+    assert_eq!(f.written, ["/srv/app/build.log"]);
+    unknown("podman run --rootfs /srv/root sh");
+    unknown("podman run --replace --name web nginx");
+    unknown("podman run --rmi alpine true");
+    unknown("podman build -v /srv/cache:/cache .");
+    unknown("podman push --digestfile app.digest app");
+    unknown("podman commit --iidfile app.iid web");
+    unknown("podman login --authfile auth.json registry.example.com");
+    unknown("podman --out ps.txt ps");
+}
+
+#[test]
+fn podman_global_options() {
+    // Some of podman's global options may follow the subcommand.
+    assert_eq!(
+        phrase("podman ps --log-level=error"),
+        "list the running containers"
+    );
+    assert_eq!(
+        phrase("podman --root /srv/storage images"),
+        "list the images"
+    );
+    unknown("podman ps --remote");
+    unknown("podman -H tcp://192.0.2.5:2375 ps");
+    // A remote service mounts its own paths.
+    assert_eq!(files("podman --remote run --rm -v /data:/data app"), none());
+    assert_eq!(
+        files("podman --url ssh://web1/run/podman.sock run --rm -v /data:/data app"),
+        none()
+    );
+    assert_eq!(files("podman -c web1 run --rm -v /data:/data app"), none());
+    assert_eq!(phrase("podman ps -h"), "show the help of `podman ps`");
+    assert_eq!(phrase("podman --version"), "print the podman version");
+}
+
+#[test]
+fn option_forms() {
+    // `--opt=value`, attached and `=` forms of short options.
+    assert_eq!(
+        phrase("docker ps -n 5"),
+        "list the last 5 created containers"
+    );
+    assert_eq!(
+        phrase("docker ps -n5"),
+        "list the last 5 created containers"
+    );
+    assert_eq!(
+        phrase("docker ps -n=5"),
+        "list the last 5 created containers"
+    );
+    assert_eq!(
+        phrase("docker ps --last=5"),
+        "list the last 5 created containers"
+    );
+    assert_eq!(
+        phrase("docker logs -fn 20 web"),
+        "follow the last 20 log lines of the container `web`"
+    );
+    // Options after operands, and `--` before them.
+    assert_eq!(
+        phrase("docker rm web -f"),
+        "delete the container `web` (even if running)"
+    );
+    assert_eq!(
+        phrase("docker rm -f -- web"),
+        "delete the container `web` (even if running)"
+    );
+    assert_eq!(phrase("docker rm -- -f"), "delete the container `-f`");
+    // A value missing at the end.
+    unknown("docker logs web --tail");
+    unknown("docker stop web -t");
+    // Booleans with a value: read, or unknown when it is none.
+    assert_eq!(
+        phrase("docker rm --force=false web"),
+        "delete the container `web`"
+    );
+    assert_eq!(
+        phrase("docker rm -f --force=false web"),
+        "delete the container `web`"
+    );
+    assert_eq!(
+        phrase("docker rm --force=true web"),
+        "delete the container `web` (even if running)"
+    );
+    assert_eq!(
+        phrase("docker rm -f=1 web"),
+        "delete the container `web` (even if running)"
+    );
+    unknown("docker rm --force=maybe web");
+    assert_eq!(
+        phrase("docker run -d=false --rm=false alpine"),
+        "start a container from `alpine`"
+    );
+    assert_eq!(
+        phrase("docker run --detach=true alpine"),
+        "start a container from `alpine` in the background"
+    );
+    // The command of a container keeps its options.
+    assert_eq!(
+        phrase("docker run alpine ls --bogus"),
+        "run `ls --bogus` in a new container from `alpine`"
+    );
+    assert_eq!(
+        phrase("docker run -- alpine ls"),
+        "run `ls` in a new container from `alpine`"
+    );
+    // `docker top C` passes what follows to ps.
+    assert_eq!(
+        phrase("docker top web -ef"),
+        "list the processes of the container `web`"
+    );
+    unknown("docker top --bogus web");
+    // Hidden aliases docker accepts.
+    assert_eq!(
+        phrase("docker run --net=host alpine"),
+        "start a container from `alpine`"
+    );
+}
+
+#[test]
+fn compose_options() {
+    assert_eq!(
+        phrase("docker compose up --no-start"),
+        "create the containers of the services"
+    );
+    assert_eq!(
+        category("docker compose up --no-start"),
+        Some(Category::Other)
+    );
+    assert_eq!(
+        phrase("docker compose up -d --remove-orphans"),
+        "start the services in the background, deleting the containers of services not in the Compose file"
+    );
+    assert_eq!(
+        phrase("docker compose down --remove-orphans"),
+        "stop the services and delete their containers and networks, and the containers of services not in the Compose file"
+    );
+    assert_eq!(
+        phrase("docker compose kill --remove-orphans"),
+        "kill the services, deleting the containers of services not in the Compose file"
+    );
+    assert_eq!(
+        category("docker compose kill --remove-orphans"),
+        Some(Category::Delete)
+    );
+    assert_eq!(
+        phrase("docker compose rm -fv web"),
+        "delete the stopped containers of the service `web` and their anonymous volumes"
+    );
+    assert_eq!(
+        phrase("docker compose build --print"),
+        "show the build definition of the services"
+    );
+    assert_eq!(
+        phrase("docker compose build --check web"),
+        "check the build of the service `web`"
+    );
+    // exec passes stdin unless detached or `--interactive=false`.
+    assert_eq!(
+        files("docker compose exec -T db psql -U app < dump.sql").read,
+        ["/srv/app/dump.sql"]
+    );
+    assert_eq!(
+        files("docker compose exec --interactive=false db psql < dump.sql"),
+        none()
+    );
+    assert_eq!(
+        phrase("docker compose exec --no-TTY db psql"),
+        "run `psql` in the service `db`"
+    );
+    assert_eq!(
+        phrase("docker compose logs web --tail=5"),
+        "show the last 5 log lines of the service `web`"
+    );
+    assert_eq!(
+        phrase("docker compose --no-ansi ps"),
+        "list the containers of the services"
+    );
+    assert_eq!(
+        phrase("docker compose ps --services"),
+        "list the containers of the services"
+    );
+}
+
+#[test]
+fn legacy_builder() {
+    assert_eq!(
+        phrase("DOCKER_BUILDKIT=0 docker build --force-rm -t app ."),
+        "build the image `app` from the current folder"
+    );
+    unknown("DOCKER_BUILDKIT=0 docker build --push -t app .");
 }
