@@ -982,3 +982,421 @@ fn other_subcommands() {
         "find the first bad commit by running `./test.sh`"
     );
 }
+
+/// Review findings (Gemini 4 Neon, 2026-12-15), checked against git 2.53.
+#[test]
+fn reset_patch_never_moves_head() {
+    assert_eq!(
+        phrase("git reset -p HEAD~1"),
+        "unstage parts of changes interactively, taking them from HEAD~1"
+    );
+    assert_eq!(
+        phrase("git reset -p"),
+        "unstage parts of changes interactively"
+    );
+    assert_eq!(
+        phrase("git reset --patch -- a.rs"),
+        "unstage parts of a.rs interactively"
+    );
+    assert_eq!(category("git reset -p HEAD~1"), Some(Category::Edit));
+}
+
+#[test]
+fn restore_staged_from_a_source() {
+    assert_eq!(
+        phrase("git restore --staged --source=main a.txt"),
+        "stage the version of a.txt from main"
+    );
+    assert!(
+        files("git restore --staged --source=main a.txt")
+            .written
+            .is_empty()
+    );
+    assert_eq!(
+        phrase("git restore -SW -s HEAD~2 a.txt"),
+        "restore a.txt from HEAD~2, staged and in the working tree"
+    );
+    assert_eq!(
+        files("git restore -SW -s HEAD~2 a.txt").written,
+        ["/repo/a.txt"]
+    );
+    assert_eq!(
+        phrase("git restore --theirs a.txt"),
+        "take their version of a.txt"
+    );
+    assert_eq!(
+        phrase("git restore -p a.txt"),
+        "discard parts of the changes to a.txt interactively"
+    );
+}
+
+#[test]
+fn checkout_modes_that_do_not_switch() {
+    assert_eq!(
+        phrase("git checkout --theirs Makefile"),
+        "take their version of Makefile"
+    );
+    assert_eq!(
+        files("git checkout --theirs Makefile").written,
+        ["/repo/Makefile"]
+    );
+    assert_eq!(
+        phrase("git checkout --ours Makefile README"),
+        "take our version of Makefile and README"
+    );
+    assert_eq!(
+        phrase("git checkout -p main"),
+        "take parts of main interactively"
+    );
+    assert_eq!(category("git checkout -p main"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git checkout -p"),
+        "discard parts of changes interactively"
+    );
+    assert_eq!(
+        phrase("git checkout -d abc1234"),
+        "switch to abc1234 (detached)"
+    );
+}
+
+#[test]
+fn a_file_extension_wins_over_a_version() {
+    assert_eq!(
+        phrase("git checkout 0001-init.sql"),
+        "discard changes to 0001-init.sql"
+    );
+    assert_eq!(
+        phrase("git diff 2026-01-01-report.md"),
+        "show unstaged changes in 2026-01-01-report.md"
+    );
+    assert_eq!(phrase("git reset 0001-init.sql"), "unstage 0001-init.sql");
+    // Still versions.
+    assert_eq!(phrase("git checkout v1.2.3"), "switch to v1.2.3");
+    assert_eq!(phrase("git diff 1.0"), "show changes since 1.0");
+}
+
+#[test]
+fn options_with_an_attached_value_only() {
+    assert_eq!(
+        phrase("git cherry --abbrev main feature"),
+        "list the commits of feature not yet in main"
+    );
+    assert_eq!(
+        phrase("git ls-tree --abbrev main src/"),
+        "list the top-level files in main under src/"
+    );
+    assert_eq!(
+        phrase("git format-patch --from HEAD~3"),
+        "save the commits since HEAD~3 as patch files"
+    );
+    assert_eq!(
+        phrase("git format-patch --from --stdout main..HEAD"),
+        "print the commits on HEAD not on main as patches"
+    );
+    // git takes the next word as the commit, also when it looks like an option.
+    assert_eq!(
+        phrase("git branch --contains abc1234 -a"),
+        "list local and remote branches containing abc1234"
+    );
+}
+
+#[test]
+fn shortlog_n_sorts() {
+    assert_eq!(
+        phrase("git shortlog -sn main..HEAD"),
+        "summarize the commits on HEAD not on main by author"
+    );
+    assert_eq!(
+        phrase("git shortlog -sn HEAD -- src/"),
+        "summarize the commits of HEAD by author"
+    );
+}
+
+#[test]
+fn config_sections_and_url_matches() {
+    assert_eq!(
+        phrase("git config --remove-section branch.old"),
+        "remove the config section branch.old"
+    );
+    assert_eq!(
+        category("git config --remove-section branch.old"),
+        Some(Category::Delete)
+    );
+    assert_eq!(
+        phrase("git config --rename-section old new"),
+        "rename the config section old to new"
+    );
+    assert_eq!(
+        phrase("git config --get-urlmatch http https://example.com"),
+        "print the config value http for https://example.com"
+    );
+    assert_eq!(
+        category("git config --get-urlmatch http https://example.com"),
+        Some(Category::Print)
+    );
+    assert_eq!(
+        phrase("git config remove-section branch.old"),
+        "remove the config section branch.old"
+    );
+    assert_eq!(
+        phrase("git config --file cfg.ini core.x 1"),
+        "set the config value core.x to `1` in cfg.ini"
+    );
+    assert_eq!(
+        files("git config --file cfg.ini core.x 1").written,
+        ["/repo/cfg.ini"]
+    );
+    assert_eq!(
+        files("git config --file cfg.ini core.x").read,
+        ["/repo/cfg.ini"]
+    );
+}
+
+#[test]
+fn remote_modes() {
+    assert_eq!(
+        phrase("git remote set-url --delete origin https://old.example/r"),
+        "remove the URL https://old.example/r from origin"
+    );
+    assert_eq!(
+        phrase("git remote set-url --add origin https://example.com/r"),
+        "add the URL https://example.com/r to origin"
+    );
+    assert_eq!(
+        phrase("git remote set-url --push origin https://example.com/r"),
+        "set the push URL of origin to https://example.com/r"
+    );
+    assert_eq!(
+        phrase("git remote set-head origin -d"),
+        "remove the default branch of origin"
+    );
+    assert_eq!(
+        phrase("git remote set-head origin main"),
+        "set the default branch of origin to main"
+    );
+    assert_eq!(
+        phrase("git remote prune --dry-run origin"),
+        "list the branches of origin that would be pruned"
+    );
+    assert_ne!(category("git remote prune -n origin"), Some(Category::Edit));
+    assert_eq!(
+        phrase("git remote update origin"),
+        "fetch changes from origin"
+    );
+    assert_eq!(
+        phrase("git remote update"),
+        "fetch changes from all remotes"
+    );
+    assert_eq!(
+        phrase("git remote -v show origin"),
+        "show details of the remote origin"
+    );
+}
+
+#[test]
+fn rebase_root_and_show_patch() {
+    assert_eq!(
+        phrase("git rebase --root feature"),
+        "rebase all commits of feature"
+    );
+    assert_eq!(
+        phrase("git rebase --onto newbase --root feature"),
+        "rebase all commits of feature onto newbase"
+    );
+    assert_eq!(
+        phrase("git rebase -i --root"),
+        "rebase all commits of the current branch (interactively)"
+    );
+    assert_eq!(
+        phrase("git rebase --show-current-patch"),
+        "show the patch the rebase stopped at"
+    );
+    assert_eq!(
+        category("git rebase --show-current-patch"),
+        Some(Category::Read)
+    );
+    assert_eq!(
+        phrase("git rebase -C 3 main"),
+        "rebase the current branch onto main"
+    );
+}
+
+#[test]
+fn pull_and_fetch_option_values() {
+    assert_eq!(phrase("git pull -j 4 origin main"), "pull main from origin");
+    assert_eq!(
+        phrase("git pull --shallow-since 2026-01-01 origin"),
+        "pull changes from origin"
+    );
+    let o = step("git fetch --filter blob:none https://example.com/r.git main")
+        .op
+        .unwrap();
+    assert_eq!(o.phrase, "fetch main from https://example.com/r.git");
+    assert_eq!(urls(&o.inputs), ["https://example.com/r.git"]);
+    assert_eq!(phrase("git fetch -j 8 origin"), "fetch changes from origin");
+    assert_eq!(phrase("git fetch -m a b"), "fetch changes from a and b");
+}
+
+#[test]
+fn worktree_remove_reports_the_folder_as_deleted() {
+    assert_eq!(files("git worktree remove ../wt").deleted, ["/wt"]);
+}
+
+/// Dry runs, help and other modes that change nothing.
+#[test]
+fn modes_that_change_nothing() {
+    for cmd in [
+        "git push -n origin main",
+        "git push --dry-run",
+        "git fetch --dry-run origin",
+        "git pull --dry-run",
+        "git mv -n a.txt b.txt",
+        "git commit --short",
+        "git commit --porcelain",
+        "git worktree prune -n",
+        "git reflog expire -n --all",
+        "git reflog delete --dry-run HEAD@{1}",
+        "git commit --help",
+        "git reset -h",
+        "git diff --check",
+        "git archive --list",
+        "git rebase --show-current-patch",
+    ] {
+        let o = step(cmd).op.unwrap_or_else(|| panic!("{cmd}: unknown"));
+        assert!(
+            matches!(
+                o.category,
+                Category::Read
+                    | Category::Print
+                    | Category::Compare
+                    | Category::Find
+                    | Category::Other
+            ),
+            "{cmd}: {:?} {}",
+            o.category,
+            o.phrase
+        );
+        assert!(
+            o.outputs.iter().all(|t| matches!(t, Target::Stdout)),
+            "{cmd}: {:?}",
+            o.outputs
+        );
+    }
+    assert_eq!(
+        phrase("git push -n origin main"),
+        "check what pushing main to origin would do"
+    );
+    assert_eq!(
+        phrase("git mv -n a.txt b.txt"),
+        "check what renaming a.txt to b.txt would do"
+    );
+    assert_eq!(phrase("git commit --short"), "show what would be committed");
+    assert_eq!(phrase("git commit --help"), "show help for git commit");
+    assert_eq!(phrase("git reset -h"), "show help for git reset");
+    assert_eq!(
+        phrase("git worktree prune -n"),
+        "list records of deleted worktrees that would be cleaned up"
+    );
+    assert_eq!(
+        phrase("git diff --check"),
+        "check unstaged changes for whitespace errors"
+    );
+    assert_eq!(phrase("git archive --list"), "list the archive formats");
+    // `-h` is an option of its own in some subcommands.
+    assert_eq!(phrase("git grep -h foo"), "search tracked files for `foo`");
+}
+
+/// Further modes found going through `git <sub> -h`.
+#[test]
+fn other_modes() {
+    assert_eq!(
+        phrase("git diff --output=d.patch"),
+        "show unstaged changes, save to d.patch"
+    );
+    assert_eq!(
+        files("git diff --output d.patch HEAD").written,
+        ["/repo/d.patch"]
+    );
+    assert_eq!(
+        phrase("git log -S foo -O order.txt"),
+        "show commits adding or removing `foo`"
+    );
+    assert_eq!(
+        phrase("git commit -p -m x"),
+        "commit parts of changes chosen interactively: `x`"
+    );
+    assert_eq!(
+        phrase("git push --prune origin"),
+        "push the current branch to origin (deleting remote branches gone here)"
+    );
+    assert_eq!(
+        phrase("git fetch -P origin"),
+        "fetch changes from origin (pruning deleted tags)"
+    );
+    assert_eq!(
+        phrase("git pull --squash origin main"),
+        "pull main from origin (squashed, not committed)"
+    );
+    assert_eq!(
+        phrase("git rev-parse --symbolic-full-name @{u}"),
+        "print the full name of the upstream branch"
+    );
+    assert_eq!(
+        phrase("git rev-parse --is-bare-repository"),
+        "print repository information"
+    );
+    assert_eq!(
+        phrase("git describe --contains abc1234"),
+        "print the first tag containing abc1234"
+    );
+    assert_eq!(
+        phrase("git merge-base --independent a b"),
+        "print which of a and b are not reachable from the others"
+    );
+    assert_eq!(
+        phrase("git stash push -p"),
+        "stash parts of changes interactively"
+    );
+    assert_eq!(
+        phrase("git add --refresh"),
+        "refresh the staging information"
+    );
+    assert_eq!(phrase("git add -e"), "stage changes by editing the diff");
+    assert_eq!(
+        phrase("git rebase --keep-base main"),
+        "rebase the current branch onto main (keeping its base)"
+    );
+    assert_eq!(
+        phrase("git branch --edit-description"),
+        "edit the description of the current branch"
+    );
+    assert_eq!(phrase("git reflog list"), "list the refs with a reflog");
+    assert_eq!(
+        phrase("git clone -n https://example.com/r.git"),
+        "clone https://example.com/r.git into r (without checking out files)"
+    );
+    assert_eq!(
+        phrase("git clean -fdi"),
+        "delete untracked files and folders in the current folder (interactively)"
+    );
+    assert_eq!(
+        phrase("git checkout -U 5 -p"),
+        "discard parts of changes interactively"
+    );
+}
+
+#[test]
+fn more_option_values() {
+    assert_eq!(
+        phrase("git blame --diff-algorithm histogram a.rs"),
+        "show who last changed each line of a.rs"
+    );
+    assert_eq!(
+        phrase("git for-each-ref --exclude refs/tags refs/heads"),
+        "list refs under refs/heads"
+    );
+    assert_eq!(
+        phrase("git init --ref-format files proj"),
+        "create a git repository in proj"
+    );
+}
