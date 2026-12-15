@@ -294,7 +294,42 @@ What runs where:
   slash, `[…]` around an IPv6 address) or `scp://…`. Local sources, keys (`-i`) and the
   configuration (`-F`) are read, a local target is written; a dynamic operand (local or
   remote is not known), a brace list, `$'…'`, a glob as the target or in an option,
-  operands added by `xargs`, and `-S` and `-D` (another program) leave scp unknown. `rsync`, `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
+  operands added by `xargs`, and `-S` and `-D` (another program) leave scp unknown. `ssh-keygen`, `ssh-add` and `ssh-copy-id` are not described.
+
+## rsync
+
+Operands are remote as rsync reads them: `rsync://…`, or a colon before any slash
+(`host:path` over a remote shell, `host::module` from a daemon; `./a:b` is local).
+Remote paths are no files of this machine. Local sources and the files options read
+(`--files-from`, `--exclude-from`, `--include-from`, `--password-file`, `--early-input`,
+`--filter='merge FILE'`, the keys and configuration of `-e ssh …`) are read; a local
+destination, `--log-file` and `--write-batch` (FILE and FILE.sh) are written; with a local
+destination, absolute `--backup-dir`, `--temp-dir` and `--partial-dir` are written and
+absolute `--compare-dest`, `--copy-dest` and `--link-dest` read.
+
+| Command | Category | Example |
+|---|---|---|
+| `rsync SRC… host:DIR` | `send` | `rsync -a src/ web1:/srv/app/`: "upload src/ to `web1:/srv/app/` (with everything inside)" |
+| `rsync host:SRC DIR` | `fetch` (`send` with `--rsync-path` or `--remove-source-files`) | "download `web1:/var/log/app/` to logs/ (with everything inside)" |
+| `rsync SRC… DIR` | `write` | "copy src/ to backup/ (with everything inside)" |
+| `--delete` (and `--del`, `--delete-*`) into a local folder | `delete` | "copy src/ to backup/ (with everything inside), deleting the files in backup/ that are not in the source": the entries of backup/ "not in the source" are a `matching` target (`deleted_matching`) |
+| `--remove-source-files` from local sources | `move` | "move out/ to `web1:/srv/inbox/` (with everything inside)": the sources are deleted |
+| `-n` / `--dry-run` | `other`; `fetch` with a remote (`send` with `--rsync-path`) | "show what `rsync -an --delete src/ backup/` would do" |
+| one source, or `--list-only` | `find`; `fetch` for a remote | `rsync web1:/srv/`: "list `web1:/srv/`" |
+
+- The option table follows `rsync --help` and `man rsync` (3.5.2) with the hidden aliases
+  rsync accepts (`--del`, `--remove-sent-files`, `--log-format`, the `--no-OPTION` forms
+  it has); there are no abbreviations. Options may follow operands; `--` ends them.
+- `-e` / `--rsh` and `RSYNC_RSH` must be `ssh` with options the ssh handler knows to change
+  nothing about what runs where (no `ProxyCommand`, forwards or command of its own);
+  `--rsync-path` runs a command on the other machine and is named in the phrase.
+- Unknown: an unknown option, a missing value, `-M` (an option for the other side only),
+  `--only-write-batch`, `--read-batch`, daemon and server options, `RSYNC_CONNECT_PROG`, a
+  dynamic operand (local or remote is not known), a brace list, `$'…'`, a glob as the
+  destination or as an option value of its own word, operands added by `xargs`, sources
+  on both sides or from two hosts, both sides remote, and what a step can't say: relative
+  `--backup-dir`, `--temp-dir` and `--*-dest` with a local destination, files written
+  besides a local `--delete` (`--log-file`), files read besides `--remove-source-files`.
 
 ## Media
 

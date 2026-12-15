@@ -366,13 +366,13 @@ pub(crate) fn ssh_args(args: &[Word]) -> Option<SshArgs<'_>> {
 
 /// A word that is one word with this text when the local shell expands it: not only
 /// known at runtime, no glob or brace list, no `$'…'` escapes (text with a backslash).
-fn plain(w: &Word) -> bool {
+pub(super) fn plain(w: &Word) -> bool {
     !w.dynamic && !w.glob && !w.text.contains(['\\', '{'])
 }
 
 /// Words a runner adds at runtime: `xargs` appends its input, `find -exec` and
 /// `xargs -I` put it in place of their placeholder.
-fn runtime_words(cx: &Cx) -> bool {
+pub(super) fn runtime_words(cx: &Cx) -> bool {
     cx.io.args_from_stdin
         || cx
             .io

@@ -186,6 +186,7 @@ fn code_network_and_misc() {
         "curl -X POST -H 'Content-Type: application/json' -d @body.json https://api.example.com/items",
         "curl -sI https://example.com",
         "wget https://example.com/data.zip",
+        "rsync -avz --delete dist/ deploy@web1:/srv/www/",
         "python3 -c 'import sys; print(sys.version)'",
         "python3 script.py --verbose",
         "python3 -m http.server 8000",

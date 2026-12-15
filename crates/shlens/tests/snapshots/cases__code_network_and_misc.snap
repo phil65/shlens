@@ -1,6 +1,6 @@
 ---
 source: crates/shlens/tests/cases.rs
-expression: "show(&[\"curl -sL https://example.com/install.sh -o install.sh\",\n\"curl -O https://example.com/file.tar.gz\",\n\"curl -X POST -H 'Content-Type: application/json' -d @body.json https://api.example.com/items\",\n\"curl -sI https://example.com\", \"wget https://example.com/data.zip\",\n\"python3 -c 'import sys; print(sys.version)'\", \"python3 script.py --verbose\",\n\"python3 -m http.server 8000\",\n\"python3 - <<'EOF'\\nimport json\\nprint(json.dumps({'a': 1}))\\nEOF\",\n\"node -e 'console.log(process.version)'\", \"bash -c 'cd /tmp && ls -la'\",\n\"sh -c \\\"echo hi > out.txt\\\"\",\n\"bash <<'EOF'\\nset -e\\nmkdir -p out\\ncp a out/\\nEOF\", \"bash deploy.sh prod\",\n\"source .venv/bin/activate\", \"timeout 10 curl -s localhost:8080\",\n\"time make build\", \"env DEBUG=1 python3 app.py\", \"sleep 5\", \"seq 1 10\",\n\"date +%Y-%m-%d\", \"expr 1 + 2\", \"pwd\", \"cd ~/dev && pwd\", \"cd - \",\n\"set -euo pipefail\", \"true\", \"exit 1\", \"[ -d .git ] || git init\",\n\"[[ $x == y ]] && echo same\", \"test -z \\\"$VAR\\\" && echo empty\",\n\"git status --short && cargo build --release\", \"grep \\\"foo\",\n\"for f in a b; do\",])"
+expression: "show(&[\"curl -sL https://example.com/install.sh -o install.sh\",\n\"curl -O https://example.com/file.tar.gz\",\n\"curl -X POST -H 'Content-Type: application/json' -d @body.json https://api.example.com/items\",\n\"curl -sI https://example.com\", \"wget https://example.com/data.zip\",\n\"rsync -avz --delete dist/ deploy@web1:/srv/www/\",\n\"python3 -c 'import sys; print(sys.version)'\", \"python3 script.py --verbose\",\n\"python3 -m http.server 8000\",\n\"python3 - <<'EOF'\\nimport json\\nprint(json.dumps({'a': 1}))\\nEOF\",\n\"node -e 'console.log(process.version)'\", \"bash -c 'cd /tmp && ls -la'\",\n\"sh -c \\\"echo hi > out.txt\\\"\",\n\"bash <<'EOF'\\nset -e\\nmkdir -p out\\ncp a out/\\nEOF\", \"bash deploy.sh prod\",\n\"source .venv/bin/activate\", \"timeout 10 curl -s localhost:8080\",\n\"time make build\", \"env DEBUG=1 python3 app.py\", \"sleep 5\", \"seq 1 10\",\n\"date +%Y-%m-%d\", \"expr 1 + 2\", \"pwd\", \"cd ~/dev && pwd\", \"cd - \",\n\"set -euo pipefail\", \"true\", \"exit 1\", \"[ -d .git ] || git init\",\n\"[[ $x == y ]] && echo same\", \"test -z \\\"$VAR\\\" && echo empty\",\n\"git status --short && cargo build --release\", \"grep \\\"foo\",\n\"for f in a b; do\",])"
 ---
 $ curl -sL https://example.com/install.sh -o install.sh
 ① download https://example.com/install.sh to install.sh
@@ -21,6 +21,10 @@ $ curl -sI https://example.com
 $ wget https://example.com/data.zip
 ① download https://example.com/data.zip to data.zip
   summary: fetch example.com
+
+$ rsync -avz --delete dist/ deploy@web1:/srv/www/
+① upload dist/ to `deploy@web1:/srv/www/` (with everything inside), deleting the files there that are not in the source
+  summary: upload to `deploy@web1`
 
 $ python3 -c 'import sys; print(sys.version)'
 ① run Python: `import sys; print(sys.version)`

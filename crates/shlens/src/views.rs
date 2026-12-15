@@ -710,6 +710,8 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
         let outs = paths(&op.outputs);
         match op.category {
             Category::Delete => {
+                // What it reads besides (`rsync --delete SRC DST` reads SRC).
+                ins.iter().for_each(|p| push(&mut f.read, p));
                 // Its outputs name what it deletes; the files its redirects write
                 // (`rm x > log`) come last among them.
                 let mut open = redirected.get(&s.id).cloned().unwrap_or_default();
