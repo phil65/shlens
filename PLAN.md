@@ -329,6 +329,12 @@ sandbox, every option probed, edits and written files as targets.
 
 ### 6. Users
 
-- agentpool-rs pins 0.2.0 (`crates/agentpool-core`), contexter 0.3.1, repodeck `^0.3.1`:
-  bump them to 0.3.4. No schema change within 0.3.x; phrases and categories changed
-  (snapshot tests there may need new expectations).
+Nobody has to move: within 0.3.x the API and the JSON schema are the same, only the
+output got better (phrases, categories, file targets; some commands that had a wrong
+description are unknown now, some steps gained inner steps).
+
+- repodeck (`^0.3.1`, lock at 0.3.1) and contexter (0.3.3): a lock or one-line update
+  when the repo is touched next; snapshot tests there may need new expectations.
+- agentpool-rs pins 0.2.0 (`crates/agentpool-core`): 0.3.0 was the breaking release
+  (structured wrappers, `#[non_exhaustive]` types, category `send`), so this one is a
+  small migration.
