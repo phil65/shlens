@@ -364,13 +364,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // Every stage runs in its own subshell: `cd` doesn't leak.
                     let saved = self.cwd.clone();
                     let stage = self.stage(child, group);
-                    // A list here is the tree-sitter quirk fixed below: its commands
+                    // A list here is a tree-sitter quirk fixed below: most of its commands
                     // are not part of the pipeline, their `cd` does count.
-                    let list_head = stages.is_empty() && stage.as_ref().is_some_and(is_list);
+                    let list = stage.as_ref().is_some_and(is_list);
                     if let Some(s) = stage {
                         stages.push(s);
                     }
-                    if !list_head {
+                    if !list {
                         self.cwd = saved;
                     }
                 }
@@ -378,8 +378,22 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         let span = self.span(n);
+        // `! a | b`: tree-sitter-bash negates the first stage, bash the whole pipeline.
+        if stages.len() > 1
+            && matches!(&stages[0], Node::Pipeline { negated: true, stages: s, .. } if s.len() == 1)
+            && let Node::Pipeline { stages: inner, .. } = stages.remove(0)
+        {
+            negated = true;
+            stages.splice(0..0, inner);
+            if let Node::Command(c) = &mut stages[0] {
+                c.group = group;
+            }
+        }
         if stages.first().is_some_and(is_list) {
             return splice_pipeline(stages, group, negated, span);
+        }
+        if stages.len() > 1 && stages.last().is_some_and(is_list) {
+            return splice_tail(stages, group, negated, span);
         }
         Node::Pipeline {
             group,
@@ -1382,6 +1396,61 @@ fn splice_pipeline(mut stages: Vec<Node>, group: usize, negated: bool, span: Spa
         },
     };
     head
+}
+
+/// tree-sitter-bash parses `a | b | c && d` as `a | ((b | c) && d)`; bash means
+/// `(a | b | c) && d`. Moves the stages in front of the list onto its first command.
+fn splice_tail(mut stages: Vec<Node>, group: usize, negated: bool, span: Span) -> Node {
+    let mut list = stages.pop().expect("a list as the last stage");
+    let leaf = leftmost_mut(&mut list);
+    let leaf_node = std::mem::replace(leaf, empty(span));
+    let end = node_span(&leaf_node).end;
+    let (new_group, tail) = match leaf_node {
+        Node::Pipeline {
+            group: g,
+            stages: s,
+            negated: false,
+            ..
+        } => (g, s),
+        Node::Command(c) => (c.group, vec![Node::Command(c)]),
+        other => (group, vec![other]),
+    };
+    for s in &mut stages {
+        if let Node::Command(c) = s
+            && c.group == group
+        {
+            c.group = new_group;
+        }
+    }
+    stages.extend(tail);
+    *leaf = Node::Pipeline {
+        group: new_group,
+        stages,
+        negated,
+        span: Span {
+            start: span.start,
+            end,
+        },
+    };
+    fix_spine_start(&mut list, span.start);
+    list
+}
+
+/// The first statement of a list.
+fn leftmost_mut(n: &mut Node) -> &mut Node {
+    let descend = match n {
+        Node::And { .. } | Node::Or { .. } => true,
+        Node::Seq { items, .. } => !items.is_empty(),
+        _ => false,
+    };
+    if !descend {
+        return n;
+    }
+    match n {
+        Node::And { left, .. } | Node::Or { left, .. } => leftmost_mut(left),
+        Node::Seq { items, .. } => leftmost_mut(items.first_mut().unwrap()),
+        _ => unreachable!(),
+    }
 }
 
 fn rightmost_mut(n: &mut Node) -> &mut Node {
