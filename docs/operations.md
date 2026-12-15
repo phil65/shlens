@@ -25,7 +25,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
 | `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
-| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch` | "install `zod` as a dev dependency", "look up `zod` in the npm registry" |
+| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
 | `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
 | `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
 | duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
