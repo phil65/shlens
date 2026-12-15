@@ -6,12 +6,16 @@
 
 use super::{Args, Cx, OpExt, list, misc, op, q};
 use crate::ir::{Category, Operation, Target, Word};
-use crate::runner::{
-    BUN_VALUE, NPM_VALUE, PNPM_VALUE, UV_GLOBAL_VALUE, UV_RUN_VALUE, UV_TOOL_RUN_VALUE, YARN_VALUE,
-};
+use crate::runner::{BUN_VALUE, UV_GLOBAL_VALUE};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    if is_tool(cx.name) && is_version(cx) {
+    if !is_tool(cx.name) {
+        return None;
+    }
+    if let Some(help) = help(cx) {
+        return Some(help);
+    }
+    if is_version(cx) {
         return Some(
             op(
                 Category::Print,
@@ -37,7 +41,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             Some(lint(cx, "eslint", &a.operands, a.has(&["--fix"])))
         }
         "oxfmt" => {
-            let a = cx.parse(&["-c", "--config", "--ignore-path", "--threads"]);
+            let a = cx.parse(OXFMT_VALUE);
             let check = a.has(&["--check", "--list-different"]);
             Some(format(cx, "oxfmt", &a.operands, check))
         }
@@ -52,7 +56,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "mypy" => Some(mypy(cx)),
         "pyright" | "basedpyright" => {
-            let a = cx.parse(PYRIGHT_VALUE);
+            let a = Args::parse_optional(cx.args, PYRIGHT_VALUE, &["--threads"]);
             Some(type_check(cx, cx.name, &a.operands, None))
         }
         "tsc" | "tsgo" | "vue-tsc" => Some(tsc(cx)),
@@ -101,12 +105,74 @@ fn is_tool(name: &str) -> bool {
     )
 }
 
+/// `tool --help`, `tool sub -h`: a help request before `--` (after it, the words are
+/// the program's). For the package managers only before the script name (`bun run dev
+/// --help` passes it to the script), for duty before the first task.
+fn help(cx: &Cx) -> Option<Operation> {
+    let (words, _) = after_dashdash(cx.args);
+    let limit = match cx.name {
+        "npm" | "pnpm" | "yarn" | "bun" => 2,
+        "duty" => 1,
+        _ => usize::MAX,
+    };
+    let mut operands = 0;
+    let mut asked = false;
+    for w in words {
+        let t = w.text.as_str();
+        if matches!(t, "--help" | "-h" | "-?") {
+            asked = true;
+            break;
+        }
+        if !t.starts_with('-') {
+            operands += 1;
+            if operands >= limit {
+                break;
+            }
+        }
+    }
+    if !asked {
+        return None;
+    }
+    // The subcommands it is about: `cargo clean`, `uv pip install`.
+    let depth = match cx.name {
+        "uv" => 2,
+        "ruff" | "ty" | "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "prek" | "pre-commit"
+        | "playwright" | "biome" | "next" | "vitest" => 1,
+        _ => 0,
+    };
+    let mut what = vec![cx.name.to_string()];
+    what.extend(
+        cx.args
+            .iter()
+            .map(|w| w.text.as_str())
+            .skip_while(|t| t.starts_with('+'))
+            .take_while(|t| {
+                t.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    && t.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+            .take(depth)
+            .map(str::to_string),
+    );
+    Some(
+        op(
+            Category::Print,
+            &format!("show the help of {}", q(&what.join(" "))),
+            "help",
+        )
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
 /// `tool --version` (also `-V`, and `-v` for the JavaScript package managers).
 fn is_version(cx: &Cx) -> bool {
     match cx.args {
         [w] => match w.text.as_str() {
             "--version" | "-V" => true,
-            "-v" => matches!(cx.name, "npm" | "pnpm" | "yarn" | "bun"),
+            "-v" => matches!(
+                cx.name,
+                "npm" | "pnpm" | "yarn" | "bun" | "tsc" | "tsgo" | "vue-tsc"
+            ),
             _ => false,
         },
         _ => false,
@@ -260,7 +326,7 @@ fn subcommand(args: &[Word], value: &[&str]) -> Option<usize> {
 // ------------------------------------------------------------------ test runners
 
 fn pytest(cx: &Cx) -> Operation {
-    let a = cx.parse(PYTEST_VALUE);
+    let a = Args::parse_optional(cx.args, PYTEST_VALUE, PYTEST_OPTIONAL);
     let listing = a.has(&["--collect-only", "--co"]);
     let what = if listing {
         "the tests"
@@ -322,7 +388,7 @@ fn pytest(cx: &Cx) -> Operation {
 }
 
 fn vitest(cx: &Cx) -> Operation {
-    let a = cx.parse(VITEST_VALUE);
+    let a = Args::parse_optional(cx.args, VITEST_VALUE, VITEST_OPTIONAL);
     let mut filters = a.operands.clone();
     let mut watch = a.has(&["-w", "--watch"]);
     let mut what = "the tests";
@@ -395,7 +461,7 @@ fn playwright(cx: &Cx) -> Option<Operation> {
     let rest = cx.args.get(1..).unwrap_or_default();
     match sub {
         "test" => {
-            let a = Args::parse(rest, PLAYWRIGHT_VALUE);
+            let a = Args::parse_optional(rest, PLAYWRIGHT_VALUE, PLAYWRIGHT_OPTIONAL);
             let projects = a.values(&["--project"]);
             let extra = (!projects.is_empty()).then(|| {
                 let names: Vec<&Word> = projects.into_iter().collect();
@@ -441,10 +507,15 @@ fn playwright(cx: &Cx) -> Option<Operation> {
 fn ruff(cx: &Cx) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
     let rest = cx.args.get(1..).unwrap_or_default();
-    let a = Args::parse(rest, RUFF_VALUE);
+    let value = if sub == "format" {
+        RUFF_FORMAT_VALUE
+    } else {
+        RUFF_CHECK_VALUE
+    };
+    let a = Args::parse(rest, value);
     match sub {
         "check" => {
-            let fix = a.has(&["--fix"]) && !a.has(&["--no-fix", "--diff"]);
+            let fix = a.has(&["--fix", "--fix-only"]) && !a.has(&["--no-fix", "--diff"]);
             Some(lint(cx, "ruff", &a.operands, fix))
         }
         "format" => {
@@ -475,7 +546,14 @@ fn prettier(cx: &Cx) -> Operation {
 
 fn biome(cx: &Cx) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
-    let a = Args::parse(cx.args.get(1..).unwrap_or_default(), BIOME_VALUE);
+    let rest = cx.args.get(1..).unwrap_or_default();
+    // Every long option but the few flags takes a value (`--indent-style space`).
+    let value: Vec<&str> = rest
+        .iter()
+        .map(|w| w.text.as_str())
+        .filter(|t| t.starts_with("--") && !t.contains('=') && !BIOME_FLAGS.contains(t))
+        .collect();
+    let a = Args::parse(rest, &value);
     let write = a.has(&["--write", "--fix", "--apply", "--apply-unsafe"]);
     match sub {
         "lint" => Some(lint(cx, "biome", &a.operands, write)),
@@ -591,7 +669,7 @@ fn cargo(cx: &Cx) -> Option<Operation> {
     let i = subcommand(cx.args, CARGO_GLOBAL_VALUE)?;
     let sub = cx.args.get(i)?.text.as_str();
     let (own, program) = after_dashdash(cx.args.get(i + 1..).unwrap_or_default());
-    let a = Args::parse(own, CARGO_VALUE);
+    let a = Args::parse_optional(own, CARGO_VALUE, CARGO_OPTIONAL);
     let crates = a.values(&["-p", "--package"]);
     let workspace = a.has(&["--workspace", "--all"]);
     let release = if a.has(&["--release", "-r"]) {
@@ -639,7 +717,8 @@ fn cargo(cx: &Cx) -> Option<Operation> {
             }
         }
         "fmt" => {
-            if a.has(&["--check"]) {
+            // `cargo fmt -- --check`: an option of rustfmt.
+            if a.has(&["--check"]) || program.iter().any(|w| w.text == "--check") {
                 op(
                     Category::Other,
                     &format!("check the formatting of {} with rustfmt", what()),
@@ -746,13 +825,8 @@ fn cargo(cx: &Cx) -> Option<Operation> {
 // ------------------------------------------------------------------ package managers
 
 fn package_manager(cx: &Cx) -> Option<Operation> {
-    let global = match cx.name {
-        "bun" => BUN_VALUE,
-        "pnpm" => PNPM_VALUE,
-        "yarn" => YARN_VALUE,
-        _ => NPM_VALUE,
-    };
-    let found = subcommand(cx.args, global);
+    let value = package_manager_value(cx.name);
+    let found = subcommand(cx.args, value);
     // `bun -e code`, `bun -p code`: bun runs code (`misc`).
     let own = cx
         .args
@@ -773,9 +847,11 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
     let sub = cx.args.get(i)?.text.as_str();
     let rest = cx.args.get(i + 1..).unwrap_or_default();
     let bun = cx.name == "bun";
+    // The options of `bun add` / `install` / … differ from bun's own (`-d` is `--dev`).
+    let deps_value = if bun { BUN_INSTALL_OPTIONS } else { value };
     Some(match sub {
         "run" | "run-script" => {
-            let a = Args::parse(rest, &["-w", "--workspace", "--prefix", "--filter", "-F"]);
+            let a = Args::parse(rest, value);
             let Some(script) = a.operands.first() else {
                 return Some(op(
                     Category::Print,
@@ -805,11 +881,11 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
             script_op(name, rest)
         }
         "install" | "i" | "ci" | "add" | "a" | "isntall" | "in" => {
-            let a = Args::parse(rest, INSTALL_VALUE);
+            let a = Args::parse(rest, deps_value);
             install_op(cx, &a)
         }
         "uninstall" | "remove" | "rm" | "un" | "r" | "unlink" => {
-            let a = Args::parse(rest, INSTALL_VALUE);
+            let a = Args::parse(rest, deps_value);
             if a.operands.is_empty() {
                 return None;
             }
@@ -819,8 +895,10 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
                 "remove dependency",
             )
         }
+        // `bun upgrade` upgrades bun itself.
+        "upgrade" if bun => op(Category::Fetch, "upgrade bun", "upgrade bun"),
         "update" | "up" | "upgrade" => {
-            let a = Args::parse(rest, INSTALL_VALUE);
+            let a = Args::parse(rest, deps_value);
             let phrase = if a.operands.is_empty() {
                 "update the dependencies".to_string()
             } else {
@@ -839,7 +917,7 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
             "audit",
         ),
         "view" | "info" | "show" | "v" => {
-            let a = Args::parse(rest, &["-w", "--workspace", "--registry"]);
+            let a = Args::parse(rest, deps_value);
             let (pkg, fields) = a.operands.split_first()?;
             let mut phrase = format!("look up {} in the npm registry", q(&pkg.text));
             if !fields.is_empty() {
@@ -854,18 +932,37 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
         "publish" => op(Category::Fetch, "publish the package", "publish"),
         "pack" => op(Category::Archive, "pack the package", "pack"),
         "version" => {
-            let a = Args::parse(rest, &[]);
-            match a.operands.first() {
+            // yarn 1: `--new-version 1.2.3`, `--major`; npm: `version patch`.
+            let a = Args::parse_optional(rest, deps_value, YARN_VERSION_OPTIONAL);
+            let bump = a
+                .value(&["--new-version"])
+                .map(|w| w.text.clone())
+                .or_else(|| {
+                    [
+                        "major",
+                        "minor",
+                        "patch",
+                        "premajor",
+                        "preminor",
+                        "prepatch",
+                        "prerelease",
+                    ]
+                    .into_iter()
+                    .find(|b| a.has(&[&format!("--{b}")]))
+                    .map(str::to_string)
+                })
+                .or_else(|| a.operands.first().map(|w| w.text.clone()));
+            match bump {
                 Some(v) => op(
                     Category::Edit,
-                    &format!("bump the package version ({})", v.text),
+                    &format!("bump the package version ({v})"),
                     "bump version",
                 ),
                 None => op(Category::Print, "print the package versions", "versions"),
             }
         }
         "init" => {
-            let a = Args::parse(rest, &[]);
+            let a = Args::parse(rest, deps_value);
             // `npm init vite` runs an initializer package.
             if !a.operands.is_empty() {
                 return None;
@@ -976,6 +1073,18 @@ fn package_manager(cx: &Cx) -> Option<Operation> {
     })
 }
 
+/// The options with a value of a package manager, for every subcommand described here
+/// (`npm help install`, `pnpm help add`, `yarn add --help`, `bun add --help`, …).
+fn package_manager_value(name: &str) -> &'static [&'static str] {
+    match name {
+        "pnpm" => PNPM_OPTIONS,
+        "yarn" => YARN_OPTIONS,
+        // Before the subcommand and for `bun run`: the options of bun itself.
+        "bun" => BUN_VALUE,
+        _ => NPM_OPTIONS,
+    }
+}
+
 /// `bun run X`: a file (`scripts/x.ts`, `./x.js`) rather than a script name.
 fn looks_like_file(s: &str) -> bool {
     s.contains('/')
@@ -1039,10 +1148,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
     let i = subcommand(cx.args, UV_GLOBAL_VALUE)?;
     let sub = cx.args.get(i)?.text.as_str();
     let rest = cx.args.get(i + 1..).unwrap_or_default();
-    let parse = |extra: &[&str]| {
-        let value: Vec<&str> = UV_RUN_VALUE.iter().chain(extra).copied().collect();
-        Args::parse(rest, &value)
-    };
+    let parse = |value: &[&str]| Args::parse(rest, value);
     Some(match sub {
         "sync" => op(
             Category::Fetch,
@@ -1050,7 +1156,11 @@ fn uv(cx: &Cx) -> Option<Operation> {
             "install dependencies",
         ),
         "add" | "remove" => {
-            let a = parse(UV_ADD_VALUE);
+            let a = parse(if sub == "add" {
+                UV_ADD_VALUE
+            } else {
+                UV_REMOVE_VALUE
+            });
             if a.operands.is_empty() {
                 return None;
             }
@@ -1079,7 +1189,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
             }
         }
         "lock" => {
-            let a = parse(&[]);
+            let a = parse(UV_LOCK_VALUE);
             let upgraded = a.values(&["-P", "--upgrade-package"]);
             if a.has(&["--check", "--locked"]) {
                 op(
@@ -1105,7 +1215,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
         }
         "pip" => uv_pip(cx, rest)?,
         "build" => {
-            let a = parse(&["-o", "--out-dir", "-b", "--build-constraints"]);
+            let a = parse(UV_BUILD_VALUE);
             let phrase = match a.value(&["--package"]) {
                 Some(p) => format!("build the package {}", q(&p.text)),
                 None => "build the package".to_string(),
@@ -1113,7 +1223,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
             op(Category::Other, &phrase, "build")
         }
         "version" => {
-            let a = parse(&["--bump", "--output-format"]);
+            let a = parse(UV_VERSION_VALUE);
             let bumps = a.values(&["--bump"]);
             if !bumps.is_empty() {
                 op(
@@ -1140,7 +1250,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
         )
         .outputs(vec![Target::Stdout]),
         "venv" => {
-            let a = parse(&["--prompt"]);
+            let a = parse(UV_VENV_VALUE);
             match a.operands.first() {
                 Some(dir) => op(
                     Category::Write,
@@ -1157,7 +1267,12 @@ fn uv(cx: &Cx) -> Option<Operation> {
         }
         "python" => {
             let sub = rest.first()?.text.as_str();
-            let a = Args::parse(rest.get(1..).unwrap_or_default(), UV_RUN_VALUE);
+            let value = match sub {
+                "install" => UV_PYTHON_INSTALL_VALUE,
+                "find" => UV_PYTHON_FIND_VALUE,
+                _ => UV_PYTHON_PIN_VALUE,
+            };
+            let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
             let versions = texts(&a.operands).join(", ");
             match sub {
                 "list" => op(Category::Print, "list the Python versions", "list Pythons"),
@@ -1189,8 +1304,12 @@ fn uv(cx: &Cx) -> Option<Operation> {
         },
         "tool" => {
             let sub = rest.first()?.text.as_str();
-            let value: Vec<&str> = UV_TOOL_RUN_VALUE.to_vec();
-            let a = Args::parse(rest.get(1..).unwrap_or_default(), &value);
+            let value = match sub {
+                "install" => UV_TOOL_INSTALL_VALUE,
+                "upgrade" => UV_TOOL_UPGRADE_VALUE,
+                _ => UV_TOOL_UNINSTALL_VALUE,
+            };
+            let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
             let names = list(quoted(&a.operands));
             match sub {
                 "install" if !a.operands.is_empty() => op(
@@ -1219,7 +1338,7 @@ fn uv(cx: &Cx) -> Option<Operation> {
             op(Category::Fetch, "update uv", "update uv")
         }
         "init" => {
-            let a = parse(&["--name", "--build-backend", "--vcs", "--author-from"]);
+            let a = parse(UV_INIT_VALUE);
             match a.operands.first() {
                 Some(dir) => op(
                     Category::Write,
@@ -1245,8 +1364,13 @@ fn suffix_space(s: &str) -> String {
 /// `uv pip …`: `rest` are the words after `pip`.
 fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
     let sub = rest.first()?.text.as_str();
-    let value: Vec<&str> = UV_RUN_VALUE.iter().chain(UV_PIP_VALUE).copied().collect();
-    let a = Args::parse(rest.get(1..).unwrap_or_default(), &value);
+    let value = match sub {
+        "install" => UV_PIP_INSTALL_VALUE,
+        "sync" => UV_PIP_SYNC_VALUE,
+        "uninstall" => UV_PIP_UNINSTALL_VALUE,
+        _ => UV_PIP_SHOW_VALUE,
+    };
+    let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
     Some(match sub {
         "install" | "sync" => {
             let mut what = quoted(&a.operands);
@@ -1305,15 +1429,18 @@ fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
 // ------------------------------------------------------------------ task runners
 
 fn duty(cx: &Cx) -> Option<Operation> {
-    if cx.args.iter().any(|w| w.text == "-l" || w.text == "--list") {
+    let i = subcommand(cx.args, DUTY_VALUE);
+    // Global options stand before the first task; after it they are the task's.
+    let global = cx
+        .args
+        .get(..i.unwrap_or(cx.args.len()))
+        .unwrap_or_default();
+    if global.iter().any(|w| w.text == "-l" || w.text == "--list") {
         return Some(
             op(Category::Print, "list the duty tasks", "list tasks").outputs(vec![Target::Stdout]),
         );
     }
-    let i = subcommand(
-        cx.args,
-        &["-d", "--duties-file", "-c", "--capture", "-f", "--fmt"],
-    )?;
+    let i = i?;
     let task = cx.args.get(i)?;
     let args = cx.args.get(i + 1..).unwrap_or_default();
     Some(op(
@@ -1324,14 +1451,16 @@ fn duty(cx: &Cx) -> Option<Operation> {
 }
 
 fn prek(cx: &Cx) -> Option<Operation> {
-    let sub = match cx.args.first() {
-        None => "run",
-        Some(w) if w.text.starts_with('-') => "run",
-        Some(w) => w.text.as_str(),
-    };
-    let rest = match cx.args.first() {
-        Some(w) if !w.text.starts_with('-') => cx.args.get(1..).unwrap_or_default(),
-        _ => cx.args,
+    // Options before the subcommand (prek: `-c`, `--cd`, `--color`); without a known
+    // subcommand prek runs the hooks named (`prek ruff`), pre-commit runs them all.
+    let i = subcommand(cx.args, PREK_VALUE);
+    let sub = i
+        .and_then(|i| cx.args.get(i))
+        .map(|w| w.text.as_str())
+        .filter(|s| PREK_COMMANDS.contains(s));
+    let (sub, rest) = match (sub, i) {
+        (Some(s), Some(i)) => (s, cx.args.get(i + 1..).unwrap_or_default()),
+        _ => ("run", cx.args),
     };
     Some(match sub {
         "run" => {
@@ -1375,7 +1504,7 @@ fn prek(cx: &Cx) -> Option<Operation> {
         }
         "install" => op(Category::Other, "install the git hooks", "install hooks"),
         "uninstall" => op(Category::Other, "remove the git hooks", "remove hooks"),
-        "autoupdate" | "auto-update" => {
+        "autoupdate" | "auto-update" | "update" => {
             op(Category::Edit, "update the hook versions", "update hooks")
         }
         "list" => op(Category::Print, "list the hooks", "list hooks").outputs(vec![Target::Stdout]),
@@ -1443,7 +1572,6 @@ const PYTEST_VALUE: &[&str] = &[
     "--numprocesses",
     "--maxprocesses",
     "--dist",
-    "--cov",
     "--cov-report",
     "--cov-config",
     "--cov-fail-under",
@@ -1451,87 +1579,193 @@ const PYTEST_VALUE: &[&str] = &[
     "--reruns",
     "--reruns-delay",
     "--asyncio-mode",
-    "-P",
 ];
 
+/// argparse `nargs='?'`: a value only when the next word is no option (`--cov`, `--cov src`).
+const PYTEST_OPTIONAL: &[&str] = &["--cov", "--debug", "--cache-show"];
+
+/// `vitest --help` (vitest 4): `<value>`.
 const VITEST_VALUE: &[&str] = &[
-    "-c",
-    "--config",
     "-r",
     "--root",
-    "--dir",
-    "-t",
-    "--testNamePattern",
-    "--project",
-    "--reporter",
-    "--outputFile",
-    "--environment",
-    "--pool",
-    "--shard",
-    "--exclude",
-    "--maxWorkers",
-    "--minWorkers",
-    "--testTimeout",
-    "--hookTimeout",
-    "--mode",
-    "--bail",
-    "--retry",
-    "--browser",
-];
-
-const JEST_VALUE: &[&str] = &[
     "-c",
     "--config",
     "-t",
     "--testNamePattern",
-    "--testPathPattern",
-    "-w",
-    "--maxWorkers",
-    "--reporters",
-    "--rootDir",
-    "--roots",
-    "--selectProjects",
-    "--shard",
-    "--testTimeout",
-    "--coverageDirectory",
+    "--dir",
+    "--reporter",
     "--outputFile",
+    "--mode",
+    "--browser",
+    "--pool",
+    "--execArgv",
+    "--vmMemoryLimit",
+    "--maxWorkers",
+    "--environment",
+    "--shard",
+    "--sequence",
+    "--testTimeout",
+    "--hookTimeout",
+    "--retry",
+    "--repeats",
+    "--diff",
+    "--exclude",
+    "-p",
+    "--project",
+    "--slowTestThreshold",
+    "--teardownTimeout",
+    "--maxConcurrency",
+    "--fsModuleCachePath",
+    "--attachmentsDir",
+    "--configLoader",
+    "--tagsFilter",
+    "--experimental",
 ];
 
+/// `vitest --help`: `[value]`.
+const VITEST_OPTIONAL: &[&str] = &[
+    "-u",
+    "--update",
+    "--api",
+    "--silent",
+    "--changed",
+    "--inspect",
+    "--inspectBrk",
+    "--bail",
+    "--mergeReports",
+    "--listTags",
+];
+
+/// `jest --help` (jest 30): the options that are no `[boolean]`.
+const JEST_VALUE: &[&str] = &[
+    "--cacheDirectory",
+    "--changedSince",
+    "--collectCoverageFrom",
+    "-c",
+    "--config",
+    "--coverageDirectory",
+    "--coveragePathIgnorePatterns",
+    "--coverageProvider",
+    "--coverageReporters",
+    "--coverageThreshold",
+    "--filter",
+    "--globalSetup",
+    "--globalTeardown",
+    "--globals",
+    "--haste",
+    "--ignoreProjects",
+    "--maxConcurrency",
+    "-w",
+    "--maxWorkers",
+    "--moduleDirectories",
+    "--moduleFileExtensions",
+    "--moduleNameMapper",
+    "--modulePathIgnorePatterns",
+    "--modulePaths",
+    "--notifyMode",
+    "--openHandlesTimeout",
+    "--outputFile",
+    "--preset",
+    "--prettierPath",
+    "--projects",
+    "--reporters",
+    "--resolver",
+    "--rootDir",
+    "--roots",
+    "--runner",
+    "--seed",
+    "--selectProjects",
+    "--setupFiles",
+    "--setupFilesAfterEnv",
+    "--shard",
+    "--snapshotSerializers",
+    "--testEnvironment",
+    "--testEnvironmentOptions",
+    "--testFailureExitCode",
+    "--testMatch",
+    "-t",
+    "--testNamePattern",
+    "--testPathIgnorePatterns",
+    "--testPathPatterns",
+    "--testRegex",
+    "--testResultsProcessor",
+    "--testRunner",
+    "--testSequencer",
+    "--testTimeout",
+    "--transform",
+    "--transformIgnorePatterns",
+    "--unmockedModulePathPatterns",
+    "--watchPathIgnorePatterns",
+    "--workerGracefulExitTimeout",
+];
+
+/// `bun test --help` (bun 1.4); `--bail`, `--changed` and `--parallel` take their value only
+/// attached.
 const BUN_TEST_VALUE: &[&str] = &[
     "-t",
     "--test-name-pattern",
     "--timeout",
     "--rerun-each",
-    "--preload",
-    "--coverage-dir",
+    "--retry",
+    "--seed",
     "--coverage-reporter",
+    "--coverage-dir",
     "--reporter",
     "--reporter-outfile",
     "--max-concurrency",
+    "--path-ignore-patterns",
+    "--parallel-delay",
+    "--shard",
+    "--timings",
+    "-r",
+    "--preload",
+    "--env-file",
+    "--cwd",
 ];
 
+/// `playwright test --help`: `<value>`.
 const PLAYWRIGHT_VALUE: &[&str] = &[
-    "--project",
-    "-g",
-    "--grep",
-    "--grep-invert",
+    "--add-reporter",
+    "--browser",
     "-c",
     "--config",
+    "-g",
+    "--grep",
+    "-G",
+    "--grep-invert",
+    "--global-timeout",
     "-j",
     "--workers",
+    "--last-failed-file",
+    "--max-failures",
+    "--output",
+    "--project",
+    "--repeat-each",
     "--reporter",
     "--retries",
-    "--timeout",
-    "--repeat-each",
+    "--run-agents",
     "--shard",
-    "--output",
-    "--max-failures",
+    "--test-list",
+    "--test-list-invert",
+    "--timeout",
     "--trace",
-    "--global-timeout",
+    "--tsconfig",
+    "--ui-host",
+    "--ui-port",
+    "--update-source-method",
 ];
 
-/// `ruff check --help`, `ruff format --help` (ruff 0.14).
-const RUFF_VALUE: &[&str] = &[
+/// `playwright test --help`: `[value]`.
+const PLAYWRIGHT_OPTIONAL: &[&str] = &[
+    "--debug",
+    "--only-changed",
+    "--shuffle",
+    "-u",
+    "--update-snapshots",
+];
+
+/// `ruff check --help` (ruff 0.14).
+const RUFF_CHECK_VALUE: &[&str] = &[
     "--output-format",
     "-o",
     "--output-file",
@@ -1551,8 +1785,21 @@ const RUFF_VALUE: &[&str] = &[
     "--stdin-filename",
     "--config",
     "--color",
+];
+
+/// `ruff format --help`.
+const RUFF_FORMAT_VALUE: &[&str] = &[
+    "--extension",
+    "--target-version",
+    "--output-format",
+    "--cache-dir",
+    "--stdin-filename",
+    "--exclude",
+    "--extend-exclude",
     "--line-length",
     "--range",
+    "--config",
+    "--color",
 ];
 
 /// `ty check --help`.
@@ -1575,66 +1822,114 @@ const TY_VALUE: &[&str] = &[
     "--color",
 ];
 
+/// `mypy --help` (mypy 1.19).
 const MYPY_VALUE: &[&str] = &[
+    "--enable-incomplete-feature",
+    "-O",
+    "--output",
     "--config-file",
     "--python-version",
+    "--follow-imports",
     "--python-executable",
     "--platform",
-    "-p",
-    "--package",
-    "-m",
-    "--module",
-    "-c",
-    "--command",
-    "--exclude",
-    "--cache-dir",
-    "--custom-typeshed-dir",
     "--always-true",
     "--always-false",
-    "--enable-error-code",
+    "--untyped-calls-exclude",
+    "--deprecated-calls-exclude",
     "--disable-error-code",
-    "--follow-imports",
-    "--junit-xml",
+    "--enable-error-code",
+    "--cache-dir",
+    "--custom-typing-module",
+    "--custom-typeshed-dir",
+    "--shadow-file",
+    "-n",
+    "--num-workers",
+    "--any-exprs-report",
+    "--cobertura-xml-report",
     "--html-report",
+    "--linecount-report",
+    "--linecoverage-report",
+    "--lineprecision-report",
     "--txt-report",
     "--xml-report",
+    "--xslt-html-report",
+    "--xslt-txt-report",
+    "--junit-xml",
+    "--junit-format",
+    "--find-occurrences",
+    "--exclude",
+    "-m",
+    "--module",
+    "-p",
+    "--package",
+    "-c",
+    "--command",
 ];
 
+/// `pyright --help`, `basedpyright --help` (`--threads` takes an optional value).
 const PYRIGHT_VALUE: &[&str] = &[
     "-p",
     "--project",
-    "--pythonpath",
-    "--pythonplatform",
-    "--pythonversion",
-    "--level",
-    "--venvpath",
-    "-v",
     "-t",
     "--typeshedpath",
+    "-v",
+    "--venvpath",
+    "--createstub",
+    "--level",
+    "--pythonplatform",
+    "--pythonpath",
+    "--pythonversion",
+    "--verifytypes",
+    "--gitlabcodequality",
+    "--baselinefile",
 ];
 
+/// `tsc --help --all` (TypeScript 7): the options that are no boolean.
 const TSC_VALUE: &[&str] = &[
+    "--checkers",
+    "--locale",
+    "--pprofDir",
     "-p",
     "--project",
-    "-t",
-    "--target",
+    "--baseUrl",
+    "--customConditions",
     "-m",
     "--module",
-    "--outDir",
-    "--outFile",
-    "--rootDir",
-    "--lib",
-    "--jsx",
     "--moduleResolution",
+    "--moduleSuffixes",
+    "--rootDir",
+    "--rootDirs",
+    "--typeRoots",
+    "--types",
+    "--maxNodeModuleJsDepth",
     "--tsBuildInfoFile",
     "--declarationDir",
-    "--types",
-    "--typeRoots",
-    "--baseUrl",
+    "--mapRoot",
+    "--newLine",
+    "--outDir",
+    "--outFile",
+    "--sourceRoot",
+    "--generateCpuProfile",
     "--generateTrace",
-    "--locale",
+    "--jsx",
+    "--jsxFactory",
+    "--jsxFragmentFactory",
+    "--jsxImportSource",
+    "--lib",
+    "--moduleDetection",
+    "--reactNamespace",
+    "-t",
+    "--target",
+    "--watchInterval",
+    "--watchFile",
+    "--watchDirectory",
+    "--fallbackPolling",
+    "--excludeDirectories",
+    "--excludeFiles",
+    "--builders",
 ];
 
+/// `oxlint --help`.
 const OXLINT_VALUE: &[&str] = &[
     "-c",
     "--config",
@@ -1651,86 +1946,116 @@ const OXLINT_VALUE: &[&str] = &[
     "--ignore-pattern",
     "--max-warnings",
     "--threads",
+    "--debug",
+    "--report-unused-disable-directives-severity",
 ];
 
+/// `oxfmt --help`.
+const OXFMT_VALUE: &[&str] = &[
+    "--migrate",
+    "--stdin-filepath",
+    "-c",
+    "--config",
+    "--ignore-path",
+    "--threads",
+];
+
+/// `eslint --help` (eslint 9).
 const ESLINT_VALUE: &[&str] = &[
     "-c",
     "--config",
-    "--ext",
-    "-f",
-    "--format",
-    "-o",
-    "--output-file",
-    "--max-warnings",
-    "--rule",
     "--parser",
     "--parser-options",
-    "--plugin",
-    "--env",
-    "--global",
-    "--ignore-pattern",
-    "--ignore-path",
+    "--rule",
+    "--fix-type",
+    "--stdin-filename",
+    "--max-warnings",
+    "-o",
+    "--output-file",
+    "-f",
+    "--format",
+    "--report-unused-disable-directives-severity",
+    "--report-unused-inline-configs",
+    "--cache-file",
     "--cache-location",
     "--cache-strategy",
-    "--resolve-plugins-relative-to",
-    "--rulesdir",
+    "--suppressions-location",
+    "--print-config",
+    "--concurrency",
+    "--ext",
+    "--global",
+    "--plugin",
+    "--ignore-pattern",
+    "--flag",
 ];
 
+/// `prettier --help` (prettier 3).
 const PRETTIER_VALUE: &[&str] = &[
-    "--config",
-    "--parser",
-    "--plugin",
-    "--ignore-path",
-    "--log-level",
-    "--stdin-filepath",
-    "--print-width",
-    "--tab-width",
-    "--trailing-comma",
-    "--end-of-line",
     "--arrow-parens",
-    "--cache-location",
-    "--cache-strategy",
-    "--config-precedence",
     "--embedded-language-formatting",
+    "--end-of-line",
+    "--experimental-operator-position",
     "--html-whitespace-sensitivity",
+    "--object-wrap",
+    "--parser",
+    "--print-width",
     "--prose-wrap",
     "--quote-props",
+    "--tab-width",
+    "--trailing-comma",
+    "--config",
+    "--config-precedence",
+    "--find-config-path",
+    "--ignore-path",
+    "--plugin",
+    "--cursor-offset",
+    "--range-end",
+    "--range-start",
+    "--cache-location",
+    "--cache-strategy",
+    "--file-info",
+    "--log-level",
+    "--stdin-filepath",
 ];
 
-const BIOME_VALUE: &[&str] = &[
-    "--config-path",
-    "--max-diagnostics",
-    "--diagnostic-level",
-    "--reporter",
-    "--log-level",
-    "--log-kind",
-    "--stdin-file-path",
-    "--skip",
-    "--only",
-    "--vcs-root",
-    "--files-max-size",
+/// The long options of `biome check` / `lint` / `format` without a value (`biome check
+/// --help`, biome 2); every other long option takes one (`--indent-style space`).
+const BIOME_FLAGS: &[&str] = &[
+    "--use-server",
+    "--verbose",
+    "--skip-parse-errors",
+    "--no-errors-on-unmatched",
+    "--error-on-warnings",
+    "--write",
+    "--unsafe",
+    "--fix",
+    "--apply",
+    "--apply-unsafe",
+    "--profile-rules",
+    "--profile-type-inference",
+    "--staged",
+    "--changed",
+    "--watch",
+    "--help",
+    "--version",
+    "--suppress",
 ];
 
 /// Global options of cargo before the subcommand.
 const CARGO_GLOBAL_VALUE: &[&str] = &["-C", "--config", "-Z", "--color", "--explain"];
 
+/// `cargo build|test|run|add|install --help`: `<value>`.
 const CARGO_VALUE: &[&str] = &[
-    "-p",
-    "--package",
-    "--exclude",
     "-F",
     "--features",
-    "--target",
+    "--exclude",
     "--target-dir",
+    "--artifact-dir",
     "--manifest-path",
     "--lockfile-path",
     "-j",
     "--jobs",
     "--profile",
-    "--bin",
-    "--example",
-    "--test",
-    "--bench",
     "--message-format",
     "--color",
     "--config",
@@ -1747,88 +2072,769 @@ const CARGO_VALUE: &[&str] = &[
     "--vers",
     "--root",
     "--precise",
+    "--base",
 ];
 
-/// Options with a value of `npm install` / `bun add` / `pnpm add` / `yarn add`.
-const INSTALL_VALUE: &[&str] = &[
+/// `cargo build|test|run --help`: `[<value>]` (`cargo run --bin` lists the binaries).
+const CARGO_OPTIONAL: &[&str] = &[
+    "-p",
+    "--package",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "--target",
+];
+
+/// npm (`npm help install`, `run`, `version`, `view`) and its config options with a value.
+const NPM_OPTIONS: &[&str] = &[
     "-w",
     "--workspace",
     "--prefix",
+    "-C",
     "--registry",
-    "--save-prefix",
+    "--cache",
+    "--userconfig",
+    "--loglevel",
     "--omit",
     "--include",
-    "--filter",
-    "-F",
-    "--cwd",
-    "--backend",
-    "--cache-dir",
-    "--network-concurrency",
-    "--concurrent-scripts",
-    "--linker",
+    "--install-strategy",
+    "--before",
+    "--cpu",
+    "--os",
+    "--libc",
+    "--script-shell",
+    "--preid",
+    "-m",
+    "--message",
+    "--tag",
+    "--access",
+    "--otp",
+    "--save-prefix",
 ];
 
+/// pnpm 10 (`pnpm help add`, `install`, `remove`, `update`, `run`); `-w` is
+/// `--workspace-root`, no value.
+const PNPM_OPTIONS: &[&str] = &[
+    "-C",
+    "--dir",
+    "-F",
+    "--filter",
+    "--filter-prod",
+    "--loglevel",
+    "--reporter",
+    "--workspace-concurrency",
+    "--changed-files-ignore-pattern",
+    "--test-pattern",
+    "--store-dir",
+    "--virtual-store-dir",
+    "--lockfile-dir",
+    "--modules-dir",
+    "--child-concurrency",
+    "--network-concurrency",
+    "--hoist-pattern",
+    "--public-hoist-pattern",
+    "--depth",
+    "--save-catalog-name",
+    "--resume-from",
+    "--registry",
+    "--allow-build",
+    "--package",
+];
+
+/// yarn 1 (`yarn add --help`, `yarn run --help`) and yarn 2+ `dlx -p`.
+const YARN_OPTIONS: &[&str] = &[
+    "--cwd",
+    "--use-yarnrc",
+    "--link-folder",
+    "--global-folder",
+    "--modules-folder",
+    "--preferred-cache-folder",
+    "--cache-folder",
+    "--mutex",
+    "--proxy",
+    "--https-proxy",
+    "--registry",
+    "--network-concurrency",
+    "--network-timeout",
+    "--otp",
+    "-p",
+    "--package",
+];
+
+/// `yarn version --help`: `[value]`.
+const YARN_VERSION_OPTIONAL: &[&str] = &["--new-version", "--preid", "--message"];
+
+/// `bun add|install|remove|update --help` (bun 1.4); `-c` / `--config` takes its value
+/// only attached.
+const BUN_INSTALL_OPTIONS: &[&str] = &[
+    "--ca",
+    "--cafile",
+    "--cache-dir",
+    "--cwd",
+    "--env-file",
+    "--backend",
+    "--registry",
+    "--concurrent-scripts",
+    "--network-concurrency",
+    "--omit",
+    "--linker",
+    "--minimum-release-age",
+    "--minimum-release-age-excludes",
+    "--cpu",
+    "--os",
+    "--libc",
+    "-F",
+    "--filter",
+    "--catalog",
+    "--depth",
+];
+
+/// `bun build --help` (bun 1.4); `--sourcemap` and `--metafile` take their value only
+/// attached.
 const BUN_BUILD_VALUE: &[&str] = &[
+    "--compile-exec-argv",
+    "--bytecode-order",
+    "--compile-jit-policy",
+    "--compile-executable-path",
+    "--asset",
+    "--bytecode-depth",
+    "--target",
     "--outdir",
     "--outfile",
-    "--target",
+    "--banner",
+    "--footer",
     "--format",
-    "--sourcemap",
-    "--external",
+    "--root",
+    "--min-chunk-size",
+    "--public-path",
     "-e",
+    "--external",
+    "--allow-unresolved",
+    "--packages",
     "--entry-naming",
     "--chunk-naming",
     "--asset-naming",
-    "--public-path",
-    "--define",
-    "--loader",
-    "--root",
+    "--conditions",
     "--env",
+    "--windows-icon",
+    "--windows-title",
+    "--windows-publisher",
+    "--windows-version",
+    "--windows-description",
+    "--windows-copyright",
 ];
 
-const UV_ADD_VALUE: &[&str] = &[
-    "-r",
-    "--requirements",
+/// duty's global options with a value (`duty --help`).
+const DUTY_VALUE: &[&str] = &[
+    "-d",
+    "--duties-file",
     "-c",
-    "--constraints",
-    "--optional",
-    "--rev",
-    "--tag",
-    "--branch",
-    "--bounds",
-    "-m",
-    "--marker",
-    "--script",
-];
-
-const UV_PIP_VALUE: &[&str] = &[
-    "-r",
-    "--requirements",
-    "--requirement",
-    "-e",
-    "--editable",
-    "-c",
-    "--constraint",
-    "--constraints",
-    "--override",
-    "--overrides",
-    "--target",
-    "--prefix",
-    "--python-version",
-    "-o",
-    "--output-file",
+    "--capture",
+    "-f",
+    "--fmt",
     "--format",
 ];
 
+/// `prek --help`, `prek run --help`, `pre-commit run --help` (`--files` takes several).
 const PREK_VALUE: &[&str] = &[
-    "--hook-stage",
-    "--from-ref",
+    "--skip",
+    "--stage",
+    "--group",
+    "--require-group",
+    "--no-group",
+    "--files0-from",
+    "--glob",
+    "-d",
+    "--directory",
     "-s",
+    "--from-ref",
     "--source",
-    "--to-ref",
     "-o",
+    "--to-ref",
     "--origin",
+    "--hide-status",
     "-c",
     "--config",
-    "--skip",
+    "-C",
+    "--cd",
+    "--color",
+    "--log-file",
+    "--hook-stage",
+    "--remote-branch",
+    "--local-branch",
+    "--pre-rebase-upstream",
+    "--pre-rebase-branch",
+    "--commit-msg-filename",
+    "--prepare-commit-message-source",
+    "--commit-object-name",
+    "--remote-name",
+    "--remote-url",
+    "--checkout-type",
+    "--is-squash-merge",
+    "--rewrite-command",
+];
+
+/// The subcommands of prek and pre-commit.
+const PREK_COMMANDS: &[&str] = &[
+    "run",
+    "install",
+    "uninstall",
+    "autoupdate",
+    "auto-update",
+    "update",
+    "list",
+    "init",
+    "prepare-hooks",
+    "install-hooks",
+    "exec",
+    "validate-config",
+    "validate-manifest",
+    "cache",
+    "clean",
+    "gc",
+    "try-repo",
+    "util",
+    "self",
+    "migrate-config",
+    "sample-config",
+    "hook-impl",
+    "init-templatedir",
+    "help",
+];
+
+/// `uv add --help` (uv 0.13).
+const UV_ADD_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--bounds",
+    "--branch",
+    "-c",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--constraints",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "--group",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "-m",
+    "--marker",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-install-package",
+    "--no-sources-package",
+    "--optional",
+    "-p",
+    "-P",
+    "--package",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "-r",
+    "--refresh-package",
+    "--reinstall-package",
+    "--requirements",
+    "--resolution",
+    "--rev",
+    "--script",
+    "--tag",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv remove --help` (uv 0.13).
+const UV_REMOVE_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "--group",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "--optional",
+    "-p",
+    "-P",
+    "--package",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--script",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv lock --help` (uv 0.13).
+const UV_LOCK_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "-p",
+    "-P",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--refresh-package",
+    "--resolution",
+    "--script",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv pip install --help` (uv 0.13).
+const UV_PIP_INSTALL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-b",
+    "--build-constraints",
+    "-c",
+    "-C",
+    "--cache-dir",
+    "--cert",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--constraints",
+    "--default-index",
+    "--directory",
+    "-e",
+    "--editable",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--excludes",
+    "--extra",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "--group",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary",
+    "--no-build-isolation-package",
+    "--no-editable-package",
+    "--no-sources-package",
+    "--only-binary",
+    "--output-format",
+    "--overrides",
+    "-p",
+    "-P",
+    "--prefix",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--python-platform",
+    "--python-version",
+    "-r",
+    "--refresh-package",
+    "--reinstall-package",
+    "--requirements",
+    "--resolution",
+    "-t",
+    "--target",
+    "--torch-backend",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv pip sync --help` (uv 0.13).
+const UV_PIP_SYNC_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-b",
+    "--build-constraints",
+    "-c",
+    "-C",
+    "--cache-dir",
+    "--cert",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--constraints",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--group",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary",
+    "--no-sources-package",
+    "--only-binary",
+    "--output-format",
+    "-p",
+    "--prefix",
+    "--project",
+    "--python",
+    "--python-platform",
+    "--python-version",
+    "--refresh-package",
+    "--reinstall-package",
+    "-t",
+    "--target",
+    "--torch-backend",
+];
+/// `uv pip uninstall --help` (uv 0.13).
+const UV_PIP_UNINSTALL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--cert",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--keyring-provider",
+    "-p",
+    "--prefix",
+    "--project",
+    "--python",
+    "-r",
+    "--requirements",
+    "-t",
+    "--target",
+];
+/// `uv pip show --help` (uv 0.13).
+const UV_PIP_SHOW_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--cert",
+    "--color",
+    "--config-file",
+    "--directory",
+    "-p",
+    "--prefix",
+    "--project",
+    "--python",
+    "-t",
+    "--target",
+];
+/// `uv build --help` (uv 0.13).
+const UV_BUILD_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-b",
+    "--build-constraints",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "-o",
+    "--out-dir",
+    "-p",
+    "-P",
+    "--package",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--refresh-package",
+    "--resolution",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv version --help` (uv 0.13).
+const UV_VERSION_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--bump",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "--output-format",
+    "-p",
+    "-P",
+    "--package",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--upgrade-group",
+    "--upgrade-package",
+];
+/// `uv venv --help` (uv 0.13).
+const UV_VENV_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "-p",
+    "--project",
+    "--prompt",
+    "--python",
+    "--refresh-package",
+];
+/// `uv python install --help` (uv 0.13).
+const UV_PYTHON_INSTALL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--graalpy-mirror",
+    "-i",
+    "--install-dir",
+    "--mirror",
+    "--project",
+    "--pyodide-mirror",
+    "--pypy-mirror",
+    "--python-downloads-json-url",
+];
+/// `uv python find --help` (uv 0.13).
+const UV_PYTHON_FIND_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--project",
+    "--python-downloads-json-url",
+    "--script",
+];
+/// `uv python pin --help` (uv 0.13).
+const UV_PYTHON_PIN_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--project",
+    "--python-downloads-json-url",
+];
+/// `uv tool install --help` (uv 0.13).
+const UV_TOOL_INSTALL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-b",
+    "--build-constraints",
+    "-c",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--constraints",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--excludes",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "--overrides",
+    "-p",
+    "-P",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--python-platform",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--torch-backend",
+    "--upgrade-group",
+    "--upgrade-package",
+    "-w",
+    "--with",
+    "--with-editable",
+    "--with-executables-from",
+    "--with-requirements",
+];
+/// `uv tool upgrade --help` (uv 0.13).
+const UV_TOOL_UPGRADE_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "-C",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-setting-package",
+    "--default-index",
+    "--directory",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--fork-strategy",
+    "-i",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "-p",
+    "--prerelease",
+    "--prerelease-package",
+    "--project",
+    "--python",
+    "--python-platform",
+    "--reinstall-package",
+    "--resolution",
+];
+/// `uv tool uninstall --help` (uv 0.13).
+const UV_TOOL_UNINSTALL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--directory",
+    "--project",
+];
+/// `uv init --help` (uv 0.13).
+const UV_INIT_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--author-from",
+    "--build-backend",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--description",
+    "--directory",
+    "--name",
+    "-p",
+    "--project",
+    "--python",
+    "--vcs",
 ];

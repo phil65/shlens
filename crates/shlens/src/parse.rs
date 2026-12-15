@@ -1136,7 +1136,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if let Some(code) = code
                     && !code.dynamic
                 {
-                    cmd.inner = Some(Box::new(self.nested(&code, cmd.cwd.clone())));
+                    cmd.inner = Some(Box::new(self.nested(&code, run_cwd(cmd))));
                 }
             }
             "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
@@ -1265,7 +1265,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             substitutions: Vec::new(),
             embedded: None,
             inner: None,
-            cwd: cmd.cwd.clone(),
+            cwd: run_cwd(cmd),
             op: None,
             span,
         };
@@ -2075,14 +2075,26 @@ pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
             .collect();
         if name == "env" {
             cmd.env.extend(env);
-            // `env -C DIR cmd` runs the command there.
-            if let Some(dir) = value_of(&name, &args, &["-C", "--chdir"]) {
-                cmd.cwd = Some(path::join(cmd.cwd.as_deref(), &dir));
-            }
         }
         let note = crate::ops::wrapper_note(&name, &args);
         cmd.wrappers.push(Wrapper { name, args, note });
     }
+}
+
+/// The directory a command runs in: `cmd.cwd` (where the shell is) changed by its
+/// wrappers (`env -C DIR`, `uv run --directory DIR`). Its redirects stay in `cmd.cwd`:
+/// the shell opens them before the wrapper changes the directory.
+pub(crate) fn run_cwd(cmd: &Command) -> Option<String> {
+    cmd.wrappers.iter().fold(cmd.cwd.clone(), |cwd, w| {
+        let dir = match w.name.as_str() {
+            "env" => value_of("env", &w.args, &["-C", "--chdir"]),
+            name => crate::runner::dir(name, &w.args),
+        };
+        match dir.filter(|d| !d.is_empty()) {
+            Some(d) => Some(path::join(cwd.as_deref(), &d)),
+            None => cwd,
+        }
+    })
 }
 
 /// Moves a runner (`uv run`, `npx`, …) from `argv` to the wrappers. The words it puts in
@@ -2097,9 +2109,6 @@ fn unwrap_runner(cmd: &mut Command, name: String, r: crate::runner::Runner) {
         span,
     });
     cmd.argv.splice(0..0, prefix);
-    if let Some(dir) = &r.dir {
-        cmd.cwd = Some(path::join(cmd.cwd.as_deref(), dir));
-    }
     let args = removed.drain(1..).collect();
     cmd.wrappers.push(Wrapper {
         name,

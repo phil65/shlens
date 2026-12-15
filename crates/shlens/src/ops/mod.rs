@@ -30,6 +30,9 @@ pub(crate) struct Io {
     pub found: Option<Vec<Target>>,
     /// The directory the whole command starts in, if known.
     pub base_cwd: Option<String>,
+    /// Where the shell is when it runs the command: its redirects are opened there, also
+    /// when a wrapper runs the command elsewhere (`env -C DIR cmd > out`).
+    pub shell_cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,7 +123,7 @@ pub(crate) fn unknown(cmd: &Command, io: &Io) -> Option<Operation> {
     let mut o = op(Category::Other, "", &unknown_short(&argv));
     if let Some(f) = input {
         phrase.push_str(&format!(", input from {}", file_name(f)));
-        o.inputs.push(cx.target(f));
+        o.inputs.push(cx.redirect_target(f));
     }
     o.phrase = phrase;
     Some(o)
@@ -159,7 +162,7 @@ pub(crate) fn wrapper_note(name: &str, args: &[Word]) -> Option<String> {
         "env" if has(&["-i", "--ignore-environment", "-"]) => "with an empty environment".into(),
         "env" => format!(
             "in {}",
-            crate::parse::value_of(name, args, &["-C", "--chdir"])?
+            crate::parse::value_of(name, args, &["-C", "--chdir"]).filter(|d| !d.is_empty())?
         ),
         _ => return None,
     })
@@ -310,6 +313,16 @@ impl Cx<'_> {
         }
     }
 
+    /// The file of a redirect (`< in.txt`): opened where the shell is.
+    fn redirect_target(&self, w: &Word) -> Target {
+        Target::Path {
+            path: w.text.clone(),
+            resolved: path::join(self.io.shell_cwd.as_deref(), &w.text),
+            glob: w.glob,
+            dynamic: w.dynamic,
+        }
+    }
+
     fn targets(&self, operands: &[&Word]) -> Vec<Target> {
         operands.iter().map(|w| self.target(w)).collect()
     }
@@ -368,7 +381,7 @@ impl Cx<'_> {
             return self.targets(operands);
         }
         match &self.io.stdin {
-            Stdin::File(w) => vec![self.target(w)],
+            Stdin::File(w) => vec![self.redirect_target(w)],
             _ => vec![Target::Stdin],
         }
     }
@@ -388,6 +401,13 @@ impl<'a> Args<'a> {
     /// GNU-style parsing: `-abc` clusters, `-n5` / `-n 5`, `--long=v` / `--long v`, `--`.
     /// `value_flags` lists the options that take a value (short `-n` and long `--lines`).
     pub fn parse(words: &'a [Word], value_flags: &[&str]) -> Self {
+        Self::parse_optional(words, value_flags, &[])
+    }
+
+    /// Like [`Args::parse`]; the options in `optional` take a value only when one is
+    /// attached (`--cov=src`) or the next word is no option (`--cov src`, but `--cov -x`).
+    pub fn parse_optional(words: &'a [Word], value_flags: &[&str], optional: &[&str]) -> Self {
+        let takes_next = |i: usize| words.get(i).is_some_and(|w| !w.text.starts_with('-'));
         let mut flags = Vec::new();
         let mut operands = Vec::new();
         let mut i = 0;
@@ -407,7 +427,7 @@ impl<'a> Args<'a> {
             if let Some(long) = t.strip_prefix("--") {
                 if let Some((k, v)) = long.split_once('=') {
                     flags.push((format!("--{k}"), Some(sub_word(w, v))));
-                } else if value_flags.contains(&t) {
+                } else if value_flags.contains(&t) || (optional.contains(&t) && takes_next(i)) {
                     flags.push((t.to_string(), words.get(i).cloned()));
                     i += 1;
                 } else {
@@ -425,13 +445,16 @@ impl<'a> Args<'a> {
             let mut j = 0;
             while j < chars.len() {
                 let f = format!("-{}", chars[j]);
-                if value_flags.contains(&f.as_str()) {
+                let optional_value = optional.contains(&f.as_str());
+                if value_flags.contains(&f.as_str()) || optional_value {
                     let rest: String = chars[j + 1..].iter().collect();
-                    if rest.is_empty() {
+                    if !rest.is_empty() {
+                        flags.push((f, Some(sub_word(w, &rest))));
+                    } else if !optional_value || takes_next(i) {
                         flags.push((f, words.get(i).cloned()));
                         i += 1;
                     } else {
-                        flags.push((f, Some(sub_word(w, &rest))));
+                        flags.push((f, None));
                     }
                     break;
                 }

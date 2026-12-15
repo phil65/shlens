@@ -31,7 +31,9 @@ Some operations have `details`, told apart by `details.kind`:
 
 Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
 note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is
-ignored.
+ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
+`cargo clean`"). The command runs in a runner's directory (`uv run --directory sub`,
+`env -C sub`), its redirects stay where the shell is.
 
 ## Inputs and outputs
 

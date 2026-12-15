@@ -559,3 +559,59 @@ fn runner_options_never_panic() {
         }
     }
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn redirects_are_opened_where_the_shell_is() {
+    for cmd in [
+        "uv run --directory sub cat x > out.txt",
+        "env -C sub cat x > out.txt",
+        "bunx --cwd sub cat x > out.txt",
+    ] {
+        let flow = shlens::parse_with(cmd, Some("/repo"));
+        assert_eq!(flow.files().read, ["/repo/sub/x"], "{cmd}");
+        assert_eq!(flow.files().written, ["/repo/out.txt"], "{cmd}");
+    }
+    let flow = shlens::parse_with("env -C sub sort < in.txt 2> err.log", Some("/repo"));
+    assert_eq!(flow.files().read, ["/repo/in.txt"]);
+    assert_eq!(flow.files().written, ["/repo/err.log"]);
+    // A nested shell runs in the wrapper's directory.
+    let flow = shlens::parse_with("env -C sub sh -c 'cat x'", Some("/repo"));
+    assert_eq!(flow.files().read, ["/repo/sub/x"]);
+}
+
+#[test]
+fn an_empty_directory_is_no_directory() {
+    let step = &shlens::parse("uv run --directory= cat x").steps()[0];
+    assert_eq!(step.phrase, "show x, via uv");
+    assert_eq!(step.cwd, None);
+    let step = &shlens::parse("env --chdir= cat x").steps()[0];
+    assert_eq!(step.cwd, None);
+}
+
+#[test]
+fn attached_options_of_mise() {
+    let flow = shlens::parse_with("mise exec -Csub -- cat x", Some("/repo"));
+    assert_eq!(flow.files().read, ["/repo/sub/x"]);
+    let flow = shlens::parse_with("mise exec --cd=sub -- cat x", Some("/repo"));
+    assert_eq!(flow.files().read, ["/repo/sub/x"]);
+    // `-c` runs a shell string: not unwrapped.
+    assert!(
+        shlens::parse("mise exec -c'echo hi' -- foo").steps()[0]
+            .wrappers
+            .is_empty()
+    );
+    assert!(
+        shlens::parse("mise exec --command=x -- foo").steps()[0]
+            .wrappers
+            .is_empty()
+    );
+}
+
+#[test]
+fn hatch_run_selectors_are_words_with_a_sign() {
+    // `hatch run` has no options of its own: every leading `+x` / `-x` selects matrix
+    // variables (hatch's `run` command), so `-i` is a selector and `py=3.14` the command.
+    assert_eq!(argv("hatch run -i py=3.14 pytest"), ["py=3.14", "pytest"]);
+}

@@ -209,7 +209,7 @@ fn cat(cx: &Cx) -> Operation {
                 &format!("show {}", f.text),
                 &format!("read {}", f.text),
             )
-            .inputs(vec![cx.target(f)])
+            .inputs(vec![cx.redirect_target(f)])
             .outputs(vec![Target::Stdout]),
             _ => op(Category::Read, "pass the input through", "pass through")
                 .inputs(vec![Target::Stdin])

@@ -104,6 +104,23 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
     }
 }
 
+/// The directory a runner (recorded as a wrapper: its name and its own words) runs its
+/// command in; `None` for no runner or no directory.
+pub(crate) fn dir(name: &str, args: &[Word]) -> Option<String> {
+    if !is_runner(name) {
+        return None;
+    }
+    // The command itself is not among the wrapper's words: any word stands for it.
+    let mut words = args.to_vec();
+    words.push(Word {
+        text: "cmd".into(),
+        dynamic: false,
+        glob: false,
+        span: crate::ir::Span { start: 0, end: 0 },
+    });
+    runner(name, &words, false)?.dir.filter(|d| !d.is_empty())
+}
+
 /// Whether a wrapper of this name is a runner (`uv` of `uv run`, `bun` of `bun x`, …).
 pub(crate) fn is_runner(name: &str) -> bool {
     matches!(
@@ -252,22 +269,11 @@ fn mise(args: &[Word]) -> Option<Runner> {
     let mut opts = global;
     let mut i = 0;
     while let Some(w) = own.get(i) {
-        let t = w.text.as_str();
-        i += 1;
-        if t.starts_with('-') {
-            let value = if MISE_VALUE.contains(&t) {
-                i += 1;
-                own.get(i - 1).map(|v| v.text.clone())
-            } else {
-                None
-            };
-            let (flag, value) = match t.split_once('=') {
-                Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
-                _ => (t.to_string(), value),
-            };
-            opts.opts.push((flag, value));
+        if w.text.starts_with('-') {
+            i = option(own, i, MISE_VALUE, &mut opts.opts);
         } else {
-            tools.push(q(t));
+            tools.push(q(&w.text));
+            i += 1;
         }
     }
     // `-c '<cmd>'` runs a shell string.
@@ -301,6 +307,8 @@ struct Partial {
 impl Partial {
     /// "via uv", "via uvx from `pkg` with Python 3.14", "…, in sub".
     fn note(self, via: &str, from: Vec<String>, with: Vec<String>, dir: Option<String>) -> Runner {
+        // `--directory=` names no directory.
+        let dir = dir.filter(|d| !d.is_empty());
         let mut note = format!("via {via}");
         if !from.is_empty() {
             note.push_str(&format!(
@@ -406,39 +414,53 @@ fn scan(args: &[Word], start: usize, value: &[&str]) -> Scan {
         if t == "-" || !t.starts_with('-') {
             break;
         }
-        i += 1;
-        if t.starts_with("--") {
-            if let Some((k, v)) = t.split_once('=') {
-                out.opts.push((k.to_string(), Some(v.to_string())));
-            } else if value.contains(&t) {
-                out.opts
-                    .push((t.to_string(), word(args, i).map(str::to_string)));
-                i += 1;
-            } else {
-                out.opts.push((t.to_string(), None));
-            }
-            continue;
-        }
-        let cluster = t.get(1..).unwrap_or("");
-        for (pos, c) in cluster.char_indices() {
-            let flag = format!("-{c}");
-            if !value.contains(&flag.as_str()) {
-                out.opts.push((flag, None));
-                continue;
-            }
-            let rest = cluster.get(pos + c.len_utf8()..).unwrap_or("");
-            let v = if rest.is_empty() {
-                i += 1;
-                word(args, i - 1).map(str::to_string)
-            } else {
-                Some(rest.strip_prefix('=').unwrap_or(rest).to_string())
-            };
-            out.opts.push((flag, v));
-            break;
-        }
+        i = option(args, i, value, &mut out.opts);
     }
     out.end = i.min(args.len());
     out
+}
+
+/// Reads the option `args[i]` (a word starting with `-`) with its value into `opts`;
+/// returns the index after it.
+fn option(
+    args: &[Word],
+    i: usize,
+    value: &[&str],
+    opts: &mut Vec<(String, Option<String>)>,
+) -> usize {
+    let Some(t) = word(args, i) else {
+        return i + 1;
+    };
+    let mut next = i + 1;
+    if t.starts_with("--") {
+        if let Some((k, v)) = t.split_once('=') {
+            opts.push((k.to_string(), Some(v.to_string())));
+        } else if value.contains(&t) {
+            opts.push((t.to_string(), word(args, next).map(str::to_string)));
+            next += 1;
+        } else {
+            opts.push((t.to_string(), None));
+        }
+        return next;
+    }
+    let cluster = t.get(1..).unwrap_or("");
+    for (pos, c) in cluster.char_indices() {
+        let flag = format!("-{c}");
+        if !value.contains(&flag.as_str()) {
+            opts.push((flag, None));
+            continue;
+        }
+        let rest = cluster.get(pos + c.len_utf8()..).unwrap_or("");
+        let v = if rest.is_empty() {
+            next += 1;
+            word(args, next - 1).map(str::to_string)
+        } else {
+            Some(rest.strip_prefix('=').unwrap_or(rest).to_string())
+        };
+        opts.push((flag, v));
+        break;
+    }
+    next
 }
 
 /// Global options of `uv` (also accepted after the subcommand).
@@ -584,11 +606,12 @@ const BUNX_VALUE: &[&str] = &[
     "--cafile",
 ];
 
-/// Options of `bun` itself with a value (`bun --help`, bun 1.4), before `x`.
+/// Options of `bun` itself with a value (`bun --help`, bun 1.4), before `x`. `-c` /
+/// `--config`, `--shell`, `--inspect` and `--sourcemap` take their value only attached
+/// (`--config=x`; tried with bun 1.4).
 pub(crate) const BUN_VALUE: &[&str] = &[
     "-F",
     "--filter",
-    "--shell",
     "--watch-kill-signal",
     "-r",
     "--preload",
@@ -609,8 +632,6 @@ pub(crate) const BUN_VALUE: &[&str] = &[
     "--loader",
     "--env-file",
     "--cwd",
-    "-c",
-    "--config",
     "-e",
     "--eval",
     "-p",

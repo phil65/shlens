@@ -110,6 +110,9 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
 
 fn command(cmd: &mut Command, io: &Io) {
     let mut io = with_redirects(io, &cmd.redirects);
+    // The command runs where its wrappers take it; its redirects stay with the shell.
+    io.shell_cwd = cmd.cwd.clone();
+    cmd.cwd = crate::parse::run_cwd(cmd);
     for w in cmd.wrappers.iter().filter(|w| w.name == "xargs") {
         match w.placeholder() {
             Some(r) => io.placeholder = Some((r.to_string(), "each input")),
@@ -176,10 +179,11 @@ fn is_null(w: &Word) -> bool {
     w.text == "/dev/null"
 }
 
-fn file_target(cmd: &Command, w: &Word) -> Target {
+/// The file of a redirect, opened where the shell is.
+fn file_target(io: &Io, w: &Word) -> Target {
     Target::Path {
         path: w.text.clone(),
-        resolved: path::join(cmd.cwd.as_deref(), &w.text),
+        resolved: path::join(io.shell_cwd.as_deref(), &w.text),
         glob: false,
         dynamic: w.dynamic,
     }
@@ -192,7 +196,7 @@ fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
     if let Some(err) = &io.stderr_to
         && !ops::is_device(err)
     {
-        let target = file_target(cmd, err);
+        let target = file_target(io, err);
         if !op.outputs.contains(&target) {
             op.outputs.push(target);
             op.phrase
@@ -217,7 +221,7 @@ fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
     }
     let file = ops::file_name(&target);
     op.outputs.retain(|t| *t != Target::Stdout);
-    op.outputs.push(file_target(cmd, &target));
+    op.outputs.push(file_target(io, &target));
     if op.category == Category::Print {
         op.category = Category::Write;
         let verb = if append { "append" } else { "write" };

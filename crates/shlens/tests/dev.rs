@@ -666,3 +666,234 @@ fn dev_tool_options_never_panic() {
         }
     }
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn rustfmt_check_after_the_dashes() {
+    assert_eq!(
+        phrase("cargo fmt -- --check"),
+        "check the formatting of the project with rustfmt"
+    );
+    assert_eq!(
+        category("cargo fmt --all -- --check"),
+        Some(Category::Other)
+    );
+}
+
+#[test]
+fn ruff_fix_only_edits() {
+    assert_eq!(
+        phrase("ruff check --fix-only src"),
+        "lint and fix src with ruff"
+    );
+    assert_eq!(written("ruff check --fix-only src"), ["src"]);
+}
+
+#[test]
+fn install_options_of_each_package_manager() {
+    // pnpm `-w` is `--workspace-root` (no value); npm `-w` names a workspace.
+    assert_eq!(phrase("pnpm add -w eslint"), "install `eslint`");
+    assert_eq!(
+        phrase("pnpm add -w -D eslint"),
+        "install `eslint` as a dev dependency"
+    );
+    assert_eq!(
+        phrase("pnpm remove -w eslint prettier"),
+        "remove `eslint` and `prettier` from the dependencies"
+    );
+    assert_eq!(phrase("pnpm install -C sub"), "install the dependencies");
+    assert_eq!(phrase("pnpm install --dir sub"), "install the dependencies");
+    assert_eq!(phrase("npm install -w web zod"), "install `zod`");
+    assert_eq!(phrase("bun add --cwd web zod"), "install `zod`");
+    assert_eq!(phrase("yarn add --cwd web zod"), "install `zod`");
+}
+
+#[test]
+fn run_options_of_each_package_manager() {
+    for cmd in [
+        "bun run --cwd packages/api build",
+        "bun run --env-file .env build",
+        "yarn run --cwd web build",
+        "yarn --cwd web run build",
+        "pnpm run -C web build",
+        "pnpm --dir web run build",
+        "pnpm run --filter web build",
+        "npm run -w web build",
+        "npm run --prefix web build",
+    ] {
+        assert_eq!(phrase(cmd), "run the package script `build`", "{cmd}");
+    }
+}
+
+#[test]
+fn options_with_an_optional_value() {
+    // pytest-cov's `--cov` takes a value only when the next word is no option.
+    assert_eq!(
+        phrase("pytest --cov --cov-report term-missing tests/"),
+        "run the tests in tests/"
+    );
+    assert_eq!(
+        read("pytest --cov --cov-report term-missing tests/"),
+        ["tests/"]
+    );
+    assert_eq!(read("pytest --cov src tests"), ["tests"]);
+    assert_eq!(phrase("pytest --cov --co tests"), "list the tests in tests");
+    // bun's `--sourcemap` takes its value only attached.
+    assert_eq!(
+        phrase("bun build --sourcemap src/index.ts --outdir dist"),
+        "bundle src/index.ts with bun"
+    );
+    assert_eq!(
+        read("bun build --sourcemap --outdir dist src/index.ts"),
+        ["src/index.ts"]
+    );
+    // vitest: `--bail [number]` is optional, `--browser <name>` is not.
+    assert_eq!(
+        phrase("vitest run --bail -t login"),
+        "run the tests matching `login`"
+    );
+    assert_eq!(
+        phrase("vitest run --browser chromium src"),
+        "run the tests in src"
+    );
+    // cargo: `--test [<NAME>]`.
+    assert_eq!(phrase("cargo test --test -q"), "run the tests");
+}
+
+#[test]
+fn bun_upgrade_and_package_versions() {
+    assert_eq!(phrase("bun upgrade"), "upgrade bun");
+    assert_eq!(category("bun upgrade"), Some(Category::Fetch));
+    assert_eq!(phrase("bun update"), "update the dependencies");
+    assert_eq!(
+        phrase("npm version --prefix sub"),
+        "print the package versions"
+    );
+    assert_eq!(
+        phrase("npm version -m 'release %s' patch"),
+        "bump the package version (patch)"
+    );
+    assert_eq!(
+        phrase("yarn version --new-version 1.2.3"),
+        "bump the package version (1.2.3)"
+    );
+    assert_eq!(
+        phrase("yarn version --major"),
+        "bump the package version (major)"
+    );
+}
+
+#[test]
+fn a_help_request_shows_the_help() {
+    for (cmd, what) in [
+        ("cargo clean --help", "cargo clean"),
+        ("cargo fmt -h", "cargo fmt"),
+        ("yarn --help", "yarn"),
+        ("yarn -h", "yarn"),
+        ("uv cache clean --help", "uv cache clean"),
+        ("uv pip install -h", "uv pip install"),
+        ("ruff format --help", "ruff format"),
+        ("npm install --help", "npm install"),
+        ("pytest -h", "pytest"),
+        ("pytest tests --help", "pytest"),
+        ("tsc --help", "tsc"),
+        ("prettier --write --help", "prettier"),
+    ] {
+        assert_eq!(phrase(cmd), format!("show the help of `{what}`"), "{cmd}");
+        assert_eq!(category(cmd), Some(Category::Print), "{cmd}");
+    }
+    assert_eq!(
+        phrase("uv run pytest --help"),
+        "show the help of `pytest`, via uv"
+    );
+    // After `--` it belongs to the program.
+    assert_eq!(
+        phrase("cargo run -- --help"),
+        "build and run the project with `--help`"
+    );
+    assert_eq!(
+        phrase("npm run build -- --help"),
+        "run the package script `build` with `--help`"
+    );
+}
+
+#[test]
+fn task_runner_options() {
+    // `-l` after the task is the task's own.
+    assert_eq!(phrase("duty test -l"), "run the duty task `test` with `-l`");
+    assert_eq!(phrase("duty -d tasks.py lint"), "run the duty task `lint`");
+    assert_eq!(phrase("duty --format tap lint"), "run the duty task `lint`");
+    assert_eq!(phrase("prek -c custom.yaml list"), "list the hooks");
+    assert_eq!(phrase("prek --cd sub install"), "install the git hooks");
+    assert_eq!(
+        phrase("pre-commit -c x.yaml install"),
+        "install the git hooks"
+    );
+    assert_eq!(
+        phrase("pre-commit run --color never"),
+        "run the pre-commit hooks"
+    );
+    assert_eq!(
+        phrase("prek run --skip mypy --stage manual ruff"),
+        "run the pre-commit hook `ruff`"
+    );
+    assert_eq!(phrase("prek ruff"), "run the pre-commit hook `ruff`");
+    // `pre-commit` alone runs `pre-commit run` (its `main` defaults to it).
+    assert_eq!(phrase("pre-commit"), "run the pre-commit hooks");
+}
+
+#[test]
+fn option_tables_follow_the_help() {
+    assert_eq!(
+        phrase("prettier --write --print-width 100 src"),
+        "format src with prettier"
+    );
+    assert_eq!(phrase("mypy -O json src"), "type-check src with mypy");
+    assert_eq!(
+        phrase("pyright -v .venv src"),
+        "type-check src with pyright"
+    );
+    assert_eq!(
+        phrase("pyright --threads --level error src"),
+        "type-check src with pyright"
+    );
+    assert_eq!(
+        phrase("tsc --noEmit --module esnext"),
+        "type-check the project with tsc"
+    );
+    assert_eq!(phrase("tsc -v"), "print the tsc version");
+    assert_eq!(
+        phrase("playwright test -G slow --workers 2 e2e"),
+        "run the Playwright tests in e2e"
+    );
+    assert_eq!(
+        phrase("playwright test -u --workers 2 e2e"),
+        "run the Playwright tests in e2e"
+    );
+    assert_eq!(
+        phrase("jest --coverageDirectory cov src"),
+        "run the tests in src"
+    );
+    assert_eq!(phrase("oxlint --format json src"), "lint src with oxlint");
+    assert_eq!(phrase("eslint --cache-file .c src"), "lint src with eslint");
+    assert_eq!(
+        phrase("biome check --indent-style space --write src"),
+        "check and fix src with biome"
+    );
+    assert_eq!(phrase("bun test --seed 3 src"), "run the tests in src");
+    assert_eq!(phrase("bun test --bail src"), "run the tests in src");
+    assert_eq!(
+        phrase("uv add --editable ./pkg"),
+        "add `./pkg` to the dependencies"
+    );
+    assert_eq!(
+        phrase("uv pip install -e ./pkg"),
+        "install `./pkg` (editable)"
+    );
+    assert_eq!(
+        phrase("uv venv -c out"),
+        "create a virtual environment in out"
+    );
+    assert_eq!(phrase("uv python install -f 3.14"), "install Python 3.14");
+}
