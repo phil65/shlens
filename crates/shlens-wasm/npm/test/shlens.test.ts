@@ -27,12 +27,12 @@ test("spans index the JavaScript string", () => {
 });
 
 test("wrappers are structured", () => {
-  const step = parse("sudo timeout 30 docker ps > out.txt").steps()[0];
+  const step = parse("sudo timeout 30 mytool status > out.txt").steps()[0];
   expect(step.wrappers.map((w) => [w.name, w.note])).toEqual([
     ["sudo", "as root"],
     ["timeout", "for at most 30 seconds"],
   ]);
-  expect(step.phrase).toBe("run `docker ps`, save to out.txt, as root, for at most 30 seconds");
+  expect(step.phrase).toBe("run `mytool status`, save to out.txt, as root, for at most 30 seconds");
 });
 
 test("files and graph resolve against cwd", () => {

@@ -79,7 +79,7 @@ fn before_dashdash(words: &[Word]) -> &[Word] {
     }
 }
 
-fn help_op(name: &str) -> Operation {
+pub(super) fn help_op(name: &str) -> Operation {
     op(
         Category::Print,
         &format!("show the help of {}", q(name)),
@@ -88,7 +88,7 @@ fn help_op(name: &str) -> Operation {
     .outputs(vec![Target::Stdout])
 }
 
-fn version_op(name: &str) -> Operation {
+pub(super) fn version_op(name: &str) -> Operation {
     op(
         Category::Print,
         &format!("print the {name} version"),
@@ -98,7 +98,7 @@ fn version_op(name: &str) -> Operation {
 }
 
 /// An operation whose result goes to stdout.
-fn shown(category: Category, phrase: String, short: &str) -> Operation {
+pub(super) fn shown(category: Category, phrase: String, short: &str) -> Operation {
     op(category, &phrase, short).outputs(vec![Target::Stdout])
 }
 
@@ -822,7 +822,7 @@ const SIGNALS: &[&str] = &[
 ];
 
 /// A signal name or number (`KILL`, `SIGKILL`, `9`), normalized: `KILL`, `9`.
-fn signal(s: &str) -> Option<String> {
+pub(super) fn signal(s: &str) -> Option<String> {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return Some(s.to_string());
     }
@@ -1871,7 +1871,7 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
 
 /// Splits off the options before the first operand (getopt stops there): the options
 /// and what follows.
-fn split_options<'a>(words: &'a [Word], values: &[&str]) -> (&'a [Word], &'a [Word]) {
+pub(super) fn split_options<'a>(words: &'a [Word], values: &[&str]) -> (&'a [Word], &'a [Word]) {
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();

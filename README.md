@@ -189,7 +189,9 @@ system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killal
 the machine (uptime, free, df, nproc, uname, lscpu, lsblk), the network (ip, dig, host,
 nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the listening
 TCP sockets (with processes)"; see
-[Operations](https://phil65.github.io/shlens/operations/#system)).
+[Operations](https://phil65.github.io/shlens/operations/#system)), and docker / podman
+with Compose ("run `cat /etc/hosts` in the container `web`"; see
+[Operations](https://phil65.github.io/shlens/operations/#docker)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
 the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x
@@ -201,8 +203,8 @@ Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exe
 are described like `python script.py`, and the note names extra packages and the Python
 version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").
 `sh -c '…'`, `bash <<EOF` and `find -exec` are parsed as nested flows. Unknown commands
-keep their argv and no operation (shown as "run `docker ps`"); when a redirect names a file
-(`docker ps > out.txt`), they get an operation with that file as output. Code in heredocs
+keep their argv and no operation (shown as "run `mytool status`"); when a redirect names a file
+(`mytool status > out.txt`), they get an operation with that file as output. Code in heredocs
 and `python -c` is kept as embedded code with its language. `git` is described per
 subcommand (`git commit -qm 'fix: typo'`: "commit staged changes: `fix: typo`"; see
 [Operations](https://phil65.github.io/shlens/operations/#git)).

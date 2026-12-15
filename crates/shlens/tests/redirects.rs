@@ -12,16 +12,16 @@ fn phrases(cmd: &str) -> Vec<String> {
 
 #[test]
 fn output_of_an_unknown_command_is_a_written_file() {
-    let flow = shlens::parse("docker ps --all > out.txt && wc -l out.txt");
+    let flow = shlens::parse("mytool status --all > out.txt && wc -l out.txt");
     assert_eq!(
         phrases(&flow.source),
         [
-            "run `docker ps --all`, save to out.txt",
+            "run `mytool status --all`, save to out.txt",
             "count lines in out.txt"
         ]
     );
     assert_eq!(flow.files().written, ["out.txt"]);
-    assert_eq!(flow.summary(), "docker ps, count lines");
+    assert_eq!(flow.summary(), "mytool status, count lines");
     let graph = flow.graph();
     assert!(
         graph
@@ -77,9 +77,9 @@ fn errors_of_a_block_sent_to_a_file() {
 #[test]
 fn an_unknown_command_without_a_file_has_no_operation() {
     for cmd in [
-        "docker ps",
-        "docker ps > /dev/null 2>&1",
-        "docker build . 2>/dev/null",
+        "mytool status",
+        "mytool status > /dev/null 2>&1",
+        "mytool build . 2>/dev/null",
         "make >&2",
         "make > /dev/stderr",
     ] {

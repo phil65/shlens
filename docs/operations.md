@@ -144,3 +144,37 @@ commands joined with `\;` run other commands and stay unknown. The command a tmu
 runs and the keys sent to it are quoted, not parsed: their paths are no targets. Targets
 are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D` and `pgrep`/`pkill
 -F`; the paths of `df`, `lsof` and `tmux new -c` are named, not read.
+
+## docker
+
+`docker` (and `podman`, which takes the same descriptions) is described per subcommand,
+with the options of each from `docker <command> --help`; the group forms (`docker
+container ls`, `docker image rm`, `docker buildx build`) are the same as the short ones.
+Global options before the subcommand are skipped. `--help`, or `-h` where the subcommand
+has no `-h` of its own (`docker run -h NAME` sets the host name), shows help. An unknown
+subcommand stays unknown.
+
+| Subcommands | Category | Example |
+|---|---|---|
+| `ps`, `images`, `top`, `network ls`, `volume ls`, `context ls`; compose `ps`, `ls`, `images`, `top`, `config --services` | `find` | `docker ps -a`: "list all containers" |
+| `logs`, `inspect`, `stats`, `info`, `system df`, `port`, `diff`, `history`, `events`; compose `logs`, `config`, `port`, `events` | `read` | `docker logs --tail 50 web`: "show the last 50 log lines of the container `web`" |
+| `run`, `exec`; compose `up`, `run`, `exec` | `run_code` | `docker exec web cat /etc/hosts`: "run `cat /etc/hosts` in the container `web`" |
+| `start`, `stop`, `restart`, `kill`, `pause`, `create`, `tag`, `rename`, `commit`, `build`, `login`, `network`/`volume create`, `network connect`; compose `start`, `stop`, `restart`, `kill`, `build`, `create`, `--dry-run` | `other` | `docker build -t app .`: "build the image `app` from the current folder" |
+| `rm`, `rmi`, `network`/`volume rm`, `system`/`image`/`container`/`network`/`volume`/`builder prune`; compose `down`, `rm` | `delete` | `docker system prune -af`: "delete unused Docker data (stopped containers, unused networks, unused images, build cache)" |
+| `pull`, `search`, `manifest inspect`, `buildx imagetools inspect`; compose `pull` | `fetch` | `docker pull nginx:1.27`: "pull the image `nginx:1.27`" |
+| `push`, `build --push`; compose `push`, `build --push` | `send` | `docker push registry.example.com/app:1`: "push the image `registry.example.com/app:1`" |
+| `cp`, compose `cp` and `config -o` | `write` | `docker cp web:/etc/app.conf .`: "copy /etc/app.conf from the container `web` to the current folder" |
+| `save`, `load`, `export` | `archive` | `docker save -o app.tar app:1`: "save the image `app:1` to app.tar" |
+
+The command a container runs (`docker run IMAGE CMD…`, `docker exec C CMD…`, `compose
+run`/`exec`) is quoted in one step, not parsed: its paths are inside the container and
+never targets. Options of `run`, `create` and `exec` end at the image or container (`docker
+run alpine ls --help` runs `ls --help`). Targets are the files of this machine: the build
+context and `-f Dockerfile` (`-o DIR`, `--iidfile` and `--metadata-file` are written; a URL
+context is a `url`), the host side of bind mounts (`-v ./src:/src`, `--mount
+type=bind,source=…`; read, and written unless read-only; named volumes are no files, and
+with `-H` / `--context` or `DOCKER_HOST` the paths are the daemon's, so none), `--env-file`,
+`--label-file`, `--cidfile`, a `< file` passed on with `exec -i`, the local side of `docker
+cp` (read when copying into the container, written when copying out), `save -o`, `load
+-i`, and Compose's `-f` and `--env-file`. Compose (`docker compose`, `docker-compose`)
+names the services ("restart the service `web`"; without names "the services").
