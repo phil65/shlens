@@ -14,6 +14,8 @@ mod run;
 mod search;
 mod trash;
 
+pub(crate) use files::{fd_each, fd_runs};
+
 use super::search::{attached_value, next_value};
 use super::system::{help_op, version_op};
 use super::{Cx, sub_word};
@@ -128,6 +130,9 @@ pub(super) fn lookup(table: &'static str, name: &str) -> Option<Opt> {
 pub(super) struct Parsed<'a> {
     pub flags: Vec<(&'static str, Option<Word>)>,
     pub operands: Vec<&'a Word>,
+    /// Where the words of the `=;` and `=!` options stand among the words read (their
+    /// values are these words joined): the command `fd -x` and `just -c` run.
+    pub runs: Vec<(&'static str, std::ops::Range<usize>)>,
 }
 
 impl Parsed<'_> {
@@ -189,6 +194,7 @@ pub(super) fn clap_with<'a>(
     trailing: bool,
 ) -> Option<Parsed<'a>> {
     let mut flags: Vec<(&'static str, Option<Word>)> = Vec::new();
+    let mut runs = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;
     while let Some(w) = words.get(i) {
@@ -217,7 +223,9 @@ pub(super) fn clap_with<'a>(
                 (Takes::Nothing | Takes::Attached, None) => flags.push((o.canonical, None)),
                 (Takes::Until | Takes::Count(_) | Takes::Rest, Some(_)) => return None,
                 (_, Some(v)) => flags.push((o.canonical, Some(attached_value(w, v)?))),
-                (takes, None) => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
+                (takes, None) => {
+                    take_values(words, &mut i, o.canonical, takes, &mut flags, &mut runs)?
+                }
             }
             continue;
         }
@@ -240,12 +248,16 @@ pub(super) fn clap_with<'a>(
                     let v = attached_value(w, rest.strip_prefix('=').unwrap_or(rest))?;
                     flags.push((o.canonical, Some(v)));
                 }
-                takes => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
+                takes => take_values(words, &mut i, o.canonical, takes, &mut flags, &mut runs)?,
             }
             break;
         }
     }
-    Some(Parsed { flags, operands })
+    Some(Parsed {
+        flags,
+        operands,
+        runs,
+    })
 }
 
 /// The values of an option from the words after it, as [`Takes`] says.
@@ -255,6 +267,7 @@ fn take_values(
     name: &'static str,
     takes: Takes,
     flags: &mut Vec<(&'static str, Option<Word>)>,
+    runs: &mut Vec<(&'static str, std::ops::Range<usize>)>,
 ) -> Option<()> {
     let option = |w: &Word| w.text.len() > 1 && w.text.starts_with('-');
     // A word of its own: no option, and one word when the shell expands it.
@@ -272,7 +285,20 @@ fn take_values(
             Some(w) if !option(w) => flags.push((name, Some(value(i)?))),
             _ => flags.push((name, None)),
         },
-        Takes::Until => flags.push((name, Some(until(words, i)?))),
+        Takes::Until => {
+            let start = *i;
+            flags.push((name, Some(until(words, i)?)));
+            // The `;` that ends them is no word of the command.
+            let end = if words
+                .get(*i - 1)
+                .is_some_and(|w| w.text == ";" && !w.dynamic)
+            {
+                *i - 1
+            } else {
+                *i
+            };
+            runs.push((name, start..end));
+        }
         Takes::Count(n) => {
             for _ in 0..n {
                 flags.push((name, Some(value(i)?)));
@@ -293,6 +319,7 @@ fn take_values(
         }
         Takes::Rest => {
             let rest = joined(words.get(*i..).unwrap_or_default())?;
+            runs.push((name, *i..words.len()));
             *i = words.len();
             flags.push((name, Some(rest)));
         }
@@ -355,6 +382,7 @@ pub(super) fn env_set(cx: &Cx, names: &[&str]) -> bool {
 pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize> {
     let mut i = 0;
     let mut flags = Vec::new();
+    let mut runs = Vec::new();
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         if t == "--" {
@@ -373,7 +401,9 @@ pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize
             match (o.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
                 (_, Some(_)) => {}
-                (takes, None) => take_values(words, &mut i, o.canonical, takes, &mut flags)?,
+                (takes, None) => {
+                    take_values(words, &mut i, o.canonical, takes, &mut flags, &mut runs)?
+                }
             }
             continue;
         }
@@ -383,7 +413,7 @@ pub(super) fn first_operand(words: &[Word], table: &'static str) -> Option<usize
                 continue;
             }
             if t[1 + pos + c.len_utf8()..].is_empty() && o.takes != Takes::Attached {
-                take_values(words, &mut i, o.canonical, o.takes, &mut flags)?;
+                take_values(words, &mut i, o.canonical, o.takes, &mut flags, &mut runs)?;
             }
             break;
         }
@@ -448,6 +478,7 @@ pub(super) fn goflag<'a>(words: &'a [Word], table: &'static str) -> Option<Parse
     Some(Parsed {
         flags,
         operands: words[i..].iter().collect(),
+        runs: Vec::new(),
     })
 }
 

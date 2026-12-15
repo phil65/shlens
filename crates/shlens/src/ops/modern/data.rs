@@ -205,6 +205,7 @@ pub(super) fn choose(cx: &Cx) -> Option<Operation> {
     let a = Parsed {
         flags,
         operands: Vec::new(),
+        runs: Vec::new(),
     };
     if let Some(o) = a.special("choose") {
         return Some(o);

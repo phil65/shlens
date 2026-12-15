@@ -8,7 +8,7 @@ mod gh;
 mod git;
 mod media;
 pub(crate) mod misc;
-mod modern;
+pub(crate) mod modern;
 pub(crate) mod remote;
 mod rsync;
 mod search;
@@ -68,6 +68,18 @@ pub(crate) fn find_listed(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
 
 /// What `{}` stands for in `find … -exec`.
 pub(crate) fn find_each(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
+    // `fd -x` / `-X`, when its commands are steps of their own.
+    if let Some(first) = cmd.argv.first()
+        && matches!(base_name(&first.text), "fd" | "fdfind")
+        && cmd.inner.is_some()
+    {
+        return Some(modern::fd_each(&Cx {
+            cmd,
+            io,
+            name: base_name(&first.text),
+            args: &cmd.argv[1..],
+        }));
+    }
     with_find(cmd, io, files::find_each)
 }
 

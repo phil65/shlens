@@ -122,7 +122,8 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
             _ => None,
         })
         .collect();
-    if !execs.is_empty() {
+    // With the commands as steps of their own (see [`fd_runs`]) it reads as `find -exec`.
+    if !execs.is_empty() && cx.cmd.inner.is_none() {
         // fd refuses `-x` together with `-X`.
         let batch = execs[0].0 == "--exec-batch";
         if execs.iter().any(|(f, _)| (*f == "--exec-batch") != batch) {
@@ -168,6 +169,117 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
             .outputs(vec![Target::Stdout])
             .details(details),
     )
+}
+
+/// The commands `fd -x` / `-X` run, word by word, as the handler reads the command:
+/// `None` when it doesn't, or when a command is not known as written (a program only
+/// known at runtime, a word the shell may split, the placeholders that name parts of a
+/// path: `{/}`, `{//}`, `{.}`, `{/.}`, `{{`, `}}`). A command without `{}` gets the path
+/// at its end, as fd adds it.
+pub(crate) struct FdRuns {
+    pub commands: Vec<Vec<Word>>,
+    /// `-C`: fd searches and runs there.
+    pub base: Option<Word>,
+}
+
+pub(crate) fn fd_runs(args: &[Word]) -> Option<FdRuns> {
+    let a = clap(args, FD)?;
+    if a.special("fd").is_some() || a.runs.is_empty() {
+        return None;
+    }
+    let mut operands = a.operands.clone();
+    let search_paths = a.values("--search-path");
+    let pattern = if operands.is_empty() {
+        None
+    } else {
+        Some(operands.remove(0))
+    };
+    if pattern.is_some_and(may_split) || !search_paths.is_empty() && !operands.is_empty() {
+        return None;
+    }
+    fd_named(&a, pattern)?;
+    // fd refuses `-x` with `-X`.
+    let batch = a.runs[0].0 == "--exec-batch";
+    if a.runs.iter().any(|(f, _)| (*f == "--exec-batch") != batch) {
+        return None;
+    }
+    let mut commands = Vec::new();
+    for (_, range) in &a.runs {
+        let mut words = args.get(range.clone())?.to_vec();
+        let program = words.first()?;
+        if program.dynamic || words.iter().any(may_split) {
+            return None;
+        }
+        const PARTS: &[&str] = &["{/}", "{//}", "{.}", "{/.}", "{{", "}}"];
+        if words
+            .iter()
+            .any(|w| PARTS.iter().any(|p| w.text.contains(p)))
+        {
+            return None;
+        }
+        if !words.iter().any(|w| w.text.contains("{}")) {
+            let last = words.last()?.span;
+            words.push(Word {
+                text: "{}".into(),
+                dynamic: false,
+                glob: false,
+                span: crate::ir::Span {
+                    start: last.end,
+                    end: last.end,
+                },
+            });
+        }
+        commands.push(words);
+    }
+    Some(FdRuns {
+        commands,
+        base: a.value("--base-directory").cloned(),
+    })
+}
+
+/// What the `{}` of `fd -x` stands for: the entries fd finds under each folder it
+/// searches (with `-C`, relative to that folder), as [`Matching`] targets.
+pub(crate) fn fd_each(cx: &Cx) -> Vec<Target> {
+    let Some(a) = clap(cx.args, FD) else {
+        return vec![Target::Stdin];
+    };
+    let mut operands = a.operands.clone();
+    let search_paths = a.values("--search-path");
+    let pattern = if operands.is_empty() {
+        None
+    } else {
+        Some(operands.remove(0))
+    };
+    let Some(named) = fd_named(&a, pattern) else {
+        return vec![Target::Stdin];
+    };
+    let base = a.value("--base-directory");
+    let here = super::super::search::here_word(cx);
+    let roots: Vec<&Word> = match (search_paths.is_empty(), operands.is_empty()) {
+        (false, _) => search_paths,
+        (true, false) => operands,
+        (true, true) => vec![&here],
+    };
+    let depth_one = a.value("--max-depth").is_some_and(|d| d.text == "1")
+        || a.value("--exact-depth").is_some_and(|d| d.text == "1");
+    roots
+        .into_iter()
+        .map(|w| {
+            let dir = match base {
+                Some(b) => path::join(Some(&path::join(cx.cmd.cwd.as_deref(), &b.text)), &w.text),
+                None => path::join(cx.cmd.cwd.as_deref(), &w.text),
+            };
+            Target::Matching(crate::ir::Matching {
+                path: w.text.clone(),
+                resolved: dir,
+                dynamic: w.dynamic || base.is_some_and(|b| b.dynamic),
+                patterns: named.names.clone(),
+                file_type: named.file_type.clone(),
+                recursive: !depth_one,
+                conditions: fd_notes(&a),
+            })
+        })
+        .collect()
 }
 
 /// What fd looks for: "`.rs` files matching `test`", with the names and the type for

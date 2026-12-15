@@ -5,8 +5,15 @@
 
 use shlens::{Category, Details, Files, Step, Target};
 
+/// The last step that is not inside an inner flow (the commands `fd -x`,
+/// `hyperfine`, `watchexec`, `just -c` run are steps of their own).
 fn step(cmd: &str) -> Step {
     let mut s = shlens::parse_with(cmd, Some("/home/me/proj")).steps();
+    s.retain(|s| {
+        !s.blocks
+            .iter()
+            .any(|b| matches!(b, shlens::Block::Inner { .. }))
+    });
     s.pop().expect(cmd)
 }
 
@@ -189,34 +196,43 @@ fn fd_quiet_checks() {
 
 #[test]
 fn fd_exec_runs_a_command() {
+    // The commands it runs are steps of their own (see `modern_nested.rs`): fd finds.
     assert_eq!(
         phrase("fd -e tmp -x rm"),
-        "find `.tmp` files under the current folder and run `rm` on each"
+        "find `.tmp` files under the current folder"
     );
-    assert_eq!(category("fd -e tmp -x rm"), Some(Category::RunCode));
+    assert_eq!(category("fd -e tmp -x rm"), Some(Category::Find));
     assert_eq!(
         phrase("fd -e rs -X wc -l"),
-        "find `.rs` files under the current folder and run `wc -l` on all of them"
+        "find `.rs` files under the current folder"
     );
-    assert_eq!(category("fd -e rs -X wc -l"), Some(Category::RunCode));
     // `;` ends the command; options and operands may follow.
     assert_eq!(
         phrase("fd -x echo {} \\; -e rs . src"),
-        "find `.rs` files under src and run `echo {}` on each"
+        "find `.rs` files under src"
     );
     assert_eq!(
         phrase("fd --exec echo a \\; --exec echo b \\; x"),
-        "find files matching `x` under the current folder and run `echo a`, then `echo b` on each"
+        "find files matching `x` under the current folder"
     );
+    // A command shlens can't follow stays in the phrase: here the other placeholders.
     // Without `;` everything after `-x` belongs to the command, options too.
     assert_eq!(
         phrase("fd -e jpg -x convert {} -resize 50% {.}.png"),
         "find `.jpg` files under the current folder and run `convert {} -resize 50% {.}.png` on each"
     );
+    assert_eq!(
+        category("fd -e jpg -x convert {} -resize 50% {.}.png"),
+        Some(Category::RunCode)
+    );
+    assert_eq!(
+        phrase("fd -e rs -X wc -l {//}"),
+        "find `.rs` files under the current folder and run `wc -l {//}` on all of them"
+    );
     unknown("fd -x");
     unknown("fd --exec=rm x");
     unknown("fd -xrm x");
-    assert_eq!(files("fd -e tmp -x rm"), {
+    assert_eq!(files("fd -e jpg -x convert {} {.}.png"), {
         let mut f = Files::default();
         f.read = vec!["/home/me/proj".into()];
         f

@@ -3763,6 +3763,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
             "find" => self.find_exec(cmd),
+            "fd" | "fdfind" => self.fd_exec(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             _ => {}
@@ -4061,6 +4062,89 @@ impl<'a, 'c> Lower<'a, 'c> {
         cmd.inner = Some(Box::new(Node::Command(Box::new(inner))));
     }
 
+    /// `fd … -x CMD… \;` / `-X`: each command runs directly (no shell) for each found
+    /// file or once with all, in the folder of `-C`; without a `{}` the path is added
+    /// at the end. As for `find -exec`, its inner flow.
+    fn fd_exec(&mut self, cmd: &mut Command) {
+        if xargs_adds(cmd) {
+            return;
+        }
+        let Some(runs) = crate::ops::modern::fd_runs(&cmd.argv[1..]) else {
+            return;
+        };
+        let cwd = match &runs.base {
+            Some(b) if b.dynamic => return,
+            Some(b) => Some(path::join(run_cwd(cmd).as_deref(), &b.text)),
+            None => run_cwd(cmd),
+        };
+        let mut items = Vec::new();
+        for words in runs.commands {
+            let Some(node) = self.exec_words(words, cwd.clone(), true) else {
+                return;
+            };
+            items.push(node);
+        }
+        cmd.inner = seq(items).map(Box::new);
+    }
+
+    /// A command a tool runs directly from its words (no shell), in `cwd`, as an inner
+    /// step; `None` when its program is only known at runtime, a word is a glob, past
+    /// [`REMOTE_BUDGET`] (its words count as `ssh`'s text), or the flow is too deep for
+    /// it (then not complete). With `placeholder` (the `{}` of `fd -x`), `ssh host … {}`
+    /// makes the found names part of the text there: not parsed.
+    fn exec_words(
+        &mut self,
+        words: Vec<Word>,
+        cwd: Option<String>,
+        placeholder: bool,
+    ) -> Option<Node> {
+        if self.depth + STATEMENT > MAX_DEPTH {
+            self.counters.error = true;
+            return None;
+        }
+        let first = words.first()?;
+        if first.dynamic || words.iter().any(|w| w.glob) {
+            return None;
+        }
+        // `fd -x fd -x …` copies the rest of the line at each level, as `ssh` parses it.
+        let size: usize = words.iter().map(|w| w.text.len() + 1).sum();
+        if self.counters.remote + size > REMOTE_BUDGET {
+            return None;
+        }
+        self.counters.remote += size;
+        let span = Span {
+            start: first.span.start,
+            end: words
+                .last()
+                .map_or(first.span.end, |w| w.span.end)
+                .max(first.span.start),
+        };
+        let id = self.next_id();
+        let group = self.next_group();
+        let mut inner = Command {
+            id,
+            group,
+            argv: words,
+            wrappers: Vec::new(),
+            env: Vec::new(),
+            redirects: Vec::new(),
+            substitutions: Vec::new(),
+            embedded: None,
+            inner: None,
+            cwd,
+            op: None,
+            span,
+        };
+        unwrap_wrappers(&mut inner);
+        let each_name_there = placeholder
+            && inner.name().map(base_name) == Some("ssh")
+            && inner.argv.iter().any(|w| w.text.contains("{}"));
+        if !each_name_there {
+            self.deeper(STATEMENT, |l| l.specials(&mut inner));
+        }
+        Some(Node::Command(Box::new(inner)))
+    }
+
     /// `cd`, `pushd`, `popd` change the directory of the following commands;
     /// `git -C`, `make -C`, `uv --directory` only their own.
     fn track_cwd(&mut self, cmd: &Command) {
@@ -4108,6 +4192,25 @@ impl<'a, 'c> Lower<'a, 'c> {
 }
 
 // -------------------------------------------------------------------- helpers
+
+/// Whether an `xargs` around the command adds words to it at runtime (at the end, or
+/// in place of a placeholder a tool may read too: `fd -x` takes `{}`).
+fn xargs_adds(cmd: &Command) -> bool {
+    cmd.wrappers.iter().any(|w| w.name == "xargs")
+}
+
+/// Commands that run one after another as one inner flow.
+fn seq(mut items: Vec<Node>) -> Option<Node> {
+    if items.len() < 2 {
+        return items.pop();
+    }
+    let start = items.iter().map(|n| n.span().start).min()?;
+    let end = items.iter().map(|n| n.span().end).max()?;
+    Some(Node::Seq {
+        items,
+        span: Span { start, end },
+    })
+}
 
 /// The variable of `$P`, `${P}` or `${P-x}` / `${P:-x}`; `None` for other expansions
 /// (`${#P}`, `${P%x}`, `${!P}`, `$1`, …).

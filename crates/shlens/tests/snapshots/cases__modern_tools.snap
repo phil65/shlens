@@ -7,8 +7,10 @@ $ fd -e rs . src
   summary: find `.rs` files
 
 $ fd -e tmp -x rm
-① find `.tmp` files under the current folder and run `rm` on each
-  summary: run `rm` on found files
+① find `.tmp` files under the current folder
+for each found file:
+   ② delete each found file
+  summary: find `.tmp` files, delete each found file
 
 $ eza -la --git src
 ① list src (with details, including hidden files)
