@@ -8,7 +8,9 @@
 //! ripgrep's own preprocessing options would compete with rga's: unknown too.
 //!
 //! ast-grep (0.51.4) runs `run` when the first word is an option; `-U` and `-i` rewrite
-//! files, `--custom-languages allow` / `trust` load native libraries.
+//! files, `--custom-languages allow` / `trust` load native libraries. `sg` is its old name
+//! and shadow's `sg GROUP [-c] CMD` (run a command as a group): as `sg`, only the forms
+//! starting with an option are read (shadow's take a group or `-` first).
 //!
 //! xh (0.26.3) reads the standard input as the request body when it is no terminal and
 //! `-I` is not given: a POST then, whatever it looked like.
@@ -172,6 +174,9 @@ pub(super) fn ast_grep(cx: &Cx) -> Option<Operation> {
         }
         // The default command.
         t if t.starts_with('-') => ("run", cx.args),
+        // `sg GROUP [-c] CMD` is also shadow's command that runs CMD as GROUP: only
+        // `ast-grep` names its subcommands for sure.
+        _ if cx.name == "sg" => return None,
         s @ ("run" | "scan" | "test" | "new" | "lsp" | "outline" | "completions") => {
             (s, &cx.args[1..])
         }

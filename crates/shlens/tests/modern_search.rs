@@ -100,9 +100,18 @@ fn ast_grep_searches_code_patterns() {
         "search src for the code pattern `foo($A)`"
     );
     assert_eq!(
-        phrase("sg run -p 'foo($A)' -l rust"),
+        phrase("ast-grep run -p 'foo($A)' -l rust"),
         "search the current folder for the code pattern `foo($A)` (language `rust`)"
     );
+    assert_eq!(
+        phrase("sg -p 'foo($A)' -l rust"),
+        "search the current folder for the code pattern `foo($A)` (language `rust`)"
+    );
+    // shadow's `sg` runs a command as a group.
+    unknown("sg run -p x");
+    unknown("sg test -c make");
+    unknown("sg wheel -c make");
+    unknown("sg - wheel");
     assert_eq!(
         phrase("ast-grep run -k call_expression src"),
         "search src for `call_expression` nodes"

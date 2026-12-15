@@ -485,6 +485,27 @@ fn spans_point_into_source() {
 }
 
 #[test]
+fn modern_tools() {
+    insta::assert_snapshot!(show(&[
+        "fd -e rs . src",
+        "fd -e tmp -x rm",
+        "eza -la --git src",
+        "bat -r 30:40 src/main.rs",
+        "dust -d 2 target",
+        "rg -l foo src | xargs sd foo bar",
+        "jaq -r '.items[].name' data.json",
+        "git diff | delta -s",
+        "ast-grep -p 'foo($A)' -r 'bar($A)' -U src",
+        "xh -I api.example.com/users name=ann",
+        "hyperfine -w 3 'cargo build'",
+        "just test",
+        "z proj && ls",
+        "trash old.log",
+        "ouch d a.zip --dir out",
+    ]));
+}
+
+#[test]
 fn cwd_option_resolves_paths() {
     let f = shlens::parse_with("cat a.txt && cd sub && rm b.txt", Some("/repo"));
     let files = f.files();

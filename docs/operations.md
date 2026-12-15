@@ -524,7 +524,8 @@ runs decompressors, so it stays a search. Adapters from a configuration file
 (`--rga-config-file`, `RGA_CONFIG`) can run any program, and ripgrep's own `--pre` /
 `-z` compete with rga's: unknown. `--rga-cache-path` is written.
 
-ast-grep runs `run` when the first word is an option; a rewrite (`-r`) without `-U` or
+ast-grep runs `run` when the first word is an option (`sg` is also shadow's command that
+runs a command as a group: as `sg`, only the forms starting with an option are read); a rewrite (`-r`) without `-U` or
 `-i` only shows the result. xh reads its standard input as the body when it is no
 terminal and `-I` is not given (a POST then): without `-I` and without a redirect or
 pipe, it is `send` ("send a request to example.com (a POST of the input, unless it is a

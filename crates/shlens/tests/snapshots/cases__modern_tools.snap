@@ -1,0 +1,66 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"fd -e rs . src\", \"fd -e tmp -x rm\", \"eza -la --git src\",\n\"bat -r 30:40 src/main.rs\", \"dust -d 2 target\",\n\"rg -l foo src | xargs sd foo bar\", \"jaq -r '.items[].name' data.json\",\n\"git diff | delta -s\", \"ast-grep -p 'foo($A)' -r 'bar($A)' -U src\",\n\"xh -I api.example.com/users name=ann\", \"hyperfine -w 3 'cargo build'\",\n\"just test\", \"z proj && ls\", \"trash old.log\", \"ouch d a.zip --dir out\",])"
+---
+$ fd -e rs . src
+① find `.rs` files under src
+  summary: find `.rs` files
+
+$ fd -e tmp -x rm
+① find `.tmp` files under the current folder and run `rm` on each
+  summary: run `rm` on found files
+
+$ eza -la --git src
+① list src (with details, including hidden files)
+  summary: list src
+
+$ bat -r 30:40 src/main.rs
+① show lines 30–40 of src/main.rs
+  summary: show lines
+
+$ dust -d 2 target
+① show the disk usage of target (2 levels deep)
+  summary: disk usage
+
+$ rg -l foo src | xargs sd foo bar
+① search src for `foo`, list matching files
+  → replace `foo` with `bar` in each listed file
+  summary: search for `foo`, replace `foo`
+
+$ jaq -r '.items[].name' data.json
+① query JSON in data.json: `.items[].name` (as plain text)
+  summary: query JSON `.items[].name`
+
+$ git diff | delta -s
+① show unstaged changes
+  → show the diff (side by side)
+  summary: git diff, show diff
+
+$ ast-grep -p 'foo($A)' -r 'bar($A)' -U src
+① rewrite the code pattern `foo($A)` to `bar($A)` in src
+  summary: rewrite `foo($A)`
+
+$ xh -I api.example.com/users name=ann
+① send a POST request to api.example.com/users
+  summary: POST api.example.com
+
+$ hyperfine -w 3 'cargo build'
+① benchmark `cargo build` (3 warmup runs)
+  summary: benchmark
+
+$ just test
+① run the recipe `test` of the justfile
+  summary: run recipe
+
+$ z proj && ls
+① go to the folder zoxide finds for `proj`
+② then list the current folder
+  summary: list the current folder
+
+$ trash old.log
+① move old.log to the trash
+  summary: trash old.log
+
+$ ouch d a.zip --dir out
+① unpack a.zip into out
+  summary: unpack a.zip
