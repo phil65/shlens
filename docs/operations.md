@@ -41,11 +41,13 @@ Some operations have `details`, told apart by `details.kind`:
 | esbuild | `write` with `--outfile` / `--outdir`; `transform` to stdout | "bundle src/app.ts into dist/app.js (minified)" |
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
+| `rustfmt FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
+| `maturin develop` (`fetch`: installs), `maturin build` / `sdist` (`write` with `--out`, else `other`) | `fetch` / `write` | "build the wheels in release mode into dist" |
 | `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
 
 The project tools of the rows from copier on take only the options of their `--help`
 (copier 9.19, mkdocs 1.6, mknodes 4, zensical, tombi 1.12, deptry, knip, esbuild, dpkg-deb,
-tsx); another option or a wrong number of operands leaves the command unknown. Targets are
+tsx, rustfmt, maturin 1.16); another option or a wrong number of operands leaves the command unknown. Targets are
 the folder copier renders into (the template is read: a folder, or a `url` for `gh:` and
 git URLs), the site folder of `mkdocs build -d` (only without `-f`: it is relative to the
 config's folder), of `mknodes build -d` and `generate --generated-dir`, the files and
@@ -220,6 +222,9 @@ names the services ("restart the service `web`"; without names "the services").
 | `ffprobe`, `identify` / `magick identify`, `magick … info:` | `read` | `ffprobe -show_streams in.mp4`: "show the media information of in.mp4" |
 | `magick` / `convert`, `montage` | `write` | `magick in.png -resize 50% out.png`: "convert in.png to out.png (resize `50%`)" |
 | `mogrify` | `edit` (in place); `write` with `-path` / `-format` | `mogrify -resize 50% a.png`: "change a.png in place (resize `50%`)" |
+| `pdfinfo` | `read` | `pdfinfo a.pdf`: "show the information of a.pdf" |
+| `pdftotext` | `write` (`read` with the output `-`) | `pdftotext -f 2 -l 3 a.pdf out.txt`: "extract the text of a.pdf to out.txt (pages 2 to 3)" |
+| `pdftoppm` | `write` | `pdftoppm -png -singlefile a.pdf p`: "render page 1 of a.pdf to p.png" |
 
 ffmpeg's inputs are the values of `-i` (a device or generated source after `-f lavfi`,
 `-f x11grab`, … is no file; `-` is stdin) and its outputs the words that are no option or
@@ -229,6 +234,12 @@ lists (per tool: `montage` and `identify` have tables of their own); an option n
 table leaves the command unknown. The last image is the output, the others are inputs;
 `-write FILE` writes another one. Pseudo-images (`xc:white`, `label:Hi`, `info:`) are no
 files, `png:out.png` names out.png and `in.gif[0]` names in.gif.
+
+The poppler tools (`pdfinfo`, `pdftotext`, `pdftoppm`) take whole-word options from their
+`-h` (`-f 2`, not `-f2`). Without an output `pdftotext` writes the file next to the PDF
+(`a.pdf` → `a.txt`, `.html` with `-htmlmeta` / `-bbox`, `.tsv` with `-tsv`): a target only
+when the name ends in `.pdf`. `pdftoppm -singlefile` writes `PREFIX.png` (or the extension
+of the format); other pages are numbered by the tool: no targets.
 
 ## Browser
 

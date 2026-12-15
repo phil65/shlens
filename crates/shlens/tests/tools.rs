@@ -354,3 +354,101 @@ fn tsx() {
     unknown("tsx --inspect src/a.ts");
     unknown("tsx");
 }
+
+// ------------------------------------------------------------------ more tools
+
+#[test]
+fn poppler() {
+    let cmd = "pdfinfo report.pdf";
+    assert_eq!(phrase(cmd), "show the information of report.pdf");
+    assert_eq!(category(cmd), Some(Category::Read));
+    assert_eq!(files(cmd).read, ["/w/report.pdf"]);
+    assert_eq!(
+        phrase("pdfinfo -box report.pdf"),
+        "show the information of report.pdf (page boxes)"
+    );
+    let cmd = "pdftotext -layout report.pdf -";
+    assert_eq!(
+        phrase(cmd),
+        "print the text of report.pdf (keeping the layout)"
+    );
+    assert_eq!(category(cmd), Some(Category::Read));
+    assert_eq!(files(cmd).written, Vec::<String>::new());
+    let cmd = "pdftotext -f 2 -l 3 report.pdf out.txt";
+    assert_eq!(
+        phrase(cmd),
+        "extract the text of report.pdf to out.txt (pages 2 to 3)"
+    );
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files(cmd).written, ["/w/out.txt"]);
+    // Without a name the text goes next to the PDF.
+    let cmd = "pdftotext docs/report.pdf";
+    assert_eq!(
+        phrase(cmd),
+        "extract the text of docs/report.pdf to docs/report.txt"
+    );
+    assert_eq!(files(cmd).written, ["/w/docs/report.txt"]);
+    assert_eq!(files("pdftotext -bbox a.pdf").written, ["/w/a.html"]);
+    let cmd = "pdftoppm -r 50 -png -f 2 -l 2 -singlefile a.pdf page";
+    assert_eq!(phrase(cmd), "render page 2 of a.pdf to page.png");
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files(cmd).read, ["/w/a.pdf"]);
+    assert_eq!(files(cmd).written, ["/w/page.png"]);
+    let cmd = "pdftoppm -r 150 -png a.pdf out/p";
+    assert_eq!(
+        phrase(cmd),
+        "render the pages of a.pdf to PNG images named out/p-…"
+    );
+    assert_eq!(files(cmd).written, Vec::<String>::new());
+    unknown("pdftotext -frob a.pdf");
+    unknown("pdftotext -f2 a.pdf");
+    unknown("pdftoppm -png a.pdf");
+    unknown("pdfinfo");
+}
+
+#[test]
+fn rust_tools() {
+    let cmd = "rustfmt --edition 2024 src/lib.rs";
+    assert_eq!(phrase(cmd), "format src/lib.rs with rustfmt");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(files(cmd).written, ["/w/src/lib.rs"]);
+    let cmd = "rustfmt --edition 2024 --check src/lib.rs";
+    assert_eq!(
+        phrase(cmd),
+        "check the formatting of src/lib.rs with rustfmt"
+    );
+    assert_eq!(category(cmd), Some(Category::Other));
+    assert_eq!(
+        phrase("rustfmt --edition 2024 --check"),
+        "check the formatting of stdin with rustfmt"
+    );
+    assert_eq!(
+        phrase("rustfmt --emit stdout a.rs"),
+        "print a.rs formatted with rustfmt"
+    );
+    assert_eq!(
+        files("rustfmt --emit stdout a.rs").written,
+        Vec::<String>::new()
+    );
+    unknown("rustfmt --frob a.rs");
+    assert_eq!(phrase("rustc --version"), "print the rustc version");
+    unknown("rustc main.rs");
+
+    let cmd = "maturin develop --release -q";
+    assert_eq!(
+        phrase(cmd),
+        "build the Python extension in release mode and install it into the virtual environment"
+    );
+    assert_eq!(category(cmd), Some(Category::Fetch));
+    let cmd = "maturin build -q --release --out dist";
+    assert_eq!(phrase(cmd), "build the wheels in release mode into dist");
+    assert_eq!(category(cmd), Some(Category::Write));
+    assert_eq!(files(cmd).written, ["/w/dist"]);
+    assert_eq!(category("maturin build --release"), Some(Category::Other));
+    let cmd = "maturin sdist --out dist";
+    assert_eq!(phrase(cmd), "build a source distribution into dist");
+    assert_eq!(files(cmd).written, ["/w/dist"]);
+    assert_eq!(phrase("maturin --version"), "print the maturin version");
+    unknown("maturin build -i 3.13 3.14");
+    unknown("maturin publish");
+}

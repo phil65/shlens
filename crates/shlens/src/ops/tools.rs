@@ -1,6 +1,7 @@
 //! Project tools: copier (project templates), docs builders (mkdocs, mknodes /
 //! mkdocs-mknodes, zensical), tombi (TOML), deptry and knip (unused dependencies and
-//! code), esbuild, dpkg-deb and tsx. Option tables follow each tool's `--help`; an
+//! code), esbuild, dpkg-deb, tsx, poppler (pdfinfo, pdftotext, pdftoppm), rustfmt, rustc
+//! (version only) and maturin. Option tables follow each tool's `--help`; an
 //! option not in the table, or a wrong number of operands, leaves the command unknown.
 
 use super::dev::{format, lint};
@@ -42,6 +43,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         Tool::Esbuild => esbuild(cx),
         Tool::DpkgDeb => dpkg_deb(cx),
         Tool::Tsx => tsx(cx),
+        Tool::Pdfinfo | Tool::Pdftotext | Tool::Pdftoppm => poppler(cx, tool),
+        Tool::Rustfmt => rustfmt(cx),
+        Tool::Rustc => None,
+        Tool::Maturin => maturin(cx),
     }
 }
 
@@ -57,6 +62,12 @@ enum Tool {
     Esbuild,
     DpkgDeb,
     Tsx,
+    Pdfinfo,
+    Pdftotext,
+    Pdftoppm,
+    Rustfmt,
+    Rustc,
+    Maturin,
 }
 
 impl Tool {
@@ -72,6 +83,12 @@ impl Tool {
             "esbuild" => Self::Esbuild,
             "dpkg-deb" => Self::DpkgDeb,
             "tsx" => Self::Tsx,
+            "pdfinfo" => Self::Pdfinfo,
+            "pdftotext" => Self::Pdftotext,
+            "pdftoppm" => Self::Pdftoppm,
+            "rustfmt" => Self::Rustfmt,
+            "rustc" => Self::Rustc,
+            "maturin" => Self::Maturin,
             _ => return None,
         })
     }
@@ -82,6 +99,8 @@ impl Tool {
                 &["--help", "-h"]
             }
             Self::DpkgDeb => &["--help", "-?"],
+            Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-h", "-help", "--help", "-?"],
+            Self::Rustfmt | Self::Rustc | Self::Maturin => &["--help", "-h"],
             // `-h` is the script's after its name; before it, tsx's.
             Self::Tsx => &[],
             Self::Mknodes | Self::Zensical | Self::Deptry => &["--help"],
@@ -94,6 +113,8 @@ impl Tool {
             Self::Mkdocs | Self::Tombi | Self::Knip => &["--version", "-V"],
             Self::Zensical | Self::Deptry | Self::Esbuild | Self::DpkgDeb => &["--version"],
             Self::Mknodes => &[],
+            Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-v"],
+            Self::Rustfmt | Self::Rustc | Self::Maturin => &["--version", "-V"],
         }
     }
 
@@ -104,6 +125,7 @@ impl Tool {
             Self::Mknodes => &["build", "serve", "generate", "render", "render-folder"],
             Self::Zensical => &["build", "serve", "new"],
             Self::Tombi => &["format", "lint", "lsp", "cache", "completion"],
+            Self::Maturin => &["build", "develop", "sdist", "publish", "new", "init"],
             _ => &[],
         }
     }
@@ -1298,4 +1320,511 @@ fn tsx(cx: &Cx) -> Option<Operation> {
             source: None,
         }),
     )
+}
+
+// ------------------------------------------------------------------ PDF (poppler)
+
+/// Poppler's options are whole words with one dash; a value option takes the next word
+/// (`-f 2`, not `-f2`). `None` for any other option.
+fn whole_words<'a>(
+    words: &'a [Word],
+    values: &[&'static str],
+    switches: &[&'static str],
+) -> Option<Opts<'a>> {
+    let mut o = Opts {
+        flags: Vec::new(),
+        operands: Vec::new(),
+    };
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        i += 1;
+        let t = w.text.as_str();
+        if t == "-" || !t.starts_with('-') {
+            o.operands.push(w);
+        } else if let Some(v) = values.iter().copied().find(|v| *v == t) {
+            i += 1;
+            o.flags.push((v, Some(words.get(i - 1)?.clone())));
+        } else {
+            o.flags
+                .push((switches.iter().copied().find(|s| *s == t)?, None));
+        }
+    }
+    Some(o)
+}
+
+/// " (pages 2 to 3)", " (page 2)", " (from page 2)", "".
+fn pages(o: &Opts) -> (Option<String>, Option<String>) {
+    (
+        o.value(&["-f"]).map(|w| w.text.clone()),
+        o.value(&["-l"]).map(|w| w.text.clone()),
+    )
+}
+
+/// The file next to `input` with another extension (`a.pdf` → `a.txt`), as poppler names
+/// it when no output is given; `None` when the name doesn't end in `.pdf`.
+fn sibling(input: &Word, ext: &str) -> Option<Word> {
+    if input.dynamic {
+        return None;
+    }
+    let stem = input
+        .text
+        .strip_suffix(".pdf")
+        .or_else(|| input.text.strip_suffix(".PDF"))?;
+    Some(super::sub_word(input, &format!("{stem}.{ext}")))
+}
+
+fn poppler(cx: &Cx, tool: Tool) -> Option<Operation> {
+    const COMMON_VALUE: &[&str] = &["-f", "-l", "-opw", "-upw"];
+    let short = cx.name.to_string();
+    match tool {
+        Tool::Pdfinfo => {
+            let values: Vec<&'static str> = COMMON_VALUE.iter().copied().chain(["-enc"]).collect();
+            let o = whole_words(
+                cx.args,
+                &values,
+                &[
+                    "-box",
+                    "-meta",
+                    "-custom",
+                    "-js",
+                    "-struct",
+                    "-struct-text",
+                    "-isodates",
+                    "-rawdates",
+                    "-dests",
+                    "-url",
+                ],
+            )?;
+            let [pdf] = o.operands[..] else { return None };
+            if pdf.text == "-" {
+                return None;
+            }
+            let what = if o.has(&["-meta"]) {
+                "the XML metadata"
+            } else if o.has(&["-js"]) {
+                "the JavaScript"
+            } else if o.has(&["-url"]) {
+                "the URLs"
+            } else if o.has(&["-dests"]) {
+                "the named destinations"
+            } else if o.has(&["-struct", "-struct-text"]) {
+                "the document structure"
+            } else {
+                "the information"
+            };
+            let n: Vec<String> = if o.has(&["-box"]) {
+                vec!["page boxes".into()]
+            } else {
+                Vec::new()
+            };
+            Some(
+                op(
+                    Category::Read,
+                    &format!("show {what} of {}{}", cx.show(pdf), notes(&n)),
+                    &short,
+                )
+                .inputs(vec![cx.target(pdf)])
+                .outputs(vec![Target::Stdout]),
+            )
+        }
+        Tool::Pdftotext => {
+            let values: Vec<&'static str> = COMMON_VALUE
+                .iter()
+                .copied()
+                .chain([
+                    "-r",
+                    "-x",
+                    "-y",
+                    "-W",
+                    "-H",
+                    "-fixed",
+                    "-enc",
+                    "-eol",
+                    "-colspacing",
+                ])
+                .collect();
+            let o = whole_words(
+                cx.args,
+                &values,
+                &[
+                    "-layout",
+                    "-raw",
+                    "-nodiag",
+                    "-htmlmeta",
+                    "-tsv",
+                    "-nopgbrk",
+                    "-bbox",
+                    "-bbox-layout",
+                    "-cropbox",
+                    "-q",
+                ],
+            )?;
+            let (pdf, out) = match o.operands[..] {
+                [pdf] => (pdf, None),
+                [pdf, out] => (pdf, Some(out)),
+                _ => return None,
+            };
+            if pdf.text == "-" {
+                return None;
+            }
+            let mut n = Vec::new();
+            match pages(&o) {
+                (Some(f), Some(l)) if f == l => n.push(format!("page {f}")),
+                (Some(f), Some(l)) => n.push(format!("pages {f} to {l}")),
+                (Some(f), None) => n.push(format!("from page {f}")),
+                (None, Some(l)) => n.push(format!("up to page {l}")),
+                (None, None) => {}
+            }
+            if o.has(&["-layout"]) {
+                n.push("keeping the layout".into());
+            }
+            let ext = if o.has(&["-tsv"]) {
+                "tsv"
+            } else if o.has(&["-htmlmeta", "-bbox", "-bbox-layout"]) {
+                "html"
+            } else {
+                "txt"
+            };
+            let input = vec![cx.target(pdf)];
+            let name = cx.show(pdf);
+            Some(match out {
+                Some(o) if o.text == "-" => op(
+                    Category::Read,
+                    &format!("print the text of {name}{}", notes(&n)),
+                    &short,
+                )
+                .inputs(input)
+                .outputs(vec![Target::Stdout]),
+                Some(file) => op(
+                    Category::Write,
+                    &format!(
+                        "extract the text of {name} to {}{}",
+                        cx.show(file),
+                        notes(&n)
+                    ),
+                    &short,
+                )
+                .inputs(input)
+                .outputs(vec![cx.target(file)]),
+                None => match sibling(pdf, ext) {
+                    Some(file) => op(
+                        Category::Write,
+                        &format!("extract the text of {name} to {}{}", file.text, notes(&n)),
+                        &short,
+                    )
+                    .inputs(input)
+                    .outputs(vec![cx.target(&file)]),
+                    None => op(
+                        Category::Write,
+                        &format!(
+                            "extract the text of {name} to a file next to it{}",
+                            notes(&n)
+                        ),
+                        &short,
+                    )
+                    .inputs(input),
+                },
+            })
+        }
+        _ => {
+            let values: Vec<&'static str> = COMMON_VALUE
+                .iter()
+                .copied()
+                .chain([
+                    "-r",
+                    "-rx",
+                    "-ry",
+                    "-scale-to",
+                    "-scale-to-x",
+                    "-scale-to-y",
+                    "-x",
+                    "-y",
+                    "-W",
+                    "-H",
+                    "-sz",
+                    "-displayprofile",
+                    "-defaultgrayprofile",
+                    "-defaultrgbprofile",
+                    "-defaultcmykprofile",
+                    "-sep",
+                    "-jpegopt",
+                    "-tiffcompression",
+                    "-freetype",
+                    "-thinlinemode",
+                    "-aa",
+                    "-aaVector",
+                ])
+                .collect();
+            let o = whole_words(
+                cx.args,
+                &values,
+                &[
+                    "-o",
+                    "-e",
+                    "-singlefile",
+                    "-scale-dimension-before-rotation",
+                    "-cropbox",
+                    "-hide-annotations",
+                    "-mono",
+                    "-gray",
+                    "-forcenum",
+                    "-png",
+                    "-jpeg",
+                    "-jpegcmyk",
+                    "-overprint",
+                    "-tiff",
+                    "-q",
+                    "-progress",
+                ],
+            )?;
+            let [pdf, prefix] = o.operands[..] else {
+                return None;
+            };
+            if pdf.text == "-" || prefix.text == "-" {
+                return None;
+            }
+            let (ext, kind) = if o.has(&["-png"]) {
+                ("png", "PNG")
+            } else if o.has(&["-jpeg", "-jpegcmyk"]) {
+                ("jpg", "JPEG")
+            } else if o.has(&["-tiff"]) {
+                ("tif", "TIFF")
+            } else if o.has(&["-mono"]) {
+                ("pbm", "PBM")
+            } else if o.has(&["-gray"]) {
+                ("pgm", "PGM")
+            } else {
+                ("ppm", "PPM")
+            };
+            let name = cx.show(pdf);
+            let input = vec![cx.target(pdf)];
+            if o.has(&["-singlefile"]) {
+                let first = pages(&o).0.unwrap_or_else(|| "1".to_string());
+                let file = super::sub_word(prefix, &format!("{}.{ext}", prefix.text));
+                return Some(
+                    op(
+                        Category::Write,
+                        &format!("render page {first} of {name} to {}", file.text),
+                        &short,
+                    )
+                    .inputs(input)
+                    .outputs(vec![cx.target(&file)]),
+                );
+            }
+            Some(
+                op(
+                    Category::Write,
+                    &format!(
+                        "render the pages of {name} to {kind} images named {}-…",
+                        prefix.text
+                    ),
+                    &short,
+                )
+                .inputs(input),
+            )
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Rust
+
+/// `rustfmt [FILES]` (`rustfmt --help`): formats the files in place; without files it
+/// formats stdin to stdout.
+fn rustfmt(cx: &Cx) -> Option<Operation> {
+    let o = Opts::parse(
+        cx.args,
+        &[
+            "--emit",
+            "--config-path",
+            "--edition",
+            "--color",
+            "--config",
+            "--style-edition",
+        ],
+        &[
+            "--check",
+            "--backup",
+            "-l",
+            "--files-with-diff",
+            "-v",
+            "--verbose",
+            "-q",
+            "--quiet",
+        ],
+    )?;
+    let files = &o.operands;
+    let mut inputs = cx.targets(files);
+    inputs.extend(o.value(&["--config-path"]).map(|c| cx.target(c)));
+    let check = o.has(&["--check"]);
+    let emit = o.value(&["--emit"]).map(|e| e.text.as_str());
+    if files.is_empty() {
+        inputs.insert(0, cx.stdin_target());
+    }
+    let mut result = if check {
+        let mut r = format(cx, "rustfmt", files, true);
+        if files.is_empty() {
+            r.phrase = "check the formatting of stdin with rustfmt".into();
+        }
+        r
+    } else if files.is_empty() || emit == Some("stdout") {
+        let what = cx
+            .files_phrase(files)
+            .unwrap_or_else(|| "the input".to_string());
+        op(
+            Category::Transform,
+            &format!("print {what} formatted with rustfmt"),
+            "format",
+        )
+        .outputs(vec![Target::Stdout])
+    } else if emit.is_some_and(|e| e != "files") {
+        return None;
+    } else {
+        format(cx, "rustfmt", files, false)
+    };
+    result.inputs = inputs;
+    Some(result)
+}
+
+/// `maturin develop|build|sdist` (`maturin SUB --help`, maturin 1.16).
+fn maturin(cx: &Cx) -> Option<Operation> {
+    let sub = cx.args.first()?.text.as_str();
+    const CARGO_VALUE: &[&str] = &[
+        "--color",
+        "--config",
+        "-Z",
+        "--compression-method",
+        "--compression-level",
+        "-j",
+        "--jobs",
+        "--profile",
+        "--target",
+        "--target-dir",
+        "-F",
+        "--features",
+        "-m",
+        "--manifest-path",
+        "-b",
+        "--bindings",
+    ];
+    const CARGO_SWITCHES: &[&str] = &[
+        "--pgo",
+        "-q",
+        "--quiet",
+        "--ignore-rust-version",
+        "-v",
+        "--verbose",
+        "--future-incompat-report",
+        "--compression-enable-large-file-support",
+        "--generate-stubs",
+        "-r",
+        "--release",
+        "--timings",
+        "--all-features",
+        "--no-default-features",
+        "--frozen",
+        "--locked",
+        "--offline",
+    ];
+    let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
+        "develop" => (
+            CARGO_VALUE
+                .iter()
+                .copied()
+                .chain(["-E", "--extras", "-G", "--group", "--pip-path"])
+                .collect(),
+            CARGO_SWITCHES
+                .iter()
+                .copied()
+                .chain(["--strip", "--skip-install", "--uv"])
+                .collect(),
+        ),
+        // `--interpreter`, `--compatibility`, `--sbom-include` and `--strip VALUE` take
+        // several or optional values: left out.
+        "build" => (
+            CARGO_VALUE
+                .iter()
+                .copied()
+                .chain(["--auditwheel", "-o", "--out"])
+                .collect(),
+            CARGO_SWITCHES
+                .iter()
+                .copied()
+                .chain([
+                    "--sdist",
+                    "-f",
+                    "--find-interpreter",
+                    "--zig",
+                    "--include-debuginfo",
+                ])
+                .collect(),
+        ),
+        "sdist" => (
+            vec!["-m", "--manifest-path", "-o", "--out"],
+            vec!["-v", "--verbose"],
+        ),
+        _ => return None,
+    };
+    let o = Opts::parse(&cx.args[1..], &values, &switches)?;
+    if !o.operands.is_empty() {
+        return None;
+    }
+    let release = if o.has(&["-r", "--release"]) {
+        " in release mode"
+    } else {
+        ""
+    };
+    let short = format!("maturin {sub}");
+    let out = o.value(&["-o", "--out"]);
+    let into = |o: Option<&Word>| o.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+    let outputs: Vec<Target> = out.map(|d| cx.target(d)).into_iter().collect();
+    Some(match sub {
+        "develop" => {
+            if o.has(&["--skip-install"]) {
+                op(
+                    Category::Other,
+                    &format!("build the Python extension{release}"),
+                    &short,
+                )
+            } else {
+                op(
+                    Category::Fetch,
+                    &format!(
+                        "build the Python extension{release} and install it into the virtual environment"
+                    ),
+                    &short,
+                )
+            }
+        }
+        "build" => {
+            let what = if o.has(&["--sdist"]) {
+                "the wheels and a source distribution"
+            } else {
+                "the wheels"
+            };
+            let category = if out.is_some() {
+                Category::Write
+            } else {
+                Category::Other
+            };
+            op(
+                category,
+                &format!("build {what}{release}{}", into(out)),
+                &short,
+            )
+            .outputs(outputs)
+        }
+        _ => {
+            let category = if out.is_some() {
+                Category::Write
+            } else {
+                Category::Other
+            };
+            op(
+                category,
+                &format!("build a source distribution{}", into(out)),
+                &short,
+            )
+            .outputs(outputs)
+        }
+    })
 }
