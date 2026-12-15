@@ -82,6 +82,8 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   chain in a loop. The flow tree is at most `MAX_DEPTH` (128) deep, chain links
   included; what lies deeper stays unparsed and makes the flow incomplete
   (`tests/robustness.rs` runs every view on a 1 MiB stack).
+- Line breaks inside a double-quoted string lie between its `string_content` children:
+  `word_parts` adds the text no child covers.
 - Known limits: two heredocs on one line, `<<'EOF'; next` (rendered best-effort,
   `complete = false`).
 
