@@ -153,10 +153,10 @@ $ git status --short && cargo build --release
   summary: git status, build
 
 $ grep "foo
-① search stdin
+① run `grep`
 · (could not parse `"foo`)
 (incomplete)
-  summary: search for ``, …
+  summary: grep, …
 
 $ for f in a b; do
 (incomplete)

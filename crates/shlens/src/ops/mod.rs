@@ -10,6 +10,7 @@ mod media;
 mod misc;
 pub(crate) mod remote;
 mod rsync;
+mod search;
 mod system;
 mod text;
 mod tools;
@@ -102,6 +103,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         return Some(o);
     }
     text::describe(&cx)
+        .or_else(|| search::describe(&cx))
         .or_else(|| files::describe(&cx))
         .or_else(|| system::describe(&cx))
         .or_else(|| docker::describe(&cx))
@@ -269,7 +271,8 @@ const DASH_IS_STDIN: &[&str] = &[
     "shuf",
 ];
 
-/// The same, after a first operand that is the pattern.
+/// The same, after a first operand that is the pattern (their handler, `search.rs`, finds
+/// the files).
 const FILES_AFTER_SCRIPT: &[&str] = &["grep", "egrep", "fgrep", "rg"];
 
 /// The same; they find their files themselves and call [`dash_files`].
@@ -314,11 +317,7 @@ impl Cx<'_> {
 
     fn parse(&self, value_flags: &[&str]) -> Args<'_> {
         let mut a = Args::parse(self.args, value_flags);
-        // The first operand of grep is the pattern, unless an option gave it.
-        if FILES_AFTER_SCRIPT.contains(&self.name) {
-            let from = usize::from(!a.has(&["-e", "--regexp", "-f", "--file"]));
-            dash_files(&mut a.operands, from);
-        } else if DASH_IS_STDIN.contains(&self.name) {
+        if DASH_IS_STDIN.contains(&self.name) {
             dash_files(&mut a.operands, 0);
         }
         a

@@ -75,6 +75,45 @@ Each entry of `inputs` and `outputs` has a `kind`:
 | `url` | `url` |
 | `stdin`, `stdout` | the pipeline, a heredoc or the terminal (also the archive of `tar` without `-f` or with `-f -`: "pack dir to stdout", "unpack the input") |
 
+## grep and ripgrep
+
+GNU grep (3.12; `egrep` and `fgrep` are grep with `-E` / `-F`) and ripgrep (`rg`, 15.1.0)
+are `search`: "search src for `TODO` (ignoring case, only py files)", "keep lines matching
+`x`" (from a pipe), "check whether notes.txt contains `x`" (`-q`), with notes for `-i`,
+`-F`, `-w` / `-x`, `--include` / `-g` / `-t` ("skipping `*.min.js` files" for `-g
+'!*.min.js'`), `rg --hidden` / `--no-ignore` / `-u` ("including hidden and ignored files")
+and `-z` ("also in compressed files"), and `-l`, `-L` (`--files-without-match` in rg),
+`-c`, `-o`, `-m`, rg `-r` ("showing `X` in place of each match") and `--json` after them.
+
+| Command | Category | Example |
+|---|---|---|
+| `rg --pre CMD` (with `--pre-glob`) | `run_code` | "search docs for `TODO`, each file run through `./convert.sh` first" (not for the standard input or `--files`) |
+| `rg --hostname-bin CMD` | `run_code` | "…, running `./h` for the host name" (in every mode but help and version) |
+| `rg --files` | `find` | "list `*.rs` files under src" |
+| `rg --type-list`, `--generate KIND`, `--version`, `--pcre2-version`, `-h`; grep `--version`, `--help` | `print` | "list the file types of `rg`", "print the zsh completion script of `rg`" (nothing is read) |
+
+- Files: the operands after the pattern (the first operand, unless `-e` or `-f` gave
+  one), pattern files (`-f`, `-` is the standard input), `rg --ignore-file` and grep
+  `--exclude-from` are read. Without files grep reads the standard input, with `-r`,
+  `-R` or `-d recurse` the current folder (also when stdin is a pipe); ripgrep reads a
+  pipe, a `< file` or a heredoc, else the current folder (also after `-f -`). `-` is the
+  standard input for both.
+- The option tables follow `grep --help` and grep's `long_options`, and ripgrep's flag
+  definitions (`rg --help`, with its hidden aliases and `--no-*` negations); a probe ran
+  every option against both binaries. grep reads them with getopt: clusters, `-A3` /
+  `-A 3`, long options abbreviated to an unambiguous prefix (`--inc='*.py'`; `--fi` is
+  ambiguous), `--color` takes a value only after `=` (`grep --color never x` searches x for
+  `never`), `-NUM` is the context, options may follow operands unless `POSIXLY_CORRECT`
+  is set, `-e=x` searches for `=x`. ripgrep takes no abbreviations, `-A=3` is `-A 3`,
+  the last of a switch and its `--no-*` form counts, and so does the last mode (`--files
+  -l x` searches). `GREP_OPTIONS` is ignored (grep 3.12 does).
+- Unknown: an option not in the table (also an ambiguous abbreviation, `-uuuu`), a missing
+  value, two different matchers (`grep -E -F`, `egrep -F`), a missing pattern (also
+  under `xargs`, whose words would become it), `RIPGREP_CONFIG_PATH` set on the command
+  without `--no-config`, and an unquoted glob or brace list as the pattern (`rg *.txt`)
+  or as an option's value of its own word (`rg -g *.rs x`): the shell may make it several
+  words. As a file, attached to its option (`--include=*.py`) or quoted, it stays.
+
 ## git
 
 `git` is described per subcommand; an unknown subcommand (mostly plumbing such as

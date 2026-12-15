@@ -5,7 +5,7 @@ expression: "show(&[\"cd src && rg -l 'old\", \"for f in a b; do\", \"if [ -f x 
 $ cd src && rg -l 'old
 flowchart TD
     s1["go to src"]
-    s2["search src, list matching files"]
+    s2["run #96;rg -l#96;"]
     u1["(could not parse #96;'old#96;)"]
     s1 -->|"then"| s2
     s2 --> u1
