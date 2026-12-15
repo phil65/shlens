@@ -163,6 +163,8 @@ keep their argv and no operation (shown as "run `docker ps`"); when a redirect n
 and `python -c` is kept as embedded code with its language. `git` is described per
 subcommand (`git commit -qm 'fix: typo'`: "commit staged changes: `fix: typo`"; see
 [Operations](https://phil65.github.io/shlens/operations/#git)).
+So is `gh` (`gh run view 123 --log-failed`: "show the failed log of run 123"; see
+[Operations](https://phil65.github.io/shlens/operations/#gh)).
 
 The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
 `files()` are resolved against where each command actually runs.

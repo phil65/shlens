@@ -77,3 +77,34 @@ files `checkout -- FILES` and `restore` write, what `rm` deletes, what `mv` move
 folder `clone` and `worktree add` create (and `worktree remove` deletes), the untracked
 entries `clean` deletes (as `matching` with the condition `untracked`), and the URL of a
 remote given as one.
+
+## gh
+
+`gh` (the GitHub CLI) is described per subcommand, with the options of each from
+`gh <command> <subcommand> --help`; an unknown command or subcommand (`gh codespace`,
+`gh project`, an extension) stays unknown. `--help` anywhere before `--` shows help and
+changes nothing. The repository of `-R/--repo` (also before the subcommand:
+`gh pr -R o/r view 12`), of `GH_REPO` or of a URL argument
+(`https://github.com/o/r/pull/12`) is named in the phrase ("in o/r"). `--json`, `--jq` and
+`--template` are noted.
+
+| Subcommands | Category | Example |
+|---|---|---|
+| reading from GitHub: `pr view/list/checks/diff/status`, `run list/view/watch`, `issue view/list/status`, `release view/list`, `repo view/list`, `api` with GET, `search`, `workflow list/view`, `secret/variable list`, `variable get`, `label list`, `gist list/view`, `cache list`, `status` | `fetch` | `gh run view 123 --log-failed`: "show the failed log of run 123" |
+| changing something there: `pr create/merge/comment/review/edit/close/reopen/ready/checkout`, `run rerun/cancel/delete`, `issue create/comment/close/edit/delete`, `release create/upload/edit/delete`, `repo create/fork/edit/archive/delete/rename/sync`, `api` with another method, `workflow run/enable/disable`, `secret/variable set/delete`, `label create/edit/delete`, `gist create/edit/delete`, `cache delete`, `extension install/upgrade` | `fetch` | `gh pr merge 12 --squash`: "merge pull request 12 (squash)" |
+| downloading: `release download`, `run download`, `repo clone`, `gist clone`, `repo read-file -o` | `fetch` | `gh release download v1.2 -p '*.whl' -D dist`: "download the assets matching `*.whl` of release v1.2 into dist" |
+| `--web`, `browse`, `extension browse`; `pr create --dry-run`, `extension upgrade --dry-run`; `auth login/logout/refresh/switch` | `other` | `gh pr view 12 --web`: "open pull request 12 in the browser" |
+| `auth status`, `auth token`, `browse -n`, `repo set-default -v`, `extension list`, `--version`, help | `print` | `gh auth token`: "print the GitHub token" |
+| `repo set-default`, `auth setup-git` (local git settings) | `edit` | `gh repo set-default o/r`: "set o/r as the default repository" |
+| `extension remove` | `delete` | `gh extension remove dash`: "remove the gh extension dash" |
+| `extension create` | `write` | `gh extension create tool`: "create the gh extension tool" |
+
+Everything that talks to GitHub is `fetch`, like curl and `git push`: reading and changing
+alike, the phrase says which ("show", "list" or "merge", "delete", "publish"). `gh api`
+names the method (`GET`, `POST` once fields `-f/-F` or `--input` are given, or `-X`) and
+the endpoint as written (`{owner}/{repo}` placeholders stay); `gh api graphql` shows the
+query. Targets are only what is certain: the files gh reads (`--body-file`, `-F` of
+`pr`/`issue` subcommands, `--notes-file`, release assets, `gh api --input` and
+`-F key=@file`, `secret set -f`, `repo create --source`, `gist create` files; `-` is
+stdin) and writes (`release download -D/-O`, `run download -D`, `repo read-file -o`, the
+folder `repo clone` and `gist clone` create), and the URL of `repo clone URL`.

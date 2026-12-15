@@ -1,0 +1,50 @@
+---
+source: crates/shlens/tests/cases.rs
+expression: "show(&[\"gh pr view 12 --json title,state -q .title\",\n\"gh pr create -B main -H fix -t 'Fix the parser' --body-file body.md\",\n\"gh pr checks 12 --watch && gh pr merge 12 --squash --delete-branch\",\n\"gh run list -R owner/repo -w CI -L 1 --json databaseId -q '.[0].databaseId'\",\n\"gh run view 123 --log-failed | tail -50\",\n\"gh run watch 123 --exit-status && gh release download v1.2 -p '*.whl' -D dist\",\n\"gh api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'\",\n\"gh issue create -R owner/repo -t 'Crash on start' -F - <<'EOF'\\nSteps to reproduce\\nEOF\",\n\"gh repo clone owner/repo && cd repo && gh pr checkout 12\",\n\"gh release create v1.2 dist/*.whl --generate-notes\",])"
+---
+$ gh pr view 12 --json title,state -q .title
+① show pull request 12 (fields `title,state`, filtered with `.title`)
+  summary: gh pr view
+
+$ gh pr create -B main -H fix -t 'Fix the parser' --body-file body.md
+① create a pull request from fix into main: `Fix the parser`
+  summary: gh pr create
+
+$ gh pr checks 12 --watch && gh pr merge 12 --squash --delete-branch
+① wait for the checks of pull request 12 to finish
+② then merge pull request 12 (squash, delete the branch)
+  summary: gh pr checks, gh pr merge
+
+$ gh run list -R owner/repo -w CI -L 1 --json databaseId -q '.[0].databaseId'
+① list the last run of workflow CI in owner/repo (fields `databaseId`, filtered with `.[0].databaseId`)
+  summary: gh run list
+
+$ gh run view 123 --log-failed | tail -50
+① show the failed log of run 123
+  → keep the last 50 lines
+  summary: gh run view, last 50 lines
+
+$ gh run watch 123 --exit-status && gh release download v1.2 -p '*.whl' -D dist
+① wait for run 123 to finish (fail if the run fails)
+② then download the assets matching `*.whl` of release v1.2 into dist
+  summary: gh run watch, gh release download
+
+$ gh api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'
+① call the GitHub API: GET repos/{owner}/{repo}/pulls (all pages, filtered with `.[].number`)
+  summary: gh api
+
+$ gh issue create -R owner/repo -t 'Crash on start' -F - <<'EOF'
+Steps to reproduce
+EOF
+① create an issue in owner/repo: `Crash on start`
+  summary: gh issue create
+
+$ gh repo clone owner/repo && cd repo && gh pr checkout 12
+① clone owner/repo into repo
+② then go to repo
+③ then check out pull request 12
+  summary: gh repo clone, gh pr checkout
+
+$ gh release create v1.2 dist/*.whl --generate-notes
+① publish release v1.2 with dist/*.whl (generated notes)
+  summary: gh release create

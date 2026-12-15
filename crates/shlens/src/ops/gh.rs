@@ -1,0 +1,3315 @@
+//! `gh` (the GitHub CLI) and its subcommands.
+//!
+//! Each subcommand is a flat function over its arguments, with the options it takes from
+//! `gh <command> <subcommand> --help` (gh 2.97). Everything that talks to GitHub is
+//! `fetch`, like curl and `git push`: reading (view, list) and changing (create, merge,
+//! delete) alike; the phrase says which. Opening the browser (`--web`) is `other`.
+
+use super::git::{clone_dir, is_url, message, noted, printed, split};
+use super::{Args, Cx, OpExt, Stdin, list, op, q, trunc};
+use crate::ir::{Category, Operation, Target, Word};
+
+pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    if cx.name != "gh" {
+        return None;
+    }
+    let args = cx.args;
+    let first = args.first()?.text.as_str();
+    match first {
+        "--version" | "version" => {
+            return Some(printed(
+                Category::Print,
+                "print the gh version".into(),
+                "gh version",
+            ));
+        }
+        "--help" => return Some(help("")),
+        "help" => {
+            let topic: Vec<&str> = args[1..]
+                .iter()
+                .map(|w| w.text.as_str())
+                .take_while(|t| !t.starts_with('-'))
+                .collect();
+            return Some(help(&topic.join(" ")));
+        }
+        t if t.starts_with('-') => return None,
+        _ => {}
+    }
+    let group = match first {
+        "ext" | "extensions" => "extension",
+        g => g,
+    };
+    let rest = &args[1..];
+    let (sub, words): (&str, Vec<Word>) = if matches!(group, "api" | "browse" | "status") {
+        ("", rest.to_vec())
+    } else {
+        // The subcommand, after the options of the command (`gh pr -R o/r view 12`).
+        let mut i = 0;
+        loop {
+            let t = rest.get(i)?.text.as_str();
+            match t {
+                "--" => return None,
+                "--help" => return Some(help(group)),
+                "-R" | "--repo" => i += 2,
+                t if t.starts_with('-') => i += 1,
+                _ => break,
+            }
+        }
+        let mut words = rest.to_vec();
+        words.remove(i);
+        (canonical(group, &rest[i].text), words)
+    };
+    let (table, handler) = lookup(group, sub)?;
+    let words = short_equals(words, table);
+    let short = if sub.is_empty() {
+        format!("gh {group}")
+    } else {
+        format!("gh {group} {sub}")
+    };
+    if words
+        .iter()
+        .take_while(|w| w.text != "--")
+        .any(|w| w.text == "--help")
+    {
+        return Some(help(short.trim_start_matches("gh ")));
+    }
+    let inner = Cx {
+        cmd: cx.cmd,
+        io: cx.io,
+        name: cx.name,
+        args: &words,
+    };
+    let (a, after) = split(&words, table);
+    let g = G {
+        cx: &inner,
+        a,
+        after: after.unwrap_or_default(),
+        short,
+        repo_flag: table.contains(&"--repo"),
+    };
+    handler(&g)
+}
+
+/// `-L=5` is `-L 5` for gh (pflag), not `-L` with `=5`: split it before parsing.
+fn short_equals(words: Vec<Word>, table: &[&str]) -> Vec<Word> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut options = true;
+    for w in words {
+        if w.text == "--" {
+            options = false;
+        }
+        let split = options
+            && !w.text.starts_with("--")
+            && w.text
+                .get(..2)
+                .is_some_and(|flag| table.contains(&flag) && w.text[2..].starts_with('='));
+        if split {
+            out.push(part(&w, &w.text[..2]));
+            out.push(part(&w, &w.text[3..]));
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// The name a subcommand goes by, for its aliases (`gh pr ls`, `gh pr co`).
+fn canonical<'s>(group: &str, sub: &'s str) -> &'s str {
+    match (group, sub) {
+        (_, "ls") => "list",
+        ("pr" | "issue" | "release" | "repo" | "gist", "new") => "create",
+        ("pr", "co") => "checkout",
+        ("secret" | "variable", "remove") => "delete",
+        ("extension", "uninstall") => "remove",
+        (_, s) => s,
+    }
+}
+
+type Handler = fn(&G) -> Option<Operation>;
+
+fn lookup(group: &str, sub: &str) -> Option<(&'static [&'static str], Handler)> {
+    Some(match (group, sub) {
+        ("api", _) => (API, api),
+        ("browse", _) => (BROWSE, browse),
+        ("status", _) => (STATUS, status),
+        ("pr", "view") => (PR_VIEW, pr_view),
+        ("pr", "list") => (PR_LIST, pr_list),
+        ("pr", "create") => (PR_CREATE, pr_create),
+        ("pr", "merge") => (PR_MERGE, pr_merge),
+        ("pr", "checks") => (PR_CHECKS, pr_checks),
+        ("pr", "diff") => (PR_DIFF, pr_diff),
+        ("pr", "checkout") => (PR_CHECKOUT, pr_checkout),
+        ("pr", "comment") => (PR_COMMENT, pr_comment),
+        ("pr", "review") => (PR_REVIEW, pr_review),
+        ("pr", "edit") => (PR_EDIT, pr_edit),
+        ("pr", "close") => (PR_CLOSE, pr_close),
+        ("pr", "reopen") => (PR_REOPEN, pr_reopen),
+        ("pr", "ready") => (PR_READY, pr_ready),
+        ("pr", "status") => (PR_STATUS, pr_status),
+        ("pr", "update-branch") => (PR_UPDATE_BRANCH, pr_update_branch),
+        ("pr", "revert") => (PR_REVERT, pr_revert),
+        ("pr", "lock") => (PR_LOCK, pr_lock),
+        ("pr", "unlock") => (REPO_ONLY, pr_lock),
+        ("run", "list") => (RUN_LIST, run_list),
+        ("run", "view") => (RUN_VIEW, run_view),
+        ("run", "watch") => (RUN_WATCH, run_watch),
+        ("run", "rerun") => (RUN_RERUN, run_rerun),
+        ("run", "cancel") => (REPO_ONLY, run_cancel),
+        ("run", "delete") => (REPO_ONLY, run_delete),
+        ("run", "download") => (RUN_DOWNLOAD, run_download),
+        ("issue", "view") => (ISSUE_VIEW, issue_view),
+        ("issue", "list") => (ISSUE_LIST, issue_list),
+        ("issue", "create") => (ISSUE_CREATE, issue_create),
+        ("issue", "comment") => (ISSUE_COMMENT, issue_comment),
+        ("issue", "close") => (ISSUE_CLOSE, issue_close),
+        ("issue", "reopen") => (ISSUE_REOPEN, issue_reopen),
+        ("issue", "edit") => (ISSUE_EDIT, issue_edit),
+        ("issue", "delete") => (REPO_ONLY, issue_delete),
+        ("issue", "transfer") => (REPO_ONLY, issue_transfer),
+        ("issue", "develop") => (ISSUE_DEVELOP, issue_develop),
+        ("issue", "status") => (ISSUE_STATUS, issue_status),
+        ("issue", "pin" | "unpin") => (REPO_ONLY, issue_pin),
+        ("issue", "lock") => (ISSUE_LOCK, issue_lock),
+        ("issue", "unlock") => (REPO_ONLY, issue_lock),
+        ("release", "view") => (RELEASE_VIEW, release_view),
+        ("release", "list") => (RELEASE_LIST, release_list),
+        ("release", "create") => (RELEASE_CREATE, release_create),
+        ("release", "download") => (RELEASE_DOWNLOAD, release_download),
+        ("release", "upload") => (REPO_ONLY, release_upload),
+        ("release", "delete") => (REPO_ONLY, release_delete),
+        ("release", "delete-asset") => (REPO_ONLY, release_delete_asset),
+        ("release", "edit") => (RELEASE_EDIT, release_edit),
+        ("release", "verify") => (RELEASE_VERIFY, release_verify),
+        ("release", "verify-asset") => (RELEASE_VERIFY, release_verify_asset),
+        ("repo", "view") => (REPO_VIEW, repo_view),
+        ("repo", "clone") => (REPO_CLONE, repo_clone),
+        ("repo", "create") => (REPO_CREATE, repo_create),
+        ("repo", "list") => (REPO_LIST, repo_list),
+        ("repo", "edit") => (REPO_EDIT, repo_edit),
+        ("repo", "fork") => (REPO_FORK, repo_fork),
+        ("repo", "set-default") => (&[], repo_set_default),
+        ("repo", "archive" | "unarchive" | "delete") => (&[], repo_archive),
+        ("repo", "rename") => (REPO_ONLY, repo_rename),
+        ("repo", "sync") => (REPO_SYNC, repo_sync),
+        ("repo", "read-file") => (REPO_READ_FILE, repo_read_file),
+        ("repo", "read-dir") => (REPO_READ_DIR, repo_read_dir),
+        ("repo", "deploy-key") => (REPO_ONLY, repo_deploy_key),
+        ("workflow", "list") => (WORKFLOW_LIST, workflow_list),
+        ("workflow", "view") => (WORKFLOW_VIEW, workflow_view),
+        ("workflow", "run") => (WORKFLOW_RUN, workflow_run),
+        ("workflow", "enable" | "disable") => (REPO_ONLY, workflow_enable),
+        ("auth", "status") => (AUTH_STATUS, auth_status),
+        ("auth", "token") => (AUTH_USER, auth_token),
+        ("auth", "login") => (AUTH_LOGIN, auth_login),
+        ("auth", "logout") => (AUTH_USER, auth_logout),
+        ("auth", "refresh") => (AUTH_REFRESH, auth_refresh),
+        ("auth", "switch") => (AUTH_USER, auth_switch),
+        ("auth", "setup-git") => (AUTH_HOST, auth_setup_git),
+        ("search", "issues") => (SEARCH_ISSUES, search),
+        ("search", "prs") => (SEARCH_PRS, search),
+        ("search", "code") => (SEARCH_CODE, search),
+        ("search", "repos") => (SEARCH_REPOS, search),
+        ("search", "commits") => (SEARCH_COMMITS, search),
+        ("secret", "list") => (SECRET_LIST, secret_list),
+        ("secret", "set") => (SECRET_SET, secret_set),
+        ("secret", "delete") => (SECRET_DELETE, secret_delete),
+        ("variable", "list") => (VARIABLE_LIST, variable_list),
+        ("variable", "get") => (VARIABLE_LIST, variable_get),
+        ("variable", "set") => (VARIABLE_SET, variable_set),
+        ("variable", "delete") => (VARIABLE_DELETE, variable_delete),
+        ("label", "list") => (LABEL_LIST, label_list),
+        ("label", "create") => (LABEL_CREATE, label_create),
+        ("label", "edit") => (LABEL_EDIT, label_edit),
+        ("label", "delete") => (REPO_ONLY, label_delete),
+        ("label", "clone") => (REPO_ONLY, label_clone),
+        ("gist", "list") => (GIST_LIST, gist_list),
+        ("gist", "view") => (GIST_VIEW, gist_view),
+        ("gist", "create") => (GIST_CREATE, gist_create),
+        ("gist", "edit") => (GIST_EDIT, gist_edit),
+        ("gist", "delete") => (&[], gist_delete),
+        ("gist", "clone") => (&[], gist_clone),
+        ("gist", "rename") => (&[], gist_rename),
+        ("cache", "list") => (CACHE_LIST, cache_list),
+        ("cache", "delete") => (CACHE_DELETE, cache_delete),
+        ("extension", "list") => (&[], extension_list),
+        ("extension", "install") => (EXTENSION_INSTALL, extension_install),
+        ("extension", "remove") => (&[], extension_remove),
+        ("extension", "upgrade") => (&[], extension_upgrade),
+        ("extension", "search") => (EXTENSION_SEARCH, extension_search),
+        ("extension", "browse") => (&[], extension_browse),
+        ("extension", "create") => (EXTENSION_CREATE, extension_create),
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ option tables
+//
+// The options that take a value, per subcommand (`gh <command> <subcommand> --help`).
+// Options with an optional value (`gh browse -c[=SHA]`) take it only after `=`: they
+// are left out, so the next word stays an argument.
+
+const REPO_ONLY: &[&str] = &["-R", "--repo"];
+const API: &[&str] = &[
+    "--cache",
+    "-F",
+    "--field",
+    "-H",
+    "--header",
+    "--hostname",
+    "--input",
+    "-q",
+    "--jq",
+    "-X",
+    "--method",
+    "-p",
+    "--preview",
+    "-f",
+    "--raw-field",
+    "-t",
+    "--template",
+];
+const AUTH_HOST: &[&str] = &["-h", "--hostname"];
+const AUTH_USER: &[&str] = &["-h", "--hostname", "-u", "--user"];
+const AUTH_LOGIN: &[&str] = &["-p", "--git-protocol", "-h", "--hostname", "-s", "--scopes"];
+const AUTH_REFRESH: &[&str] = &[
+    "-h",
+    "--hostname",
+    "-r",
+    "--remove-scopes",
+    "-s",
+    "--scopes",
+];
+const AUTH_STATUS: &[&str] = &["-h", "--hostname", "--jq", "--json", "--template"];
+const BROWSE: &[&str] = &["-b", "--branch", "-R", "--repo"];
+const CACHE_DELETE: &[&str] = &["-r", "--ref", "-R", "--repo"];
+const CACHE_LIST: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-k",
+    "--key",
+    "-L",
+    "--limit",
+    "-O",
+    "--order",
+    "-r",
+    "--ref",
+    "-S",
+    "--sort",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const EXTENSION_CREATE: &[&str] = &["--precompiled"];
+const EXTENSION_INSTALL: &[&str] = &["--pin"];
+const EXTENSION_SEARCH: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "--license",
+    "-L",
+    "--limit",
+    "--order",
+    "--owner",
+    "--sort",
+    "-t",
+    "--template",
+];
+const GIST_CREATE: &[&str] = &["-d", "--desc", "-f", "--filename"];
+const GIST_EDIT: &[&str] = &[
+    "-a",
+    "--add",
+    "-d",
+    "--desc",
+    "-f",
+    "--filename",
+    "-r",
+    "--remove",
+];
+const GIST_LIST: &[&str] = &["--filter", "-L", "--limit"];
+const GIST_VIEW: &[&str] = &["-f", "--filename"];
+const ISSUE_CLOSE: &[&str] = &[
+    "-c",
+    "--comment",
+    "--duplicate-of",
+    "-r",
+    "--reason",
+    "-R",
+    "--repo",
+];
+const ISSUE_COMMENT: &[&str] = &["-b", "--body", "-F", "--body-file", "-R", "--repo"];
+const ISSUE_CREATE: &[&str] = &[
+    "-a",
+    "--assignee",
+    "--blocked-by",
+    "--blocking",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "--parent",
+    "-p",
+    "--project",
+    "--recover",
+    "-T",
+    "--template",
+    "-t",
+    "--title",
+    "--type",
+    "-R",
+    "--repo",
+];
+const ISSUE_DEVELOP: &[&str] = &[
+    "-b",
+    "--base",
+    "--branch-repo",
+    "-n",
+    "--name",
+    "-R",
+    "--repo",
+];
+const ISSUE_EDIT: &[&str] = &[
+    "--add-assignee",
+    "--add-blocked-by",
+    "--add-blocking",
+    "--add-label",
+    "--add-project",
+    "--add-sub-issue",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-m",
+    "--milestone",
+    "--parent",
+    "--remove-assignee",
+    "--remove-blocked-by",
+    "--remove-blocking",
+    "--remove-label",
+    "--remove-project",
+    "--remove-sub-issue",
+    "-t",
+    "--title",
+    "--type",
+    "-R",
+    "--repo",
+];
+const ISSUE_LIST: &[&str] = &[
+    "--app",
+    "-a",
+    "--assignee",
+    "-A",
+    "--author",
+    "-q",
+    "--jq",
+    "--json",
+    "-l",
+    "--label",
+    "-L",
+    "--limit",
+    "--mention",
+    "-m",
+    "--milestone",
+    "-S",
+    "--search",
+    "-s",
+    "--state",
+    "-t",
+    "--template",
+    "--type",
+    "-R",
+    "--repo",
+];
+const ISSUE_LOCK: &[&str] = &["-r", "--reason", "-R", "--repo"];
+const ISSUE_REOPEN: &[&str] = &["-c", "--comment", "-R", "--repo"];
+const ISSUE_STATUS: &[&str] = &["-q", "--jq", "--json", "-t", "--template", "-R", "--repo"];
+const ISSUE_VIEW: &[&str] = ISSUE_STATUS;
+const LABEL_CREATE: &[&str] = &["-c", "--color", "-d", "--description", "-R", "--repo"];
+const LABEL_EDIT: &[&str] = &[
+    "-c",
+    "--color",
+    "-d",
+    "--description",
+    "-n",
+    "--name",
+    "-R",
+    "--repo",
+];
+const LABEL_LIST: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-L",
+    "--limit",
+    "--order",
+    "-S",
+    "--search",
+    "--sort",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const PR_CHECKOUT: &[&str] = &["-b", "--branch", "-R", "--repo"];
+const PR_CHECKS: &[&str] = &[
+    "-i",
+    "--interval",
+    "-q",
+    "--jq",
+    "--json",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const PR_CLOSE: &[&str] = &["-c", "--comment", "-R", "--repo"];
+const PR_COMMENT: &[&str] = ISSUE_COMMENT;
+const PR_CREATE: &[&str] = &[
+    "-a",
+    "--assignee",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-H",
+    "--head",
+    "-l",
+    "--label",
+    "-m",
+    "--milestone",
+    "-p",
+    "--project",
+    "--recover",
+    "-r",
+    "--reviewer",
+    "-T",
+    "--template",
+    "-t",
+    "--title",
+    "-R",
+    "--repo",
+];
+const PR_DIFF: &[&str] = &["--color", "-e", "--exclude", "-R", "--repo"];
+const PR_EDIT: &[&str] = &[
+    "--add-assignee",
+    "--add-label",
+    "--add-project",
+    "--add-reviewer",
+    "-B",
+    "--base",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-m",
+    "--milestone",
+    "--remove-assignee",
+    "--remove-label",
+    "--remove-project",
+    "--remove-reviewer",
+    "-t",
+    "--title",
+    "-R",
+    "--repo",
+];
+const PR_LIST: &[&str] = &[
+    "--app",
+    "-a",
+    "--assignee",
+    "-A",
+    "--author",
+    "-B",
+    "--base",
+    "-H",
+    "--head",
+    "-q",
+    "--jq",
+    "--json",
+    "-l",
+    "--label",
+    "-L",
+    "--limit",
+    "-S",
+    "--search",
+    "-s",
+    "--state",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const PR_LOCK: &[&str] = ISSUE_LOCK;
+const PR_MERGE: &[&str] = &[
+    "-A",
+    "--author-email",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "--match-head-commit",
+    "-t",
+    "--subject",
+    "-R",
+    "--repo",
+];
+const PR_READY: &[&str] = REPO_ONLY;
+const PR_REOPEN: &[&str] = ISSUE_REOPEN;
+const PR_REVERT: &[&str] = &[
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-t",
+    "--title",
+    "-R",
+    "--repo",
+];
+const PR_REVIEW: &[&str] = &["-b", "--body", "-F", "--body-file", "-R", "--repo"];
+const PR_STATUS: &[&str] = ISSUE_STATUS;
+const PR_UPDATE_BRANCH: &[&str] = REPO_ONLY;
+const PR_VIEW: &[&str] = ISSUE_STATUS;
+const RELEASE_CREATE: &[&str] = &[
+    "--discussion-category",
+    "-n",
+    "--notes",
+    "-F",
+    "--notes-file",
+    "--notes-start-tag",
+    "--target",
+    "-t",
+    "--title",
+    "-R",
+    "--repo",
+];
+const RELEASE_DOWNLOAD: &[&str] = &[
+    "-A",
+    "--archive",
+    "-D",
+    "--dir",
+    "-O",
+    "--output",
+    "-p",
+    "--pattern",
+    "-R",
+    "--repo",
+];
+const RELEASE_EDIT: &[&str] = &[
+    "--discussion-category",
+    "-n",
+    "--notes",
+    "-F",
+    "--notes-file",
+    "--tag",
+    "--target",
+    "-t",
+    "--title",
+    "-R",
+    "--repo",
+];
+const RELEASE_LIST: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-L",
+    "--limit",
+    "-O",
+    "--order",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+/// `release verify` and `release verify-asset`.
+const RELEASE_VERIFY: &[&str] = &["--format", "-q", "--jq", "-t", "--template", "-R", "--repo"];
+const RELEASE_VIEW: &[&str] = ISSUE_STATUS;
+const REPO_CLONE: &[&str] = &["-u", "--upstream-remote-name"];
+const REPO_CREATE: &[&str] = &[
+    "-d",
+    "--description",
+    "-g",
+    "--gitignore",
+    "-h",
+    "--homepage",
+    "-l",
+    "--license",
+    "-r",
+    "--remote",
+    "-s",
+    "--source",
+    "-t",
+    "--team",
+    "-p",
+    "--template",
+];
+const REPO_EDIT: &[&str] = &[
+    "--add-topic",
+    "--default-branch",
+    "-d",
+    "--description",
+    "-h",
+    "--homepage",
+    "--remove-topic",
+    "--squash-merge-commit-message",
+    "--visibility",
+];
+const REPO_FORK: &[&str] = &["--fork-name", "--org", "--remote-name"];
+const REPO_LIST: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-l",
+    "--language",
+    "-L",
+    "--limit",
+    "-t",
+    "--template",
+    "--topic",
+    "--visibility",
+];
+const REPO_READ_DIR: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "--ref",
+    "-R",
+    "--repo",
+    "-t",
+    "--template",
+];
+const REPO_READ_FILE: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-o",
+    "--output",
+    "--ref",
+    "-R",
+    "--repo",
+    "-t",
+    "--template",
+];
+const REPO_DEPLOY_KEY_ADD: &[&str] = &["-t", "--title", "-R", "--repo"];
+const REPO_DEPLOY_KEY_LIST: &[&str] = &["-q", "--jq", "--json", "-t", "--template", "-R", "--repo"];
+const REPO_SYNC: &[&str] = &["-b", "--branch", "-s", "--source"];
+const REPO_VIEW: &[&str] = &["-b", "--branch", "-q", "--jq", "--json", "-t", "--template"];
+const RUN_DOWNLOAD: &[&str] = &[
+    "-D",
+    "--dir",
+    "-n",
+    "--name",
+    "-p",
+    "--pattern",
+    "-R",
+    "--repo",
+];
+const RUN_LIST: &[&str] = &[
+    "-b",
+    "--branch",
+    "-c",
+    "--commit",
+    "--created",
+    "-e",
+    "--event",
+    "-q",
+    "--jq",
+    "--json",
+    "-L",
+    "--limit",
+    "-s",
+    "--status",
+    "-t",
+    "--template",
+    "-u",
+    "--user",
+    "-w",
+    "--workflow",
+    "-R",
+    "--repo",
+];
+const RUN_RERUN: &[&str] = &["-j", "--job", "-R", "--repo"];
+const RUN_VIEW: &[&str] = &[
+    "-a",
+    "--attempt",
+    "-j",
+    "--job",
+    "-q",
+    "--jq",
+    "--json",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const RUN_WATCH: &[&str] = &["-i", "--interval", "-R", "--repo"];
+const SEARCH_CODE: &[&str] = &[
+    "--extension",
+    "--filename",
+    "-q",
+    "--jq",
+    "--json",
+    "--language",
+    "-L",
+    "--limit",
+    "--match",
+    "--owner",
+    "-R",
+    "--repo",
+    "--size",
+    "-t",
+    "--template",
+];
+const SEARCH_COMMITS: &[&str] = &[
+    "--author",
+    "--author-date",
+    "--author-email",
+    "--author-name",
+    "--committer",
+    "--committer-date",
+    "--committer-email",
+    "--committer-name",
+    "--hash",
+    "-q",
+    "--jq",
+    "--json",
+    "-L",
+    "--limit",
+    "--order",
+    "--owner",
+    "--parent",
+    "-R",
+    "--repo",
+    "--sort",
+    "-t",
+    "--template",
+    "--tree",
+    "--visibility",
+];
+const SEARCH_ISSUES: &[&str] = &[
+    "--app",
+    "--assignee",
+    "--author",
+    "--closed",
+    "--commenter",
+    "--comments",
+    "--created",
+    "--interactions",
+    "--involves",
+    "-q",
+    "--jq",
+    "--json",
+    "--label",
+    "--language",
+    "-L",
+    "--limit",
+    "--match",
+    "--mentions",
+    "--milestone",
+    "--order",
+    "--owner",
+    "--project",
+    "--reactions",
+    "-R",
+    "--repo",
+    "--sort",
+    "--state",
+    "--team-mentions",
+    "-t",
+    "--template",
+    "--updated",
+    "--visibility",
+];
+const SEARCH_PRS: &[&str] = &[
+    "--app",
+    "--assignee",
+    "--author",
+    "-B",
+    "--base",
+    "--checks",
+    "--closed",
+    "--commenter",
+    "--comments",
+    "--created",
+    "-H",
+    "--head",
+    "--interactions",
+    "--involves",
+    "-q",
+    "--jq",
+    "--json",
+    "--label",
+    "--language",
+    "-L",
+    "--limit",
+    "--match",
+    "--mentions",
+    "--merged-at",
+    "--milestone",
+    "--order",
+    "--owner",
+    "--project",
+    "--reactions",
+    "-R",
+    "--repo",
+    "--review",
+    "--review-requested",
+    "--reviewed-by",
+    "--sort",
+    "--state",
+    "--team-mentions",
+    "-t",
+    "--template",
+    "--updated",
+    "--visibility",
+];
+const SEARCH_REPOS: &[&str] = &[
+    "--created",
+    "--followers",
+    "--forks",
+    "--good-first-issues",
+    "--help-wanted-issues",
+    "--include-forks",
+    "-q",
+    "--jq",
+    "--json",
+    "--language",
+    "--license",
+    "-L",
+    "--limit",
+    "--match",
+    "--number-topics",
+    "--order",
+    "--owner",
+    "--size",
+    "--sort",
+    "--stars",
+    "-t",
+    "--template",
+    "--topic",
+    "--updated",
+    "--visibility",
+];
+const SECRET_DELETE: &[&str] = &["-a", "--app", "-e", "--env", "-o", "--org", "-R", "--repo"];
+const SECRET_LIST: &[&str] = &[
+    "-a",
+    "--app",
+    "-e",
+    "--env",
+    "-q",
+    "--jq",
+    "--json",
+    "-o",
+    "--org",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const SECRET_SET: &[&str] = &[
+    "-a",
+    "--app",
+    "-b",
+    "--body",
+    "-e",
+    "--env",
+    "-f",
+    "--env-file",
+    "-o",
+    "--org",
+    "-r",
+    "--repos",
+    "-v",
+    "--visibility",
+    "-R",
+    "--repo",
+];
+const STATUS: &[&str] = &["-e", "--exclude", "-o", "--org"];
+const VARIABLE_DELETE: &[&str] = &["-e", "--env", "-o", "--org", "-R", "--repo"];
+/// `variable list` and `variable get`.
+const VARIABLE_LIST: &[&str] = &[
+    "-e",
+    "--env",
+    "-q",
+    "--jq",
+    "--json",
+    "-o",
+    "--org",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const VARIABLE_SET: &[&str] = &[
+    "-b",
+    "--body",
+    "-e",
+    "--env",
+    "-f",
+    "--env-file",
+    "-o",
+    "--org",
+    "-r",
+    "--repos",
+    "-v",
+    "--visibility",
+    "-R",
+    "--repo",
+];
+const WORKFLOW_LIST: &[&str] = &[
+    "-q",
+    "--jq",
+    "--json",
+    "-L",
+    "--limit",
+    "-t",
+    "--template",
+    "-R",
+    "--repo",
+];
+const WORKFLOW_RUN: &[&str] = &[
+    "-F",
+    "--field",
+    "-f",
+    "--raw-field",
+    "-r",
+    "--ref",
+    "-R",
+    "--repo",
+];
+const WORKFLOW_VIEW: &[&str] = &["-r", "--ref", "-R", "--repo"];
+
+// ------------------------------------------------------------------ helpers
+
+/// A subcommand's parsed arguments.
+struct G<'c, 'a> {
+    cx: &'c Cx<'a>,
+    a: Args<'a>,
+    /// The words after `--`.
+    after: &'a [Word],
+    short: String,
+    /// Takes `-R/--repo` (and so `GH_REPO`).
+    repo_flag: bool,
+}
+
+impl<'a> G<'_, 'a> {
+    /// The arguments: before `--` and after it.
+    fn ops(&self) -> Vec<&'a Word> {
+        self.a
+            .operands
+            .iter()
+            .copied()
+            .chain(self.after.iter())
+            .collect()
+    }
+
+    fn arg(&self, i: usize) -> Option<&'a Word> {
+        self.ops().get(i).copied()
+    }
+
+    fn has(&self, names: &[&str]) -> bool {
+        self.a.has(names)
+    }
+
+    fn val(&self, names: &[&str]) -> Option<&Word> {
+        self.a.value(names)
+    }
+
+    fn text(&self, names: &[&str]) -> Option<String> {
+        self.val(names).map(|w| w.text.clone())
+    }
+
+    fn texts(&self, names: &[&str]) -> Vec<String> {
+        self.a
+            .values(names)
+            .iter()
+            .map(|w| w.text.clone())
+            .collect()
+    }
+
+    /// The last of the switches `names` is on (`--draft`, not `--draft=false`).
+    fn on(&self, names: &[&str]) -> bool {
+        self.last(names)
+            .is_some_and(|v| v.is_none_or(|v| v.text != "false"))
+    }
+
+    /// The last of the switches `names` is explicitly off (`--draft=false`).
+    fn off(&self, names: &[&str]) -> bool {
+        self.last(names)
+            .is_some_and(|v| v.is_some_and(|v| v.text == "false"))
+    }
+
+    fn last(&self, names: &[&str]) -> Option<Option<&Word>> {
+        self.a
+            .flags
+            .iter()
+            .rev()
+            .find(|(f, _)| names.contains(&f.as_str()))
+            .map(|(_, v)| v.as_ref())
+    }
+
+    /// The repository of `-R/--repo` or `GH_REPO`.
+    fn repo(&self) -> Option<String> {
+        if !self.repo_flag {
+            return None;
+        }
+        self.text(&["-R", "--repo"]).or_else(|| {
+            self.cx
+                .cmd
+                .env
+                .iter()
+                .rev()
+                .find(|a| a.name == "GH_REPO")
+                .and_then(|a| a.value.as_ref())
+                .map(|w| w.text.clone())
+        })
+    }
+
+    /// " in owner/repo": the repository a URL names, else the one of `-R`.
+    fn at(&self, from_url: Option<String>) -> String {
+        from_url
+            .or_else(|| self.repo())
+            .map(|r| format!(" in {r}"))
+            .unwrap_or_default()
+    }
+
+    /// " of owner/repo" (for the browser).
+    fn of(&self, from_url: Option<String>) -> String {
+        from_url
+            .or_else(|| self.repo())
+            .map(|r| format!(" of {r}"))
+            .unwrap_or_default()
+    }
+
+    /// Data fetched from GitHub and printed.
+    fn shows(&self, phrase: String, notes: &[String]) -> Operation {
+        printed(Category::Fetch, with(phrase, notes), &self.short)
+    }
+
+    /// A change on GitHub.
+    fn changes(&self, phrase: String, notes: &[String]) -> Operation {
+        op(Category::Fetch, &with(phrase, notes), &self.short)
+    }
+
+    /// `--web`: a page opened in the browser instead.
+    fn web(&self, what: &str) -> Operation {
+        op(
+            Category::Other,
+            &format!("open {what} in the browser"),
+            &self.short,
+        )
+    }
+
+    fn web_on(&self) -> bool {
+        self.on(&["-w", "--web"])
+    }
+}
+
+fn help(topic: &str) -> Operation {
+    let phrase = if topic.is_empty() {
+        "show gh help".to_string()
+    } else {
+        format!("show help for gh {topic}")
+    };
+    printed(Category::Print, phrase, "gh help")
+}
+
+fn with(phrase: String, notes: &[String]) -> String {
+    let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+    noted(phrase, &notes)
+}
+
+/// `--json FIELDS`, `--jq EXPR`, `--template T` (only where these mean that).
+fn format_notes(g: &G) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(f) = g.val(&["--json"]) {
+        notes.push(format!("fields {}", q(&f.text)));
+    }
+    if let Some(e) = g.val(&["-q", "--jq"]) {
+        notes.push(format!("filtered with {}", q(&e.text)));
+    } else if g.has(&["-t", "--template"]) {
+        notes.push("formatted with a template".into());
+    }
+    notes
+}
+
+/// A number as given (`12`, `#12`) or a variable that holds one.
+fn number(w: &Word) -> Option<String> {
+    let t = w.text.strip_prefix('#').unwrap_or(&w.text);
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+        return Some(t.to_string());
+    }
+    w.dynamic.then(|| w.text.clone())
+}
+
+/// `https://github.com/OWNER/REPO/<kind>/<n>…` (`actions/runs/<n>` for runs): the
+/// repository and the number.
+fn github_url(t: &str, kind: &str) -> Option<(String, String)> {
+    let rest = t.split_once("://")?.1;
+    let mut parts = rest.split(['/', '?', '#']);
+    let _host = parts.next()?;
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let mut k = parts.next()?;
+    if k == "actions" {
+        k = parts.next()?;
+    }
+    let n = parts.next()?;
+    (k == kind && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .then(|| (format!("{owner}/{repo}"), n.to_string()))
+}
+
+/// A pull request as given: a number, a URL or a branch; none is the current branch's.
+fn pr_ref(w: Option<&Word>) -> (String, Option<String>) {
+    let Some(w) = w else {
+        return ("the pull request of the current branch".into(), None);
+    };
+    if let Some((repo, n)) = github_url(&w.text, "pull") {
+        return (format!("pull request {n}"), Some(repo));
+    }
+    if let Some(n) = number(w) {
+        return (format!("pull request {n}"), None);
+    }
+    if w.text.contains("://") {
+        return (format!("pull request {}", w.text), None);
+    }
+    (format!("the pull request of branch {}", w.text), None)
+}
+
+/// An issue (or a run): a number or a URL.
+fn numbered(w: Option<&Word>, noun: &str, kind: &str, none: &str) -> (String, Option<String>) {
+    let Some(w) = w else {
+        return (none.to_string(), None);
+    };
+    if let Some((repo, n)) = github_url(&w.text, kind) {
+        return (format!("{noun} {n}"), Some(repo));
+    }
+    let n = number(w).unwrap_or_else(|| w.text.clone());
+    (format!("{noun} {n}"), None)
+}
+
+fn issue_ref(w: Option<&Word>) -> (String, Option<String>) {
+    numbered(w, "issue", "issues", "an issue")
+}
+
+fn run_ref(w: Option<&Word>) -> (String, Option<String>) {
+    numbered(w, "run", "runs", "a workflow run")
+}
+
+/// What the command reads from stdin: the `< file`, or the input.
+fn stdin_target(cx: &Cx) -> Target {
+    match &cx.io.stdin {
+        Stdin::File(f) => cx.target(f),
+        _ => Target::Stdin,
+    }
+}
+
+/// Where stdin comes from, as a phrase.
+fn stdin_name(cx: &Cx) -> String {
+    match &cx.io.stdin {
+        Stdin::File(f) => f.text.clone(),
+        _ => "the input".into(),
+    }
+}
+
+/// A file argument; `-` is stdin.
+fn file_target(cx: &Cx, w: &Word) -> Target {
+    if w.text == "-" {
+        stdin_target(cx)
+    } else {
+        cx.target(w)
+    }
+}
+
+/// The text a command posts (`-b TEXT`, `-F FILE`; `-` is stdin): the end of the
+/// phrase and what it reads.
+fn body(g: &G, text: &[&str], file: &[&str]) -> (String, Vec<Target>) {
+    if let Some(b) = g.val(text) {
+        return (format!(": {}", message(&b.text)), Vec::new());
+    }
+    if !g.has(file) {
+        return (String::new(), Vec::new());
+    }
+    // tree-sitter-bash drops a `-` right before `<<EOF`: a missing value is stdin too.
+    if let Some(f) = g.val(file).filter(|f| f.text != "-") {
+        return (
+            format!(" with the text of {}", g.cx.show(f)),
+            vec![g.cx.target(f)],
+        );
+    }
+    let cx = g.cx;
+    let phrase = match &cx.io.stdin {
+        Stdin::Text(t) => format!(": {}", message(&t.text)),
+        Stdin::File(f) => format!(" with the text of {}", f.text),
+        Stdin::Pipe => " with the text from the input".into(),
+        Stdin::Terminal => " with the text from stdin".into(),
+    };
+    (phrase, vec![stdin_target(cx)])
+}
+
+/// ": `title`" when given.
+fn titled(g: &G, names: &[&str]) -> String {
+    g.val(names)
+        .map(|t| format!(": {}", q(&t.text)))
+        .unwrap_or_default()
+}
+
+/// "1 pull request", "5 pull requests".
+fn count(n: &str, one: &str, many: &str) -> String {
+    if n == "1" {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// A word made from part of another (`a.zip` of `a.zip#Label`).
+fn part(w: &Word, text: &str) -> Word {
+    Word {
+        text: text.to_string(),
+        dynamic: w.dynamic,
+        glob: w.glob,
+        span: w.span,
+    }
+}
+
+/// Release assets as files: `file#label` names `file`.
+fn assets(ws: &[&Word]) -> Vec<Word> {
+    ws.iter()
+        .map(|w| match w.text.split_once('#') {
+            Some((f, _)) if !f.is_empty() => part(w, f),
+            _ => (*w).clone(),
+        })
+        .collect()
+}
+
+fn shown(cx: &Cx, ws: &[Word]) -> String {
+    list(ws.iter().map(|w| cx.show(w)).collect())
+}
+
+// ------------------------------------------------------------------ gh pr
+
+fn pr_view(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&format!("{what}{}", g.of(repo))));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["-c", "--comments"]) {
+        notes.push("with comments".into());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("show {what}{}", g.at(repo)), &notes))
+}
+
+/// " by alice with the label bug": the filters of `pr list` / `issue list`.
+fn list_filters(g: &G) -> String {
+    let mut f = String::new();
+    if let Some(a) = g.text(&["-A", "--author"]) {
+        f.push_str(&format!(" by {a}"));
+    }
+    if let Some(a) = g.text(&["--app"]) {
+        f.push_str(&format!(" by the app {a}"));
+    }
+    if let Some(a) = g.text(&["-a", "--assignee"]) {
+        f.push_str(&format!(" assigned to {a}"));
+    }
+    match g.texts(&["-l", "--label"]).as_slice() {
+        [] => {}
+        [one] => f.push_str(&format!(" with the label {one}")),
+        many => f.push_str(&format!(" with the labels {}", list(many.to_vec()))),
+    }
+    if let Some(m) = g.text(&["-m", "--milestone"]) {
+        f.push_str(&format!(" in milestone {m}"));
+    }
+    if let Some(m) = g.text(&["--mention"]) {
+        f.push_str(&format!(" mentioning {m}"));
+    }
+    if let Some(t) = g.text(&["--type"]) {
+        f.push_str(&format!(" of type {t}"));
+    }
+    if let Some(b) = g.text(&["-B", "--base"]) {
+        f.push_str(&format!(" into {b}"));
+    }
+    if let Some(h) = g.text(&["-H", "--head"]) {
+        f.push_str(&format!(" from {h}"));
+    }
+    if let Some(s) = g.text(&["-S", "--search"]) {
+        f.push_str(&format!(" matching {}", q(&s)));
+    }
+    f
+}
+
+/// `pr list`, `issue list`: "list up to 5 closed issues in o/r by alice".
+fn listing(g: &G, one: &str, many: &str) -> Operation {
+    if g.web_on() {
+        return g.web(&format!("the {many}{}", g.of(None)));
+    }
+    let state = g.text(&["-s", "--state"]);
+    let limit = g.text(&["-L", "--limit"]);
+    let mut adjective = match state.as_deref() {
+        None => "open ".to_string(),
+        Some("all") if limit.is_none() => "all ".into(),
+        Some("all") => String::new(),
+        Some(s) => format!("{s} "),
+    };
+    if g.on(&["-d", "--draft"]) {
+        adjective.push_str("draft ");
+    }
+    let noun = match &limit {
+        Some(n) => format!(
+            "up to {}",
+            count(
+                n,
+                &format!("{adjective}{one}"),
+                &format!("{adjective}{many}")
+            )
+        ),
+        None => format!("{adjective}{many}"),
+    };
+    let phrase = format!("list {noun}{}{}", g.at(None), list_filters(g));
+    g.shows(phrase, &format_notes(g))
+}
+
+fn pr_list(g: &G) -> Option<Operation> {
+    Some(listing(g, "pull request", "pull requests"))
+}
+
+fn pr_create(g: &G) -> Option<Operation> {
+    if g.web_on() {
+        return Some(g.web(&format!("a new pull request{}", g.of(None))));
+    }
+    let draft = if g.on(&["-d", "--draft"]) {
+        "draft "
+    } else {
+        ""
+    };
+    let mut noun = format!("{draft}pull request{}", g.at(None));
+    if let Some(h) = g.text(&["-H", "--head"]) {
+        noun.push_str(&format!(" from {h}"));
+    }
+    if let Some(b) = g.text(&["-B", "--base"]) {
+        noun.push_str(&format!(" into {b}"));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["-f", "--fill", "--fill-verbose"]) {
+        notes.push("title and body from the commits".to_string());
+    } else if g.on(&["--fill-first"]) {
+        notes.push("title and body from the first commit".to_string());
+    }
+    let title = titled(g, &["-t", "--title"]);
+    let (_, inputs) = body(g, &["-b", "--body"], &["-F", "--body-file"]);
+    let (category, phrase) = if g.on(&["--dry-run"]) {
+        (Category::Other, format!("preview a new {noun}"))
+    } else {
+        (Category::Fetch, format!("create a {noun}"))
+    };
+    Some(
+        op(
+            category,
+            &format!("{}{title}", with(phrase, &notes)),
+            &g.short,
+        )
+        .inputs(inputs),
+    )
+}
+
+fn pr_merge(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let at = g.at(repo);
+    if g.on(&["--disable-auto"]) {
+        return Some(g.changes(format!("disable auto-merge for {what}{at}"), &[]));
+    }
+    let phrase = if g.on(&["--auto"]) {
+        format!("enable auto-merge for {what}{at}")
+    } else {
+        format!("merge {what}{at}")
+    };
+    let mut notes = Vec::new();
+    if g.on(&["-s", "--squash"]) {
+        notes.push("squash".to_string());
+    } else if g.on(&["-r", "--rebase"]) {
+        notes.push("rebase".into());
+    } else if g.on(&["-m", "--merge"]) {
+        notes.push("merge commit".into());
+    }
+    if g.on(&["-d", "--delete-branch"]) {
+        notes.push("delete the branch".into());
+    }
+    if g.on(&["--admin"]) {
+        notes.push("bypassing branch protection".into());
+    }
+    if let Some(sha) = g.text(&["--match-head-commit"]) {
+        notes.push(format!("only if the head is {sha}"));
+    }
+    let subject = titled(g, &["-t", "--subject"]);
+    let (_, inputs) = body(g, &["-b", "--body"], &["-F", "--body-file"]);
+    Some(
+        op(
+            Category::Fetch,
+            &format!("{}{subject}", with(phrase, &notes)),
+            &g.short,
+        )
+        .inputs(inputs),
+    )
+}
+
+fn pr_checks(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&format!("the checks of {what}{}", g.of(repo))));
+    }
+    let at = g.at(repo);
+    let mut notes = Vec::new();
+    if g.on(&["--required"]) {
+        notes.push("required ones only".to_string());
+    }
+    if g.on(&["--watch"]) {
+        if g.on(&["--fail-fast"]) {
+            notes.push("stop at the first failure".into());
+        }
+        if let Some(i) = g.text(&["-i", "--interval"]) {
+            notes.push(format!("checking every {i} seconds"));
+        }
+        return Some(g.shows(
+            format!("wait for the checks of {what}{at} to finish"),
+            &notes,
+        ));
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("show the checks of {what}{at}"), &notes))
+}
+
+fn pr_diff(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&format!("the changes of {what}{}", g.of(repo))));
+    }
+    let at = g.at(repo);
+    let phrase = if g.on(&["--name-only"]) {
+        format!("list the files changed by {what}{at}")
+    } else {
+        format!("show the changes of {what}{at}")
+    };
+    let mut notes = Vec::new();
+    if g.on(&["--patch"]) {
+        notes.push("as patches".to_string());
+    }
+    let excluded = g.texts(&["-e", "--exclude"]);
+    if !excluded.is_empty() {
+        notes.push(format!(
+            "excluding {}",
+            list(excluded.iter().map(|e| q(e)).collect())
+        ));
+    }
+    Some(g.shows(phrase, &notes))
+}
+
+fn pr_checkout(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let mut phrase = format!("check out {what}{}", g.at(repo));
+    if let Some(b) = g.text(&["-b", "--branch"]) {
+        phrase.push_str(&format!(" as branch {b}"));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["--detach"]) {
+        notes.push("detached".to_string());
+    }
+    if g.on(&["-f", "--force"]) {
+        notes.push("resetting the local branch".into());
+    }
+    if g.on(&["--recurse-submodules"]) {
+        notes.push("with submodules".into());
+    }
+    Some(g.changes(phrase, &notes))
+}
+
+/// `pr comment`, `issue comment`.
+fn comment(g: &G, what: &str, repo: Option<String>) -> Operation {
+    if g.web_on() {
+        return g.web(&format!("{what}{} to comment", g.of(repo)));
+    }
+    let at = g.at(repo);
+    if g.on(&["--delete-last"]) {
+        return g.changes(format!("delete your last comment on {what}{at}"), &[]);
+    }
+    let (text, inputs) = body(g, &["-b", "--body"], &["-F", "--body-file"]);
+    let verb = if g.on(&["--edit-last"]) {
+        "edit your last comment on"
+    } else {
+        "comment on"
+    };
+    let mut phrase = format!("{verb} {what}{at}{text}");
+    if text.is_empty() && g.on(&["-e", "--editor"]) {
+        phrase.push_str(" (in an editor)");
+    }
+    op(Category::Fetch, &phrase, &g.short).inputs(inputs)
+}
+
+fn pr_comment(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    Some(comment(g, &what, repo))
+}
+
+fn pr_review(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let at = g.at(repo);
+    let (text, inputs) = body(g, &["-b", "--body"], &["-F", "--body-file"]);
+    let phrase = if g.on(&["-a", "--approve"]) {
+        format!("approve {what}{at}")
+    } else if g.on(&["-r", "--request-changes"]) {
+        format!("request changes on {what}{at}")
+    } else if g.on(&["-c", "--comment"]) {
+        format!("review {what}{at} with a comment")
+    } else {
+        format!("review {what}{at}")
+    };
+    Some(op(Category::Fetch, &format!("{phrase}{text}"), &g.short).inputs(inputs))
+}
+
+/// What `pr edit` / `issue edit` change.
+fn edit_notes(g: &G) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(t) = g.text(&["-t", "--title"]) {
+        notes.push(format!("title {}", q(&t)));
+    }
+    if g.has(&["-b", "--body", "-F", "--body-file"]) {
+        notes.push("body".into());
+    }
+    if let Some(b) = g.text(&["-B", "--base"]) {
+        notes.push(format!("base {b}"));
+    }
+    if let Some(m) = g.text(&["-m", "--milestone"]) {
+        notes.push(format!("milestone {m}"));
+    }
+    if g.on(&["--remove-milestone"]) {
+        notes.push("remove the milestone".into());
+    }
+    for (flag, what) in [
+        ("--add-label", "add label"),
+        ("--remove-label", "remove label"),
+        ("--add-reviewer", "add reviewer"),
+        ("--remove-reviewer", "remove reviewer"),
+        ("--add-assignee", "add assignee"),
+        ("--remove-assignee", "remove assignee"),
+        ("--add-project", "add to project"),
+        ("--remove-project", "remove from project"),
+    ] {
+        let values = g.texts(&[flag]);
+        if !values.is_empty() {
+            notes.push(format!("{what} {}", list(values)));
+        }
+    }
+    notes
+}
+
+fn edit_inputs(g: &G) -> Vec<Target> {
+    body(g, &["-b", "--body"], &["-F", "--body-file"]).1
+}
+
+fn pr_edit(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    Some(
+        g.changes(format!("edit {what}{}", g.at(repo)), &edit_notes(g))
+            .inputs(edit_inputs(g)),
+    )
+}
+
+fn comment_note(g: &G) -> Option<String> {
+    g.text(&["-c", "--comment"])
+        .map(|c| format!("comment {}", q(&c)))
+}
+
+fn pr_close(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let mut notes = Vec::new();
+    if g.on(&["-d", "--delete-branch"]) {
+        notes.push("delete the branch".to_string());
+    }
+    notes.extend(comment_note(g));
+    Some(g.changes(format!("close {what}{}", g.at(repo)), &notes))
+}
+
+fn pr_reopen(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let notes: Vec<String> = comment_note(g).into_iter().collect();
+    Some(g.changes(format!("reopen {what}{}", g.at(repo)), &notes))
+}
+
+fn pr_ready(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let state = if g.on(&["--undo"]) {
+        "a draft"
+    } else {
+        "ready for review"
+    };
+    Some(g.changes(format!("mark {what}{} as {state}", g.at(repo)), &[]))
+}
+
+fn pr_status(g: &G) -> Option<Operation> {
+    Some(g.shows(
+        format!("show the status of your pull requests{}", g.at(None)),
+        &format_notes(g),
+    ))
+}
+
+fn pr_update_branch(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let notes: Vec<String> = if g.on(&["--rebase"]) {
+        vec!["rebase".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.changes(
+        format!("update the branch of {what}{} from its base", g.at(repo)),
+        &notes,
+    ))
+}
+
+fn pr_revert(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    let draft = if g.on(&["-d", "--draft"]) {
+        "draft "
+    } else {
+        ""
+    };
+    let title = titled(g, &["-t", "--title"]);
+    Some(
+        g.changes(
+            format!(
+                "create a {draft}pull request reverting {what}{}{title}",
+                g.at(repo)
+            ),
+            &[],
+        )
+        .inputs(edit_inputs(g)),
+    )
+}
+
+/// `pr lock` / `pr unlock` (the subcommand is in the short form).
+fn pr_lock(g: &G) -> Option<Operation> {
+    let (what, repo) = pr_ref(g.arg(0));
+    Some(lock(g, &what, repo))
+}
+
+fn lock(g: &G, what: &str, repo: Option<String>) -> Operation {
+    let verb = if g.short.ends_with("unlock") {
+        "unlock"
+    } else {
+        "lock"
+    };
+    let notes: Vec<String> = g
+        .text(&["-r", "--reason"])
+        .map(|r| format!("as {r}"))
+        .into_iter()
+        .collect();
+    g.changes(
+        format!("{verb} the conversation of {what}{}", g.at(repo)),
+        &notes,
+    )
+}
+
+// ------------------------------------------------------------------ gh run
+
+fn run_list(g: &G) -> Option<Operation> {
+    let limit = g.text(&["-L", "--limit"]);
+    let workflow = g.text(&["-w", "--workflow"]);
+    let noun = match (limit.as_deref(), workflow) {
+        (Some("1"), Some(w)) => format!("the last run of workflow {w}"),
+        (Some("1"), None) => "the last workflow run".into(),
+        (Some(n), Some(w)) => format!("the last {n} runs of workflow {w}"),
+        (Some(n), None) => format!("the last {n} workflow runs"),
+        (None, Some(w)) => format!("runs of workflow {w}"),
+        (None, None) => "workflow runs".into(),
+    };
+    let mut phrase = format!("list {noun}");
+    for (names, prep) in [
+        (&["-b", "--branch"][..], "on branch"),
+        (&["-c", "--commit"], "for commit"),
+        (&["-e", "--event"], "triggered by"),
+        (&["-s", "--status"], "with status"),
+        (&["-u", "--user"], "by"),
+        (&["--created"], "created"),
+    ] {
+        if let Some(v) = g.text(names) {
+            phrase.push_str(&format!(" {prep} {v}"));
+        }
+    }
+    phrase.push_str(&g.at(None));
+    let mut notes = Vec::new();
+    if g.on(&["-a", "--all"]) {
+        notes.push("including disabled workflows".to_string());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(phrase, &notes))
+}
+
+fn run_view(g: &G) -> Option<Operation> {
+    let id = g.arg(0);
+    let (run, repo) = run_ref(id);
+    let subject = match (g.text(&["-j", "--job"]), id) {
+        (Some(j), Some(_)) => format!("job {j} of {run}"),
+        (Some(j), None) => format!("job {j}"),
+        (None, _) => run,
+    };
+    if g.web_on() {
+        return Some(g.web(&format!("{subject}{}", g.of(repo))));
+    }
+    let at = g.at(repo);
+    let phrase = if g.on(&["--log-failed"]) {
+        format!("show the failed log of {subject}{at}")
+    } else if g.on(&["--log"]) {
+        format!("show the log of {subject}{at}")
+    } else {
+        format!("show {subject}{at}")
+    };
+    let mut notes = Vec::new();
+    if let Some(a) = g.text(&["-a", "--attempt"]) {
+        notes.push(format!("attempt {a}"));
+    }
+    if g.on(&["-v", "--verbose"]) {
+        notes.push("with steps".into());
+    }
+    if g.on(&["--exit-status"]) {
+        notes.push("exit non-zero if it failed".into());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(phrase, &notes))
+}
+
+fn run_watch(g: &G) -> Option<Operation> {
+    let (run, repo) = run_ref(g.arg(0));
+    let mut notes = Vec::new();
+    if g.on(&["--exit-status"]) {
+        notes.push("fail if the run fails".to_string());
+    }
+    if let Some(i) = g.text(&["-i", "--interval"]) {
+        notes.push(format!("checking every {i} seconds"));
+    }
+    if g.on(&["--compact"]) {
+        notes.push("compact".into());
+    }
+    Some(g.shows(format!("wait for {run}{} to finish", g.at(repo)), &notes))
+}
+
+fn run_rerun(g: &G) -> Option<Operation> {
+    let id = g.arg(0);
+    let (run, repo) = run_ref(id);
+    let at = g.at(repo);
+    let phrase = match (g.text(&["-j", "--job"]), id) {
+        (Some(j), Some(_)) => format!("rerun job {j} of {run}{at}"),
+        (Some(j), None) => format!("rerun job {j}{at}"),
+        (None, _) if g.on(&["--failed"]) => format!("rerun the failed jobs of {run}{at}"),
+        (None, _) => format!("rerun all jobs of {run}{at}"),
+    };
+    let notes: Vec<String> = if g.on(&["-d", "--debug"]) {
+        vec!["with debug logging".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.changes(phrase, &notes))
+}
+
+fn run_cancel(g: &G) -> Option<Operation> {
+    let (run, repo) = run_ref(g.arg(0));
+    let notes: Vec<String> = if g.on(&["--force"]) {
+        vec!["forcibly".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.changes(format!("cancel {run}{}", g.at(repo)), &notes))
+}
+
+fn run_delete(g: &G) -> Option<Operation> {
+    let (run, repo) = run_ref(g.arg(0));
+    Some(g.changes(format!("delete {run}{}", g.at(repo)), &[]))
+}
+
+fn run_download(g: &G) -> Option<Operation> {
+    let id = g.arg(0);
+    let (run, repo) = run_ref(id);
+    let at = g.at(repo);
+    let names = g.texts(&["-n", "--name"]);
+    let patterns: Vec<String> = g.texts(&["-p", "--pattern"]).iter().map(|p| q(p)).collect();
+    let mut what = match names.len() {
+        0 if patterns.is_empty() => "the artifacts".to_string(),
+        0 => format!("the artifacts matching {}", list(patterns.clone())),
+        1 => format!("the artifact {}", names[0]),
+        _ => format!("the artifacts {}", list(names.clone())),
+    };
+    if !names.is_empty() && !patterns.is_empty() {
+        what.push_str(&format!(" and the ones matching {}", list(patterns)));
+    }
+    let mut phrase = if id.is_some() {
+        format!("download {what} of {run}{at}")
+    } else if what == "the artifacts" {
+        format!("download workflow artifacts{at}")
+    } else {
+        format!("download {what}{at}")
+    };
+    let mut outputs = Vec::new();
+    if let Some(d) = g.val(&["-D", "--dir"]) {
+        phrase.push_str(&format!(" into {}", g.cx.show(d)));
+        outputs.push(g.cx.target(d));
+    }
+    Some(g.changes(phrase, &[]).outputs(outputs))
+}
+
+// ------------------------------------------------------------------ gh issue
+
+fn issue_view(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&format!("{what}{}", g.of(repo))));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["-c", "--comments"]) {
+        notes.push("with comments".into());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("show {what}{}", g.at(repo)), &notes))
+}
+
+fn issue_list(g: &G) -> Option<Operation> {
+    Some(listing(g, "issue", "issues"))
+}
+
+fn issue_create(g: &G) -> Option<Operation> {
+    if g.web_on() {
+        return Some(g.web(&format!("a new issue{}", g.of(None))));
+    }
+    let mut notes = Vec::new();
+    let labels = g.texts(&["-l", "--label"]);
+    if !labels.is_empty() {
+        notes.push(format!("labels {}", list(labels)));
+    }
+    let assignees = g.texts(&["-a", "--assignee"]);
+    if !assignees.is_empty() {
+        notes.push(format!("assigned to {}", list(assignees)));
+    }
+    let title = titled(g, &["-t", "--title"]);
+    Some(
+        op(
+            Category::Fetch,
+            &format!(
+                "{}{title}",
+                with(format!("create an issue{}", g.at(None)), &notes)
+            ),
+            &g.short,
+        )
+        .inputs(edit_inputs(g)),
+    )
+}
+
+fn issue_comment(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    Some(comment(g, &what, repo))
+}
+
+fn issue_close(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    let mut notes = Vec::new();
+    if let Some(d) = g.text(&["--duplicate-of"]) {
+        notes.push(format!("as a duplicate of {d}"));
+    } else if let Some(r) = g.text(&["-r", "--reason"]) {
+        notes.push(format!("as {r}"));
+    }
+    notes.extend(comment_note(g));
+    Some(g.changes(format!("close {what}{}", g.at(repo)), &notes))
+}
+
+fn issue_reopen(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    let notes: Vec<String> = comment_note(g).into_iter().collect();
+    Some(g.changes(format!("reopen {what}{}", g.at(repo)), &notes))
+}
+
+fn issue_edit(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let (what, repo) = match ops.as_slice() {
+        [] | [_] => issue_ref(ops.first().copied()),
+        many => (
+            format!(
+                "issues {}",
+                list(
+                    many.iter()
+                        .map(|w| number(w).unwrap_or_else(|| w.text.clone()))
+                        .collect()
+                )
+            ),
+            None,
+        ),
+    };
+    Some(
+        g.changes(format!("edit {what}{}", g.at(repo)), &edit_notes(g))
+            .inputs(edit_inputs(g)),
+    )
+}
+
+fn issue_delete(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    Some(g.changes(format!("delete {what}{}", g.at(repo)), &[]))
+}
+
+fn issue_transfer(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    let to = g
+        .arg(1)
+        .map(|d| format!(" to {}", d.text))
+        .unwrap_or_default();
+    Some(g.changes(format!("move {what}{}{to}", g.at(repo)), &[]))
+}
+
+fn issue_develop(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    let at = g.at(repo);
+    if g.on(&["-l", "--list"]) {
+        return Some(g.shows(format!("list the branches of {what}{at}"), &[]));
+    }
+    let mut phrase = format!("create a branch for {what}{at}");
+    if let Some(n) = g.text(&["-n", "--name"]) {
+        phrase.push_str(&format!(" named {n}"));
+    }
+    let mut notes = Vec::new();
+    if let Some(b) = g.text(&["-b", "--base"]) {
+        notes.push(format!("from {b}"));
+    }
+    if g.on(&["-c", "--checkout"]) {
+        notes.push("and check it out".into());
+    }
+    Some(g.changes(phrase, &notes))
+}
+
+fn issue_status(g: &G) -> Option<Operation> {
+    Some(g.shows(
+        format!("show the status of your issues{}", g.at(None)),
+        &format_notes(g),
+    ))
+}
+
+fn issue_pin(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    let verb = if g.short.ends_with("unpin") {
+        "unpin"
+    } else {
+        "pin"
+    };
+    Some(g.changes(format!("{verb} {what}{}", g.at(repo)), &[]))
+}
+
+fn issue_lock(g: &G) -> Option<Operation> {
+    let (what, repo) = issue_ref(g.arg(0));
+    Some(lock(g, &what, repo))
+}
+
+// ------------------------------------------------------------------ gh release
+
+fn release_ref(w: Option<&Word>, none: &str) -> String {
+    w.map_or(none.to_string(), |t| format!("release {}", t.text))
+}
+
+fn release_view(g: &G) -> Option<Operation> {
+    let what = release_ref(g.arg(0), "the latest release");
+    if g.web_on() {
+        return Some(g.web(&format!("{what}{}", g.of(None))));
+    }
+    Some(g.shows(format!("show {what}{}", g.at(None)), &format_notes(g)))
+}
+
+fn release_list(g: &G) -> Option<Operation> {
+    let oldest_first = g.text(&["-O", "--order"]).as_deref() == Some("asc");
+    let noun = match g.text(&["-L", "--limit"]) {
+        Some(n) if oldest_first => format!("up to {}", count(&n, "release", "releases")),
+        Some(n) if n == "1" => "the last release".to_string(),
+        Some(n) => format!("the last {n} releases"),
+        None => "releases".into(),
+    };
+    let mut notes = Vec::new();
+    if oldest_first {
+        notes.push("oldest first".to_string());
+    }
+    if g.on(&["--exclude-drafts"]) {
+        notes.push("without drafts".into());
+    }
+    if g.on(&["--exclude-pre-releases"]) {
+        notes.push("without pre-releases".into());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("list {noun}{}", g.at(None)), &notes))
+}
+
+/// The notes of `release create` / `release edit` and the file they read.
+fn release_notes(g: &G, notes: &mut Vec<String>) -> Vec<Target> {
+    let mut inputs = Vec::new();
+    if g.on(&["--generate-notes"]) {
+        notes.push("generated notes".into());
+    }
+    if let Some(f) = g.val(&["-F", "--notes-file"]) {
+        notes.push(if f.text == "-" {
+            format!("notes from {}", stdin_name(g.cx))
+        } else {
+            format!("notes from {}", g.cx.show(f))
+        });
+        inputs.push(file_target(g.cx, f));
+    } else if g.has(&["-n", "--notes"]) {
+        notes.push("with notes".into());
+    }
+    if g.on(&["--notes-from-tag"]) {
+        notes.push("notes from the tag".into());
+    }
+    if g.on(&["--verify-tag"]) {
+        notes.push("only if the tag exists".into());
+    }
+    if let Some(t) = g.text(&["--target"]) {
+        notes.push(format!("at {t}"));
+    }
+    if g.off(&["--latest"]) {
+        notes.push("not marked as latest".into());
+    } else if g.on(&["--latest"]) {
+        notes.push("marked as latest".into());
+    }
+    inputs
+}
+
+/// ": `title`" unless the title is the tag.
+fn release_title(g: &G, tag: Option<&Word>) -> String {
+    match g.val(&["-t", "--title"]) {
+        Some(t) if tag.is_none_or(|tag| tag.text != t.text) => format!(": {}", q(&t.text)),
+        _ => String::new(),
+    }
+}
+
+fn release_create(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let tag = ops.first().copied();
+    let files = assets(ops.get(1..).unwrap_or_default());
+    let draft = g.on(&["-d", "--draft"]);
+    let mut phrase = match (tag, draft) {
+        (Some(t), true) => format!("create draft release {}", t.text),
+        (Some(t), false) => format!("publish release {}", t.text),
+        (None, true) => "create a draft release".into(),
+        (None, false) => "publish a release".into(),
+    };
+    phrase.push_str(&g.at(None));
+    if !files.is_empty() {
+        phrase.push_str(&format!(" with {}", shown(g.cx, &files)));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["-p", "--prerelease"]) {
+        notes.push("pre-release".to_string());
+    }
+    let mut inputs: Vec<Target> = files.iter().map(|f| g.cx.target(f)).collect();
+    inputs.extend(release_notes(g, &mut notes));
+    let title = release_title(g, tag);
+    Some(
+        op(
+            Category::Fetch,
+            &format!("{}{title}", with(phrase, &notes)),
+            &g.short,
+        )
+        .inputs(inputs),
+    )
+}
+
+fn release_download(g: &G) -> Option<Operation> {
+    let release = release_ref(g.arg(0), "the latest release");
+    let patterns: Vec<String> = g.texts(&["-p", "--pattern"]).iter().map(|p| q(p)).collect();
+    let what = if let Some(a) = g.text(&["-A", "--archive"]) {
+        format!("the source code ({a})")
+    } else if !patterns.is_empty() {
+        format!("the assets matching {}", list(patterns))
+    } else {
+        "the assets".into()
+    };
+    let at = g.at(None);
+    let mut outputs = Vec::new();
+    let mut phrase = format!("download {what} of {release}{at}");
+    match g.val(&["-O", "--output"]) {
+        Some(o) if o.text == "-" => {
+            phrase = format!("print {what} of {release}{at}");
+            outputs.push(Target::Stdout);
+        }
+        Some(o) => {
+            phrase.push_str(&format!(" to {}", g.cx.show(o)));
+            outputs.push(g.cx.target(o));
+        }
+        None => {}
+    }
+    if let Some(d) = g.val(&["-D", "--dir"]) {
+        phrase.push_str(&format!(" into {}", g.cx.show(d)));
+        outputs.push(g.cx.target(d));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["--clobber"]) {
+        notes.push("overwriting existing files".to_string());
+    } else if g.on(&["--skip-existing"]) {
+        notes.push("skipping existing files".into());
+    }
+    Some(g.changes(phrase, &notes).outputs(outputs))
+}
+
+fn release_upload(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let release = release_ref(ops.first().copied(), "a release");
+    let files = assets(ops.get(1..).unwrap_or_default());
+    let what = if files.is_empty() {
+        "files".to_string()
+    } else {
+        shown(g.cx, &files)
+    };
+    let notes: Vec<String> = if g.on(&["--clobber"]) {
+        vec!["replacing assets of the same name".into()]
+    } else {
+        Vec::new()
+    };
+    let inputs = files.iter().map(|f| g.cx.target(f)).collect();
+    Some(
+        g.changes(format!("upload {what} to {release}{}", g.at(None)), &notes)
+            .inputs(inputs),
+    )
+}
+
+fn release_delete(g: &G) -> Option<Operation> {
+    let release = release_ref(g.arg(0), "a release");
+    let tag = if g.on(&["--cleanup-tag"]) {
+        " and its tag"
+    } else {
+        ""
+    };
+    Some(g.changes(format!("delete {release}{tag}{}", g.at(None)), &[]))
+}
+
+fn release_delete_asset(g: &G) -> Option<Operation> {
+    let release = release_ref(g.arg(0), "a release");
+    let asset = g
+        .arg(1)
+        .map_or("an asset".to_string(), |a| format!("the asset {}", a.text));
+    Some(g.changes(format!("delete {asset} of {release}{}", g.at(None)), &[]))
+}
+
+fn release_edit(g: &G) -> Option<Operation> {
+    let tag = g.arg(0);
+    let release = release_ref(tag, "a release");
+    let at = g.at(None);
+    let phrase = if g.off(&["--draft"]) {
+        format!("publish {release}{at}")
+    } else if g.on(&["--draft"]) {
+        format!("turn {release}{at} into a draft")
+    } else {
+        format!("edit {release}{at}")
+    };
+    let mut notes = Vec::new();
+    if let Some(t) = g.text(&["--tag"]) {
+        notes.push(format!("tag {t}"));
+    }
+    if g.off(&["--prerelease"]) {
+        notes.push("not a pre-release".to_string());
+    } else if g.on(&["--prerelease"]) {
+        notes.push("pre-release".into());
+    }
+    let inputs = release_notes(g, &mut notes);
+    let title = release_title(g, tag);
+    Some(
+        op(
+            Category::Fetch,
+            &format!("{}{title}", with(phrase, &notes)),
+            &g.short,
+        )
+        .inputs(inputs),
+    )
+}
+
+fn release_verify(g: &G) -> Option<Operation> {
+    let release = release_ref(g.arg(0), "the latest release");
+    Some(g.shows(
+        format!("verify the attestation of {release}{}", g.at(None)),
+        &[],
+    ))
+}
+
+fn release_verify_asset(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let (tag, file) = match ops.as_slice() {
+        [t, f, ..] => (Some(*t), Some(*f)),
+        [f] => (None, Some(*f)),
+        [] => (None, None),
+    };
+    let release = release_ref(tag, "the latest release");
+    let what = file.map_or("an asset".to_string(), |f| g.cx.show(f));
+    Some(
+        g.shows(
+            format!("verify {what} against {release}{}", g.at(None)),
+            &[],
+        )
+        .inputs(file.map(|f| vec![g.cx.target(f)]).unwrap_or_default()),
+    )
+}
+
+// ------------------------------------------------------------------ gh repo
+
+/// "owner/repo" or "the current repository".
+fn repo_of(w: Option<&Word>) -> String {
+    w.map_or("the current repository".to_string(), |w| w.text.clone())
+}
+
+/// "the repository owner/repo" or "the current repository".
+fn repo_named(w: Option<&Word>) -> String {
+    w.map_or("the current repository".to_string(), |w| {
+        format!("the repository {}", w.text)
+    })
+}
+
+fn repo_view(g: &G) -> Option<Operation> {
+    let what = repo_named(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&what));
+    }
+    let mut notes = Vec::new();
+    if let Some(b) = g.text(&["-b", "--branch"]) {
+        notes.push(format!("branch {b}"));
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("show {what}"), &notes))
+}
+
+fn repo_clone(g: &G) -> Option<Operation> {
+    // Words after `--` go to `git clone`.
+    let Some(repo) = g.a.operands.first().copied() else {
+        return Some(g.changes("clone a repository".into(), &[]));
+    };
+    let derived = clone_dir(repo).map(|d| part(repo, &d));
+    let dir = g.a.operands.get(1).copied().or(derived.as_ref());
+    let mut phrase = format!("clone {}", repo.text);
+    if let Some(d) = dir {
+        phrase.push_str(&format!(" into {}", g.cx.show(d)));
+    }
+    let inputs = if is_url(&repo.text) {
+        vec![Target::Url {
+            url: repo.text.clone(),
+        }]
+    } else {
+        Vec::new()
+    };
+    Some(
+        g.changes(phrase, &[])
+            .inputs(inputs)
+            .outputs(dir.map(|d| vec![g.cx.target(d)]).unwrap_or_default()),
+    )
+}
+
+fn repo_create(g: &G) -> Option<Operation> {
+    let mut phrase = match g.arg(0) {
+        Some(n) => format!("create the repository {}", n.text),
+        None => "create a repository".into(),
+    };
+    let mut inputs = Vec::new();
+    if let Some(s) = g.val(&["-s", "--source"]) {
+        phrase.push_str(&format!(" from {}", g.cx.show(s)));
+        inputs.push(g.cx.target(s));
+    }
+    let mut notes = Vec::new();
+    for (flag, note) in [
+        ("--public", "public"),
+        ("--private", "private"),
+        ("--internal", "internal"),
+    ] {
+        if g.on(&[flag]) {
+            notes.push(note.to_string());
+        }
+    }
+    if let Some(t) = g.text(&["-p", "--template"]) {
+        notes.push(format!("from the template {t}"));
+    }
+    if g.on(&["--add-readme"]) {
+        notes.push("with a README".into());
+    }
+    if g.on(&["--push"]) {
+        notes.push("and push it".into());
+    }
+    if g.on(&["-c", "--clone"]) {
+        notes.push("and clone it".into());
+    }
+    Some(g.changes(phrase, &notes).inputs(inputs))
+}
+
+fn repo_list(g: &G) -> Option<Operation> {
+    let whose = match g.arg(0) {
+        Some(o) => format!("repositories of {}", o.text),
+        None => "your repositories".into(),
+    };
+    let phrase = match g.text(&["-L", "--limit"]) {
+        Some(n) => format!("list up to {n} {whose}"),
+        None => format!("list {whose}"),
+    };
+    let mut notes = Vec::new();
+    for (flag, note) in [
+        ("--fork", "forks only"),
+        ("--source", "no forks"),
+        ("--archived", "archived only"),
+        ("--no-archived", "not archived"),
+    ] {
+        if g.on(&[flag]) {
+            notes.push(note.to_string());
+        }
+    }
+    if let Some(v) = g.text(&["--visibility"]) {
+        notes.push(format!("{v} only"));
+    }
+    if let Some(l) = g.text(&["-l", "--language"]) {
+        notes.push(format!("language {l}"));
+    }
+    let topics = g.texts(&["--topic"]);
+    if !topics.is_empty() {
+        notes.push(format!("topic {}", list(topics)));
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(phrase, &notes))
+}
+
+fn repo_edit(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    if g.has(&["-d", "--description"]) {
+        notes.push("description".to_string());
+    }
+    if g.has(&["-h", "--homepage"]) {
+        notes.push("homepage".into());
+    }
+    if let Some(v) = g.text(&["--visibility"]) {
+        notes.push(format!("make it {v}"));
+    }
+    if let Some(b) = g.text(&["--default-branch"]) {
+        notes.push(format!("default branch {b}"));
+    }
+    for (flag, what) in [
+        ("--add-topic", "add topic"),
+        ("--remove-topic", "remove topic"),
+    ] {
+        let values = g.texts(&[flag]);
+        if !values.is_empty() {
+            notes.push(format!("{what} {}", list(values)));
+        }
+    }
+    for (flag, value) in &g.a.flags {
+        if let Some(feature) = flag.strip_prefix("--enable-") {
+            let verb = if value.as_ref().is_some_and(|v| v.text == "false") {
+                "disable"
+            } else {
+                "enable"
+            };
+            notes.push(format!("{verb} {}", feature.replace('-', " ")));
+        }
+    }
+    Some(g.changes(
+        format!("change the settings of {}", repo_of(g.arg(0))),
+        &notes,
+    ))
+}
+
+fn repo_fork(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    if let Some(o) = g.text(&["--org"]) {
+        notes.push(format!("into {o}"));
+    }
+    if let Some(n) = g.text(&["--fork-name"]) {
+        notes.push(format!("as {n}"));
+    }
+    if g.on(&["--default-branch-only"]) {
+        notes.push("only the default branch".into());
+    }
+    if g.on(&["--clone"]) {
+        notes.push("and clone it".into());
+    } else if g.on(&["--remote"]) {
+        notes.push("and add it as a remote".into());
+    }
+    Some(g.changes(
+        format!("fork {}", repo_of(g.a.operands.first().copied())),
+        &notes,
+    ))
+}
+
+fn repo_set_default(g: &G) -> Option<Operation> {
+    if g.on(&["-v", "--view"]) {
+        return Some(printed(
+            Category::Print,
+            "show the default repository".into(),
+            &g.short,
+        ));
+    }
+    let phrase = if g.on(&["-u", "--unset"]) {
+        "unset the default repository".to_string()
+    } else {
+        match g.arg(0) {
+            Some(r) => format!("set {} as the default repository", r.text),
+            None => "choose the default repository".into(),
+        }
+    };
+    Some(op(Category::Edit, &phrase, &g.short))
+}
+
+/// `repo archive`, `repo unarchive`, `repo delete` (the subcommand is in the short form).
+fn repo_archive(g: &G) -> Option<Operation> {
+    let verb = g.short.rsplit(' ').next().unwrap_or("archive").to_string();
+    Some(g.changes(format!("{verb} {}", repo_named(g.arg(0))), &[]))
+}
+
+fn repo_rename(g: &G) -> Option<Operation> {
+    let what = match g.repo() {
+        Some(r) => format!("the repository {r}"),
+        None => "the current repository".into(),
+    };
+    let to = g
+        .arg(0)
+        .map(|n| format!(" to {}", n.text))
+        .unwrap_or_default();
+    Some(g.changes(format!("rename {what}{to}"), &[]))
+}
+
+fn repo_sync(g: &G) -> Option<Operation> {
+    let what = match g.arg(0) {
+        Some(d) => format!("the repository {}", d.text),
+        None => "the local repository".into(),
+    };
+    let from = g
+        .text(&["-s", "--source"])
+        .unwrap_or_else(|| "its source".into());
+    let mut notes = Vec::new();
+    if let Some(b) = g.text(&["-b", "--branch"]) {
+        notes.push(format!("branch {b}"));
+    }
+    if g.on(&["--force"]) {
+        notes.push("discarding diverging changes".into());
+    }
+    Some(g.changes(format!("update {what} from {from}"), &notes))
+}
+
+fn repo_read_file(g: &G) -> Option<Operation> {
+    let path = g.arg(0).map_or("a file".to_string(), |p| p.text.clone());
+    let mut what = format!(
+        "{path} of {}",
+        g.repo().unwrap_or_else(|| "the current repository".into())
+    );
+    if let Some(r) = g.text(&["--ref"]) {
+        what.push_str(&format!(" at {r}"));
+    }
+    match g.val(&["-o", "--output"]).filter(|o| o.text != "-") {
+        Some(o) => Some(
+            g.changes(format!("save {what} to {}", g.cx.show(o)), &[])
+                .outputs(vec![g.cx.target(o)]),
+        ),
+        None => Some(g.shows(format!("show {what}"), &format_notes(g))),
+    }
+}
+
+fn repo_read_dir(g: &G) -> Option<Operation> {
+    let folder = g.arg(0).map_or("the top folder".to_string(), |p| {
+        format!("the folder {}", p.text)
+    });
+    let mut phrase = format!(
+        "list {folder} of {}",
+        g.repo().unwrap_or_else(|| "the current repository".into())
+    );
+    if let Some(r) = g.text(&["--ref"]) {
+        phrase.push_str(&format!(" at {r}"));
+    }
+    Some(g.shows(phrase, &format_notes(g)))
+}
+
+/// `repo deploy-key add|list|delete`: the action is the first argument, with options of
+/// its own.
+fn repo_deploy_key(g: &G) -> Option<Operation> {
+    let action = g.a.operands.first()?;
+    let pos = g.cx.args.iter().position(|w| std::ptr::eq(w, *action))?;
+    let mut words = g.cx.args.to_vec();
+    words.remove(pos);
+    let table = match action.text.as_str() {
+        "add" => REPO_DEPLOY_KEY_ADD,
+        "list" | "ls" => REPO_DEPLOY_KEY_LIST,
+        "delete" => REPO_ONLY,
+        _ => return None,
+    };
+    let cx = Cx {
+        cmd: g.cx.cmd,
+        io: g.cx.io,
+        name: g.cx.name,
+        args: &words,
+    };
+    let (a, after) = split(&words, table);
+    let d = G {
+        cx: &cx,
+        a,
+        after: after.unwrap_or_default(),
+        short: g.short.clone(),
+        repo_flag: true,
+    };
+    let at = d.at(None);
+    Some(match action.text.as_str() {
+        "add" => {
+            let key = d.arg(0);
+            let mut notes = Vec::new();
+            if d.on(&["-w", "--allow-write"]) {
+                notes.push("with write access".to_string());
+            }
+            if let Some(t) = d.text(&["-t", "--title"]) {
+                notes.push(format!("title {}", q(&t)));
+            }
+            let what = key.map_or("a deploy key".to_string(), |k| {
+                format!("the deploy key {}", d.cx.show(k))
+            });
+            d.changes(format!("add {what}{at}"), &notes)
+                .inputs(key.map(|k| vec![file_target(d.cx, k)]).unwrap_or_default())
+        }
+        "delete" => {
+            let what = d.arg(0).map_or("a deploy key".to_string(), |k| {
+                format!("the deploy key {}", k.text)
+            });
+            d.changes(format!("delete {what}{at}"), &[])
+        }
+        _ => d.shows(format!("list the deploy keys{at}"), &format_notes(&d)),
+    })
+}
+
+// ------------------------------------------------------------------ gh api
+
+fn api(g: &G) -> Option<Operation> {
+    let Some(endpoint) = g.arg(0) else {
+        return Some(g.changes("call the GitHub API".into(), &[]));
+    };
+    let fields = g.a.values(&["-f", "--raw-field", "-F", "--field"]);
+    let input = g.has(&["--input"]);
+    let method = match g.text(&["-X", "--method"]) {
+        Some(m) => m.to_uppercase(),
+        None if !fields.is_empty() || input => "POST".into(),
+        None => "GET".into(),
+    };
+    let key = |w: &Word| -> String {
+        w.text
+            .split_once('=')
+            .map_or(w.text.clone(), |(k, _)| k.to_string())
+    };
+    let mut notes = Vec::new();
+    let graphql = endpoint.text == "graphql";
+    let phrase = if graphql {
+        let query = fields
+            .iter()
+            .find_map(|w| w.text.strip_prefix("query="))
+            .map(str::trim);
+        match query {
+            Some(qy) if qy.starts_with("mutation") => {
+                format!("send a GraphQL mutation to the GitHub API: {}", q(qy))
+            }
+            Some(qy) => format!("query the GitHub GraphQL API: {}", q(qy)),
+            None => "query the GitHub GraphQL API".into(),
+        }
+    } else {
+        format!(
+            "call the GitHub API: {method} {}",
+            trunc(&endpoint.text, 80)
+        )
+    };
+    if g.on(&["--paginate"]) {
+        notes.push("all pages".to_string());
+    }
+    if !graphql && !fields.is_empty() {
+        notes.push(format!(
+            "fields {}",
+            list(fields.iter().map(|w| key(w)).collect())
+        ));
+    }
+    let mut inputs = Vec::new();
+    if input {
+        // A missing value (tree-sitter-bash drops `-` before `<<EOF`) is stdin too.
+        match g.val(&["--input"]).filter(|f| f.text != "-") {
+            Some(f) => {
+                notes.push(format!("body from {}", g.cx.show(f)));
+                inputs.push(g.cx.target(f));
+            }
+            None => {
+                let from = match &g.cx.io.stdin {
+                    Stdin::File(f) => f.text.clone(),
+                    Stdin::Pipe | Stdin::Text(_) => "the input".into(),
+                    Stdin::Terminal => "stdin".into(),
+                };
+                notes.push(format!("body from {from}"));
+                inputs.push(stdin_target(g.cx));
+            }
+        }
+    }
+    for w in &fields {
+        if let Some((_, f)) = w.text.split_once("=@") {
+            let file = part(w, f);
+            inputs.push(file_target(g.cx, &file));
+        }
+    }
+    notes.extend(format_notes(g));
+    if g.on(&["-i", "--include"]) {
+        notes.push("with the response headers".into());
+    }
+    let silent = g.on(&["--silent"]);
+    if silent {
+        notes.push("without printing the response".into());
+    }
+    let o = op(Category::Fetch, &with(phrase, &notes), &g.short).inputs(inputs);
+    Some(if silent {
+        o
+    } else {
+        o.outputs(vec![Target::Stdout])
+    })
+}
+
+// ------------------------------------------------------------------ gh workflow
+
+fn workflow_ref(w: Option<&Word>) -> String {
+    w.map_or("a workflow".to_string(), |w| {
+        format!("the workflow {}", w.text)
+    })
+}
+
+fn workflow_list(g: &G) -> Option<Operation> {
+    let phrase = match g.text(&["-L", "--limit"]) {
+        Some(n) => format!("list up to {}", count(&n, "workflow", "workflows")),
+        None => "list the workflows".into(),
+    };
+    let mut notes = Vec::new();
+    if g.on(&["-a", "--all"]) {
+        notes.push("including disabled ones".to_string());
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("{phrase}{}", g.at(None)), &notes))
+}
+
+fn workflow_view(g: &G) -> Option<Operation> {
+    let w = g.arg(0);
+    if g.web_on() {
+        return Some(g.web(&format!("{}{}", workflow_ref(w), g.of(None))));
+    }
+    let mut phrase = match w {
+        Some(w) if g.on(&["-y", "--yaml"]) => format!("show the YAML of workflow {}", w.text),
+        _ => format!("show {}", workflow_ref(w)),
+    };
+    phrase.push_str(&g.at(None));
+    if let Some(r) = g.text(&["-r", "--ref"]) {
+        phrase.push_str(&format!(" at {r}"));
+    }
+    Some(g.shows(phrase, &[]))
+}
+
+fn workflow_run(g: &G) -> Option<Operation> {
+    let mut phrase = format!("start {}{}", workflow_ref(g.arg(0)), g.at(None));
+    if let Some(r) = g.text(&["-r", "--ref"]) {
+        phrase.push_str(&format!(" on {r}"));
+    }
+    let fields = g.a.values(&["-f", "--raw-field", "-F", "--field"]);
+    let mut notes = Vec::new();
+    if !fields.is_empty() {
+        let keys: Vec<String> = fields
+            .iter()
+            .map(|w| {
+                w.text
+                    .split_once('=')
+                    .map_or(w.text.clone(), |(k, _)| k.to_string())
+            })
+            .collect();
+        notes.push(format!("inputs {}", list(keys)));
+    }
+    let mut inputs = Vec::new();
+    if g.on(&["--json"]) {
+        notes.push(format!("inputs as JSON from {}", stdin_name(g.cx)));
+        inputs.push(stdin_target(g.cx));
+    }
+    Some(g.changes(phrase, &notes).inputs(inputs))
+}
+
+/// `workflow enable` / `workflow disable` (the subcommand is in the short form).
+fn workflow_enable(g: &G) -> Option<Operation> {
+    let verb = g.short.rsplit(' ').next().unwrap_or("enable").to_string();
+    Some(g.changes(
+        format!("{verb} {}{}", workflow_ref(g.arg(0)), g.at(None)),
+        &[],
+    ))
+}
+
+// ------------------------------------------------------------------ gh auth
+
+fn host(g: &G, prep: &str) -> String {
+    g.text(&["-h", "--hostname"])
+        .map(|h| format!(" {prep} {h}"))
+        .unwrap_or_default()
+}
+
+fn auth_status(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    if g.on(&["-a", "--active"]) {
+        notes.push("active account only".to_string());
+    }
+    if g.on(&["-t", "--show-token"]) {
+        notes.push("showing the token".into());
+    }
+    Some(printed(
+        Category::Print,
+        with(
+            format!("show the GitHub login status{}", host(g, "for")),
+            &notes,
+        ),
+        &g.short,
+    ))
+}
+
+fn auth_token(g: &G) -> Option<Operation> {
+    let mut phrase = format!("print the GitHub token{}", host(g, "for"));
+    if let Some(u) = g.text(&["-u", "--user"]) {
+        phrase.push_str(&format!(" of {u}"));
+    }
+    Some(printed(Category::Print, phrase, &g.short))
+}
+
+fn auth_login(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    let mut inputs = Vec::new();
+    if g.on(&["--with-token"]) {
+        notes.push(format!("token from {}", stdin_name(g.cx)));
+        inputs.push(stdin_target(g.cx));
+    } else if g.on(&["-w", "--web"]) {
+        notes.push("in the browser".into());
+    }
+    let scopes = g.texts(&["-s", "--scopes"]);
+    if !scopes.is_empty() {
+        notes.push(format!("scopes {}", list(scopes)));
+    }
+    Some(
+        op(
+            Category::Other,
+            &with(format!("log in to GitHub{}", host(g, "at")), &notes),
+            &g.short,
+        )
+        .inputs(inputs),
+    )
+}
+
+fn auth_logout(g: &G) -> Option<Operation> {
+    let mut phrase = format!("log out of GitHub{}", host(g, "at"));
+    if let Some(u) = g.text(&["-u", "--user"]) {
+        phrase.push_str(&format!(" as {u}"));
+    }
+    Some(op(Category::Other, &phrase, &g.short))
+}
+
+fn auth_refresh(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    let added = g.texts(&["-s", "--scopes"]);
+    if !added.is_empty() {
+        notes.push(format!("adding scopes {}", list(added)));
+    }
+    let removed = g.texts(&["-r", "--remove-scopes"]);
+    if !removed.is_empty() {
+        notes.push(format!("removing scopes {}", list(removed)));
+    }
+    if g.on(&["--reset-scopes"]) {
+        notes.push("resetting the scopes".into());
+    }
+    Some(op(
+        Category::Other,
+        &with(format!("refresh the GitHub login{}", host(g, "at")), &notes),
+        &g.short,
+    ))
+}
+
+fn auth_switch(g: &G) -> Option<Operation> {
+    let mut phrase = format!("switch the GitHub account{}", host(g, "at"));
+    if let Some(u) = g.text(&["-u", "--user"]) {
+        phrase.push_str(&format!(" to {u}"));
+    }
+    Some(op(Category::Other, &phrase, &g.short))
+}
+
+fn auth_setup_git(g: &G) -> Option<Operation> {
+    Some(op(
+        Category::Edit,
+        &format!("set up git to use the GitHub login{}", host(g, "for")),
+        &g.short,
+    ))
+}
+
+// ------------------------------------------------------------------ gh search
+
+fn search(g: &G) -> Option<Operation> {
+    let kind = g.short.rsplit(' ').next().unwrap_or("");
+    let noun = match kind {
+        "issues" if g.on(&["--include-prs"]) => "issues and pull requests",
+        "issues" => "issues",
+        "prs" => "pull requests",
+        "code" => "code",
+        "repos" => "repositories",
+        _ => "commits",
+    };
+    let mut adjective = String::new();
+    if let Some(s) = g.text(&["--state"]) {
+        adjective.push_str(&format!("{s} "));
+    }
+    if g.on(&["--merged"]) {
+        adjective.push_str("merged ");
+    }
+    if g.on(&["--draft"]) {
+        adjective.push_str("draft ");
+    }
+    let repos = g.texts(&["-R", "--repo"]);
+    let owners = g.texts(&["--owner"]);
+    let place = if !repos.is_empty() {
+        format!(" in {}", list(repos))
+    } else if !owners.is_empty() {
+        format!(" of {}", list(owners))
+    } else {
+        " on GitHub".into()
+    };
+    let query: Vec<&str> = g.ops().iter().map(|w| w.text.as_str()).collect();
+    let what = format!("{adjective}{noun}{place}");
+    if g.web_on() {
+        return Some(g.web(&format!("a search for {what}")));
+    }
+    let mut phrase = format!("search {what}");
+    if !query.is_empty() {
+        phrase.push_str(&format!(" for {}", q(&query.join(" "))));
+    }
+    let mut notes = Vec::new();
+    if let Some(n) = g.text(&["-L", "--limit"]) {
+        notes.push(format!("up to {}", count(&n, "result", "results")));
+    }
+    for (flag, what) in [
+        ("--language", "language"),
+        ("--author", "author"),
+        ("--label", "label"),
+        ("--filename", "file name"),
+        ("--extension", "extension"),
+    ] {
+        if let Some(v) = g.text(&[flag]) {
+            notes.push(format!("{what} {v}"));
+        }
+    }
+    if let Some(s) = g.text(&["--sort"]) {
+        notes.push(format!("sorted by {s}"));
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(phrase, &notes))
+}
+
+// ------------------------------------------------------------------ gh secret, variable
+
+/// " of organization o", " of environment e", " of your user", " in owner/repo".
+fn scope(g: &G) -> String {
+    if let Some(o) = g.text(&["-o", "--org"]) {
+        format!(" of organization {o}")
+    } else if let Some(e) = g.text(&["-e", "--env"]) {
+        format!(" of environment {e}{}", g.at(None))
+    } else if g.on(&["-u", "--user"]) && g.short.starts_with("gh secret") {
+        " of your user".into()
+    } else {
+        g.at(None)
+    }
+}
+
+fn secret_list(g: &G) -> Option<Operation> {
+    Some(g.shows(format!("list the secrets{}", scope(g)), &format_notes(g)))
+}
+
+fn variable_list(g: &G) -> Option<Operation> {
+    Some(g.shows(format!("list the variables{}", scope(g)), &format_notes(g)))
+}
+
+fn variable_get(g: &G) -> Option<Operation> {
+    let name = g.arg(0).map_or("a variable".to_string(), |n| {
+        format!("the variable {}", n.text)
+    });
+    Some(g.shows(format!("print {name}{}", scope(g)), &format_notes(g)))
+}
+
+/// `secret set` / `variable set`.
+fn set_value(g: &G, noun: &str) -> Operation {
+    let scope = scope(g);
+    if let Some(f) = g.val(&["-f", "--env-file"]) {
+        let from = if f.text == "-" {
+            stdin_name(g.cx)
+        } else {
+            g.cx.show(f)
+        };
+        return g
+            .changes(format!("set the {noun}s from {from}{scope}"), &[])
+            .inputs(vec![file_target(g.cx, f)]);
+    }
+    let name = g
+        .arg(0)
+        .map_or(format!("a {noun}"), |n| format!("the {noun} {}", n.text));
+    let mut notes = Vec::new();
+    let mut inputs = Vec::new();
+    if !g.has(&["-b", "--body"]) && !matches!(g.cx.io.stdin, Stdin::Terminal) {
+        notes.push(format!("value from {}", stdin_name(g.cx)));
+        inputs.push(stdin_target(g.cx));
+    }
+    if g.on(&["--no-store"]) {
+        return printed(
+            Category::Fetch,
+            with(format!("encrypt a value for {name}{scope}"), &notes),
+            &g.short,
+        )
+        .inputs(inputs);
+    }
+    g.changes(format!("set {name}{scope}"), &notes)
+        .inputs(inputs)
+}
+
+fn secret_set(g: &G) -> Option<Operation> {
+    Some(set_value(g, "secret"))
+}
+
+fn variable_set(g: &G) -> Option<Operation> {
+    Some(set_value(g, "variable"))
+}
+
+fn delete_value(g: &G, noun: &str) -> Operation {
+    let name = g
+        .arg(0)
+        .map_or(format!("a {noun}"), |n| format!("the {noun} {}", n.text));
+    g.changes(format!("delete {name}{}", scope(g)), &[])
+}
+
+fn secret_delete(g: &G) -> Option<Operation> {
+    Some(delete_value(g, "secret"))
+}
+
+fn variable_delete(g: &G) -> Option<Operation> {
+    Some(delete_value(g, "variable"))
+}
+
+// ------------------------------------------------------------------ gh label
+
+fn label_name(g: &G) -> String {
+    g.arg(0)
+        .map_or("a label".to_string(), |n| format!("the label {}", n.text))
+}
+
+fn label_list(g: &G) -> Option<Operation> {
+    let mut phrase = format!("list the labels{}", g.at(None));
+    if let Some(s) = g.text(&["-S", "--search"]) {
+        phrase.push_str(&format!(" matching {}", q(&s)));
+    }
+    if g.web_on() {
+        return Some(g.web(&format!("the labels{}", g.of(None))));
+    }
+    Some(g.shows(phrase, &format_notes(g)))
+}
+
+fn label_create(g: &G) -> Option<Operation> {
+    let notes: Vec<String> = if g.on(&["-f", "--force"]) {
+        vec!["or update it".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.changes(format!("create {}{}", label_name(g), g.at(None)), &notes))
+}
+
+fn label_edit(g: &G) -> Option<Operation> {
+    let notes: Vec<String> = g
+        .text(&["-n", "--name"])
+        .map(|n| format!("rename it to {n}"))
+        .into_iter()
+        .collect();
+    Some(g.changes(format!("edit {}{}", label_name(g), g.at(None)), &notes))
+}
+
+fn label_delete(g: &G) -> Option<Operation> {
+    Some(g.changes(format!("delete {}{}", label_name(g), g.at(None)), &[]))
+}
+
+fn label_clone(g: &G) -> Option<Operation> {
+    let from = g
+        .arg(0)
+        .map_or("another repository".to_string(), |s| s.text.clone());
+    let to = g.repo().map(|r| format!(" to {r}")).unwrap_or_default();
+    let notes: Vec<String> = if g.on(&["-f", "--force"]) {
+        vec!["overwriting existing ones".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.changes(format!("copy the labels of {from}{to}"), &notes))
+}
+
+// ------------------------------------------------------------------ gh gist
+
+fn gist_ref(w: Option<&Word>) -> String {
+    w.map_or("a gist".to_string(), |w| format!("gist {}", w.text))
+}
+
+fn gist_list(g: &G) -> Option<Operation> {
+    let phrase = match g.text(&["-L", "--limit"]) {
+        Some(n) => format!("list up to {n} of your gists"),
+        None => "list your gists".into(),
+    };
+    let mut notes = Vec::new();
+    if g.on(&["--public"]) {
+        notes.push("public only".to_string());
+    } else if g.on(&["--secret"]) {
+        notes.push("secret only".into());
+    }
+    if let Some(f) = g.text(&["--filter"]) {
+        notes.push(format!("matching {}", q(&f)));
+    }
+    Some(g.shows(phrase, &notes))
+}
+
+fn gist_view(g: &G) -> Option<Operation> {
+    let gist = gist_ref(g.arg(0));
+    if g.web_on() {
+        return Some(g.web(&gist));
+    }
+    let phrase = if g.on(&["--files"]) {
+        format!("list the files of {gist}")
+    } else if let Some(f) = g.text(&["-f", "--filename"]) {
+        format!("show {f} of {gist}")
+    } else {
+        format!("show {gist}")
+    };
+    let notes: Vec<String> = if g.on(&["-r", "--raw"]) {
+        vec!["raw".into()]
+    } else {
+        Vec::new()
+    };
+    Some(g.shows(phrase, &notes))
+}
+
+fn gist_create(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let files: Vec<&Word> = ops.iter().copied().filter(|w| w.text != "-").collect();
+    let from_stdin = files.len() < ops.len() || ops.is_empty();
+    let mut sources: Vec<String> = files.iter().map(|w| g.cx.show(w)).collect();
+    let mut inputs: Vec<Target> = files.iter().map(|w| g.cx.target(w)).collect();
+    if from_stdin {
+        sources.push(stdin_name(g.cx));
+        inputs.push(stdin_target(g.cx));
+    }
+    let mut notes = Vec::new();
+    if g.on(&["-p", "--public"]) {
+        notes.push("public".to_string());
+    }
+    if g.web_on() {
+        notes.push("and open it in the browser".into());
+    }
+    Some(
+        g.changes(format!("create a gist from {}", list(sources)), &notes)
+            .inputs(inputs),
+    )
+}
+
+fn gist_edit(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    let mut inputs = Vec::new();
+    if let Some(f) = g.arg(1) {
+        notes.push(format!("file {}", f.text));
+    } else if let Some(f) = g.text(&["-f", "--filename"]) {
+        notes.push(format!("file {f}"));
+    }
+    if let Some(a) = g.val(&["-a", "--add"]) {
+        notes.push(format!("add {}", g.cx.show(a)));
+        inputs.push(file_target(g.cx, a));
+    }
+    if let Some(r) = g.text(&["-r", "--remove"]) {
+        notes.push(format!("remove {r}"));
+    }
+    if g.has(&["-d", "--desc"]) {
+        notes.push("description".into());
+    }
+    Some(
+        g.changes(format!("edit {}", gist_ref(g.arg(0))), &notes)
+            .inputs(inputs),
+    )
+}
+
+fn gist_delete(g: &G) -> Option<Operation> {
+    Some(g.changes(format!("delete {}", gist_ref(g.arg(0))), &[]))
+}
+
+fn gist_clone(g: &G) -> Option<Operation> {
+    // Words after `--` go to `git clone`.
+    let Some(id) = g.a.operands.first().copied() else {
+        return Some(g.changes("clone a gist".into(), &[]));
+    };
+    let derived = clone_dir(id).map(|d| part(id, &d));
+    let dir = g.a.operands.get(1).copied().or(derived.as_ref());
+    let mut phrase = format!("clone gist {}", id.text);
+    if let Some(d) = dir {
+        phrase.push_str(&format!(" into {}", g.cx.show(d)));
+    }
+    Some(
+        g.changes(phrase, &[])
+            .outputs(dir.map(|d| vec![g.cx.target(d)]).unwrap_or_default()),
+    )
+}
+
+fn gist_rename(g: &G) -> Option<Operation> {
+    let ops = g.ops();
+    let phrase = match ops.as_slice() {
+        [id, old, new, ..] => format!("rename {} to {} in gist {}", old.text, new.text, id.text),
+        _ => format!("rename a file in {}", gist_ref(ops.first().copied())),
+    };
+    Some(g.changes(phrase, &[]))
+}
+
+// ------------------------------------------------------------------ gh browse, status, cache, extension
+
+fn browse(g: &G) -> Option<Operation> {
+    let repo = g.repo();
+    let whole = repo.as_ref().map_or("the repository".to_string(), |r| {
+        format!("the repository {r}")
+    });
+    let page = [
+        (&["-a", "--actions"][..], "the Actions page"),
+        (&["-p", "--projects"], "the projects page"),
+        (&["-r", "--releases"], "the releases page"),
+        (&["-s", "--settings"], "the settings page"),
+        (&["-w", "--wiki"], "the wiki"),
+    ]
+    .into_iter()
+    .find(|(names, _)| g.on(names))
+    .map(|(_, page)| page);
+    let of = g.of(None);
+    let what = match (page, g.arg(0)) {
+        (Some(p), _) => format!("{p} of {whole}"),
+        (None, Some(w)) => match number(w) {
+            Some(n) => format!("issue or pull request {n}{of}"),
+            None => {
+                let mut what = format!("{}{of}", w.text);
+                if let Some(b) = g.text(&["-b", "--branch"]) {
+                    what.push_str(&format!(" on branch {b}"));
+                }
+                // `-c` takes a value only after `=`; alone it is the last commit.
+                if let Some(c) = g.text(&["--commit", "-c"]) {
+                    what.push_str(&format!(" at commit {c}"));
+                } else if g.on(&["-c", "--commit"]) {
+                    what.push_str(" at the last commit");
+                }
+                what
+            }
+        },
+        (None, None) => whole,
+    };
+    if g.on(&["-n", "--no-browser"]) {
+        return Some(printed(
+            Category::Print,
+            format!("print the URL of {what}"),
+            &g.short,
+        ));
+    }
+    Some(g.web(&what))
+}
+
+fn status(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    if let Some(o) = g.text(&["-o", "--org"]) {
+        notes.push(format!("in organization {o}"));
+    }
+    let excluded = g.texts(&["-e", "--exclude"]);
+    if !excluded.is_empty() {
+        notes.push(format!("excluding {}", list(excluded)));
+    }
+    Some(g.shows(
+        "show your issues, pull requests and notifications".into(),
+        &notes,
+    ))
+}
+
+fn cache_list(g: &G) -> Option<Operation> {
+    let mut notes = Vec::new();
+    if let Some(k) = g.text(&["-k", "--key"]) {
+        notes.push(format!("keys starting with {}", q(&k)));
+    }
+    if let Some(r) = g.text(&["-r", "--ref"]) {
+        notes.push(format!("for {r}"));
+    }
+    notes.extend(format_notes(g));
+    Some(g.shows(format!("list the Actions caches{}", g.at(None)), &notes))
+}
+
+fn cache_delete(g: &G) -> Option<Operation> {
+    let what = if g.on(&["-a", "--all"]) {
+        "all Actions caches".to_string()
+    } else {
+        g.arg(0).map_or("an Actions cache".to_string(), |k| {
+            format!("the Actions cache {}", k.text)
+        })
+    };
+    Some(g.changes(format!("delete {what}{}", g.at(None)), &[]))
+}
+
+fn extension_name(g: &G) -> String {
+    g.arg(0).map_or("a gh extension".to_string(), |n| {
+        format!("the gh extension {}", n.text)
+    })
+}
+
+fn extension_list(g: &G) -> Option<Operation> {
+    Some(printed(
+        Category::Print,
+        "list the installed gh extensions".into(),
+        &g.short,
+    ))
+}
+
+fn extension_install(g: &G) -> Option<Operation> {
+    let notes: Vec<String> = g
+        .text(&["--pin"])
+        .map(|p| format!("pinned to {p}"))
+        .into_iter()
+        .collect();
+    Some(g.changes(format!("install {}", extension_name(g)), &notes))
+}
+
+fn extension_remove(g: &G) -> Option<Operation> {
+    Some(op(
+        Category::Delete,
+        &format!("remove {}", extension_name(g)),
+        &g.short,
+    ))
+}
+
+fn extension_upgrade(g: &G) -> Option<Operation> {
+    let what = if g.on(&["--all"]) {
+        "all gh extensions".to_string()
+    } else {
+        extension_name(g)
+    };
+    if g.on(&["--dry-run"]) {
+        return Some(op(
+            Category::Other,
+            &format!("check for updates of {what}"),
+            &g.short,
+        ));
+    }
+    Some(g.changes(format!("upgrade {what}"), &[]))
+}
+
+fn extension_search(g: &G) -> Option<Operation> {
+    if g.web_on() {
+        return Some(g.web("a search for gh extensions"));
+    }
+    let query: Vec<&str> = g.ops().iter().map(|w| w.text.as_str()).collect();
+    let phrase = if query.is_empty() {
+        "search gh extensions".to_string()
+    } else {
+        format!("search gh extensions for {}", q(&query.join(" ")))
+    };
+    Some(g.shows(phrase, &format_notes(g)))
+}
+
+fn extension_browse(g: &G) -> Option<Operation> {
+    Some(op(Category::Other, "browse gh extensions", &g.short))
+}
+
+fn extension_create(g: &G) -> Option<Operation> {
+    Some(op(
+        Category::Write,
+        &format!("create {}", extension_name(g)),
+        &g.short,
+    ))
+}

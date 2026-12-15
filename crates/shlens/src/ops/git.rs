@@ -175,12 +175,12 @@ fn version() -> Operation {
 }
 
 /// An operation whose result is printed.
-fn printed(category: Category, phrase: String, short: &str) -> Operation {
+pub(super) fn printed(category: Category, phrase: String, short: &str) -> Operation {
     op(category, &phrase, short).outputs(vec![Target::Stdout])
 }
 
 /// "phrase (a, b)"; the phrase alone without notes.
-fn noted(phrase: String, notes: &[&str]) -> String {
+pub(super) fn noted(phrase: String, notes: &[&str]) -> String {
     if notes.is_empty() {
         phrase
     } else {
@@ -199,7 +199,7 @@ fn texts(ws: &[&Word]) -> String {
 }
 
 /// The options and operands before `--`, and the words after it (`None` without `--`).
-fn split<'a>(args: &'a [Word], value_flags: &[&str]) -> (Args<'a>, Option<&'a [Word]>) {
+pub(super) fn split<'a>(args: &'a [Word], value_flags: &[&str]) -> (Args<'a>, Option<&'a [Word]>) {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
@@ -409,7 +409,7 @@ fn word(cx: &Cx, text: &str) -> Word {
 }
 
 /// A remote given as a URL (not a name like `origin`).
-fn is_url(t: &str) -> bool {
+pub(super) fn is_url(t: &str) -> bool {
     t.contains("://") || (t.contains('@') && t.contains(':') && !t.starts_with('-'))
 }
 
@@ -425,7 +425,7 @@ fn url_targets(remote: Option<&Word>) -> Vec<Target> {
 }
 
 /// A commit message as shown: for `-m "$(cat <<'EOF' … EOF)"`, the text of the heredoc.
-fn message(text: &str) -> String {
+pub(super) fn message(text: &str) -> String {
     let Some(rest) = text.strip_prefix("$(cat <<") else {
         return q(text);
     };
@@ -3018,7 +3018,7 @@ fn fetch(cx: &Cx) -> Operation {
 }
 
 /// The folder `git clone URL` creates: the last part of the URL without `.git`.
-fn clone_dir(url: &Word) -> Option<String> {
+pub(super) fn clone_dir(url: &Word) -> Option<String> {
     if url.dynamic {
         return None;
     }

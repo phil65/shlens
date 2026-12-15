@@ -2,6 +2,7 @@
 
 mod dev;
 mod files;
+mod gh;
 mod git;
 mod misc;
 mod text;
@@ -96,6 +97,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| files::describe(&cx))
         .or_else(|| misc::describe(&cx))
         .or_else(|| git::describe(&cx))
+        .or_else(|| gh::describe(&cx))
 }
 
 /// A command shlens has no description for, when its redirects name files: what it reads

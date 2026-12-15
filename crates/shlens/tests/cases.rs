@@ -259,6 +259,23 @@ fn git() {
     ]));
 }
 
+/// `gh` subcommands (more in `tests/gh.rs`).
+#[test]
+fn gh() {
+    insta::assert_snapshot!(show(&[
+        "gh pr view 12 --json title,state -q .title",
+        "gh pr create -B main -H fix -t 'Fix the parser' --body-file body.md",
+        "gh pr checks 12 --watch && gh pr merge 12 --squash --delete-branch",
+        "gh run list -R owner/repo -w CI -L 1 --json databaseId -q '.[0].databaseId'",
+        "gh run view 123 --log-failed | tail -50",
+        "gh run watch 123 --exit-status && gh release download v1.2 -p '*.whl' -D dist",
+        "gh api 'repos/{owner}/{repo}/pulls' --paginate --jq '.[].number'",
+        "gh issue create -R owner/repo -t 'Crash on start' -F - <<'EOF'\nSteps to reproduce\nEOF",
+        "gh repo clone owner/repo && cd repo && gh pr checkout 12",
+        "gh release create v1.2 dist/*.whl --generate-notes",
+    ]));
+}
+
 /// Found in review (Gemini 4 Neon, 2026-12-09).
 #[test]
 fn review_cases() {
