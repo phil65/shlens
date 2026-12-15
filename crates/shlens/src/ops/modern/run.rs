@@ -620,6 +620,55 @@ pub(crate) fn watchexec_runs<'a>(
     })
 }
 
+/// Where `just -c` runs its command: the justfile's folder (checked with just 1.59).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JustDir {
+    /// `-d DIR`, or the folder of `-f FILE`.
+    Known(String),
+    /// The folder just finds the justfile in: this one or one above.
+    Unknown,
+}
+
+/// The words `just -c` / `--command` runs directly (no shell: checked, `just -c 'echo
+/// $0'` fails to find a program of that name) and where; `None` for any other mode,
+/// `--shell-command` (the justfile names that shell), `JUST_*` set, a program only known
+/// at runtime or with a blank in it, a word the shell may split.
+pub(crate) fn just_runs(args: &[Word], env: &[Assignment]) -> Option<(Vec<Word>, JustDir)> {
+    if env.iter().any(|a| a.name.starts_with("JUST_")) {
+        return None;
+    }
+    let a = clap_with(args, JUST, true)?;
+    if a.special("just").is_some() || !a.operands.is_empty() || a.has(&["--shell-command"]) {
+        return None;
+    }
+    let modes: Vec<&str> = a
+        .flags
+        .iter()
+        .map(|(f, _)| *f)
+        .filter(|f| JUST_MODES.contains(f))
+        .collect();
+    if modes.iter().any(|m| *m != "--command") {
+        return None;
+    }
+    let (_, range) = a.runs.iter().find(|(f, _)| *f == "--command")?;
+    let words = args.get(range.clone())?.to_vec();
+    let program = words.first()?;
+    if program.dynamic || program.text.contains(char::is_whitespace) || words.iter().any(may_split)
+    {
+        return None;
+    }
+    let dir = match (a.value("--working-directory"), a.value("--justfile")) {
+        (Some(d), _) => JustDir::Known(d.text.clone()),
+        (None, Some(f)) => JustDir::Known(match f.text.rsplit_once('/') {
+            Some(("", _)) => "/".to_string(),
+            Some((dir, _)) => dir.to_string(),
+            None => ".".to_string(),
+        }),
+        (None, None) => JustDir::Unknown,
+    };
+    Some((words, dir))
+}
+
 /// The words of a command run without a shell (`hyperfine -N`: split as shell words,
 /// quotes taken away, nothing expanded), when a shell would read the same words:
 /// no expansion, operator, glob, comment, escape, reserved word or assignment. `None`

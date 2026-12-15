@@ -194,3 +194,30 @@ fn watchexec_runs_its_command() {
     alone("watchexec $CMD");
 }
 
+// ------------------------------------------------------------------ just -c
+
+#[test]
+fn just_command_runs_directly() {
+    assert_eq!(
+        phrases("just -c rm -rf build"),
+        [
+            "run `rm -rf build` with the environment of the justfile",
+            "delete build (with everything inside)"
+        ]
+    );
+    // In the justfile's folder: `-d`, the folder of `-f`, else not known.
+    assert_eq!(
+        files("just -d sub -c rm x").deleted,
+        ["/home/me/proj/sub/x"]
+    );
+    assert_eq!(
+        files("just -f ci/justfile -c rm x").deleted,
+        ["/home/me/proj/ci/x"]
+    );
+    assert_eq!(files("just -c rm x").deleted, ["$PWD/x"]);
+    // One word is one program name.
+    alone("just -c 'rm -rf build'");
+    // With the justfile's shell, which the justfile names.
+    alone("just --shell-command -c 'rm x'");
+}
+

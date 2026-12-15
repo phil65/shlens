@@ -3766,6 +3766,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             "fd" | "fdfind" => self.fd_exec(cmd),
             "hyperfine" => self.hyperfine(cmd),
             "watchexec" => self.watchexec(cmd),
+            "just" => self.just_command(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             _ => {}
@@ -4186,6 +4187,24 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         };
         cmd.inner = Some(Box::new(node));
+    }
+
+    /// `just -c CMD…`: the words run directly (no shell) in the justfile's folder: `-d`,
+    /// the folder of `-f`, else the one just finds it in, not known here.
+    fn just_command(&mut self, cmd: &mut Command) {
+        if xargs_adds(cmd) {
+            return;
+        }
+        let Some((words, dir)) = crate::ops::modern::just_runs(&cmd.argv[1..], &cmd.env) else {
+            return;
+        };
+        let cwd = match dir {
+            crate::ops::modern::JustDir::Known(d) => Some(path::join(run_cwd(cmd).as_deref(), &d)),
+            crate::ops::modern::JustDir::Unknown => Some("$PWD".to_string()),
+        };
+        if let Some(node) = self.exec_words(words, cwd, false) {
+            cmd.inner = Some(Box::new(node));
+        }
     }
 
     /// Counts `code` against [`REMOTE_BUDGET`]: whether it may be parsed (text a tool
