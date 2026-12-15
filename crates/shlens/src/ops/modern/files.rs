@@ -465,7 +465,7 @@ pub(super) fn eza(cx: &Cx) -> Option<Operation> {
                 &format!("count the lines of code in {what}"),
                 "count lines of code",
             )
-            .inputs(listed_inputs(cx, &a.operands))
+            .inputs(super::files_or_here(cx, &a.operands))
             .outputs(vec![Target::Stdout]),
         );
     }
@@ -519,15 +519,6 @@ pub(super) fn lsd(cx: &Cx) -> Option<Operation> {
         .collect();
     inputs.extend(cx.targets(&a.operands));
     Some(listing(&l, what).inputs(inputs))
-}
-
-/// The operands, or the current folder.
-fn listed_inputs(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
-    if operands.is_empty() && !cx.io.args_from_stdin {
-        vec![cx.target(&super::super::search::here_word(cx))]
-    } else {
-        cx.inputs(operands)
-    }
 }
 
 /// "list src (with details, including hidden files)", "show the folder tree of src (2
@@ -940,7 +931,7 @@ pub(super) fn dust(cx: &Cx) -> Option<Operation> {
         .filter_map(|(_, v)| v.as_ref())
         .collect();
     let what = if lists.is_empty() {
-        inputs.extend(listed_inputs(cx, &a.operands));
+        inputs.extend(super::files_or_here(cx, &a.operands));
         cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here())
     } else {
         if !a.operands.is_empty() || lists.len() > 1 || cx.io.args_from_stdin {
@@ -1048,7 +1039,7 @@ pub(super) fn dua(cx: &Cx) -> Option<Operation> {
             format!("recorded in {}", cx.show(i))
         }
         None => {
-            inputs.extend(listed_inputs(cx, &operands));
+            inputs.extend(super::files_or_here(cx, &operands));
             format!("of {place}")
         }
     };
@@ -1340,7 +1331,7 @@ pub(super) fn tokei(cx: &Cx) -> Option<Operation> {
             &format!("count the lines of code in {what}{notes}"),
             "count lines of code",
         )
-        .inputs(listed_inputs(cx, &a.operands))
+        .inputs(super::files_or_here(cx, &a.operands))
         .outputs(vec![Target::Stdout]),
     )
 }

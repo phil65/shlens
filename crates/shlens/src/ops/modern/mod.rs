@@ -10,11 +10,12 @@
 
 mod data;
 mod files;
+mod search;
 
 use super::search::{attached_value, next_value};
 use super::system::{help_op, version_op};
 use super::{Cx, sub_word};
-use crate::ir::{Operation, Word};
+use crate::ir::{Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     match cx.name {
@@ -33,6 +34,9 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "hexyl" => data::hexyl(cx),
         "delta" => data::delta(cx),
         "difft" => data::difft(cx),
+        "rga" => search::rga(cx),
+        "ast-grep" | "sg" => search::ast_grep(cx),
+        "xh" | "xhs" => search::xh(cx),
         _ => None,
     }
 }
@@ -379,4 +383,14 @@ pub(super) fn goflag<'a>(words: &'a [Word], table: &'static str) -> Option<Parse
         flags,
         operands: words[i..].iter().collect(),
     })
+}
+
+/// The operands as inputs, or the current folder when there are none (a tool that walks
+/// the current folder then).
+pub(super) fn files_or_here(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
+    if operands.is_empty() && !cx.io.args_from_stdin {
+        vec![cx.target(&super::search::here_word(cx))]
+    } else {
+        cx.inputs(operands)
+    }
 }

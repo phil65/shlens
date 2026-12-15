@@ -147,7 +147,7 @@ fn lookup_abbreviated(table: &'static str, name: &str) -> Option<Entry> {
 }
 
 /// The options given (by the name the code uses) with their values, in order.
-type Flags = Vec<(&'static str, Option<Word>)>;
+pub(super) type Flags = Vec<(&'static str, Option<Word>)>;
 
 /// A word the shell may turn into several: an unquoted glob, or a brace list it expands
 /// ([`braces_may_expand`]). A variable is one word, as everywhere in shlens.
@@ -286,7 +286,7 @@ fn getopt(words: &[Word], posix: bool) -> Option<(Flags, Vec<&Word>)> {
 
 /// ripgrep's options and operands, read as lexopt does (see the module docs). `None` as
 /// for [`getopt`].
-fn lexopt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
+pub(super) fn lexopt(words: &[Word]) -> Option<(Flags, Vec<&Word>)> {
     let mut flags = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;

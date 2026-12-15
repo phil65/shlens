@@ -494,6 +494,9 @@ commands, leave the command unknown.
 | `hexyl` (0.17.0) | `read` | `hexyl -n 64 app.bin`: "dump the first 64 bytes of app.bin" |
 | `delta` (git-delta 0.23.0) | `read` (a diff from the input), `compare` (two files); `run_code` with a `--pager` that runs | `git diff \| delta -s`: "show the diff (side by side)" |
 | `difft` (0.72.0) | `compare` | `difft old.rs new.rs`: "compare old.rs and new.rs" |
+| `rga` (ripgrep-all 0.10.10) | as ripgrep (`search`, …) | `rga invoice docs`: "search docs for `invoice`, also inside documents and archives" |
+| `ast-grep` / `sg` (0.51.4) | `search`; `edit` with `-r … -U` or `-i`; `scan`: `other`, `edit` with `-U` / `-i`; `test`: `other`, `write` with `-U` / `-i`; `new`: `write`; `run_code` with `--custom-languages allow` / `trust` | `ast-grep -p 'foo($A)' -r 'bar($A)' -U src`: "rewrite the code pattern `foo($A)` to `bar($A)` in src" |
+| `xh` / `xhs` (0.26.3) | `fetch` for GET and HEAD without a body and with `-I`; `send` otherwise; `print` with `--offline`, `--curl` | `xh -I api.example.com/users name=ann`: "send a POST request to api.example.com/users" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
@@ -506,6 +509,23 @@ filter operand is the file), `--slurpfile`, `--rawfile`, `-L`; `choose -i`; `del
 --config`. `jaq -o` writes its output to a file. A `delta` whose first operand is a
 subcommand of another program named `delta` (`blame`, `note`, `thread`, …) stays
 unknown, and so do `delta --tui` and `--diff-args`, `difft` called as git's external diff
-(seven or nine operands), and `jaq -i` without files. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
+(seven or nine operands), and `jaq -i` without files.
+
+rga hands every word but its own `--rga-…` options (which take a value only after `=`) to
+ripgrep, read by the ripgrep handler, with `--pre rga-preproc`: its adapters run fixed
+converters (pdftotext, pandoc, ffmpeg, decompressors) on the files searched, as `rg -z`
+runs decompressors, so it stays a search. Adapters from a configuration file
+(`--rga-config-file`, `RGA_CONFIG`) can run any program, and ripgrep's own `--pre` /
+`-z` compete with rga's: unknown. `--rga-cache-path` is written.
+
+ast-grep runs `run` when the first word is an option; a rewrite (`-r`) without `-U` or
+`-i` only shows the result. xh reads its standard input as the body when it is no
+terminal and `-I` is not given (a POST then): without `-I` and without a redirect or
+pipe, it is `send` ("send a request to example.com (a POST of the input, unless it is a
+terminal)", no `details`). A first word of letters before another is the method; items
+`k=v`, `k:=json` and `@file` are a body (POST), `k==v` and `Header:v` are not; files
+named by items (`f@file`, `k=@file`, `Header:@file`) are read, `-o` and `-d -o` written,
+a `--session` path read and written. `XH_CONFIG_DIR` (its config can add options) leaves
+the command unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
 instead when there is one), `eza --color-scale` (any number of values), `tokei -i`, `dua`
 `diff` / `stacks` / `flamegraph` / `completions` / `config`, `fd --gen-completions`.
