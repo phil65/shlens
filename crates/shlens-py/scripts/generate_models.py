@@ -100,15 +100,20 @@ def _tag(variants: list[Any]) -> str | None:
 
     Without it pydantic tries every variant: `AndNode` and `OrNode` differ in the tag
     only, so each level of a chain was validated twice, a chain of 20 a million times.
+    A tag is required in every variant and has a different string in each.
     """
-    tags: set[str] | None = None
-    for variant in variants:
-        props = variant.get("properties", {}) if isinstance(variant, dict) else {}
-        consts = {
-            name for name, prop in props.items() if isinstance(prop, dict) and "const" in prop
-        }
-        tags = consts if tags is None else tags & consts
-    return min(tags) if tags else None
+    if len(variants) < 2 or not all(isinstance(v, dict) for v in variants):
+        return None
+    for name in sorted(variants[0].get("properties", {})):
+        values = [
+            v.get("properties", {}).get(name, {}).get("const")
+            for v in variants
+            if name in v.get("required", [])
+        ]
+        strings = {value for value in values if isinstance(value, str)}
+        if len(values) == len(variants) == len(strings):
+            return name
+    return None
 
 
 def generate() -> str:

@@ -105,6 +105,15 @@ pub fn deep_shapes() -> Vec<String> {
         requote(7, |code| format!("echo $(sh -c {code}; b)")),
         format!("{}x", "sudo env timeout 5 nice ".repeat(n)),
         format!("{}a", "time ".repeat(n)),
+        format!("{}x", "eval ".repeat(n)),
+        format!("{}x", "ssh host ".repeat(n)),
+        format!("{}x", "bash -c ".repeat(n)),
+        format!("{} && sh -c '{}'", chain(100, " && "), chain(200, " && ")),
+        format!(
+            "{} && eval $(sh -c '{}')",
+            chain(100, " || "),
+            chain(200, " | ")
+        ),
         format!("{}a", "! ".repeat(n)),
         // Unfinished input.
         format!("{}x", "(".repeat(n)),
