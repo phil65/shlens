@@ -189,9 +189,11 @@ system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killal
 the machine (uptime, free, df, nproc, uname, lscpu, lsblk), the network (ip, dig, host,
 nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the listening
 TCP sockets (with processes)"; see
-[Operations](https://phil65.github.io/shlens/operations/#system)), and docker / podman
+[Operations](https://phil65.github.io/shlens/operations/#system)), docker / podman
 with Compose ("run `cat /etc/hosts` in the container `web`"; see
-[Operations](https://phil65.github.io/shlens/operations/#docker)).
+[Operations](https://phil65.github.io/shlens/operations/#docker)), and media tools: ffmpeg,
+ffprobe and ImageMagick ("convert in.png to out.png (resize `50%`)"; see
+[Operations](https://phil65.github.io/shlens/operations/#media)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
 the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x

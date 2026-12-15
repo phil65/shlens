@@ -5,6 +5,7 @@ mod docker;
 mod files;
 mod gh;
 mod git;
+mod media;
 mod misc;
 mod system;
 mod text;
@@ -99,6 +100,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| files::describe(&cx))
         .or_else(|| system::describe(&cx))
         .or_else(|| docker::describe(&cx))
+        .or_else(|| media::describe(&cx))
         .or_else(|| misc::describe(&cx))
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))

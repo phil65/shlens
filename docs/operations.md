@@ -178,3 +178,21 @@ with `-H` / `--context` or `DOCKER_HOST` the paths are the daemon's, so none), `
 cp` (read when copying into the container, written when copying out), `save -o`, `load
 -i`, and Compose's `-f` and `--env-file`. Compose (`docker compose`, `docker-compose`)
 names the services ("restart the service `web`"; without names "the services").
+
+## Media
+
+| Tools | Category | Example |
+|---|---|---|
+| `ffmpeg` | `write`; `send` with a URL output; `other` for `-f null`; `read` without an output | `ffmpeg -i in.mp4 out.webm`: "convert in.mp4 to out.webm", `ffmpeg -ss 5 -i in.mp4 -frames:v 1 f.png`: "extract a frame of in.mp4 at `5` to f.png" |
+| `ffprobe`, `identify` / `magick identify`, `magick … info:` | `read` | `ffprobe -show_streams in.mp4`: "show the media information of in.mp4" |
+| `magick` / `convert`, `montage` | `write` | `magick in.png -resize 50% out.png`: "convert in.png to out.png (resize `50%`)" |
+| `mogrify` | `edit` (in place); `write` with `-path` / `-format` | `mogrify -resize 50% a.png`: "change a.png in place (resize `50%`)" |
+
+ffmpeg's inputs are the values of `-i` (a device or generated source after `-f lavfi`,
+`-f x11grab`, … is no file; `-` is stdin) and its outputs the words that are no option or
+value; every option takes a value except ffmpeg's switches (`-y`, `-an`, `-shortest`,
+`-hide_banner`, `-noX`, …). ImageMagick options take as many values as `magick -help`
+lists (per tool: `montage` and `identify` have tables of their own); an option not in the
+table leaves the command unknown. The last image is the output, the others are inputs;
+`-write FILE` writes another one. Pseudo-images (`xc:white`, `label:Hi`, `info:`) are no
+files, `png:out.png` names out.png and `in.gif[0]` names in.gif.
