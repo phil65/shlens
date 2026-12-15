@@ -50,7 +50,7 @@ Each entry of `inputs` and `outputs` has a `kind`:
 ## git
 
 `git` is described per subcommand; an unknown subcommand (mostly plumbing such as
-`hash-object` or `update-index`) stays unknown. Global options before the subcommand are
+`mktag` or `pack-objects`) stays unknown. Global options before the subcommand are
 skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase.
 
 | Subcommands | Category | Example |
@@ -68,6 +68,14 @@ skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase
 | init, `worktree add`, format-patch | `write` | `git worktree add ../wt`: "create a worktree at ../wt" |
 | rev-parse, describe, merge-base, `rev-list --count`, `branch --show-current`, `config KEY`, `remote get-url` | `print` | `git rev-parse --short HEAD`: "print the short hash of the current commit" |
 | bisect, `merge-base --is-ancestor`, `apply --check`, `worktree prune`, gc; `push` / `pull` / `fetch` with `--dry-run` | `other` | `git bisect bad`: "mark the current commit as bad" |
+| plumbing that writes objects and prints their hash: hash-object, write-tree, commit-tree, `merge-tree --write-tree`, `stash create` | `print` | `git merge-tree --write-tree main topic`: "merge main and topic in memory and print the resulting tree" |
+| plumbing that changes the index, refs or sparse checkout: update-index, update-ref, read-tree, `bundle unbundle`, sparse-checkout `set` / `add` / `init` / `disable` / `reapply` | `edit` (`update-ref -d`: `delete`) | `git update-index --assume-unchanged a.cfg`: "mark a.cfg as assumed unchanged" |
+| `bundle create` | `archive` | `git bundle create ../r.bundle --all`: "pack all refs into the bundle ../r.bundle" |
+| `bundle verify`, `show-ref --verify -q` / `--exists`, fsck, `merge-tree --quiet`, `read-tree -n`; `bundle list-heads`, show-ref, `sparse-checkout list` are `read` | `other` | `git fsck`: "check the integrity of the repository" |
+
+The plumbing commands take only the options of their `git SUB -h`; another option leaves
+them unknown. The objects they store are no change anyone sees (no ref moves), so they are
+`print`; `fsck --lost-found` writes the dangling objects into `.git/lost-found` (`write`).
 
 Whether an operand is a revision or a path is something git decides by looking into the
 repository; shlens goes by its shape (`main..HEAD`, `HEAD~2`, `origin/x`, a hash, `v1.2`
@@ -75,7 +83,9 @@ are revisions; `./x`, `x/`, `a.txt`, globs are paths) and by position (revisions
 first, everything after `--` is a path). A word that could be either (`main`, `src`) is
 named in the phrase but never becomes a target. Targets are only what is certain: the
 files `add`, `diff -- PATHS`, `log -- PATHS`, `blame`, `apply` and `commit -F` read, the
-files `checkout -- FILES` and `restore` write, what `rm` deletes, what `mv` moves, the
+files `checkout -- FILES` and `restore` write, the bundle file of `bundle` (written by
+`create`, read otherwise), the files `hash-object` and `update-index FILE` read,
+`commit-tree -F`, what `rm` deletes, what `mv` moves, the
 folder `clone` and `worktree add` create (and `worktree remove` deletes), the untracked
 entries `clean` deletes (as `matching` with the condition `untracked`), and the URL of a
 remote given as one.

@@ -37,7 +37,7 @@ fn unknown_subcommands_stay_unknown() {
     assert_eq!(category("git frobnicate"), None);
     assert_eq!(category("git"), None);
     assert_eq!(category("git -C repo"), None);
-    assert_eq!(category("git update-index --refresh"), None);
+    assert_eq!(category("git mktag"), None);
 }
 
 #[test]
@@ -1399,4 +1399,234 @@ fn more_option_values() {
         phrase("git init --ref-format files proj"),
         "create a git repository in proj"
     );
+}
+
+// ------------------------------------------------------------------ plumbing
+
+fn unknown(cmd: &str) {
+    assert_eq!(category(cmd), None, "{cmd}: {}", phrase(cmd));
+}
+
+#[test]
+fn bundles() {
+    let cmd = "git bundle create ../repo.bundle --all";
+    assert_eq!(phrase(cmd), "pack all refs into the bundle ../repo.bundle");
+    assert_eq!(category(cmd), Some(Category::Archive));
+    assert_eq!(files(cmd).written, ["/repo.bundle"]);
+    assert_eq!(short(cmd), "git bundle create");
+    assert_eq!(
+        phrase("git bundle create -q out.bundle main v1.0"),
+        "pack main and v1.0 into the bundle out.bundle"
+    );
+    assert_eq!(
+        phrase("git bundle create b.bundle --branches"),
+        "pack all branches into the bundle b.bundle"
+    );
+    let cmd = "git bundle verify out.bundle";
+    assert_eq!(phrase(cmd), "verify the bundle out.bundle");
+    assert_eq!(category(cmd), Some(Category::Other));
+    assert_eq!(files(cmd).read, ["/repo/out.bundle"]);
+    let cmd = "git bundle list-heads out.bundle";
+    assert_eq!(phrase(cmd), "list the refs in the bundle out.bundle");
+    assert_eq!(category(cmd), Some(Category::Read));
+    assert_eq!(files(cmd).read, ["/repo/out.bundle"]);
+    assert_eq!(
+        phrase("git -C sub bundle verify ../x.bundle"),
+        "verify the bundle ../x.bundle, in sub"
+    );
+    assert_eq!(
+        files("git -C sub bundle verify ../x.bundle").read,
+        ["/repo/x.bundle"]
+    );
+    let cmd = "git bundle unbundle out.bundle";
+    assert_eq!(phrase(cmd), "unpack the objects of the bundle out.bundle");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    unknown("git bundle create out.bundle --since=2.weeks");
+    unknown("git bundle create");
+    unknown("git bundle frob x");
+}
+
+#[test]
+fn merge_tree() {
+    let cmd = "git merge-tree --write-tree main feature";
+    assert_eq!(
+        phrase(cmd),
+        "merge main and feature in memory and print the resulting tree"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    assert_eq!(files(cmd), shlens::Files::default());
+    assert_eq!(
+        phrase("git merge-tree --write-tree --name-only HEAD origin/main"),
+        "merge HEAD and origin/main in memory and print the resulting tree (conflicting files by name)"
+    );
+    let cmd = "git merge-tree --write-tree --quiet HEAD topic";
+    assert_eq!(
+        phrase(cmd),
+        "check whether HEAD and topic merge without conflicts"
+    );
+    assert_eq!(category(cmd), Some(Category::Other));
+    // The deprecated three-tree form and unknown options stay unknown.
+    unknown("git merge-tree base a b");
+    unknown("git merge-tree --write-tree --stdin");
+    unknown("git merge-tree --write-tree --frob a b");
+}
+
+#[test]
+fn objects() {
+    let cmd = "git hash-object src/a.txt";
+    assert_eq!(phrase(cmd), "print the object hash of src/a.txt");
+    assert_eq!(category(cmd), Some(Category::Print));
+    assert_eq!(files(cmd).read, ["/repo/src/a.txt"]);
+    let cmd = "git hash-object -w src/a.txt";
+    assert_eq!(
+        phrase(cmd),
+        "store src/a.txt in the object database and print its hash"
+    );
+    assert_eq!(files(cmd).read, ["/repo/src/a.txt"]);
+    assert_eq!(
+        shlens::parse("printf x | git hash-object -w --stdin").steps()[1].phrase,
+        "store the input in the object database and print its hash"
+    );
+    let cmd = "git write-tree";
+    assert_eq!(
+        phrase(cmd),
+        "write the index as a tree object and print its hash"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    let cmd = "git commit-tree 4b825dc -p HEAD -m 'snapshot'";
+    assert_eq!(
+        phrase(cmd),
+        "create a commit of the tree 4b825dc (parent HEAD) and print its hash: `snapshot`"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    assert_eq!(
+        files("git commit-tree 4b825dc -F msg.txt").read,
+        ["/repo/msg.txt"]
+    );
+    let cmd = "git stash create";
+    assert_eq!(
+        phrase(cmd),
+        "create a stash commit of the uncommitted changes and print its hash"
+    );
+    assert_eq!(category(cmd), Some(Category::Print));
+    unknown("git hash-object --frob a.txt");
+    unknown("git commit-tree -p HEAD");
+}
+
+#[test]
+fn index_and_refs() {
+    let cmd = "git update-index -q --refresh";
+    assert_eq!(phrase(cmd), "refresh the index");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    let cmd = "git update-index --add --cacheinfo 100644,e69de29,docs/x.md";
+    assert_eq!(
+        phrase(cmd),
+        "add docs/x.md to the index as the object e69de29"
+    );
+    // An index entry, not a file of the working tree.
+    assert_eq!(files(cmd), shlens::Files::default());
+    let cmd = "git update-index --assume-unchanged config.local";
+    assert_eq!(phrase(cmd), "mark config.local as assumed unchanged");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(
+        phrase("git update-index --no-skip-worktree a b"),
+        "clear the skip-worktree mark of a and b"
+    );
+    assert_eq!(
+        phrase("git update-index --chmod=+x run.sh"),
+        "mark run.sh as executable in the index"
+    );
+    let cmd = "git update-index --add new.txt";
+    assert_eq!(phrase(cmd), "update the index entry of new.txt");
+    assert_eq!(files(cmd).read, ["/repo/new.txt"]);
+    assert_eq!(
+        phrase("git update-index --force-remove gone.txt"),
+        "remove gone.txt from the index"
+    );
+    unknown("git update-index --index-version 4");
+
+    let cmd = "git update-ref refs/heads/main abc123";
+    assert_eq!(phrase(cmd), "point refs/heads/main at abc123");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    let cmd = "git update-ref -d refs/heads/old";
+    assert_eq!(phrase(cmd), "delete the ref refs/heads/old");
+    assert_eq!(category(cmd), Some(Category::Delete));
+    assert_eq!(
+        phrase("git update-ref --stdin < updates.txt"),
+        "update refs as listed in the input"
+    );
+    unknown("git update-ref refs/heads/main");
+
+    let cmd = "git read-tree HEAD";
+    assert_eq!(phrase(cmd), "read HEAD into the index");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(
+        phrase("git read-tree -m -u HEAD topic"),
+        "merge HEAD and topic into the index, updating the working tree"
+    );
+    assert_eq!(phrase("git read-tree --empty"), "empty the index");
+    assert_eq!(
+        phrase("git read-tree --prefix=vendor/lib/ lib/main"),
+        "read lib/main into the index under vendor/lib/"
+    );
+    let cmd = "git read-tree -n -m HEAD topic";
+    assert_eq!(phrase(cmd), "check merging HEAD and topic into the index");
+    assert_eq!(category(cmd), Some(Category::Other));
+    unknown("git read-tree --index-output=idx HEAD");
+}
+
+#[test]
+fn sparse_checkout() {
+    let cmd = "git sparse-checkout set docs src/core";
+    assert_eq!(phrase(cmd), "limit the working tree to docs and src/core");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(short(cmd), "git sparse-checkout set");
+    assert_eq!(
+        phrase("git sparse-checkout add tests"),
+        "add tests to the sparse checkout"
+    );
+    assert_eq!(
+        phrase("git sparse-checkout list"),
+        "list the sparse-checkout patterns"
+    );
+    assert_eq!(category("git sparse-checkout list"), Some(Category::Read));
+    assert_eq!(
+        phrase("git sparse-checkout disable"),
+        "turn off the sparse checkout (restoring all files)"
+    );
+    unknown("git sparse-checkout set --frob x");
+    unknown("git sparse-checkout");
+}
+
+#[test]
+fn show_ref_and_fsck() {
+    let cmd = "git show-ref";
+    assert_eq!(phrase(cmd), "list the refs");
+    assert_eq!(category(cmd), Some(Category::Read));
+    assert_eq!(phrase("git show-ref --tags"), "list the tags");
+    assert_eq!(
+        phrase("git show-ref --branches main"),
+        "list the branches matching main"
+    );
+    let cmd = "git show-ref --verify -q refs/heads/main";
+    assert_eq!(phrase(cmd), "check that refs/heads/main exists");
+    assert_eq!(category(cmd), Some(Category::Other));
+    assert_eq!(
+        phrase("git show-ref --exists refs/tags/v1"),
+        "check that refs/tags/v1 exists"
+    );
+    assert_eq!(
+        phrase("git show-ref --verify refs/heads/main"),
+        "show refs/heads/main"
+    );
+    let cmd = "git fsck";
+    assert_eq!(phrase(cmd), "check the integrity of the repository");
+    assert_eq!(category(cmd), Some(Category::Other));
+    let cmd = "git fsck --lost-found --no-reflogs";
+    assert_eq!(
+        phrase(cmd),
+        "check the integrity of the repository, saving dangling objects to .git/lost-found"
+    );
+    assert_eq!(category(cmd), Some(Category::Write));
+    unknown("git fsck --frob");
 }
