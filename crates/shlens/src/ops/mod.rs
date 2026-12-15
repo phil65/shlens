@@ -224,6 +224,43 @@ pub(crate) fn is_device(w: &Word) -> bool {
     ) || w.text.starts_with("/dev/fd/")
 }
 
+/// Text tools whose file operands may be `-` for the standard input.
+const DASH_IS_STDIN: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "tac",
+    "nl",
+    "od",
+    "xxd",
+    "hexdump",
+    "strings",
+    "zcat",
+    "less",
+    "more",
+    "sort",
+    "uniq",
+    "cut",
+    "rev",
+    "fold",
+    "wc",
+    "base64",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "cksum",
+    "column",
+    "expand",
+    "unexpand",
+    "fmt",
+    "shuf",
+];
+
+/// The same, after a first operand that is the pattern (sed and awk take the `-` out
+/// themselves).
+const FILES_AFTER_SCRIPT: &[&str] = &["grep", "egrep", "fgrep", "rg"];
+
 /// What a handler sees.
 pub(crate) struct Cx<'a> {
     pub cmd: &'a Command,
@@ -238,7 +275,22 @@ impl Cx<'_> {
     }
 
     fn parse(&self, value_flags: &[&str]) -> Args<'_> {
-        Args::parse(self.args, value_flags)
+        let mut a = Args::parse(self.args, value_flags);
+        // `-` among the files of a text tool is the standard input: as if no file was
+        // named. The first operand of grep is the pattern.
+        let from = if FILES_AFTER_SCRIPT.contains(&self.name) {
+            1
+        } else if DASH_IS_STDIN.contains(&self.name) {
+            0
+        } else {
+            return a;
+        };
+        let mut i = 0;
+        a.operands.retain(|w| {
+            i += 1;
+            i <= from || w.text != "-" || w.dynamic
+        });
+        a
     }
 
     /// A word as shown in a phrase (the placeholder becomes "each input").

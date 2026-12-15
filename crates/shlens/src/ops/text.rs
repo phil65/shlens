@@ -604,6 +604,8 @@ fn sed(cx: &Cx) -> Operation {
     } else {
         None
     };
+    // `-` among the files is the standard input.
+    operands.retain(|w| w.text != "-" || w.dynamic);
     let files = cx.files_phrase(&operands);
     let inputs = cx.inputs(&operands);
     let outputs = if in_place {
@@ -1010,6 +1012,8 @@ fn awk(cx: &Cx) -> Operation {
         Some(p) => cx.args[p + 1..]
             .iter()
             .filter(|w| !w.text.contains('=') || w.text.starts_with('/'))
+            // `-` among the files is the standard input.
+            .filter(|w| w.text != "-" || w.dynamic)
             .collect(),
         None => Vec::new(),
     };

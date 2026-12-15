@@ -1,0 +1,77 @@
+//! Syntax the grammar reads wrongly or not at all, put right while lowering.
+
+fn steps(cmd: &str) -> Vec<shlens::Step> {
+    shlens::parse(cmd).steps()
+}
+
+fn phrases(cmd: &str) -> Vec<String> {
+    steps(cmd).into_iter().map(|s| s.phrase).collect()
+}
+
+/// tree-sitter-bash leaves a lone `-` right before a heredoc out of the tree.
+#[test]
+fn a_dash_before_a_heredoc_is_an_argument() {
+    let s = &steps("cat - <<EOF\nhi\nEOF")[0];
+    assert_eq!(s.argv, ["cat", "-"]);
+
+    let s = &steps("sort -u - <<'EOF'\nb\na\nEOF")[0];
+    assert_eq!(s.argv, ["sort", "-u", "-"]);
+
+    let flow = shlens::parse("tool --input - <<EOF\nx\nEOF\necho done");
+    let all = flow.steps();
+    assert_eq!(all[0].argv, ["tool", "--input", "-"]);
+    assert_eq!(all[1].argv, ["echo", "done"]);
+
+    // In a pipeline and with words after the heredoc's start.
+    let s = &steps("echo a | cat - <<EOF | wc -l\nb\nEOF")[1];
+    assert_eq!(s.argv, ["cat", "-"]);
+
+    // No dash, or a dash that is part of a word: nothing is added.
+    assert_eq!(steps("cat <<EOF\nhi\nEOF")[0].argv, ["cat"]);
+    assert_eq!(steps("cat -n <<EOF\nhi\nEOF")[0].argv, ["cat", "-n"]);
+    // `<<-` strips tabs: the dash belongs to the operator.
+    assert_eq!(steps("cat <<-EOF\n\thi\nEOF")[0].argv, ["cat"]);
+}
+
+#[test]
+fn the_dash_keeps_what_the_commands_say() {
+    assert_eq!(
+        phrases("python3 - <<EOF\nprint(1)\nEOF"),
+        ["run Python: `print(1)`"]
+    );
+    assert_eq!(
+        phrases("git commit -F - <<EOF\nfix: x\nEOF"),
+        ["commit staged changes: `fix: x`"]
+    );
+    assert_eq!(
+        phrases("uv run - <<EOF\nprint(1)\nEOF"),
+        ["run Python: `print(1)`, via uv"]
+    );
+}
+
+/// `-` among the files of a text tool is the standard input.
+#[test]
+fn a_dash_operand_is_the_input() {
+    for (dash, plain) in [
+        ("echo x | cat -", "echo x | cat"),
+        ("cat - <<EOF\nhi\nEOF", "cat <<EOF\nhi\nEOF"),
+        ("cat - < notes.txt", "cat < notes.txt"),
+        ("ls | head -n 3 -", "ls | head -n 3"),
+        ("ls | sort -u -", "ls | sort -u"),
+        ("ls | wc -l -", "ls | wc -l"),
+        ("ls | grep -i foo -", "ls | grep -i foo"),
+        ("ls | sed 's/a/b/' -", "ls | sed 's/a/b/'"),
+        ("ls | awk '{print $1}' -", "ls | awk '{print $1}'"),
+        ("grep foo - < log.txt", "grep foo < log.txt"),
+    ] {
+        assert_eq!(phrases(dash), phrases(plain), "{dash}");
+        let files = |c: &str| format!("{:?}", shlens::parse(c).files());
+        assert_eq!(files(dash), files(plain), "{dash}");
+    }
+    // A pattern that is a dash stays the pattern, an option's value its value.
+    assert_eq!(phrases("grep - notes.txt"), ["search notes.txt for `-`"]);
+    assert_eq!(
+        format!("{:?}", shlens::parse("sort -o - a.txt").files().written),
+        "[\"-\"]"
+    );
+}

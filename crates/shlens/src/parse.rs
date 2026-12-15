@@ -988,10 +988,37 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         self.masked = outer;
+        if !argv.is_empty()
+            && let Some(dash) = self.dropped_dash(n)
+        {
+            argv.push(dash);
+        }
         redirects.extend(extra_redirects);
         subst_nodes.extend(extra_subst);
         let group = group.unwrap_or_else(|| self.next_group());
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
+    }
+
+    /// tree-sitter-bash leaves a lone `-` right before a heredoc out of the tree
+    /// (`python3 - <<EOF`): the word after the command `n`, if it is one.
+    fn dropped_dash(&self, n: TsNode) -> Option<Word> {
+        let rest = self.src.get(n.end_byte()..)?;
+        let after = rest.trim_start_matches([' ', '\t']);
+        let gap = rest.len() - after.len();
+        let tail = after.strip_prefix('-')?;
+        if gap == 0 || !tail.trim_start_matches([' ', '\t']).starts_with("<<") {
+            return None;
+        }
+        let start = n.end_byte() + gap + self.offset;
+        Some(Word {
+            text: "-".into(),
+            dynamic: false,
+            glob: false,
+            span: self.fixed_span.unwrap_or(Span {
+                start,
+                end: start + 1,
+            }),
+        })
     }
 
     fn make_command(
