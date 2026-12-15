@@ -150,3 +150,47 @@ fn hyperfine_commands_are_shell_code() {
     alone("hyperfine \"$CMD\"");
 }
 
+// ------------------------------------------------------------------ watchexec
+
+#[test]
+fn watchexec_runs_its_command() {
+    assert_eq!(
+        phrases("watchexec -w src -- rm -rf build"),
+        [
+            "run `rm -rf build` each time a file under src changes",
+            "delete build (with everything inside)"
+        ]
+    );
+    assert_eq!(
+        files("watchexec -w src -- rm -rf build").deleted,
+        ["/home/me/proj/build"]
+    );
+    // The words are joined with blanks and the shell reads the text.
+    assert_eq!(
+        phrases("watchexec 'cargo test && rm x'"),
+        [
+            "run `cargo test && rm x` each time a file under the current folder changes",
+            "run the tests",
+            "delete x"
+        ]
+    );
+    assert_eq!(phrases("watchexec -- printf '%s|' wc").len(), 3);
+    // Without a shell the words run as they are.
+    assert_eq!(
+        files("watchexec -n -- rm -rf 'a b'").deleted,
+        ["/home/me/proj/a b"]
+    );
+    assert_eq!(
+        files("watchexec --workdir sub rm x").deleted,
+        ["/home/me/proj/sub/x"]
+    );
+    assert_eq!(phrases("watchexec --shell bash rm x")[1], "delete x");
+    // `-n` with one word: the program's name, blanks and all.
+    alone("watchexec -n 'rm x'");
+    // A `$SHELL` set for it may be any shell.
+    alone("SHELL=/usr/bin/fish watchexec rm x");
+    alone("watchexec --shell fish rm x");
+    alone("watchexec -- rm *.log");
+    alone("watchexec $CMD");
+}
+

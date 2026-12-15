@@ -3765,6 +3765,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             "find" => self.find_exec(cmd),
             "fd" | "fdfind" => self.fd_exec(cmd),
             "hyperfine" => self.hyperfine(cmd),
+            "watchexec" => self.watchexec(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             _ => {}
@@ -4141,6 +4142,50 @@ impl<'a, 'c> Lower<'a, 'c> {
             });
         }
         seq(items)
+    }
+
+    /// `watchexec CMD…`: the words joined with blanks, run by a shell (`$SHELL`, else
+    /// `sh`; `--shell`), or as they are with `-n` / `--shell=none`; in `--workdir`.
+    fn watchexec(&mut self, cmd: &mut Command) {
+        // The shell of `$SHELL`: one set for the command may be any.
+        if xargs_adds(cmd) || cmd.env.iter().any(|a| a.name == "SHELL") {
+            return;
+        }
+        let Some(w) = crate::ops::modern::watchexec_runs(&cmd.argv[1..], &cmd.env) else {
+            return;
+        };
+        let cwd = match &w.workdir {
+            Some(d) if d.dynamic => return,
+            Some(d) => Some(path::join(run_cwd(cmd).as_deref(), &d.text)),
+            None => run_cwd(cmd),
+        };
+        let words: Vec<Word> = w.words.into_iter().cloned().collect();
+        let node = match w.shell {
+            crate::ops::modern::RunShell::Shell => {
+                let Some(code) = self.remote_command(&words) else {
+                    return;
+                };
+                if !self.remote_budget(&code) {
+                    return;
+                }
+                self.nested(&code, cwd, Params::default())
+            }
+            crate::ops::modern::RunShell::Direct => {
+                // One word is the program's name, blanks and all.
+                if words.iter().any(|w| w.glob)
+                    || words[0]
+                        .text
+                        .contains(|c: char| c.is_whitespace() || "'\"".contains(c))
+                {
+                    return;
+                }
+                let Some(node) = self.exec_words(words, cwd, false) else {
+                    return;
+                };
+                node
+            }
+        };
+        cmd.inner = Some(Box::new(node));
     }
 
     /// Counts `code` against [`REMOTE_BUDGET`]: whether it may be parsed (text a tool

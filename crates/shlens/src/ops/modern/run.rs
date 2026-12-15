@@ -8,7 +8,7 @@ use super::super::may_split;
 use super::super::search::here_word;
 use super::super::{Cx, OpExt, list, op, q};
 use super::{Parsed, clap, clap_with, env_set, files_or_here, has_placeholder, joined};
-use crate::ir::{Category, Operation, Target, Word};
+use crate::ir::{Assignment, Category, Operation, Target, Word};
 
 // ------------------------------------------------------------------ hyperfine
 
@@ -138,26 +138,12 @@ const WATCHEXEC: &str = "--bell -c|--clear=* --color= --completions= -d|--deboun
     -h|--help -V|--version";
 
 pub(super) fn watchexec(cx: &Cx) -> Option<Operation> {
-    // Filter and ignore files from the environment.
-    if cx.cmd.env.iter().any(|a| a.name.starts_with("WATCHEXEC_")) || cx.io.args_from_stdin {
+    if cx.io.args_from_stdin {
         return None;
     }
-    let a = clap_with(cx.args, WATCHEXEC, true)?;
+    let a = watchexec_read(cx.args, &cx.cmd.env)?;
     if let Some(o) = a.special("watchexec") {
         return Some(o);
-    }
-    // The values clap checks for the options with an optional value.
-    for (f, v) in &a.flags {
-        let Some(v) = v else { continue };
-        let ok = match *f {
-            "--clear" => matches!(v.text.as_str(), "clear" | "reset"),
-            "--notify" => matches!(v.text.as_str(), "both" | "start" | "end"),
-            "--poll" => v.text.chars().next().is_some_and(|c| c.is_ascii_digit()),
-            _ => true,
-        };
-        if v.dynamic && matches!(*f, "--clear" | "--notify" | "--poll") || !ok {
-            return None;
-        }
     }
     if let Some(sh) = a.value("--completions") {
         return Some(
@@ -506,6 +492,29 @@ fn hyperfine_ok(a: &Parsed) -> bool {
         })
 }
 
+/// watchexec's arguments: `None` with `WATCHEXEC_*` set (filter and ignore files from
+/// the environment), an option it doesn't have, an optional value clap refuses.
+fn watchexec_read<'a>(args: &'a [Word], env: &[Assignment]) -> Option<Parsed<'a>> {
+    if env.iter().any(|a| a.name.starts_with("WATCHEXEC_")) {
+        return None;
+    }
+    let a = clap_with(args, WATCHEXEC, true)?;
+    // The values clap checks for the options with an optional value.
+    for (f, v) in &a.flags {
+        let Some(v) = v else { continue };
+        let ok = match *f {
+            "--clear" => matches!(v.text.as_str(), "clear" | "reset"),
+            "--notify" => matches!(v.text.as_str(), "both" | "start" | "end"),
+            "--poll" => v.text.chars().next().is_some_and(|c| c.is_ascii_digit()),
+            _ => true,
+        };
+        if v.dynamic && matches!(*f, "--clear" | "--notify" | "--poll") || !ok {
+            return None;
+        }
+    }
+    Some(a)
+}
+
 /// How a tool runs a command it is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunShell {
@@ -571,6 +580,43 @@ pub(crate) fn hyperfine_runs(args: &[Word]) -> Option<HyperfineRuns> {
         shell,
         codes,
         parameters,
+    })
+}
+
+/// What watchexec runs: its operands, joined with blanks for the shell (`$SHELL`, else
+/// `sh`, or `--shell`), or as they are without one (`-n`, `--shell=none`), in
+/// `--workdir`. Checked with watchexec 2.9.1: `-- printf '%s|' 'a b'` runs `printf %s|
+/// a b` (the quotes are gone), `-n` keeps the words.
+pub(crate) struct WatchexecRuns<'a> {
+    pub shell: RunShell,
+    pub words: Vec<&'a Word>,
+    pub workdir: Option<Word>,
+}
+
+pub(crate) fn watchexec_runs<'a>(
+    args: &'a [Word],
+    env: &[Assignment],
+) -> Option<WatchexecRuns<'a>> {
+    let a = watchexec_read(args, env)?;
+    if a.special("watchexec").is_some()
+        || a.operands.is_empty()
+        || a.has(&["--only-emit-events", "--completions"])
+    {
+        return None;
+    }
+    let shell = if a.has(&["-n"]) {
+        RunShell::Direct
+    } else {
+        match a.value("--shell") {
+            Some(sh) => shell_named(sh)?,
+            None => RunShell::Shell,
+        }
+    };
+    let workdir = a.value("--workdir").cloned();
+    Some(WatchexecRuns {
+        shell,
+        words: a.operands,
+        workdir,
     })
 }
 

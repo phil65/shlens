@@ -199,7 +199,10 @@ fn watchexec_log_files() {
         ["<stdout>", "/home/me/proj/ev.log"]
     );
     // Without a path: a file in the current folder.
-    assert_eq!(outputs("watchexec --log-file -- make"), ["/home/me/proj"]);
+    assert_eq!(
+        names(tool("watchexec --log-file -- make").op.unwrap().outputs),
+        ["/home/me/proj"]
+    );
 }
 
 // 10: options given once per command.
