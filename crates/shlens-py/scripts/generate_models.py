@@ -62,6 +62,8 @@ def _normalize(node: Any) -> Any:
       string `enum`, so it turns into a single `Literal[...]`.
     - A tagged newtype variant (`$ref` next to `properties`) becomes `allOf`, so the
       generated class keeps its `type` tag.
+    - A `oneOf` of tagged variants gets a `discriminator`, so pydantic reads the tag
+      instead of trying every variant.
     """
     if isinstance(node, list):
         return [_normalize(v) for v in node]
@@ -88,7 +90,25 @@ def _normalize(node: Any) -> Any:
     if "$ref" in node and "properties" in node:
         ref = node.pop("$ref")
         node["allOf"] = [{"$ref": ref}]
+    if variants and (tag := _tag(variants)):
+        node["discriminator"] = {"propertyName": tag}
     return node
+
+
+def _tag(variants: list[Any]) -> str | None:
+    """The property whose constant tells the variants of a `oneOf` apart (serde's tag).
+
+    Without it pydantic tries every variant: `AndNode` and `OrNode` differ in the tag
+    only, so each level of a chain was validated twice, a chain of 20 a million times.
+    """
+    tags: set[str] | None = None
+    for variant in variants:
+        props = variant.get("properties", {}) if isinstance(variant, dict) else {}
+        consts = {
+            name for name, prop in props.items() if isinstance(prop, dict) and "const" in prop
+        }
+        tags = consts if tags is None else tags & consts
+    return min(tags) if tags else None
 
 
 def generate() -> str:

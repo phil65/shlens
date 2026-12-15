@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 
 import pytest
 import shlens
@@ -80,6 +81,35 @@ def test_incomplete_input() -> None:
     flow = shlens.parse('grep -rn foo src && echo "unfinished')
     assert not flow.complete
     assert flow.steps()[0].phrase == "search src for `foo`"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        " && ".join(f"c{i}" for i in range(3000)),
+        "echo " + "$(a; echo " * 3000 + "x" + ")" * 3000,
+        "if a; then b; " * 3000 + "x" + "; fi" * 3000,
+        "( a | " * 3000 + "x" + " )" * 3000,
+    ],
+)
+def test_deep_input_is_cut_off(command: str) -> None:
+    flow = shlens.parse(command)
+    assert not flow.complete
+    assert any(step.opaque for step in flow.steps())
+    assert flow.render()
+    # Shallow enough for pydantic's JSON parser, which stops at 200 levels.
+    again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))
+    assert again.root == flow.root
+
+
+def test_a_chain_is_validated_once_per_link() -> None:
+    # Without tagged unions pydantic tried `AndNode` and `OrNode` at every level:
+    # 16 commands took two seconds, 24 minutes.
+    command = " && ".join(f"c{i}" for i in range(16))
+    start = time.perf_counter()
+    flow = shlens.parse(command)
+    assert time.perf_counter() - start < 0.5
+    assert len(flow.steps()) == 16
 
 
 @pytest.mark.parametrize(

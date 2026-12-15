@@ -533,8 +533,18 @@ class Operation(BaseModel):
         | FetchDetails
         | None
     ) = None
-    inputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget]
-    outputs: list[PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget]
+    inputs: list[
+        Annotated[
+            PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget,
+            Field(discriminator="kind"),
+        ]
+    ]
+    outputs: list[
+        Annotated[
+            PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget,
+            Field(discriminator="kind"),
+        ]
+    ]
     phrase: str
     """
     Full description: "replace `a` with `b` in main.rs".
@@ -568,28 +578,32 @@ class Step(BaseModel):
     The command name and arguments (after wrappers); empty for unparsed parts.
     """
     blocks: list[
-        LoopBlock
-        | LoopConditionBlock
-        | IfConditionBlock
-        | IfBodyBlock
-        | ElseBlock
-        | CaseArmBlock
-        | SubshellBlock
-        | BackgroundBlock
-        | FunctionBlock
-        | SubstitutionBlock
-        | InnerBlock
+        Annotated[
+            LoopBlock
+            | LoopConditionBlock
+            | IfConditionBlock
+            | IfBodyBlock
+            | ElseBlock
+            | CaseArmBlock
+            | SubshellBlock
+            | BackgroundBlock
+            | FunctionBlock
+            | SubstitutionBlock
+            | InnerBlock,
+            Field(discriminator="kind"),
+        ]
     ]
     """
     Enclosing blocks, outermost first (loops, branches, subshells, …).
     """
-    condition: (
+    condition: Annotated[
         StartCondition
         | NextCondition
         | OnSuccessCondition
         | OnFailureCondition
-        | PipeCondition
-    )
+        | PipeCondition,
+        Field(discriminator="kind"),
+    ]
     """
     How this step is reached from the step before it in the same block.
     """
@@ -722,19 +736,22 @@ class Command(BaseModel):
     redirects: list[Redirect]
     span: Span
     substitutions: list[
-        SeqNode
-        | AndNode
-        | OrNode
-        | PipelineNode
-        | CommandNode
-        | SubshellNode
-        | GroupNode
-        | LoopNode
-        | IfNode
-        | CaseNode
-        | FunctionDefNode
-        | BackgroundNode
-        | OpaqueNode
+        Annotated[
+            SeqNode
+            | AndNode
+            | OrNode
+            | PipelineNode
+            | CommandNode
+            | SubshellNode
+            | GroupNode
+            | LoopNode
+            | IfNode
+            | CaseNode
+            | FunctionDefNode
+            | BackgroundNode
+            | OpaqueNode,
+            Field(discriminator="type"),
+        ]
     ]
     """
     `$(…)` and `<(…)` inside the arguments, as nested flows.
@@ -759,7 +776,7 @@ class Flow(BaseModel):
     """
     Working directory the command starts in, if given to the parser.
     """
-    root: (
+    root: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -772,8 +789,9 @@ class Flow(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -784,7 +802,7 @@ class Flow(BaseModel):
 
 
 class IfBranch(BaseModel):
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -797,12 +815,13 @@ class IfBranch(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
-    condition: (
+    condition: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -815,8 +834,9 @@ class IfBranch(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -828,19 +848,22 @@ class SeqNode(BaseModel):
     """
 
     items: list[
-        SeqNode
-        | AndNode
-        | OrNode
-        | PipelineNode
-        | CommandNode
-        | SubshellNode
-        | GroupNode
-        | LoopNode
-        | IfNode
-        | CaseNode
-        | FunctionDefNode
-        | BackgroundNode
-        | OpaqueNode
+        Annotated[
+            SeqNode
+            | AndNode
+            | OrNode
+            | PipelineNode
+            | CommandNode
+            | SubshellNode
+            | GroupNode
+            | LoopNode
+            | IfNode
+            | CaseNode
+            | FunctionDefNode
+            | BackgroundNode
+            | OpaqueNode,
+            Field(discriminator="type"),
+        ]
     ]
     span: Span
     type: Literal["seq"]
@@ -851,7 +874,7 @@ class AndNode(BaseModel):
     `right` runs only if `left` succeeds (`a && b`).
     """
 
-    left: (
+    left: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -864,12 +887,13 @@ class AndNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
-    right: (
+    right: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -882,8 +906,9 @@ class AndNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -896,7 +921,7 @@ class OrNode(BaseModel):
     `right` runs only if `left` fails (`a || b`).
     """
 
-    left: (
+    left: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -909,12 +934,13 @@ class OrNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
-    right: (
+    right: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -927,8 +953,9 @@ class OrNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -945,19 +972,22 @@ class PipelineNode(BaseModel):
     negated: bool
     span: Span
     stages: list[
-        SeqNode
-        | AndNode
-        | OrNode
-        | PipelineNode
-        | CommandNode
-        | SubshellNode
-        | GroupNode
-        | LoopNode
-        | IfNode
-        | CaseNode
-        | FunctionDefNode
-        | BackgroundNode
-        | OpaqueNode
+        Annotated[
+            SeqNode
+            | AndNode
+            | OrNode
+            | PipelineNode
+            | CommandNode
+            | SubshellNode
+            | GroupNode
+            | LoopNode
+            | IfNode
+            | CaseNode
+            | FunctionDefNode
+            | BackgroundNode
+            | OpaqueNode,
+            Field(discriminator="type"),
+        ]
     ]
     type: Literal["pipeline"]
 
@@ -967,7 +997,7 @@ class SubshellNode(BaseModel):
     `( … )`: runs in a subshell, directory changes inside don't leak out.
     """
 
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -980,8 +1010,9 @@ class SubshellNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -994,7 +1025,7 @@ class GroupNode(BaseModel):
     `{ …; }`: grouping only (usually for a shared redirect).
     """
 
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -1007,8 +1038,9 @@ class GroupNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -1022,7 +1054,7 @@ class LoopNode(BaseModel):
     `for`, `while`, `until`.
     """
 
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -1035,8 +1067,9 @@ class LoopNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -1115,7 +1148,7 @@ class FunctionDefNode(BaseModel):
     One node of the flow tree.
     """
 
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -1128,8 +1161,9 @@ class FunctionDefNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
@@ -1143,7 +1177,7 @@ class BackgroundNode(BaseModel):
     `a &`: runs in the background.
     """
 
-    body: (
+    body: Annotated[
         SeqNode
         | AndNode
         | OrNode
@@ -1156,8 +1190,9 @@ class BackgroundNode(BaseModel):
         | CaseNode
         | FunctionDefNode
         | BackgroundNode
-        | OpaqueNode
-    )
+        | OpaqueNode,
+        Field(discriminator="type"),
+    ]
     """
     One node of the flow tree.
     """
