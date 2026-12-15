@@ -8,6 +8,7 @@
 //! subcommand not in a table leaves the command unknown; so does a configuration a prefix
 //! assignment (or `env`) points the tool to, when it can add options or commands.
 
+mod data;
 mod files;
 
 use super::search::{attached_value, next_value};
@@ -26,6 +27,12 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "duf" => files::duf(cx),
         "procs" => files::procs(cx),
         "tokei" => files::tokei(cx),
+        "sd" => data::sd(cx),
+        "choose" => data::choose(cx),
+        "jaq" => data::jaq(cx),
+        "hexyl" => data::hexyl(cx),
+        "delta" => data::delta(cx),
+        "difft" => data::difft(cx),
         _ => None,
     }
 }

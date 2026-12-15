@@ -488,12 +488,24 @@ commands, leave the command unknown.
 | `duf` (0.9.1, Go flags: they end at the first operand) | `read` | "show the free disk space of all file systems" |
 | `procs` (0.14.12) | `find`; `write` for `--gen-completion` (a file in the current folder) | `procs -o zsh bash`: "list the processes matching `zsh` or `bash`" |
 | `tokei` (15.0.0) | `transform` | `tokei -f src`: "count the lines of code in src (per file)" |
+| `sd` (1.0.0) | `edit` with files (it edits them in place), `transform` on the input or with `-p` | `sd foo bar src/main.rs`: "replace `foo` with `bar` in src/main.rs" |
+| `choose` (1.3.7) | `transform` | `choose -f , 1 3`: "extract fields `1` and `3` (counting from 0, split on `,`)" |
+| `jaq` (3.2.0, its own parser) | `query`; `edit` with `-i`; `write` with `-o` | `jaq .name data.json`: "query JSON in data.json: `.name`" |
+| `hexyl` (0.17.0) | `read` | `hexyl -n 64 app.bin`: "dump the first 64 bytes of app.bin" |
+| `delta` (git-delta 0.23.0) | `read` (a diff from the input), `compare` (two files); `run_code` with a `--pager` that runs | `git diff \| delta -s`: "show the diff (side by side)" |
+| `difft` (0.72.0) | `compare` | `difft old.rs new.rs`: "compare old.rs and new.rs" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /
 `--import`, `procs --load-config`), the files it writes are outputs (`dua --log-file` /
 `--export`, `bat cache --target`). `BAT_CONFIG_PATH`, `BAT_CONFIG_DIR`, `BAT_OPTS`,
-`BAT_PAGER` and `PAGER` (bat), `PAGER` (procs) and every `DUA_*` variable (dua) leave the
-command unknown. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
+`BAT_PAGER` and `PAGER` (bat), `PAGER` (procs), every `DUA_*` variable (dua), and
+`DELTA_*`, `GIT_CONFIG*`, `BAT_PAGER` and `PAGER` (delta) leave the command unknown;
+`DFT_*` (difft) only change how a diff looks. Files read through options: `jaq -f` (the
+filter operand is the file), `--slurpfile`, `--rawfile`, `-L`; `choose -i`; `delta
+--config`. `jaq -o` writes its output to a file. A `delta` whose first operand is a
+subcommand of another program named `delta` (`blame`, `note`, `thread`, …) stays
+unknown, and so do `delta --tui` and `--diff-args`, `difft` called as git's external diff
+(seven or nine operands), and `jaq -i` without files. Left unknown on purpose: `bat cache` alone (a file named `cache` is shown
 instead when there is one), `eza --color-scale` (any number of values), `tokei -i`, `dua`
 `diff` / `stacks` / `flamegraph` / `completions` / `config`, `fd --gen-completions`.

@@ -232,7 +232,8 @@ ffprobe, ImageMagick and poppler (pdfinfo, pdftotext, pdftoppm) ("convert in.png
 with `playwright-cli` ("click the element `e12` in the browser"; see
 [Operations](https://phil65.github.io/shlens/operations/#browser)).
 The modern replacements of the classic tools are described like them: fd, eza / exa,
-lsd, bat, dust, dua, duf, procs and tokei ("find `.rs` files under src"; see
+lsd, bat, dust, dua, duf, procs, tokei, sd, choose, jaq, hexyl, delta and difft ("find
+`.rs` files under src", "replace `foo` with `bar` in src/main.rs"; see
 [Operations](https://phil65.github.io/shlens/operations/#modern-tools)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
