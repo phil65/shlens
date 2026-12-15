@@ -13,6 +13,7 @@ mod rsync;
 mod system;
 mod text;
 mod tools;
+mod xan;
 
 use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
 use crate::parse::base_name;
@@ -112,6 +113,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         .or_else(|| rsync::describe(&cx))
         .or_else(|| git::describe(&cx))
         .or_else(|| gh::describe(&cx))
+        .or_else(|| xan::describe(&cx))
 }
 
 /// A command shlens has no description for, when its redirects name files: what it reads

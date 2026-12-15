@@ -12,7 +12,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `replace` | `pattern`, `replacement`, `global` (of the first `s` command) | sed |
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
-| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh |
+| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, xan (`run`, expressions from a file, preprocessing) |
 | `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (`-K`, wget `--config`) are `send`) |
 
 ## Dev tools
@@ -393,3 +393,26 @@ machine: `--filename` (written; read by `run-code`), the files `upload` and `dro
 send, `state-load` reads, `state-save` and `video-start` write, `open --config` (read)
 and `--profile` (read and written), `route --body-file`. A screenshot or PDF without
 `--filename` goes to a file the tool names: no target.
+
+## xan
+
+`xan` (the CSV toolkit) is described per subcommand, with the options and usage lines of
+`xan <command> --help` (0.61.0): options anywhere, no abbreviations, the first usage line
+that fits the operands decides which one is a table. An option or subcommand not in them,
+a glob that could shift the operands after it, operands added by `xargs` and an
+expression only known at runtime leave it unknown.
+
+| Subcommands | Category | Example |
+|---|---|---|
+| tables to stdout (`sort`, `search`, `select`, `view`, `stats`, …) | `query`; `write` with `-o` | `xan sort -s age people.csv -o sorted.csv`: "sort rows of people.csv by `age`, save to sorted.csv" |
+| `split`, `partition`, `parallel map` | `write` (the folder, or the files next to each input) | `xan partition country people.csv`: "split people.csv into one file per `country` value in the current folder" |
+| `fmt -i` | `edit` | "change the CSV format of people.csv in place" |
+| `run`, `-f` expression files, `-P` / `-H` / `--run` preprocessing of `cat` and `parallel` | `run_code` | `xan run 'search -s name ann \| count' people.csv`: "run the xan pipeline `search -s name ann \| count` on people.csv" |
+
+Tables are read from the operands (stdin without one, or `-`), and so are the files of
+`--paths`, `--patterns`, `-x`, `--stoplist`, `-V`, `--nodes`, `--docs`, `--run`; a
+`--glob` pattern is a glob input. Expressions (`map`, `filter`, `agg`, `groupby`, `select
+-e`, `dedup -C`, …) that call `cmd` or `shell` are `run_code` ("(runs commands)"),
+`write`, `copy` or `move` make them `write` ("(writes files)"), `read`, `read_csv`,
+`read_json` add "(reads files)". `compgen`, `heatmap --green-hills` and `spark debate`
+are not described.

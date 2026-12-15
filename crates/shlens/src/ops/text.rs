@@ -173,7 +173,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "jq" => jq(cx),
         "yq" => yq(cx),
-        "xan" => xan(cx),
         "sqlite3" => sqlite(cx),
         "html-to-markdown" => {
             let a = cx.parse(&[]);
@@ -1487,80 +1486,6 @@ fn looks_like_file(s: &str) -> bool {
         || s.ends_with(".json")
         || s.ends_with(".toml")
         || s.ends_with(".xml")
-}
-
-fn xan(cx: &Cx) -> Operation {
-    let Some(sub) = cx.args.first() else {
-        return op(Category::Query, "process CSV", "process CSV");
-    };
-    let rest = &cx.args[1..];
-    let a = super::Args::parse(
-        rest,
-        &[
-            "-d",
-            "--delimiter",
-            "-o",
-            "--output",
-            "-s",
-            "--select",
-            "-l",
-            "--limit",
-        ],
-    );
-    let files: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .filter(|w| looks_like_table(&w.text))
-        .collect();
-    let others: Vec<&str> = a
-        .operands
-        .iter()
-        .filter(|w| !looks_like_table(&w.text))
-        .map(|w| w.text.as_str())
-        .collect();
-    let target = suffix("in", cx.files_phrase(&files));
-    let arg = others.first().map(|s| q(s)).unwrap_or_default();
-    let phrase = match sub.text.as_str() {
-        "headers" | "h" => format!("show the column names{target}"),
-        "count" => format!("count rows{target}"),
-        "select" => format!("select columns {arg}{target}"),
-        "search" => format!("search rows{target} for {arg}"),
-        "filter" => format!("filter rows{target}: {arg}"),
-        "sort" => format!("sort rows{target}"),
-        "frequency" | "freq" => format!("count values{target}"),
-        "stats" => format!("compute column statistics{target}"),
-        "view" | "v" | "flatten" | "f" => match cx.files_phrase(&files) {
-            Some(f) => format!("show {f} as a table"),
-            None => "show the table".into(),
-        },
-        "slice" => format!("take a slice of rows{target}"),
-        "map" => format!("add computed columns{target}: {arg}"),
-        "groupby" | "agg" => format!("aggregate rows{target}: {arg}"),
-        "join" => format!(
-            "join {}",
-            list(files.iter().map(|w| w.text.clone()).collect())
-        ),
-        s => format!("run xan {s}{target}"),
-    };
-    op(Category::Query, &phrase, &format!("CSV {}", sub.text))
-        .inputs(cx.inputs(&files))
-        .outputs(vec![Target::Stdout])
-        .details(Details::Query {
-            language: "xan".into(),
-            expression: rest
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-        })
-}
-
-fn looks_like_table(s: &str) -> bool {
-    [".csv", ".tsv", ".tab", ".psv", ".gz"]
-        .iter()
-        .any(|e| s.ends_with(e))
-        || s == "-"
 }
 
 fn sqlite(cx: &Cx) -> Operation {

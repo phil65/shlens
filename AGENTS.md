@@ -27,7 +27,7 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
     heredoc) and stdout (pipe, `> file`).
   - `ops/` — the operation registry: `text.rs` (read, search, sed/awk, sort & co,
-    jq/yq/xan/sqlite3), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
+    jq/yq/sqlite3), `xan.rs` (xan), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
     sh, cd/export, test, …), `remote.rs` (ssh, scp; `ssh_args` is shared with
     `parse.rs` and `annotate.rs`), `rsync.rs`. `Args::parse` is the shared GNU-style option parser.
   - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree; `mermaid.rs` —

@@ -132,7 +132,7 @@ $ xan headers data.csv
   summary: CSV headers
 
 $ xan select name,age people.csv
-① select columns `name,age` in people.csv
+① select columns `name,age` of people.csv
   summary: CSV select
 
 $ sqlite3 app.db 'SELECT count(*) FROM users'
