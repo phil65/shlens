@@ -3764,6 +3764,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             "find" => self.find_exec(cmd),
             "fd" | "fdfind" => self.fd_exec(cmd),
+            "hyperfine" => self.hyperfine(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             _ => {}
@@ -4085,6 +4086,71 @@ impl<'a, 'c> Lower<'a, 'c> {
             items.push(node);
         }
         cmd.inner = seq(items).map(Box::new);
+    }
+
+    /// `hyperfine CMD…`: each command, `--setup`, `--reference`, the `--prepare`,
+    /// `--conclude` and `--cleanup` hooks run in a shell of their own (`sh -c`, or the
+    /// shell of `-S`), or with `-N` directly (when a shell would read the same words).
+    /// A command with a parameter (`{name}` of `-L` / `-P`) is only known at runtime.
+    fn hyperfine(&mut self, cmd: &mut Command) {
+        if let Some(inner) = self.hyperfine_runs(cmd) {
+            cmd.inner = Some(Box::new(inner));
+        }
+    }
+
+    fn hyperfine_runs(&mut self, cmd: &Command) -> Option<Node> {
+        if xargs_adds(cmd) {
+            return None;
+        }
+        let h = crate::ops::modern::hyperfine_runs(&cmd.argv[1..])?;
+        let with_parameter = |c: &Word| {
+            h.parameters
+                .iter()
+                .any(|p| c.text.contains(&format!("{{{p}}}")))
+        };
+        if h.codes.iter().any(|c| c.dynamic || with_parameter(c)) {
+            return None;
+        }
+        // Each is known before any is parsed.
+        enum Run {
+            Code(Word),
+            Words(Vec<Word>),
+        }
+        let mut runs = Vec::new();
+        for code in &h.codes {
+            runs.push(match h.shell {
+                crate::ops::modern::RunShell::Shell => {
+                    Run::Code(self.remote_command(std::slice::from_ref(code))?)
+                }
+                crate::ops::modern::RunShell::Direct => {
+                    Run::Words(crate::ops::modern::direct_words(code)?)
+                }
+            });
+        }
+        let cwd = run_cwd(cmd);
+        let mut items = Vec::new();
+        for run in runs {
+            items.push(match run {
+                Run::Code(code) => {
+                    if !self.remote_budget(&code) {
+                        return None;
+                    }
+                    self.nested(&code, cwd.clone(), Params::default())
+                }
+                Run::Words(words) => self.exec_words(words, cwd.clone(), false)?,
+            });
+        }
+        seq(items)
+    }
+
+    /// Counts `code` against [`REMOTE_BUDGET`]: whether it may be parsed (text a tool
+    /// passes on to a shell, which may hold the same tool again, as `ssh`'s).
+    fn remote_budget(&mut self, code: &Word) -> bool {
+        if self.counters.remote + code.text.len() > REMOTE_BUDGET {
+            return false;
+        }
+        self.counters.remote += code.text.len();
+        true
     }
 
     /// A command a tool runs directly from its words (no shell), in `cwd`, as an inner

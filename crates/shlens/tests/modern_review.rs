@@ -11,6 +11,14 @@ fn step(cmd: &str) -> Step {
     s.pop().expect(cmd)
 }
 
+/// The first step: the tool itself, before the commands it runs (`hyperfine`,
+/// `watchexec`), which are steps of their own.
+fn tool(cmd: &str) -> Step {
+    shlens::parse_with(cmd, Some("/home/me/proj"))
+        .steps()
+        .remove(0)
+}
+
 fn phrase(cmd: &str) -> String {
     let s = step(cmd);
     assert!(s.op.is_some(), "{cmd}: unknown");
@@ -199,15 +207,20 @@ fn watchexec_log_files() {
 #[test]
 fn hyperfine_per_command_options() {
     assert_eq!(
-        phrase("hyperfine -p 'make clean' -p 'true' a b"),
+        tool("hyperfine -p 'make clean' -p 'true' a b").phrase,
         "benchmark `a` and `b`, running `make clean` and `true` before each run"
     );
     assert_eq!(
-        phrase("hyperfine -C 'rm x' -C 'rm y' a b"),
+        tool("hyperfine -C 'rm x' -C 'rm y' a b").phrase,
         "benchmark `a` and `b`, running `rm x` and `rm y` after each run"
     );
     assert_eq!(
-        outputs("hyperfine --output ./a.log --output null a b"),
+        names(
+            tool("hyperfine --output ./a.log --output null a b")
+                .op
+                .unwrap()
+                .outputs
+        ),
         ["<stdout>", "/home/me/proj/a.log"]
     );
     unknown("hyperfine --output ./a.log --output bad a b");

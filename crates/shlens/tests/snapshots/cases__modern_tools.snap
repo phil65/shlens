@@ -48,7 +48,8 @@ $ xh -I api.example.com/users name=ann
 
 $ hyperfine -w 3 'cargo build'
 ① benchmark `cargo build` (3 warmup runs)
-  summary: benchmark
+   ② build the project
+  summary: benchmark, build
 
 $ just test
 ① run the recipe `test` of the justfile

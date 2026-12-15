@@ -5,8 +5,15 @@
 
 use shlens::{Category, Step, Target};
 
+/// The last step that is not inside an inner flow (the commands `fd -x`,
+/// `hyperfine`, `watchexec`, `just -c` run are steps of their own).
 fn step(cmd: &str) -> Step {
     let mut s = shlens::parse_with(cmd, Some("/home/me/proj")).steps();
+    s.retain(|s| {
+        !s.blocks
+            .iter()
+            .any(|b| matches!(b, shlens::Block::Inner { .. }))
+    });
     s.pop().expect(cmd)
 }
 

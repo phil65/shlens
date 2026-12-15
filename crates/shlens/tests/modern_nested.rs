@@ -108,3 +108,45 @@ fn fd_exec_left_as_text() {
     alone("fd -x rm \\; -X rm");
 }
 
+// ------------------------------------------------------------------ hyperfine
+
+#[test]
+fn hyperfine_commands_are_shell_code() {
+    assert_eq!(
+        phrases("hyperfine 'make a' 'rm -rf out'"),
+        [
+            "benchmark `make a` and `rm -rf out`",
+            "run `make a`",
+            "delete out (with everything inside)"
+        ]
+    );
+    assert_eq!(
+        files("hyperfine 'make a' 'rm -rf out'").deleted,
+        ["/home/me/proj/out"]
+    );
+    // Each runs in a shell of its own: the `cd` of one doesn't reach the next.
+    assert_eq!(
+        files("hyperfine -p 'cd sub' 'rm x'").deleted,
+        ["/home/me/proj/x"]
+    );
+    // Hooks and the reference command.
+    assert_eq!(
+        phrases("hyperfine --setup 'mkdir -p out' --reference 'cp a b' -p 'rm -f c' 'cp a c'")
+            .len(),
+        5
+    );
+    // `-N`: split into words and run directly, the same words when no shell syntax.
+    assert_eq!(
+        phrases("hyperfine -N 'rm -rf out'")[1],
+        "delete out (with everything inside)"
+    );
+    alone("hyperfine -N 'rm $X'");
+    alone("hyperfine -N 'A=1 env'");
+    // Parameters stand in the text: it is not the command.
+    alone("hyperfine -L f a,b 'rm {f}'");
+    // Other shells.
+    alone("hyperfine -S fish 'rm x'");
+    assert_eq!(phrases("hyperfine -S bash 'rm x'")[1], "delete x");
+    alone("hyperfine \"$CMD\"");
+}
+

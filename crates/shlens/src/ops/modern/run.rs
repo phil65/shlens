@@ -7,7 +7,7 @@
 use super::super::may_split;
 use super::super::search::here_word;
 use super::super::{Cx, OpExt, list, op, q};
-use super::{clap, clap_with, env_set, files_or_here, has_placeholder, joined};
+use super::{Parsed, clap, clap_with, env_set, files_or_here, has_placeholder, joined};
 use crate::ir::{Category, Operation, Target, Word};
 
 // ------------------------------------------------------------------ hyperfine
@@ -28,11 +28,7 @@ pub(super) fn hyperfine(cx: &Cx) -> Option<Operation> {
     if let Some(o) = a.special("hyperfine") {
         return Some(o);
     }
-    if a.operands.is_empty()
-        || a.operands
-            .iter()
-            .any(|w| may_split(w) || has_placeholder(cx, w))
-    {
+    if a.operands.iter().any(|w| has_placeholder(cx, w)) || !hyperfine_ok(&a) {
         return None;
     }
     let commands = list(a.operands.iter().map(|w| q(&w.text)).collect());
@@ -109,11 +105,8 @@ pub(super) fn hyperfine(cx: &Cx) -> Option<Operation> {
     // Where the commands' output goes: `null`, `pipe`, `inherit`, or a path with a `/`.
     // `--output` too, once per command.
     for o in a.values("--output") {
-        match o.text.as_str() {
-            _ if o.dynamic => return None,
-            "null" | "pipe" | "inherit" => {}
-            t if t.contains('/') => outputs.push(cx.target(o)),
-            _ => return None,
+        if o.text.contains('/') {
+            outputs.push(cx.target(o));
         }
     }
     let inputs: Vec<Target> = a
@@ -498,4 +491,142 @@ pub(super) fn just(cx: &Cx) -> Option<Operation> {
     inputs.append(&mut o.inputs);
     o.inputs = inputs;
     Some(o)
+}
+
+// ------------------------------------------------------------------ what they run
+
+/// hyperfine's reading checked beyond the table: commands, none that the shell may
+/// split, `--output` values it takes (`null`, `pipe`, `inherit`, a path with a `/`).
+fn hyperfine_ok(a: &Parsed) -> bool {
+    !a.operands.is_empty()
+        && !a.operands.iter().any(|w| may_split(w))
+        && a.values("--output").iter().all(|o| {
+            !o.dynamic
+                && (matches!(o.text.as_str(), "null" | "pipe" | "inherit") || o.text.contains('/'))
+        })
+}
+
+/// How a tool runs a command it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunShell {
+    /// As code for a shell that reads it as bash does (`sh -c`, `bash -c`).
+    Shell,
+    /// Split into words and run directly (no expansion, no shell syntax).
+    Direct,
+}
+
+/// The shell a `--shell` / `-S` value names: one that reads code as bash does (`sh`,
+/// `bash`, `dash`, `zsh`, also as a path), `none` (no shell); `None` for any other.
+fn shell_named(w: &Word) -> Option<RunShell> {
+    if w.dynamic {
+        return None;
+    }
+    match w.text.rsplit('/').next()? {
+        "none" if !w.text.contains('/') => Some(RunShell::Direct),
+        "sh" | "bash" | "dash" | "zsh" => Some(RunShell::Shell),
+        _ => None,
+    }
+}
+
+/// What hyperfine runs, in order: `--setup`, `--reference`, the `--prepare` hooks, the
+/// commands, `--conclude`, `--cleanup`. Each is code for its own `sh -c` (checked:
+/// `echo $0` prints `sh`; a `cd` in `--prepare` doesn't reach the command), or with `-N` /
+/// `--shell=none` split into words and run directly. Parameters (`-L`, `-P`) are
+/// named so their `{name}` can be told.
+pub(crate) struct HyperfineRuns {
+    pub shell: RunShell,
+    pub codes: Vec<Word>,
+    pub parameters: Vec<String>,
+}
+
+pub(crate) fn hyperfine_runs(args: &[Word]) -> Option<HyperfineRuns> {
+    let a = clap(args, HYPERFINE)?;
+    if a.special("hyperfine").is_some() || !hyperfine_ok(&a) {
+        return None;
+    }
+    let shell = if a.has(&["-N"]) {
+        RunShell::Direct
+    } else {
+        match a.value("--shell") {
+            Some(sh) => shell_named(sh)?,
+            None => RunShell::Shell,
+        }
+    };
+    let mut codes: Vec<Word> = Vec::new();
+    for name in ["--setup", "--reference", "--prepare"] {
+        codes.extend(a.values(name).into_iter().cloned());
+    }
+    codes.extend(a.operands.iter().map(|w| (*w).clone()));
+    for name in ["--conclude", "--cleanup"] {
+        codes.extend(a.values(name).into_iter().cloned());
+    }
+    let mut parameters = Vec::new();
+    for p in a.values("--parameter-scan").chunks(3) {
+        parameters.extend(p.first().map(|w| w.text.clone()));
+    }
+    for p in a.values("--parameter-list").chunks(2) {
+        parameters.extend(p.first().map(|w| w.text.clone()));
+    }
+    Some(HyperfineRuns {
+        shell,
+        codes,
+        parameters,
+    })
+}
+
+/// The words of a command run without a shell (`hyperfine -N`: split as shell words,
+/// quotes taken away, nothing expanded), when a shell would read the same words:
+/// no expansion, operator, glob, comment, escape, reserved word or assignment. `None`
+/// otherwise (`rm $X` deletes a file named `$X` there). Each word gets the span of
+/// `code`.
+pub(crate) fn direct_words(code: &Word) -> Option<Vec<Word>> {
+    if code.dynamic {
+        return None;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    let mut quote: Option<char> = None;
+    for c in code.text.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), '$' | '`' | '\\' | '!') => return None,
+            (Some(_), c) => current.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                current.get_or_insert_default();
+            }
+            (None, ' ' | '\t') => words.extend(current.take()),
+            (None, c) if "$`\\;&|<>()*?[]{}~#!\n\r=".contains(c) => {
+                // `=` is only an assignment in the first word.
+                if c != '=' || words.is_empty() {
+                    return None;
+                }
+                current.get_or_insert_default().push(c);
+            }
+            (None, c) => current.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    words.extend(current.take());
+    const RESERVED: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until",
+        "do", "done", "in", "function", "time", "coproc",
+    ];
+    let first = words.first()?;
+    if first.is_empty() || RESERVED.contains(&first.as_str()) {
+        return None;
+    }
+    Some(
+        words
+            .into_iter()
+            .map(|text| Word {
+                text,
+                dynamic: false,
+                glob: false,
+                span: code.span,
+            })
+            .collect(),
+    )
 }
