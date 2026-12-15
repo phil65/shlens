@@ -2,9 +2,11 @@
 //! `npx`, `bunx`, `pnpm exec`, `poetry run`, …). They are unwrapped like `timeout` or
 //! `env`: the command they run is described as if it stood alone, with a note ("via uv").
 //!
-//! Each runner's own options are skipped with their values (the lists follow the tools'
-//! `--help`). A runner with nothing to run, or a form that runs a shell string
-//! (`npx -c '…'`), is not unwrapped.
+//! Each runner's own options are read with their values from tables that follow the
+//! tools' `--help` (uv's, hidden options included, each tried with uv 0.13.15). An option
+//! not in a table, a missing value or a value the shell may split leaves the runner in
+//! place (the command is unknown). A runner with nothing to run, or a form that runs a
+//! shell string (`npx -c '…'`), is not unwrapped.
 
 use crate::ir::Word;
 use crate::ops::{list, q};
@@ -31,7 +33,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
         "uvx" => uv_tool_run(args, Scan::default(), 0),
         "npx" => npm_exec(args, Scan::default(), 0, "npx"),
         "npm" => {
-            let global = scan(args, 0, NPM_VALUE);
+            let global = scan(args, 0, &NPM)?;
             match word(args, global.end)? {
                 "exec" | "x" if !global.dashdash => {
                     let start = global.end + 1;
@@ -42,7 +44,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
         }
         "bunx" => bunx(args, Scan::default(), 0),
         "bun" => {
-            let global = scan(args, 0, BUN_VALUE);
+            let global = scan(args, 0, &BUN)?;
             if global.has(&["-e", "--eval", "-p", "--print"]) || global.dashdash {
                 return None;
             }
@@ -56,10 +58,10 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
         }
         "pnpm" => pnpm(args),
         "yarn" => {
-            let global = scan(args, 0, YARN_VALUE);
+            let global = scan(args, 0, &YARN)?;
             match word(args, global.end)? {
                 "exec" | "dlx" if !global.dashdash => {
-                    let own = scan(args, global.end + 1, YARN_VALUE);
+                    let own = scan(args, global.end + 1, &YARN)?;
                     let opts = global.merge(own);
                     Some(finish(args, &opts, &[])?.note(
                         "yarn",
@@ -75,16 +77,16 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             if word(args, 0)? != "run" {
                 return None;
             }
-            let own = scan(args, 1, PIPX_RUN_VALUE);
+            let own = scan(args, 1, &PIPX_RUN)?;
             let with = with_parts(&own, &["--python"], &["--with"]);
             Some(finish(args, &own, &[])?.note("pipx", own.values(&["--spec"]), with, None))
         }
         "poetry" => {
-            let global = scan(args, 0, POETRY_VALUE);
+            let global = scan(args, 0, &POETRY)?;
             if global.dashdash || word(args, global.end)? != "run" {
                 return None;
             }
-            let own = scan(args, global.end + 1, POETRY_VALUE);
+            let own = scan(args, global.end + 1, &POETRY)?;
             let opts = global.merge(own);
             let dir = opts.value(&["-C", "--directory"]);
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
@@ -92,11 +94,11 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
         "hatch" => hatch(args),
         "mise" => mise(args),
         "bundle" | "bundler" => {
-            let global = scan(args, 0, &[]);
+            let global = scan(args, 0, &NONE)?;
             if global.dashdash || word(args, global.end)? != "exec" {
                 return None;
             }
-            let own = scan(args, global.end + 1, &["--gemfile"]);
+            let own = scan(args, global.end + 1, &BUNDLE_EXEC)?;
             let opts = global.merge(own);
             Some(finish(args, &opts, &[])?.note("bundler", Vec::new(), Vec::new(), None))
         }
@@ -143,13 +145,13 @@ pub(crate) fn is_runner(name: &str) -> bool {
 
 /// `uv [global options] run …` and `uv [global options] tool run …`.
 fn uv(args: &[Word], stdin_text: bool) -> Option<Runner> {
-    let global = scan(args, 0, UV_GLOBAL_VALUE);
+    let global = scan(args, 0, &UV_GLOBAL)?;
     if global.dashdash {
         return None;
     }
     match word(args, global.end)? {
         "run" => {
-            let own = scan(args, global.end + 1, UV_RUN_VALUE);
+            let own = scan(args, global.end + 1, &UV_RUN)?;
             let opts = global.merge(own);
             let with = with_parts(&opts, &["-p", "--python"], &["-w", "--with"]);
             let dir = opts.value(&["--directory"]);
@@ -188,7 +190,7 @@ fn uv(args: &[Word], stdin_text: bool) -> Option<Runner> {
 
 /// `uvx …` and `uv tool run …`, whose options start at `start`.
 fn uv_tool_run(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
-    let opts = global.merge(scan(args, start, UV_TOOL_RUN_VALUE));
+    let opts = global.merge(scan(args, start, &UV_TOOL_RUN)?);
     let with = with_parts(&opts, &["-p", "--python"], &["-w", "--with"]);
     let dir = opts.value(&["--directory"]);
     Some(finish(args, &opts, &[])?.note("uvx", opts.values(&["--from"]), with, dir))
@@ -196,7 +198,7 @@ fn uv_tool_run(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
 
 /// `npx …`, `npm exec …`: options from `start`.
 fn npm_exec(args: &[Word], global: Scan, start: usize, via: &str) -> Option<Runner> {
-    let opts = global.merge(scan(args, start, NPM_VALUE));
+    let opts = global.merge(scan(args, start, &NPM)?);
     // `-c '<cmd>'` runs a shell string.
     if opts.has(&["-c", "--call"]) {
         return None;
@@ -206,18 +208,18 @@ fn npm_exec(args: &[Word], global: Scan, start: usize, via: &str) -> Option<Runn
 
 /// `bunx …`, `bun x …`: options from `start`.
 fn bunx(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
-    let opts = global.merge(scan(args, start, BUNX_VALUE));
+    let opts = global.merge(scan(args, start, &BUNX)?);
     let dir = opts.value(&["--cwd"]);
     Some(finish(args, &opts, &[])?.note("bunx", opts.values(&["-p", "--package"]), Vec::new(), dir))
 }
 
 /// `pnpm [options] exec …`, `pnpm [options] dlx …`.
 fn pnpm(args: &[Word]) -> Option<Runner> {
-    let global = scan(args, 0, PNPM_VALUE);
+    let global = scan(args, 0, &PNPM)?;
     if global.dashdash || !matches!(word(args, global.end)?, "exec" | "dlx") {
         return None;
     }
-    let own = scan(args, global.end + 1, PNPM_VALUE);
+    let own = scan(args, global.end + 1, &PNPM)?;
     let opts = global.merge(own);
     // `-c`: the command is a shell string.
     if opts.has(&["-c", "--shell-mode"]) {
@@ -229,7 +231,7 @@ fn pnpm(args: &[Word]) -> Option<Runner> {
 
 /// `hatch [options] run [+/-selectors] CMD`; `env:script` names a script, not a command.
 fn hatch(args: &[Word]) -> Option<Runner> {
-    let global = scan(args, 0, HATCH_VALUE);
+    let global = scan(args, 0, &HATCH)?;
     if global.dashdash || word(args, global.end)? != "run" {
         return None;
     }
@@ -254,7 +256,7 @@ fn hatch(args: &[Word]) -> Option<Runner> {
 
 /// `mise [options] exec|x [options] [TOOL@VERSION]… -- CMD`: the command follows `--`.
 fn mise(args: &[Word]) -> Option<Runner> {
-    let global = scan(args, 0, MISE_VALUE);
+    let global = scan(args, 0, &MISE)?;
     if global.dashdash || !matches!(word(args, global.end)?, "exec" | "x") {
         return None;
     }
@@ -270,7 +272,7 @@ fn mise(args: &[Word]) -> Option<Runner> {
     let mut i = 0;
     while let Some(w) = own.get(i) {
         if w.text.starts_with('-') {
-            i = option(own, i, MISE_VALUE, &mut opts.opts);
+            i = option(own, i, &MISE, &mut opts.opts)?;
         } else {
             tools.push(q(&w.text));
             i += 1;
@@ -395,10 +397,19 @@ impl Scan {
     }
 }
 
-/// Reads options from `args[start..]` up to the first operand (or past `--`). `value`
-/// lists the options that take a value (`-p`, `--python`): the next word, attached to a
-/// short option (`-p3.14`) or after `=` (`--python=3.14`).
-fn scan(args: &[Word], start: usize, value: &[&str]) -> Scan {
+/// The options of a runner: those that take a value (the next word, attached to a short
+/// option (`-p3.14`) or after `=` (`--python=3.14`)), switches, and options whose value
+/// is only attached (`bun --config=x`).
+pub(crate) struct Options {
+    pub value: &'static [&'static str],
+    pub switch: &'static [&'static str],
+    pub attached: &'static [&'static str],
+}
+
+/// Reads options from `args[start..]` up to the first operand (or past `--`); `None` for
+/// an option not in `known`, a value given to a switch, a missing value, an option word
+/// only known at runtime or a value the shell may split (the runner is not unwrapped).
+fn scan(args: &[Word], start: usize, known: &Options) -> Option<Scan> {
     let mut out = Scan {
         end: start,
         ..Scan::default()
@@ -414,172 +425,361 @@ fn scan(args: &[Word], start: usize, value: &[&str]) -> Scan {
         if t == "-" || !t.starts_with('-') {
             break;
         }
-        i = option(args, i, value, &mut out.opts);
+        i = option(args, i, known, &mut out.opts)?;
     }
     out.end = i.min(args.len());
-    out
+    Some(out)
 }
 
 /// Reads the option `args[i]` (a word starting with `-`) with its value into `opts`;
-/// returns the index after it.
+/// returns the index after it (`None` as for [`scan`]).
 fn option(
     args: &[Word],
     i: usize,
-    value: &[&str],
+    known: &Options,
     opts: &mut Vec<(String, Option<String>)>,
-) -> usize {
-    let Some(t) = word(args, i) else {
-        return i + 1;
-    };
+) -> Option<usize> {
+    let w = args.get(i)?;
+    if w.dynamic || w.glob {
+        return None;
+    }
+    let t = w.text.as_str();
     let mut next = i + 1;
+    let value_word = |at: usize| args.get(at).filter(|v| !v.glob).map(|v| v.text.clone());
     if t.starts_with("--") {
-        if let Some((k, v)) = t.split_once('=') {
-            opts.push((k.to_string(), Some(v.to_string())));
-        } else if value.contains(&t) {
-            opts.push((t.to_string(), word(args, next).map(str::to_string)));
-            next += 1;
+        let (k, v) = match t.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (t, None),
+        };
+        if known.value.contains(&k) {
+            let v = match v {
+                Some(v) => v.to_string(),
+                None => {
+                    next += 1;
+                    value_word(i + 1)?
+                }
+            };
+            opts.push((k.to_string(), Some(v)));
+        } else if known.attached.contains(&k) || (v.is_none() && known.switch.contains(&k)) {
+            opts.push((k.to_string(), v.map(str::to_string)));
         } else {
-            opts.push((t.to_string(), None));
+            return None;
         }
-        return next;
+        return Some(next);
     }
     let cluster = t.get(1..).unwrap_or("");
     for (pos, c) in cluster.char_indices() {
         let flag = format!("-{c}");
-        if !value.contains(&flag.as_str()) {
+        if !known.value.contains(&flag.as_str()) {
+            if !known.switch.contains(&flag.as_str()) {
+                return None;
+            }
             opts.push((flag, None));
             continue;
         }
         let rest = cluster.get(pos + c.len_utf8()..).unwrap_or("");
         let v = if rest.is_empty() {
             next += 1;
-            word(args, next - 1).map(str::to_string)
+            value_word(i + 1)?
         } else {
-            Some(rest.strip_prefix('=').unwrap_or(rest).to_string())
+            rest.strip_prefix('=').unwrap_or(rest).to_string()
         };
-        opts.push((flag, v));
+        opts.push((flag, Some(v)));
         break;
     }
-    next
+    Some(next)
 }
 
-/// Global options of `uv` (also accepted after the subcommand).
+/// Global options of `uv` with a value (also accepted after the subcommand; uv 0.13.15,
+/// hidden ones included: each tried with `uv OPT run --help`).
 pub(crate) const UV_GLOBAL_VALUE: &[&str] = &[
+    "--allow-insecure-host",
     "--cache-dir",
     "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
     "--config-file",
+    "--directory",
+    "--preview-feature",
+    "--preview-features",
+    "--project",
+    "--python-fetch",
+    "--python-preference",
+    "--trusted-host",
 ];
 
-/// Options with a value of `uv run` (`uv run --help`, uv 0.13).
+/// Global switches of `uv`.
+pub(crate) const UV_GLOBAL_SWITCH: &[&str] = &[
+    "--allow-python-downloads",
+    "--isolated",
+    "--managed-python",
+    "--native-tls",
+    "--no-cache",
+    "--no-color",
+    "--no-config",
+    "--no-installer-metadata",
+    "--no-managed-python",
+    "--no-offline",
+    "--no-preview",
+    "--no-progress",
+    "--no-python-downloads",
+    "--offline",
+    "--preview",
+    "--quiet",
+    "--system-certs",
+    "--verbose",
+    "-n",
+    "-q",
+    "-v",
+];
+
+/// Options of `uv run` with a value (each tried with `uv run OPT --help`).
 pub(crate) const UV_RUN_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--default-index",
+    "--directory",
+    "--env-file",
+    "--exclude-newer",
+    "--exclude-newer-package",
     "--extra",
-    "--no-extra",
+    "--extra-index-url",
+    "--find-links",
+    "--fork-strategy",
     "--group",
-    "--no-group",
-    "--only-group",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--max-recursion-depth",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
     "--no-editable-package",
-    "--env-file",
-    "-w",
-    "--with",
-    "--with-editable",
-    "--with-requirements",
+    "--no-extra",
+    "--no-group",
+    "--no-sources-package",
+    "--only-group",
     "--package",
-    "--python-platform",
-    "--index",
-    "--default-index",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--index-strategy",
-    "--keyring-provider",
-    "-P",
-    "--upgrade-package",
-    "--upgrade-group",
-    "--resolution",
     "--prerelease",
     "--prerelease-package",
-    "--fork-strategy",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--no-sources-package",
-    "--reinstall-package",
-    "--link-mode",
-    "-C",
-    "--config-setting",
-    "--config-settings-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-binary-package",
-    "--cache-dir",
-    "--refresh-package",
-    "-p",
-    "--python",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
+    "--preview-feature",
+    "--preview-features",
     "--project",
-    "--config-file",
-];
-
-/// Options with a value of `uvx` / `uv tool run` (`uvx --help`, uv 0.13).
-pub(crate) const UV_TOOL_RUN_VALUE: &[&str] = &[
-    "--from",
-    "-w",
+    "--python",
+    "--python-fetch",
+    "--python-platform",
+    "--python-preference",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--trusted-host",
+    "--upgrade-group",
+    "--upgrade-package",
     "--with",
     "--with-editable",
     "--with-requirements",
-    "-c",
-    "--constraints",
-    "-b",
-    "--build-constraints",
-    "--overrides",
-    "--env-file",
-    "--python-platform",
-    "--torch-backend",
-    "--index",
-    "--default-index",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--index-strategy",
-    "--keyring-provider",
-    "-P",
-    "--upgrade-package",
-    "--upgrade-group",
-    "--resolution",
-    "--prerelease",
-    "--prerelease-package",
-    "--fork-strategy",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--no-sources-package",
-    "--reinstall-package",
-    "--link-mode",
     "-C",
-    "--config-setting",
-    "--config-settings-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-binary-package",
-    "--cache-dir",
-    "--refresh-package",
+    "-P",
+    "-f",
+    "-i",
     "-p",
-    "--python",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
-    "--config-file",
+    "-w",
 ];
 
-/// `npx` / `npm exec` (`npm exec --help`) and npm's common config options with a value.
+/// Switches of `uv run`.
+pub(crate) const UV_RUN_SWITCH: &[&str] = &[
+    "--active",
+    "--all-extras",
+    "--all-groups",
+    "--all-packages",
+    "--allow-python-downloads",
+    "--build",
+    "--compile-bytecode",
+    "--dev",
+    "--editable",
+    "--exact",
+    "--frozen",
+    "--gui-script",
+    "--inexact",
+    "--isolated",
+    "--locked",
+    "--managed-python",
+    "--module",
+    "--native-tls",
+    "--no-active",
+    "--no-all-extras",
+    "--no-binary",
+    "--no-build",
+    "--no-build-isolation",
+    "--no-cache",
+    "--no-color",
+    "--no-config",
+    "--no-default-groups",
+    "--no-dev",
+    "--no-editable",
+    "--no-env-file",
+    "--no-exact",
+    "--no-frozen",
+    "--no-index",
+    "--no-installer-metadata",
+    "--no-locked",
+    "--no-managed-python",
+    "--no-offline",
+    "--no-preview",
+    "--no-progress",
+    "--no-project",
+    "--no-python-downloads",
+    "--no-require-build-hashes",
+    "--no-sources",
+    "--no-sync",
+    "--no_workspace",
+    "--offline",
+    "--only-dev",
+    "--preview",
+    "--quiet",
+    "--refresh",
+    "--reinstall",
+    "--require-build-hashes",
+    "--script",
+    "--show-resolution",
+    "--system-certs",
+    "--upgrade",
+    "--verbose",
+    "-U",
+    "-m",
+    "-n",
+    "-q",
+    "-s",
+    "-v",
+];
+
+/// Options of `uvx` / `uv tool run` with a value (each tried with `uvx OPT --help`).
+pub(crate) const UV_TOOL_RUN_VALUE: &[&str] = &[
+    "--allow-insecure-host",
+    "--build-constraint",
+    "--build-constraints",
+    "--cache-dir",
+    "--color",
+    "--config-file",
+    "--config-setting",
+    "--config-settings-package",
+    "--constraint",
+    "--constraints",
+    "--default-index",
+    "--directory",
+    "--env-file",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--extra-index-url",
+    "--find-links",
+    "--fork-strategy",
+    "--from",
+    "--index",
+    "--index-strategy",
+    "--index-url",
+    "--keyring-provider",
+    "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-sources-package",
+    "--override",
+    "--overrides",
+    "--prerelease",
+    "--prerelease-package",
+    "--preview-feature",
+    "--preview-features",
+    "--project",
+    "--python",
+    "--python-fetch",
+    "--python-platform",
+    "--python-preference",
+    "--refresh-package",
+    "--reinstall-package",
+    "--resolution",
+    "--torch-backend",
+    "--trusted-host",
+    "--upgrade-group",
+    "--upgrade-package",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "-C",
+    "-P",
+    "-b",
+    "-c",
+    "-f",
+    "-i",
+    "-p",
+    "-w",
+];
+
+/// Switches of `uvx` / `uv tool run`.
+pub(crate) const UV_TOOL_RUN_SWITCH: &[&str] = &[
+    "--allow-python-downloads",
+    "--build",
+    "--compile-bytecode",
+    "--isolated",
+    "--lfs",
+    "--managed-python",
+    "--native-tls",
+    "--no-binary",
+    "--no-build",
+    "--no-build-isolation",
+    "--no-cache",
+    "--no-color",
+    "--no-config",
+    "--no-env-file",
+    "--no-index",
+    "--no-installer-metadata",
+    "--no-managed-python",
+    "--no-offline",
+    "--no-preview",
+    "--no-progress",
+    "--no-python-downloads",
+    "--no-require-build-hashes",
+    "--no-sources",
+    "--offline",
+    "--preview",
+    "--quiet",
+    "--refresh",
+    "--reinstall",
+    "--require-build-hashes",
+    "--show-resolution",
+    "--system-certs",
+    "--upgrade",
+    "--verbose",
+    "-U",
+    "-n",
+    "-q",
+    "-v",
+];
+
+/// `uv` before its subcommand.
+const UV_GLOBAL: Options = Options {
+    value: UV_GLOBAL_VALUE,
+    switch: UV_GLOBAL_SWITCH,
+    attached: &[],
+};
+
+const UV_RUN: Options = Options {
+    value: UV_RUN_VALUE,
+    switch: UV_RUN_SWITCH,
+    attached: &[],
+};
+
+const UV_TOOL_RUN: Options = Options {
+    value: UV_TOOL_RUN_VALUE,
+    switch: UV_TOOL_RUN_SWITCH,
+    attached: &[],
+};
+
+/// `npx` / `npm exec` (`npm exec --help`, npm 11) and npm's common config options with a
+/// value; npm reads any other `--key` as a config option of a type shlens doesn't know.
 pub(crate) const NPM_VALUE: &[&str] = &[
     "-p",
     "--package",
@@ -594,17 +794,52 @@ pub(crate) const NPM_VALUE: &[&str] = &[
     "--loglevel",
 ];
 
+/// Switches of `npm exec` and npm's common boolean config options.
+const NPM: Options = Options {
+    value: NPM_VALUE,
+    switch: &[
+        "-y",
+        "--yes",
+        "--no",
+        // npm 7+ reads it as `--no`.
+        "--no-install",
+        "--workspaces",
+        "--include-workspace-root",
+        "-q",
+        "--quiet",
+        "-s",
+        "--silent",
+        "--prefer-offline",
+        "--prefer-online",
+        "--offline",
+        "--ignore-scripts",
+        "--legacy-peer-deps",
+    ],
+    attached: &[],
+};
+
 /// `bunx --help` (bun 1.4).
-const BUNX_VALUE: &[&str] = &[
-    "-p",
-    "--package",
-    "--cwd",
-    "--env-file",
-    "--minimum-release-age",
-    "--registry",
-    "--ca",
-    "--cafile",
-];
+const BUNX: Options = Options {
+    value: &[
+        "-p",
+        "--package",
+        "--cwd",
+        "--env-file",
+        "--minimum-release-age",
+        "--registry",
+        "--ca",
+        "--cafile",
+    ],
+    switch: &[
+        "--bun",
+        "--no-install",
+        "--trust",
+        "--ignore-scripts",
+        "--verbose",
+        "--silent",
+    ],
+    attached: &[],
+};
 
 /// Options of `bun` itself with a value (`bun --help`, bun 1.4), before `x`. `-c` /
 /// `--config`, `--shell`, `--inspect` and `--sourcemap` take their value only attached
@@ -638,6 +873,58 @@ pub(crate) const BUN_VALUE: &[&str] = &[
     "--print",
 ];
 
+/// `bun` before `x`: the value options above, the switches of `bun --help`, the options
+/// whose value is only attached.
+const BUN: Options = Options {
+    value: BUN_VALUE,
+    switch: &[
+        "--silent",
+        "-b",
+        "--bun",
+        "--no-orphans",
+        "--workspaces",
+        "--parallel",
+        "--sequential",
+        "--no-exit-on-error",
+        "--watch",
+        "--hot",
+        "--no-clear-screen",
+        "--check",
+        "--smol",
+        "--interactive",
+        "--if-present",
+        "--no-install",
+        "-i",
+        "--prefer-offline",
+        "--prefer-latest",
+        "--expose-gc",
+        "--no-deprecation",
+        "--throw-deprecation",
+        "--no-warnings",
+        "--trace-warnings",
+        "--trace-deprecation",
+        "--pending-deprecation",
+        "--zero-fill-buffers",
+        "--use-system-ca",
+        "--use-openssl-ca",
+        "--use-bundled-ca",
+        "--no-addons",
+        "--preserve-symlinks",
+        "--preserve-symlinks-main",
+        "--no-macros",
+        "--no-env-file",
+    ],
+    attached: &[
+        "-c",
+        "--config",
+        "--shell",
+        "--inspect",
+        "--inspect-wait",
+        "--inspect-brk",
+        "--sourcemap",
+    ],
+};
+
 /// `pnpm help exec`, `pnpm help dlx` (pnpm 10).
 pub(crate) const PNPM_VALUE: &[&str] = &[
     "-C",
@@ -653,42 +940,172 @@ pub(crate) const PNPM_VALUE: &[&str] = &[
     "--allow-build",
 ];
 
-pub(crate) const YARN_VALUE: &[&str] = &["--cwd", "-p", "--package"];
+const PNPM: Options = Options {
+    value: PNPM_VALUE,
+    switch: &[
+        "-r",
+        "--recursive",
+        "--parallel",
+        "--no-bail",
+        "--bail",
+        "--stream",
+        "--report-summary",
+        "--reporter-hide-prefix",
+        "--no-reporter-hide-prefix",
+        "-w",
+        "--workspace-root",
+        "-s",
+        "--silent",
+        "-c",
+        "--shell-mode",
+    ],
+    attached: &[],
+};
 
-/// `pipx run --help`.
-const PIPX_RUN_VALUE: &[&str] = &[
-    "--python-args",
-    "--with",
-    "--spec",
-    "--python",
-    "--fetch-python",
-    "-i",
-    "--index-url",
-    "--pip-args",
-    "--cooldown",
-    "--backend",
-];
-
-const POETRY_VALUE: &[&str] = &["-C", "--directory", "-P", "--project"];
-
-/// `hatch --help`.
-const HATCH_VALUE: &[&str] = &[
-    "-e",
-    "--env",
+/// yarn 1 (`yarn exec --help`) and `-q` of yarn 2 (`yarn dlx -q`).
+pub(crate) const YARN_VALUE: &[&str] = &[
+    "--cwd",
     "-p",
-    "--project",
-    "--data-dir",
-    "--cache-dir",
-    "--config",
+    "--package",
+    "--use-yarnrc",
+    "--link-folder",
+    "--global-folder",
+    "--modules-folder",
+    "--preferred-cache-folder",
+    "--cache-folder",
+    "--mutex",
+    "--proxy",
+    "--https-proxy",
+    "--registry",
+    "--network-concurrency",
+    "--network-timeout",
+    "--otp",
 ];
 
-const MISE_VALUE: &[&str] = &[
-    "-C",
-    "--cd",
-    "-E",
-    "--env",
-    "-j",
-    "--jobs",
-    "-c",
-    "--command",
-];
+const YARN: Options = Options {
+    value: YARN_VALUE,
+    switch: &[
+        "-q",
+        "--quiet",
+        "--no-default-rc",
+        "--verbose",
+        "--offline",
+        "--prefer-offline",
+        "--ignore-scripts",
+        "--ignore-platform",
+        "--ignore-engines",
+        "--ignore-optional",
+        "--json",
+        "-s",
+        "--silent",
+        "--no-progress",
+        "--non-interactive",
+        "--no-node-version-check",
+    ],
+    attached: &[],
+};
+
+/// `pipx run --help` (pipx 1.21).
+const PIPX_RUN: Options = Options {
+    value: &[
+        "--python-args",
+        "--with",
+        "--spec",
+        "--python",
+        "--fetch-python",
+        "-i",
+        "--index-url",
+        "--pip-args",
+        "--cooldown",
+        "--backend",
+    ],
+    switch: &[
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "--skip-maintenance",
+        "--global",
+        "--no-cache",
+        "--refresh",
+        "--no-path-check",
+        "--path",
+        "--pypackages",
+        "--fetch-missing-python",
+        "--system-site-packages",
+        "-e",
+        "--editable",
+    ],
+    attached: &[],
+};
+
+/// poetry (not installed here: its documented global options).
+const POETRY: Options = Options {
+    value: &["-C", "--directory", "-P", "--project"],
+    switch: &[
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-n",
+        "--no-interaction",
+        "--ansi",
+        "--no-ansi",
+        "--no-plugins",
+        "--no-cache",
+    ],
+    attached: &[],
+};
+
+/// `hatch --help` (hatch 1.18).
+const HATCH: Options = Options {
+    value: &[
+        "-e",
+        "--env",
+        "-p",
+        "--project",
+        "--data-dir",
+        "--cache-dir",
+        "--config",
+    ],
+    switch: &[
+        "-v",
+        "--verbose",
+        "-q",
+        "--quiet",
+        "--color",
+        "--no-color",
+        "--interactive",
+        "--no-interactive",
+    ],
+    attached: &[],
+};
+
+/// mise (not installed here): only the options with a value it documents.
+const MISE: Options = Options {
+    value: &[
+        "-C",
+        "--cd",
+        "-E",
+        "--env",
+        "-j",
+        "--jobs",
+        "-c",
+        "--command",
+    ],
+    switch: &[],
+    attached: &[],
+};
+
+/// `bundle exec --gemfile FILE` (bundler is not installed here: nothing else is read).
+const BUNDLE_EXEC: Options = Options {
+    value: &["--gemfile"],
+    switch: &[],
+    attached: &[],
+};
+
+const NONE: Options = Options {
+    value: &[],
+    switch: &[],
+    attached: &[],
+};

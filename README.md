@@ -244,7 +244,8 @@ options are read as the tools read them: one they don't know leaves the command 
 (see [Operations](https://phil65.github.io/shlens/operations/#wrappers)).
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
 `dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --` and
-`bundle exec` ("search src for `foo`, via uv"). Their own options are skipped,
+`bundle exec` ("search src for `foo`, via uv"). Their own options are read (one they
+don't have leaves the command unknown),
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python
 version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").

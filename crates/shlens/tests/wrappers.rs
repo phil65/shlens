@@ -1109,3 +1109,43 @@ fn su_and_script_run_shell_code() {
         stays_unknown(cmd);
     }
 }
+
+#[test]
+fn runner_options_they_dont_know_leave_the_command_unknown() {
+    for cmd in [
+        "uv run --bogus mytool a",
+        "uv run --no-sync=1 mytool a",
+        "uv run --show-settings mytool a",
+        "uv --frozen run mytool a",
+        "uv run -x mytool a",
+        "uvx --bogus mytool a",
+        "uvx --help mytool",
+        "uv tool run --version mytool",
+        "npx --bogus mytool a",
+        "npm exec --foo bar mytool",
+        "bunx --bogus mytool a",
+        "pnpm --bogus exec mytool",
+        "pipx run --bogus mytool",
+        "poetry run --bogus mytool",
+        "hatch --bogus run mytool",
+        "mise exec --bogus -- mytool",
+        "bundle exec --bogus mytool",
+        // A value the shell may split: the second wheel would be the command.
+        "uv run --with ../w/*.whl pytest",
+        "uv run -w *.whl pytest",
+    ] {
+        let flow = shlens::parse(cmd);
+        let step = &flow.steps()[0];
+        assert!(step.wrappers.is_empty(), "{cmd}: {:?}", step.wrappers);
+        assert!(step.op.is_none(), "{cmd}: {}", step.phrase);
+    }
+    // Hidden options uv takes.
+    for cmd in [
+        "uv run --preview mytool a",
+        "uv run --native-tls mytool a",
+        "uv --preview run mytool a",
+        "uvx --native-tls mytool a",
+    ] {
+        assert_eq!(argv(cmd), ["mytool", "a"], "{cmd}");
+    }
+}
