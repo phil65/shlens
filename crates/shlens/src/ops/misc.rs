@@ -477,7 +477,7 @@ fn language(name: &str) -> &'static str {
     }
 }
 
-fn run_code(cx: &Cx) -> Operation {
+pub(super) fn run_code(cx: &Cx) -> Operation {
     let lang = language(cx.name);
     let lang_id = lang.to_lowercase();
     if let Some(e) = &cx.cmd.embedded {

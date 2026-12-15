@@ -22,7 +22,7 @@ fn sudo_is_part_of_the_phrase() {
 fn a_time_limit_is_part_of_the_phrase() {
     assert_eq!(
         phrase("timeout 30 pytest -q"),
-        "run `pytest -q`, for at most 30 seconds"
+        "run the tests, for at most 30 seconds"
     );
     assert_eq!(
         phrase("timeout -k 5 2m make > build.log"),
@@ -61,7 +61,7 @@ fn wrappers_without_a_note() {
     assert_eq!(phrase("command grep -rn foo src"), "search src for `foo`");
     assert_eq!(phrase("env FOO=1 make"), "run `make`");
     assert_eq!(phrase("builtin cd src"), "go to src");
-    assert_eq!(shlens::parse("timeout 30 pytest -q").summary(), "pytest");
+    assert_eq!(shlens::parse("timeout 30 pytest -q").summary(), "run tests");
 }
 
 #[test]

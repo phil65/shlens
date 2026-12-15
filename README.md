@@ -142,9 +142,15 @@ details    per-category fields: pattern, replacement, query, language, …
 
 Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bash)
 (grep, rg, sed, awk, jq, yq, xan, sqlite3, find, xargs, tar, curl, python3, …), plus shell
-builtins (cd, export, test / `[ ]`, read, …). Wrappers like `xargs`, `timeout`, `env`,
-`sudo` and `time` are unwrapped and described by the command they run; one that changes
-how it runs adds a note (`sudo rm -rf x`: "delete x (with everything inside), as root").
+builtins (cd, export, test / `[ ]`, read, …), and the common dev tools: test runners
+(pytest, vitest, jest, `bun test`, Playwright, `cargo test`), linters and formatters (ruff,
+oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
+tsc), cargo, package managers (uv, npm, pnpm, yarn, bun) and task runners (duty, prek /
+pre-commit) ("lint and fix src with ruff", "run `test_login` in tests/test_api.py").
+
+Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
+the command they run; one that changes how it runs adds a note (`sudo rm -rf x`: "delete x
+(with everything inside), as root").
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
 `dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --` and
 `bundle exec` ("search src for `foo`, via uv"). Their own options are skipped,

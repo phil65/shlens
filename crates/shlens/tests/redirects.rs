@@ -56,7 +56,7 @@ fn errors_sent_to_a_file() {
     assert_eq!(
         phrases(&flow.source),
         [
-            "run `pytest -q`, errors to err.log",
+            "run the tests, errors to err.log",
             "search src for `foo`, save to out.txt, errors to warn.txt"
         ]
     );
@@ -79,7 +79,7 @@ fn an_unknown_command_without_a_file_has_no_operation() {
     for cmd in [
         "docker ps",
         "docker ps > /dev/null 2>&1",
-        "cargo build 2>/dev/null",
+        "docker build . 2>/dev/null",
         "make >&2",
         "make > /dev/stderr",
     ] {

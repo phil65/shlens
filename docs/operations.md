@@ -15,6 +15,24 @@ Some operations have `details`, told apart by `details.kind`:
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh |
 | `fetch` | `url`, `method` | curl, wget |
 
+## Dev tools
+
+| Tool | Category | Phrase |
+|---|---|---|
+| pytest, vitest, jest, `bun test`, `playwright test`, `cargo test` | `run_code` | "run the tests in tests/unit matching `login`", "run `test_login` in tests/test_api.py" (pytest paths are inputs) |
+| ruff, oxlint, eslint, `biome lint`, `cargo clippy`, `next lint` | `other`; `edit` with `--fix` | "lint src with ruff", "lint and fix src with oxlint" (the paths are inputs, and outputs when fixed) |
+| `ruff format`, oxfmt, `prettier --write`, `biome format --write`, `cargo fmt` | `edit`; `other` with `--check` | "format src with ruff", "check the formatting of src with oxfmt" |
+| `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
+| `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` | `other`, `run_code`, `edit`, `fetch` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
+| `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
+| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch` | "install `zod` as a dev dependency", "look up `zod` in the npm registry" |
+| `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
+| duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
+
+Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
+note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is
+ignored.
+
 ## Inputs and outputs
 
 Each entry of `inputs` and `outputs` has a `kind`:

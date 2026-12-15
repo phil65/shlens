@@ -1,5 +1,6 @@
 //! The operation registry: what a known command does, in plain terms.
 
+mod dev;
 mod files;
 mod git;
 mod misc;
@@ -78,13 +79,16 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         );
         return Some(op(Category::Navigate, &phrase, &phrase));
     };
-    let name = base_name(&first.text);
+    let name = program_name(cmd, &first.text);
     let cx = Cx {
         cmd,
         io,
         name,
         args: &cmd.argv[1..],
     };
+    if let Some(o) = dev::describe(&cx) {
+        return Some(o);
+    }
     text::describe(&cx)
         .or_else(|| files::describe(&cx))
         .or_else(|| misc::describe(&cx))
@@ -182,6 +186,23 @@ pub(crate) fn unknown_short(argv: &[&str]) -> String {
         }
         [name, ..] => (*name).to_string(),
         [] => String::new(),
+    }
+}
+
+/// The name a command is known by: `tsc` for `./node_modules/.bin/tsc`, and behind a
+/// runner without the version (`oxlint@latest`, `pyright@1.1`).
+fn program_name<'a>(cmd: &Command, text: &'a str) -> &'a str {
+    let name = base_name(text);
+    if !cmd
+        .wrappers
+        .iter()
+        .any(|w| crate::runner::is_runner(&w.name))
+    {
+        return name;
+    }
+    match name.char_indices().find(|&(i, c)| c == '@' && i > 0) {
+        Some((i, _)) => name.get(..i).unwrap_or(name),
+        None => name,
     }
 }
 

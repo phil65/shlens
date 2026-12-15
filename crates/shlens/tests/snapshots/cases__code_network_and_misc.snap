@@ -145,8 +145,8 @@ $ test -z "$VAR" && echo empty
 
 $ git status --short && cargo build --release
 ① show the working tree status (short)
-② then run `cargo build --release`
-  summary: git status, cargo build
+② then build the project in release mode
+  summary: git status, build
 
 $ grep "foo
 ① search stdin

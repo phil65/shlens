@@ -104,6 +104,26 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
     }
 }
 
+/// Whether a wrapper of this name is a runner (`uv` of `uv run`, `bun` of `bun x`, …).
+pub(crate) fn is_runner(name: &str) -> bool {
+    matches!(
+        name,
+        "uv" | "uvx"
+            | "npx"
+            | "npm"
+            | "bunx"
+            | "bun"
+            | "pnpm"
+            | "yarn"
+            | "pipx"
+            | "poetry"
+            | "hatch"
+            | "mise"
+            | "bundle"
+            | "bundler"
+    )
+}
+
 /// `uv [global options] run …` and `uv [global options] tool run …`.
 fn uv(args: &[Word], stdin_text: bool) -> Option<Runner> {
     let global = scan(args, 0, UV_GLOBAL_VALUE);
@@ -422,7 +442,7 @@ fn scan(args: &[Word], start: usize, value: &[&str]) -> Scan {
 }
 
 /// Global options of `uv` (also accepted after the subcommand).
-const UV_GLOBAL_VALUE: &[&str] = &[
+pub(crate) const UV_GLOBAL_VALUE: &[&str] = &[
     "--cache-dir",
     "--color",
     "--allow-insecure-host",
@@ -432,7 +452,7 @@ const UV_GLOBAL_VALUE: &[&str] = &[
 ];
 
 /// Options with a value of `uv run` (`uv run --help`, uv 0.13).
-const UV_RUN_VALUE: &[&str] = &[
+pub(crate) const UV_RUN_VALUE: &[&str] = &[
     "--extra",
     "--no-extra",
     "--group",
@@ -485,7 +505,7 @@ const UV_RUN_VALUE: &[&str] = &[
 ];
 
 /// Options with a value of `uvx` / `uv tool run` (`uvx --help`, uv 0.13).
-const UV_TOOL_RUN_VALUE: &[&str] = &[
+pub(crate) const UV_TOOL_RUN_VALUE: &[&str] = &[
     "--from",
     "-w",
     "--with",
@@ -538,7 +558,7 @@ const UV_TOOL_RUN_VALUE: &[&str] = &[
 ];
 
 /// `npx` / `npm exec` (`npm exec --help`) and npm's common config options with a value.
-const NPM_VALUE: &[&str] = &[
+pub(crate) const NPM_VALUE: &[&str] = &[
     "-p",
     "--package",
     "-c",
@@ -565,7 +585,7 @@ const BUNX_VALUE: &[&str] = &[
 ];
 
 /// Options of `bun` itself with a value (`bun --help`, bun 1.4), before `x`.
-const BUN_VALUE: &[&str] = &[
+pub(crate) const BUN_VALUE: &[&str] = &[
     "-F",
     "--filter",
     "--shell",
@@ -598,7 +618,7 @@ const BUN_VALUE: &[&str] = &[
 ];
 
 /// `pnpm help exec`, `pnpm help dlx` (pnpm 10).
-const PNPM_VALUE: &[&str] = &[
+pub(crate) const PNPM_VALUE: &[&str] = &[
     "-C",
     "--dir",
     "-F",
@@ -612,7 +632,7 @@ const PNPM_VALUE: &[&str] = &[
     "--allow-build",
 ];
 
-const YARN_VALUE: &[&str] = &["--cwd", "-p", "--package"];
+pub(crate) const YARN_VALUE: &[&str] = &["--cwd", "-p", "--package"];
 
 /// `pipx run --help`.
 const PIPX_RUN_VALUE: &[&str] = &[

@@ -218,7 +218,7 @@ flowchart TD
     subgraph g1 ["for each r in api web"]
         subgraph g2 ["in a subshell"]
             s1["go to $r"]
-            s2["run #96;pytest -q#96;, via uv"]
+            s2["run the tests, via uv"]
         end
         s3["print #96;broken $r#96;"]
     end
