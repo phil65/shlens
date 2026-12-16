@@ -35,8 +35,8 @@ fn output_of_an_unknown_command_is_a_written_file() {
 
 #[test]
 fn appended_output_of_an_unknown_command() {
-    let flow = shlens::parse_with("cd ci && make >> build.log 2>&1", Some("/repo"));
-    assert_eq!(flow.steps()[1].phrase, "run `make`, append to build.log");
+    let flow = shlens::parse_with("cd ci && mytool >> build.log 2>&1", Some("/repo"));
+    assert_eq!(flow.steps()[1].phrase, "run `mytool`, append to build.log");
     assert_eq!(flow.files().written, ["/repo/ci/build.log"]);
 }
 
@@ -80,8 +80,8 @@ fn an_unknown_command_without_a_file_has_no_operation() {
         "mytool status",
         "mytool status > /dev/null 2>&1",
         "mytool build . 2>/dev/null",
-        "make >&2",
-        "make > /dev/stderr",
+        "mytool >&2",
+        "mytool > /dev/stderr",
     ] {
         let flow = shlens::parse(cmd);
         let steps = flow.steps();

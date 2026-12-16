@@ -117,7 +117,7 @@ $ export A=1 B=2
   summary: export A and B
 
 $ FOO=bar make test
-① run `make test`
+① run the make target `test`
   summary: make test
 
 $ cd "$(git rev-parse --show-toplevel)" && ls

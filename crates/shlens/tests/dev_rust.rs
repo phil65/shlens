@@ -553,6 +553,143 @@ fn mbx_own_commands() {
     unknown("mbx settings set gc.max_size");
 }
 
+// ------------------------------------------------------------------ task runners
+
+#[test]
+fn make_targets() {
+    says("make test", "run the make target `test`", Category::RunCode);
+    says("make", "run the default make target", Category::RunCode);
+    says(
+        "make build install",
+        "run the make targets `build` and `install`",
+        Category::RunCode,
+    );
+    says(
+        "make -C sub install",
+        "run the make target `install`, in sub",
+        Category::RunCode,
+    );
+    says(
+        "make -j 4 test CC=clang",
+        "run the make target `test` with `CC=clang`",
+        Category::RunCode,
+    );
+    // `-j` takes the next word only when it is a number.
+    says(
+        "make -j test",
+        "run the make target `test`",
+        Category::RunCode,
+    );
+    says(
+        "make -f build.mk all",
+        "run the make target `all` of build.mk",
+        Category::RunCode,
+    );
+    assert_eq!(files("make -f build.mk all").read, ["/w/build.mk"]);
+    assert_eq!(files("make -C sub -f build.mk").read, ["/w/sub/build.mk"]);
+    // `-n` runs no recipe, but `$(shell …)` and `+` lines still run.
+    says(
+        "make -n deploy",
+        "show what the make target `deploy` would run",
+        Category::RunCode,
+    );
+    says(
+        "make --dry deploy",
+        "show what the make target `deploy` would run",
+        Category::RunCode,
+    );
+    says(
+        "make -q build",
+        "check whether the make target `build` is up to date",
+        Category::RunCode,
+    );
+    says(
+        "make -t build",
+        "mark the make target `build` as up to date without running it",
+        Category::Write,
+    );
+    says(
+        "make -B -k all",
+        "run the make target `all`, rebuilding everything",
+        Category::RunCode,
+    );
+    says(
+        "make --eval='X := 1' all",
+        "run the make target `all` with the make code `X := 1`",
+        Category::RunCode,
+    );
+    says("make --version", "print the make version", Category::Print);
+    says("make -h", "show the help of `make`", Category::Print);
+    unknown("make --frob");
+    unknown("make --j=3 all");
+    says("make -j", "run the default make target", Category::RunCode);
+    // `MAKEFLAGS` can add any option.
+    unknown("MAKEFLAGS=-n make deploy");
+    unknown("make build*");
+}
+
+#[test]
+fn task_tasks() {
+    says("task build", "run the task `build`", Category::RunCode);
+    says("task", "run the default task", Category::RunCode);
+    says(
+        "task lint test",
+        "run the tasks `lint` and `test`",
+        Category::RunCode,
+    );
+    says(
+        "task -d web build",
+        "run the task `build`, in web",
+        Category::RunCode,
+    );
+    says(
+        "task -t ci.yml build",
+        "run the task `build` of ci.yml",
+        Category::RunCode,
+    );
+    assert_eq!(files("task -t ci.yml build").read, ["/w/ci.yml"]);
+    says(
+        "task test -- -run TestParse",
+        "run the task `test` with `-run TestParse`",
+        Category::RunCode,
+    );
+    says(
+        "task build MODE=release",
+        "run the task `build` with `MODE=release`",
+        Category::RunCode,
+    );
+    says(
+        "task -w build",
+        "run the task `build` each time a file changes",
+        Category::RunCode,
+    );
+    says(
+        "task -g backup",
+        "run the task `backup` of the global Taskfile",
+        Category::RunCode,
+    );
+    says("task --list", "list the tasks", Category::Print);
+    says("task -a", "list the tasks", Category::Print);
+    says(
+        "task --dry deploy",
+        "show what the task `deploy` would run",
+        Category::RunCode,
+    );
+    says(
+        "task --dry=false deploy",
+        "run the task `deploy`",
+        Category::RunCode,
+    );
+    says(
+        "task --init",
+        "create a Taskfile in the current folder",
+        Category::Write,
+    );
+    says("task --version", "print the task version", Category::Print);
+    unknown("task --frob");
+    unknown("task --dry=maybe deploy");
+}
+
 // ------------------------------------------------------------------ rustup, rustc
 
 #[test]

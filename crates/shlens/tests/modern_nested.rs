@@ -116,7 +116,7 @@ fn hyperfine_commands_are_shell_code() {
         phrases("hyperfine 'make a' 'rm -rf out'"),
         [
             "benchmark `make a` and `rm -rf out`",
-            "run `make a`",
+            "run the make target `a`",
             "delete out (with everything inside)"
         ]
     );

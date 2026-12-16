@@ -26,7 +26,7 @@ fn a_time_limit_is_part_of_the_phrase() {
     );
     assert_eq!(
         phrase("timeout -k 5 2m make > build.log"),
-        "run `make`, save to build.log, for at most 2 minutes"
+        "run the default make target, save to build.log, for at most 2 minutes"
     );
     assert_eq!(
         phrase("timeout 10 grep -rn foo src"),
@@ -40,15 +40,18 @@ fn other_wrappers_with_something_to_say() {
         phrase("nohup ./server"),
         "run `./server`, keeps running when the shell exits"
     );
-    assert_eq!(phrase("time make"), "run `make`, timed");
+    assert_eq!(phrase("time make"), "run the default make target, timed");
     assert_eq!(
         phrase("/usr/bin/time -f '%e s' -o t.txt make"),
-        "run `make`, timed (written to t.txt)"
+        "run the default make target, timed (written to t.txt)"
     );
-    assert_eq!(phrase("nice -n 19 make"), "run `make`, with lower priority");
+    assert_eq!(
+        phrase("nice -n 19 make"),
+        "run the default make target, with lower priority"
+    );
     assert_eq!(
         phrase("env -i make"),
-        "run `make`, with an empty environment"
+        "run the default make target, with an empty environment"
     );
     assert_eq!(
         phrase("sudo timeout 5 cat f"),
@@ -59,7 +62,7 @@ fn other_wrappers_with_something_to_say() {
 #[test]
 fn wrappers_without_a_note() {
     assert_eq!(phrase("command grep -rn foo src"), "search src for `foo`");
-    assert_eq!(phrase("env FOO=1 make"), "run `make`");
+    assert_eq!(phrase("env FOO=1 make"), "run the default make target");
     assert_eq!(phrase("builtin cd src"), "go to src");
     assert_eq!(shlens::parse("timeout 30 pytest -q").summary(), "run tests");
 }
@@ -134,7 +137,7 @@ fn assignments_of_env_are_the_environment_not_its_arguments() {
         .map(|a| a.text.as_str())
         .collect();
     assert_eq!(args, ["-u", "OLD"]);
-    assert_eq!(step.phrase, "run `make`");
+    assert_eq!(step.phrase, "run the default make target");
     // `-C` here is the variable to unset, not a directory.
     let step = &shlens::parse("env -u -C FOO=1 cat x").steps()[0];
     assert_eq!(step.phrase, "show x");
@@ -876,7 +879,7 @@ fn the_time_keyword_and_the_time_program() {
     }
     assert_eq!(
         phrase("/usr/bin/time -a -o t.txt make"),
-        "run `make`, timed (appended to t.txt)"
+        "run the default make target, timed (appended to t.txt)"
     );
     // A device is no file.
     assert!(
@@ -889,20 +892,32 @@ fn the_time_keyword_and_the_time_program() {
 
 #[test]
 fn nice_reads_its_adjustment() {
-    assert_eq!(phrase("nice make"), "run `make`, with lower priority");
-    assert_eq!(phrase("nice -n 5 make"), "run `make`, with lower priority");
-    assert_eq!(phrase("nice -5 make"), "run `make`, with lower priority");
+    assert_eq!(
+        phrase("nice make"),
+        "run the default make target, with lower priority"
+    );
+    assert_eq!(
+        phrase("nice -n 5 make"),
+        "run the default make target, with lower priority"
+    );
+    assert_eq!(
+        phrase("nice -5 make"),
+        "run the default make target, with lower priority"
+    );
     assert_eq!(
         phrase("nice -n -5 make"),
-        "run `make`, with higher priority"
+        "run the default make target, with higher priority"
     );
-    assert_eq!(phrase("nice --10 make"), "run `make`, with higher priority");
+    assert_eq!(
+        phrase("nice --10 make"),
+        "run the default make target, with higher priority"
+    );
     // `-10` is +10; the last adjustment counts.
     assert_eq!(
         phrase("nice -n -5 -10 make"),
-        "run `make`, with lower priority"
+        "run the default make target, with lower priority"
     );
-    assert_eq!(phrase("nice -n 0 make"), "run `make`");
+    assert_eq!(phrase("nice -n 0 make"), "run the default make target");
     for cmd in [
         "nice -n x make",
         "nice -5x make",
@@ -956,7 +971,7 @@ fn builtins_read_their_options() {
     );
     assert_eq!(
         phrase("exec -c make"),
-        "run `make`, in place of the shell, with an empty environment"
+        "run the default make target, in place of the shell, with an empty environment"
     );
     assert_eq!(argv("exec -a name make"), ["make"]);
     for cmd in [

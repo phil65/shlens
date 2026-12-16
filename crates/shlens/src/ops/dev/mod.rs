@@ -10,6 +10,7 @@ mod deno;
 mod js;
 mod jsargs;
 mod jstools;
+mod make;
 mod mbx;
 mod node;
 mod pm;
@@ -47,8 +48,9 @@ pub(super) fn js_runtime_ok(name: &str, args: &[Word]) -> bool {
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    // The Rust tools read their help and version flags with their options.
-    if let Some(o) = rust::describe(cx) {
+    // The Rust tools and the task runners read their help and version flags with their
+    // options.
+    if let Some(o) = rust::describe(cx).or_else(|| make::describe(cx)) {
         return o;
     }
     if python::is_tool(cx.name) {

@@ -181,7 +181,7 @@ $ if [ -f .env ]; then source .env; fi; make
 flowchart TD
     s1["check: .env is a file"]
     s2["load .env into the current shell"]
-    s3["run #96;make#96;"]
+    s3["run the default make target"]
     s1 -->|"then"| s2
     s1 -->|"otherwise"| s3
     s2 --> s3

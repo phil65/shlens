@@ -84,7 +84,7 @@ $ timeout 10 curl -s localhost:8080
   summary: fetch localhost:8080
 
 $ time make build
-① run `make build`, timed
+① run the make target `build`, timed
   summary: make build
 
 $ env DEBUG=1 python3 app.py
