@@ -825,7 +825,10 @@ fn task_runner_options() {
     assert_eq!(phrase("duty -d tasks.py lint"), "run the duty task `lint`");
     assert_eq!(phrase("duty --format tap lint"), "run the duty task `lint`");
     assert_eq!(phrase("prek -c custom.yaml list"), "list the hooks");
-    assert_eq!(phrase("prek --cd sub install"), "install the git hooks");
+    assert_eq!(
+        phrase("prek --cd sub install"),
+        "install the git hooks, in sub"
+    );
     // pre-commit's `-c` belongs to the subcommand.
     assert_eq!(
         phrase("pre-commit install -c x.yaml"),

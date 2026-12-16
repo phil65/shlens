@@ -62,13 +62,22 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
 }
 
 /// The help or version operation when one of the options read asks for it: the tools
-/// answer the first one they read.
+/// answer the first one they read. An option of that name with a value is one of the
+/// subcommand's own (`uv format --version 0.14.0`: the Ruff version to use).
 pub(super) fn asked(a: &Args, tool: &str, what: &str) -> Option<Operation> {
-    a.flags.iter().find_map(|(f, _)| match f.as_str() {
-        "--help" => Some(help_op(what)),
-        "--version" => Some(version_op(tool)),
+    a.flags.iter().find_map(|(f, v)| match (f.as_str(), v) {
+        ("--help", None) => Some(help_op(what)),
+        ("--version", None) => Some(version_op(tool)),
         _ => None,
     })
+}
+
+/// [`asked`] for a subcommand whose `--version` is a switch of its own (`pdm show
+/// --version`: the package's version field).
+pub(super) fn asked_help(a: &Args, what: &str) -> Option<Operation> {
+    a.flags
+        .iter()
+        .find_map(|(f, v)| (f == "--help" && v.is_none()).then(|| help_op(what)))
 }
 
 /// Reads options and returns the help or version operation from the handler when asked.
@@ -163,7 +172,21 @@ const PYTEST: &str = "--count= --repeat-scope= \
 const INLINE_SNAPSHOT_EDITS: &[&str] = &["create", "fix", "update", "trim", "review"];
 
 fn pytest(cx: &Cx) -> Option<Operation> {
-    let a = opts!(cx.args, PYTEST, ARGPARSE_EXACT, "pytest", "pytest");
+    // pytest-cov's `--cov-report=` (empty) turns the reports off: no file. The reader
+    // refuses other empty values, which would name an empty file.
+    let end = cx.args.iter().position(|w| w.text == "--");
+    let words: Vec<Word> = cx
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| end.is_some_and(|e| *i > e) || w.text != "--cov-report=")
+        .map(|(_, w)| w.clone())
+        .collect();
+    let a = opts!(&words, PYTEST, ARGPARSE_EXACT, "pytest", "pytest");
+    // pytest-xdist's `--tx` / `--rsyncdir` run the tests on other machines.
+    if a.has(&["--tx", "--rsyncdir"]) {
+        return None;
+    }
     let pyargs = a.has(&["--pyargs"]);
     // `file::Class::test` ids: the file is read. With `--pyargs` the operands may be
     // packages.
@@ -377,7 +400,7 @@ fn ruff(cx: &Cx) -> Option<Operation> {
                 return None;
             }
             let a = opts!(
-                &rest[at + 1..],
+                rest.get(at + 1..).unwrap_or_default(),
                 RUFF_GRAPH,
                 CLAP,
                 "ruff",
@@ -626,7 +649,13 @@ fn ty(cx: &Cx) -> Option<Operation> {
             if rest.get(at)?.text != "rule" {
                 return None;
             }
-            let a = opts!(&rest[at + 1..], TY_VERSION, CLAP, "ty", "ty explain rule");
+            let a = opts!(
+                rest.get(at + 1..).unwrap_or_default(),
+                TY_VERSION,
+                CLAP,
+                "ty",
+                "ty explain rule"
+            );
             let phrase = match a.operands.as_slice() {
                 [] => "explain all ty rules".to_string(),
                 [rule] => format!("explain the ty rule {}", q(&rule.text)),
@@ -715,7 +744,7 @@ fn mypy(cx: &Cx) -> Option<Operation> {
         "the project".to_string()
     };
     let mut o = type_check(cx, "mypy", &a.operands, Some(project));
-    if a.has(&["--install-types"]) {
+    if a.on(&["--install-types"], "--no-install-types") {
         o.category = Category::Fetch;
         o.phrase.push_str(", installing the missing stub packages");
     }
@@ -958,7 +987,28 @@ fn hooks_phrase(cx: &Cx, hooks: &[&Word], a: &Args) -> String {
     phrase
 }
 
+/// `prek -C DIR …` / `--cd DIR`: prek works in DIR (the paths are relative to it).
 fn prek(cx: &Cx) -> Option<Operation> {
+    let mut cd = None;
+    for (i, w) in cx.args.iter().enumerate() {
+        let t = w.text.as_str();
+        if t == "--" {
+            break;
+        }
+        if t == "-C" || t == "--cd" {
+            cd = Some(cx.args.get(i + 1)?);
+        } else if t.starts_with("--cd=") {
+            // An attached value: only the plain form is read.
+            return None;
+        } else if t.starts_with('-') && !t.starts_with("--") && t.contains('C') {
+            // `-CDIR`, `-qC DIR`: not read.
+            return None;
+        }
+    }
+    in_dir(cx, cd, prek_here)
+}
+
+fn prek_here(cx: &Cx) -> Option<Operation> {
     let (top, at) = pyopts::before_operand(cx.args, PREK_RUN, CLAP)?;
     if let Some(o) = asked(&top, "prek", "prek") {
         return Some(o);
@@ -987,10 +1037,18 @@ fn prek(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let a = opts!(rest, table, CLAP, "prek", &what);
+    // `--git-dir`: the hooks of another repository: not read.
+    if a.has(&["--git-dir"]) {
+        return None;
+    }
     let mut inputs = file_targets(cx, &top.values(&["--config"]));
     inputs.extend(file_targets(cx, &a.values(&["--config"])));
     let o = match sub {
-        "run" => return Some(prek_run(cx, &a, &a.operands)),
+        "run" => {
+            let mut o = prek_run(cx, &a, &a.operands);
+            o.inputs.extend(inputs);
+            return Some(o);
+        }
         "install" if a.has(&["--prepare-hooks", "--install-hooks"]) => op(
             Category::Fetch,
             "install the git hooks and prepare the hook environments",
@@ -1055,28 +1113,31 @@ fn prek(cx: &Cx) -> Option<Operation> {
                     &format!("create a prek configuration{into}{hooks}"),
                     "init",
                 )
+                .inputs(inputs)
                 .outputs(outputs),
             );
         }
-        "cache" => match (a.operands.first().map(|w| w.text.as_str()), &rest[1..]) {
-            (Some("dir"), []) => op(Category::Print, "print the prek cache folder", "cache dir")
-                .outputs(vec![Target::Stdout]),
-            (Some("size"), []) => op(
+        "cache" => match a.operands.as_slice() {
+            [w] if w.text == "dir" => {
+                op(Category::Print, "print the prek cache folder", "cache dir")
+                    .outputs(vec![Target::Stdout])
+            }
+            [w] if w.text == "size" => op(
                 Category::Print,
                 "show the size of the prek cache",
                 "cache size",
             )
             .outputs(vec![Target::Stdout]),
-            (Some("clean"), []) => op(Category::Delete, "clear the prek cache", "clear cache"),
-            (Some("gc"), []) => op(
+            [w] if w.text == "clean" => op(Category::Delete, "clear the prek cache", "clear cache"),
+            [w] if w.text == "gc" => op(
                 Category::Delete,
                 "remove unused data from the prek cache",
                 "gc",
             ),
             _ => return None,
         },
-        "self" => match (a.operands.first().map(|w| w.text.as_str()), &rest[1..]) {
-            (Some("update"), []) => op(Category::Fetch, "update prek", "update prek"),
+        "self" => match a.operands.as_slice() {
+            [w] if w.text == "update" => op(Category::Fetch, "update prek", "update prek"),
             _ => return None,
         },
         _ => return None,
@@ -1307,6 +1368,11 @@ pub(crate) fn python_module(cx: &Cx, module: &Word, rest: &[Word]) -> Option<Ope
         return Some(o);
     }
     let (_, tool) = MODULE_TOOLS.iter().find(|(m, _)| *m == module.text)?;
+    // A runner (`python -m coverage run app.py`) is unwrapped by the parser, not here:
+    // only "run the module".
+    if crate::runner::runner(tool, rest, false).is_some() {
+        return None;
+    }
     let mut cmd = cx.cmd.clone();
     cmd.argv = std::iter::once(Word {
         text: (*tool).to_string(),
@@ -1317,7 +1383,15 @@ pub(crate) fn python_module(cx: &Cx, module: &Word, rest: &[Word]) -> Option<Ope
     .chain(rest.iter().cloned())
     .collect();
     let mut o = crate::ops::describe(&cmd, cx.io)?;
-    o.phrase.push_str(&format!(", via `{} -m`", cx.name));
+    // Behind a runner (`uv run -m pytest`) its note is enough.
+    if !cx
+        .cmd
+        .wrappers
+        .iter()
+        .any(|w| crate::runner::is_runner(&w.name))
+    {
+        o.phrase.push_str(&format!(", via `{} -m`", cx.name));
+    }
     Some(o)
 }
 

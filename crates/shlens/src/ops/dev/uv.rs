@@ -23,12 +23,6 @@ const GROUPS: &[&str] = &[
     "workspace",
 ];
 
-/// The subcommands that work on the project (`--project` picks it, `--script` a script
-/// instead).
-const PROJECT: &[&str] = &[
-    "sync", "lock", "add", "remove", "version", "export", "tree", "check", "format", "audit",
-];
-
 pub(super) fn uv(cx: &Cx) -> Option<Operation> {
     let (global, at) = pyopts::before_operand(cx.args, UV_TOP, CLAP)?;
     if let Some(o) = asked(&global, "uv", "uv") {
@@ -92,11 +86,19 @@ pub(super) fn uv(cx: &Cx) -> Option<Operation> {
     if let Some(p) = a
         .value(&["--project"])
         .or_else(|| global.value(&["--project"]))
-        .filter(|_| PROJECT.contains(&sub) && !a.has(&["--script"]))
+        .filter(|_| !a.has(&["--script"]))
     {
+        // Where uv finds the project, its settings, `.python-version` and environment.
         o.phrase
             .push_str(&format!(", for the project in {}", p.text));
     }
+    o.inputs.extend(file_targets(
+        cx,
+        &a.values(&["--config-file"])
+            .into_iter()
+            .chain(global.values(&["--config-file"]))
+            .collect::<Vec<_>>(),
+    ));
     if let Some(d) = directory {
         o.phrase.push_str(&format!(", in {}", d.text));
     }
@@ -183,13 +185,14 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
         "lock" => {
             let upgraded = a.values(&["--upgrade-package"]);
             let lock = |phrase: String| phrase.replacen("the lock file", &of("the lock file"), 1);
-            if a.has(&["--check", "--locked"]) {
+            // The last of `--locked` / `--no-locked` (and the like) counts.
+            if a.has(&["--check"]) || a.on(&["--locked"], "--no-locked") {
                 op(
                     Category::Other,
                     &lock("check that the lock file is up to date".into()),
                     "check lock file",
                 )
-            } else if a.has(&["--check-exists", "--frozen"]) {
+            } else if a.has(&["--check-exists"]) || a.on(&["--frozen"], "--no-frozen") {
                 op(
                     Category::Other,
                     &lock("check that the lock file exists".into()),
@@ -202,7 +205,7 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
                     "lock (dry run)",
                 )
             } else {
-                let o = if a.has(&["--upgrade"]) {
+                let o = if a.on(&["--upgrade"], "--no-upgrade") {
                     op(
                         Category::Edit,
                         &lock("upgrade all packages in the lock file".into()),
@@ -345,7 +348,7 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
             }
         }
         "venv" => {
-            let replace = if a.has(&["--clear"]) && !a.has(&["--no-clear"]) {
+            let replace = if a.on(&["--clear"], "--no-clear") {
                 ", replacing an existing one"
             } else {
                 ""
@@ -439,7 +442,9 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
         )
         .inputs(script_in()),
         "pip compile" | "pip sync" | "pip install" | "pip uninstall" | "pip freeze"
-        | "pip list" | "pip show" | "pip tree" | "pip check" => uv_pip(cx, &path[4..], a)?,
+        | "pip list" | "pip show" | "pip tree" | "pip check" => {
+            uv_pip(cx, path.get(4..).unwrap_or_default(), a)?
+        }
         "python list" if none => shown("list the Python versions", "list Pythons"),
         "python install" | "python upgrade" => {
             let versions = texts(&a.operands).join(", ");
@@ -458,6 +463,7 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
                 &format!("{verb} {what}"),
                 &format!("{verb} Python"),
             )
+            .outputs(file_targets(cx, &a.values(&["--install-dir"])))
         }
         "python find" => {
             let versions = texts(&a.operands).join(", ");
@@ -628,6 +634,14 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
             };
             shown(&format!("print {what}"), "workspace dir")
         }
+        // `--sync` installs the dependencies first.
+        "workspace metadata" if none && a.has(&["--sync"]) => op(
+            Category::Fetch,
+            "install the dependencies and print the workspace metadata",
+            "workspace metadata",
+        )
+        .inputs(script_in())
+        .outputs(vec![Target::Stdout]),
         "workspace metadata" if none => {
             shown("print the workspace metadata", "workspace metadata").inputs(script_in())
         }
@@ -809,7 +823,7 @@ fn uv_pip(cx: &Cx, sub: &str, a: &Args) -> Option<Operation> {
             )
         }
         "list" | "freeze" if a.operands.is_empty() => {
-            let what = if a.has(&["--outdated"]) {
+            let what = if a.on(&["--outdated"], "--no-outdated") {
                 "the outdated installed packages"
             } else {
                 "the installed packages"

@@ -143,11 +143,13 @@ not listed, a value given to a switch or a missing value leave the command unkno
 | `python -m MODULE` | as the tool, "via `python -m`"; `venv` `write`, `http.server` `other`, `json.tool` `transform` / `write`, `unittest` `run_code`, `compileall` / `py_compile` `other`, `zipfile` `archive` / `print` | "run the tests, via `python -m`", "create a virtual environment in .venv", "serve the current folder over HTTP on port 8000" |
 
 Runners among them: `coverage run` (around `python`: `coverage run -m pytest` runs the
-tests), `pixi exec`, `py-spy record [--] CMD`, `memray run`, and `poetry run`; `hatch
-run NAME`, `pdm run NAME` and `pixi run NAME` are not unwrapped, since NAME may be a
-script or task of the project. The options that change what is read, written,
-installed or where a command runs are read: uv `--directory` (the paths are relative to
-it, ", in web1") / `--project` / `--script`, `poetry -C`, `-o` / `--out-dir` / `--target`
+tests; `--data-file F` is listed as written), `pixi exec`, `py-spy record -o F [--] CMD`,
+`memray run -o F` (without `-o` the file name depends on the process: unknown), and
+`poetry run`; `hatch run NAME`, `pdm run NAME` and `pixi run NAME` are not unwrapped,
+since NAME may be a script or task of the project. The options that change what is read,
+written, installed or where a command runs are read: uv `--directory` (the paths are
+relative to it, ", in web1") / `--project` / `--script`, `poetry -C` / `-P`, `pdm -p` /
+`-g`, `pixi -m` / `-w`, `prek -C`, `tox --root`, `nox -f`, `maturin -m`, `-o` / `--out-dir` / `--target`
 and the files a tool names (`pytest --junitxml`, `--cov-report=xml:F`, `--basetemp`, `-c`;
 `ruff --config FILE` (a `KEY = VALUE` is no file), `--output-file`; mypy's report folders;
 `tox --result-json`; `uvicorn --env-file`). Not read: the default files a tool writes

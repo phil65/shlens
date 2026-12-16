@@ -39,6 +39,33 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
 
 // ------------------------------------------------------------------ servers
 
+/// The files the servers read: certificates, keys, static folders, PasteDeploy configs.
+const SERVER_READ: &[&str] = &[
+    "--ssl-keyfile",
+    "--ssl-certfile",
+    "--ssl-ca-certs",
+    "--keyfile",
+    "--certfile",
+    "--ca-certs",
+    "--ssl-certificate",
+    "--ssl-ca",
+    "--ssl-crl",
+    "--static-path-mount",
+    "--paste",
+];
+
+/// The files the servers write: PID files, logs, Unix sockets, the worker heartbeat
+/// folder.
+const SERVER_WRITTEN: &[&str] = &[
+    "--pid",
+    "--pid-file",
+    "--access-logfile",
+    "--error-logfile",
+    "--uds",
+    "--control-socket",
+    "--worker-tmp-dir",
+];
+
 /// `uvicorn APP`, `gunicorn APP`, `granian APP`, `hypercorn APP`: the app's code runs.
 fn server(cx: &Cx) -> Option<Operation> {
     let (table, style, configs): (&'static str, _, &[&str]) = match cx.name {
@@ -64,8 +91,15 @@ fn server(cx: &Cx) -> Option<Operation> {
     if let Some(d) = a.value(&["--app-dir", "--chdir", "--working-dir"]) {
         phrase.push_str(&format!(", from {}", cx.show(d)));
     }
+    // gunicorn's checks load the app without serving it.
+    if a.has(&["--check-config", "--print-config"]) {
+        return None;
+    }
+    if a.has(&["--daemon"]) {
+        phrase.push_str(", in the background");
+    }
     let mut inputs = Vec::new();
-    for name in configs {
+    for name in configs.iter().chain(SERVER_READ) {
         // gunicorn and hypercorn also take `python:module` configs.
         let files: Vec<&Word> = a
             .values(&[name])
@@ -74,13 +108,24 @@ fn server(cx: &Cx) -> Option<Operation> {
             .collect();
         inputs.extend(file_targets(cx, &files));
     }
+    let mut outputs = Vec::new();
+    for name in SERVER_WRITTEN {
+        // `-` is the standard output or error.
+        let files: Vec<&Word> = a
+            .values(&[name])
+            .into_iter()
+            .filter(|w| w.text != "-")
+            .collect();
+        outputs.extend(file_targets(cx, &files));
+    }
     Some(
         op(
             Category::RunCode,
             &phrase,
             &format!("serve with {}", cx.name),
         )
-        .inputs(inputs),
+        .inputs(inputs)
+        .outputs(outputs),
     )
 }
 
@@ -98,7 +143,7 @@ fn fastapi(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let a = opts!(
-        &cx.args[1..],
+        cx.args.get(1..).unwrap_or_default(),
         FASTAPI,
         CLICK,
         "fastapi",
@@ -142,7 +187,7 @@ fn streamlit(cx: &Cx) -> Option<Operation> {
         return None;
     }
     // The words after the app are its own.
-    let rest = &cx.args[1..];
+    let rest = cx.args.get(1..).unwrap_or_default();
     let (a, at) = pyopts::before_operand(rest, STREAMLIT_RUN, CLICK)?;
     if let Some(o) = asked(&a, "streamlit", "streamlit run") {
         return Some(o);
@@ -151,7 +196,11 @@ fn streamlit(cx: &Cx) -> Option<Operation> {
     let args = rest.get(at + 1..).unwrap_or_default();
     // The options may also follow the app (click reads them up to `--`).
     let (own, script_args) = after_dashdash(args);
-    let after = opts!(own, STREAMLIT_RUN, CLICK, "streamlit", "streamlit run");
+    let after = pyopts::read(own, STREAMLIT_RUN, CLICK)?;
+    // `--help` after the app may be the app's own.
+    if after.has(&["--help"]) {
+        return None;
+    }
     let mut script: Vec<Word> = after.operands.iter().map(|w| (*w).clone()).collect();
     script.extend(script_args.iter().cloned());
     let remote = app.text.contains("://");
@@ -185,7 +234,7 @@ fn marimo(cx: &Cx) -> Option<Operation> {
         return Some(o);
     }
     let sub = cx.args.get(at)?.text.as_str();
-    let mut rest = &cx.args[at + 1..];
+    let mut rest = cx.args.get(at + 1..).unwrap_or_default();
     let mut what = format!("marimo {sub}");
     let mut kind = "";
     let table = match sub {
@@ -203,7 +252,7 @@ fn marimo(cx: &Cx) -> Option<Operation> {
                 return None;
             }
             let fmt = rest.first()?.text.as_str();
-            rest = &rest[1..];
+            rest = rest.get(1..).unwrap_or_default();
             what = format!("marimo export {fmt}");
             match fmt {
                 "html" => {
@@ -352,7 +401,7 @@ const NBCONVERT: &str = "--debug --show-config --show-config-json --generate-con
 
 fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
     let sub = args.first()?.text.as_str();
-    let rest = &args[1..];
+    let rest = args.get(1..).unwrap_or_default();
     match sub {
         "nbconvert" => nbconvert(cx, rest),
         "lab" | "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => {
@@ -397,15 +446,29 @@ fn nbconvert(cx: &Cx, args: &[Word]) -> Option<Operation> {
     let files = list(a.operands.iter().map(|w| cx.show(w)).collect());
     let targets = cx.targets(&a.operands);
     let execute = a.has(&["--execute"]);
+    // `--config FILE` loads Python code; `--output NAME` names a file whose extension
+    // the exporter adds.
+    if a.has(&["--config", "--output"]) {
+        return None;
+    }
+    // `--clear-output` saves the notebook in place (tried with nbconvert 7.18: also with
+    // `--to html`, which is not read here).
     if a.has(&["--clear-output"]) {
-        return Some(
-            op(
-                Category::Edit,
-                &format!("clear the outputs of {files}"),
-                "clear outputs",
+        if a.has(&["--to", "--output-dir", "--stdout"]) {
+            return None;
+        }
+        let (category, phrase) = if execute {
+            (
+                Category::RunCode,
+                format!("run {files}, clearing its outputs in place"),
             )
-            .inputs(targets.clone())
-            .outputs(targets),
+        } else {
+            (Category::Edit, format!("clear the outputs of {files}"))
+        };
+        return Some(
+            op(category, &phrase, "clear outputs")
+                .inputs(targets.clone())
+                .outputs(targets),
         );
     }
     if a.has(&["--inplace"]) {
@@ -464,6 +527,15 @@ fn ipython(cx: &Cx) -> Option<Operation> {
     if let Some(o) = asked(&a, "ipython", "ipython") {
         return Some(o);
     }
+    let mut o = ipython_run(cx, &a, at)?;
+    o.inputs.extend(file_targets(cx, &a.values(&["--config"])));
+    o.outputs
+        .extend(file_targets(cx, &a.values(&["--logfile", "--logappend"])));
+    Some(o)
+}
+
+/// What IPython runs: code, a module, a script or the shell.
+fn ipython_run(cx: &Cx, a: &Args, at: usize) -> Option<Operation> {
     let after = " with IPython";
     if let Some(code) = a.value(&["-c"]) {
         return (at == cx.args.len()).then(|| {
@@ -489,7 +561,7 @@ fn ipython(cx: &Cx) -> Option<Operation> {
                 &format!(
                     "run the Python script {}{},{after}",
                     cx.show(script),
-                    with_args(&cx.args[at + 1..])
+                    with_args(cx.args.get(at + 1..).unwrap_or_default())
                 ),
                 "run IPython",
             )
@@ -509,7 +581,7 @@ fn alembic(cx: &Cx) -> Option<Operation> {
         return Some(o);
     }
     let sub = cx.args.get(at)?.text.as_str();
-    let rest = &cx.args[at + 1..];
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
     let table = match sub {
         "upgrade" => ALEMBIC_UPGRADE,
         "downgrade" => ALEMBIC_DOWNGRADE,
@@ -523,6 +595,8 @@ fn alembic(cx: &Cx) -> Option<Operation> {
     };
     let a = opts!(rest, table, ARGPARSE, "alembic", &format!("alembic {sub}"));
     let inputs = file_targets(cx, &global.values(&["--config"]));
+    // `revision --version-path DIR`: the migration is written there.
+    let version_dirs = file_targets(cx, &a.values(&["--version-path"]));
     let sql = a.has(&["--sql"]);
     let o = match (sub, a.operands.as_slice()) {
         ("upgrade" | "downgrade", [rev]) => {
@@ -587,7 +661,9 @@ fn alembic(cx: &Cx) -> Option<Operation> {
         .outputs(vec![Target::Stdout]),
         _ => return None,
     };
-    Some(o.inputs(inputs))
+    let mut o = o.inputs(inputs);
+    o.outputs.extend(version_dirs);
+    Some(o)
 }
 
 // ------------------------------------------------------------------ option tables

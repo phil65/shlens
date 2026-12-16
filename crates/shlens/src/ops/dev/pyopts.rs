@@ -137,6 +137,9 @@ fn scan<'a>(
                 (Takes::Nothing, Some(_)) => return None,
                 (Takes::Nothing | Takes::Attached, None) => flags.push((name, None)),
                 (Takes::Count(_), Some(_)) => return None,
+                // `--output=`: an empty value (argparse and clap take it as one, the
+                // tools then fail or use no file).
+                (_, Some("")) => return None,
                 (_, Some(v)) => flags.push((name, Some(attached_value(w, v)?))),
                 (takes, None) => take(words, &mut i, name, takes, style, &mut flags)?,
             }
@@ -153,6 +156,8 @@ fn scan<'a>(
             // `-k=v`: the value after `=` for argparse and clap (only right after the
             // dash), with the `=` for click and optparse.
             let rest = match rest.strip_prefix('=') {
+                // `-o=`: an empty value, not the next word.
+                Some("") if style.short_equals => return None,
                 Some(v) if style.short_equals && pos == 0 => v,
                 Some(_) if style.short_equals => return None,
                 _ => rest,

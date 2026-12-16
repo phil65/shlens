@@ -49,6 +49,19 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     }
 }
 
+/// The options of `pyrefly check` that write a report to the file they name.
+const PYREFLY_REPORTS: &[&str] = &[
+    "--debug-info",
+    "--report-binding-memory",
+    "--report-trace",
+    "--dependency-graph",
+    "--report-timings",
+    "--report-glean",
+    "--report-scip",
+    "--report-pysa",
+    "--report-demand-tree",
+];
+
 fn pyrefly(cx: &Cx) -> Option<Operation> {
     let (global, at) = pyopts::before_operand(cx.args, "--help|-h --version|-V", CLAP)?;
     if let Some(o) = asked(&global, "pyrefly", "pyrefly") {
@@ -58,7 +71,7 @@ fn pyrefly(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let a = opts!(
-        &cx.args[at + 1..],
+        cx.args.get(at + 1..).unwrap_or_default(),
         PYREFLY_CHECK,
         CLAP,
         "pyrefly",
@@ -76,6 +89,9 @@ fn pyrefly(cx: &Cx) -> Option<Operation> {
     let out = a.values(&["--output"]);
     o.phrase.push_str(&writing(cx, "the report", &out));
     o.outputs.extend(file_targets(cx, &out));
+    // The debugging reports, each written to the file named.
+    o.outputs
+        .extend(file_targets(cx, &a.values(PYREFLY_REPORTS)));
     if a.has(&["--update-baseline"]) {
         o.phrase.push_str(", updating the baseline");
         o.outputs
@@ -148,6 +164,8 @@ fn pip_audit(cx: &Cx) -> Option<Operation> {
     )
     .inputs(inputs);
     o.outputs = file_targets(cx, &out);
+    o.outputs
+        .extend(file_targets(cx, &a.values(&["--cache-dir"])));
     Some(o)
 }
 
@@ -300,7 +318,7 @@ fn py_spy(cx: &Cx) -> Option<Operation> {
         _ => return None,
     };
     let a = opts!(
-        &cx.args[1..],
+        cx.args.get(1..).unwrap_or_default(),
         table,
         CLAP,
         "py-spy",
@@ -346,6 +364,10 @@ fn cibuildwheel(cx: &Cx) -> Option<Operation> {
         "cibuildwheel",
         "cibuildwheel"
     );
+    // `--clean-cache` deletes cibuildwheel's cache.
+    if a.has(&["--clean-cache"]) {
+        return None;
+    }
     if a.has(&["--print-build-identifiers"]) {
         return Some(
             op(
@@ -399,7 +421,9 @@ fn pyproject_build(cx: &Cx) -> Option<Operation> {
         ),
         _ => return None,
     };
-    if a.has(&["--metadata"]) {
+    // `--metadata` prints instead; `--report`, `--env-dir` and `--sdist-extract-dir`
+    // write elsewhere: left unknown.
+    if a.has(&["--metadata", "--report", "--env-dir", "--sdist-extract-dir"]) {
         return None;
     }
     Some(match a.value(&["--outdir"]) {
@@ -464,8 +488,7 @@ fn datamodel_codegen(cx: &Cx) -> Option<Operation> {
         "datamodel-codegen",
         "datamodel-codegen"
     );
-    // `--url` fetches the schema; `--input-model` imports Python code.
-    if !a.operands.is_empty() || a.has(&["--url", "--input-model", "--watch"]) {
+    if !a.operands.is_empty() {
         return None;
     }
     let (from, inputs) = match a.value(&["--input"]) {
@@ -513,6 +536,8 @@ fn cookiecutter(cx: &Cx) -> Option<Operation> {
         Category::Write
     };
     let local = !template.text.contains(':') && !template.text.starts_with("gh:");
+    let mut inputs = file_targets(cx, &a.values(&["--config-file", "--replay-file"]));
+    let debug = file_targets(cx, &a.values(&["--debug-file"]));
     Some(
         op(
             category,
@@ -522,12 +547,19 @@ fn cookiecutter(cx: &Cx) -> Option<Operation> {
             ),
             "cookiecutter",
         )
-        .inputs(if local {
-            vec![cx.target(template)]
-        } else {
-            Vec::new()
+        .inputs({
+            if local {
+                inputs.push(cx.target(template));
+            }
+            inputs
         })
-        .outputs(out.map(|o| vec![cx.target(o)]).unwrap_or_default()),
+        .outputs(
+            out.map(|o| vec![cx.target(o)])
+                .into_iter()
+                .flatten()
+                .chain(debug)
+                .collect(),
+        ),
     )
 }
 
@@ -553,7 +585,7 @@ fn maturin(cx: &Cx) -> Option<Operation> {
         _ => return None,
     };
     let a = opts!(
-        &cx.args[at + 1..],
+        cx.args.get(at + 1..).unwrap_or_default(),
         table,
         CLAP,
         "maturin",
@@ -569,6 +601,11 @@ fn maturin(cx: &Cx) -> Option<Operation> {
     let into = out.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
     let outputs: Vec<Target> = out.map(|d| vec![cx.target(d)]).unwrap_or_default();
     let mut inputs = file_targets(cx, &a.values(&["--manifest-path"]));
+    // `-m Cargo.toml`: the crate there; `--target-dir`: cargo's build folder (written).
+    let manifest = a.value(&["--manifest-path"]).map_or(String::new(), |m| {
+        format!(", for the crate of {}", cx.show(m))
+    });
+    let target_dir = file_targets(cx, &a.values(&["--target-dir"]));
     let pythons = a.values(&["--interpreter"]);
     let pythons = if pythons.is_empty() {
         String::new()
@@ -677,6 +714,11 @@ fn maturin(cx: &Cx) -> Option<Operation> {
         _ => return None,
     }
     .inputs(inputs))
+    .map(|mut o| {
+        o.phrase.push_str(&manifest);
+        o.outputs.extend(target_dir);
+        o
+    })
 }
 
 // ------------------------------------------------------------------ option tables
@@ -806,16 +848,16 @@ const SPHINX_BUILD: &str = "--help|-h --version --builder|-b= --jobs|-j= --write
     --warning-file|-w= --fail-on-warning|-W --show-traceback|-T --pdb|-P \
     --exception-on-warning";
 
-/// `datamodel-codegen --help` (datamodel-code-generator 0.112; argparse without abbreviations).
-const DATAMODEL_CODEGEN: &str = "--additional-imports= --allow-private-network|--no-allow-private-network \
-    --allow-remote-refs|--no-allow-remote-refs --class-decorators= --custom-formatters= \
-    --emit-model-metadata= --external-ref-mapping=+ --formatters=+ --http-backend= \
-    --http-headers=+ --http-ignore-tls --http-local-ref-path= --http-query-parameters=+ \
+/// `datamodel-codegen --help` (datamodel-code-generator 0.112; argparse without
+/// abbreviations), without the options with effects beyond writing the models: remote
+/// references and the lock of them, custom formatters (code), the `pyproject.toml`
+/// jobs, profiles and writers, the client and server generators, skills, checks and
+/// watching (the command is unknown with them).
+const DATAMODEL_CODEGEN: &str = "--additional-imports= --class-decorators= --external-ref-mapping=+ --formatters=+ \
+    --http-backend= --http-headers=+ --http-ignore-tls --http-query-parameters=+ \
     --http-timeout= \
     --ignore-ref-siblings-by-schema-version|--no-ignore-ref-siblings-by-schema-version \
-    --input= --input-file-type= --input-model= --input-model-ref-strategy= \
-    --keep-typed-input-model-root-python-types|--no-keep-typed-input-model-root-python-types \
-    --locked --lockfile= --no-formatters --output= --output-model-type= --preset= \
+    --input= --input-file-type= --no-formatters --output= --output-model-type= --preset= \
     --read-dynamic-anchors-in-document-order|--no-read-dynamic-anchors-in-document-order \
     --read-escaped-ref-pointers|--no-read-escaped-ref-pointers \
     --read-ids-with-empty-fragment|--no-read-ids-with-empty-fragment \
@@ -825,11 +867,10 @@ const DATAMODEL_CODEGEN: &str = "--additional-imports= --allow-private-network|-
     --read-refs-in-their-resources|--no-read-refs-in-their-resources \
     --read-schema-version-per-document|--no-read-schema-version-per-document \
     --read-single-allof-refs-in-their-documents|--no-read-single-allof-refs-in-their-documents \
-    --read-yaml-1-1-numbers-as-text|--no-read-yaml-1-1-numbers-as-text \
-    --reuse-every-reached-input-model-type|--no-reuse-every-reached-input-model-type \
-    --schema-version= --schema-version-mode= --strict-refs \
-    --untrusted-input|--no-untrusted-input --update-lock --url= --allof-class-hierarchy= \
-    --allof-merge-mode= --base-class= --base-class-map= --disable-future-imports \
+    --read-yaml-1-1-numbers-as-text|--no-read-yaml-1-1-numbers-as-text --schema-version= \
+    --schema-version-mode= --strict-refs --untrusted-input|--no-untrusted-input \
+    --allof-class-hierarchy= --allof-merge-mode= --base-class= --base-class-map= \
+    --disable-future-imports \
     --distribute-allof-over-object-branches|--no-distribute-allof-over-object-branches \
     --distribute-allof-over-unions|--no-distribute-allof-over-unions \
     --enum-field-as-literal= --enum-field-as-literal-map= --field-constraints \
@@ -976,9 +1017,9 @@ const DATAMODEL_CODEGEN: &str = "--additional-imports= --allow-private-network|-
     --use-str-for-formats-msgspec-cannot-decode|--no-use-str-for-formats-msgspec-cannot-decode \
     --use-tag-as-union-variant-name --use-title-as-name|--no-use-title-as-name --aliases= \
     --check-pattern-maps-strictly|--no-check-pattern-maps-strictly --custom-file-header= \
-    --custom-file-header-mode= --custom-file-header-path= --custom-formatters-kwargs= \
-    --custom-template-dir= --default-values= --deserialize-default-values=+ --encoding= \
-    --extra-template-data= --generate-schema-validators --no-deserialize-default-values \
+    --custom-file-header-mode= --custom-file-header-path= --custom-template-dir= \
+    --default-values= --deserialize-default-values=+ --encoding= --extra-template-data= \
+    --generate-schema-validators --no-deserialize-default-values \
     --schema-validator-base-class-name= --schema-validator-type= --use-double-quotes \
     --use-type-checking-imports|--no-use-type-checking-imports --validators= \
     --wrap-string-literal \
@@ -991,22 +1032,10 @@ const DATAMODEL_CODEGEN: &str = "--additional-imports= --allow-private-network|-
     --skip-path-extension-keys|--no-skip-path-extension-keys \
     --use-enum-field-as-literal-in-operations|--no-use-enum-field-as-literal-in-operations \
     --use-operation-id-as-name --use-status-code-in-response-name --validation \
-    --graphql-no-typename --all-jobs --check --debug --diff-against= --disable-warnings \
-    --fail-on-multi-module-stdout --generate-cli-command --generate-prompt=* \
-    --generate-pyproject-config --ignore-pyproject --install-skill= --job= \
-    --list-deprecations=* --list-experimental=* --no-color --output-format= \
-    --output-format-json-schema= --overwrite-skill --profile= \
+    --graphql-no-typename --debug --disable-warnings --fail-on-multi-module-stdout \
+    --ignore-pyproject --no-color \
     --read-implied-options-from-merged-values|--no-read-implied-options-from-merged-values \
-    --recommend-options --skill-scope= --version --watch --watch-delay= \
-    --write-pyproject-config --help|-h --client-asyncapi-perspective= \
-    --client-body-arguments= --client-deep-object-brackets|--no-client-deep-object-brackets \
-    --client-default-base-url= --client-model-package= --client-operations= --client-output= \
-    --client-package= --client-protocols= --client-resource-names= --client-server-base-url= \
-    --client-signature-style= --client-tools= --generate-client= --generate-server= \
-    --server-body-mode= --server-body-modes= --server-handler-mode= --server-handler-modes= \
-    --server-include-request|--no-server-include-request --server-layout= \
-    --server-model-package= --server-operation-names= --server-output= --server-package= \
-    --server-parameter-names= --server-primary-responses= --server-router-names=";
+    --version --help|-h";
 
 /// `cookiecutter --help` (cookiecutter 2.7.1; click).
 const COOKIECUTTER: &str = "--version|-V --no-input --checkout|-c= --directory= --verbose|-v --replay --replay-file= \

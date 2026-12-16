@@ -251,7 +251,7 @@ fn tox_and_nox() {
     );
     assert_eq!(
         phrase("tox run -e py314 -- -x tests"),
-        "run the tox environments `py314` with `-x tests`"
+        "run the tox environment `py314` with `-x tests`"
     );
     assert_eq!(
         phrase("tox p -m test"),
@@ -270,7 +270,7 @@ fn tox_and_nox() {
     );
     assert_eq!(
         phrase("tox --recrea -e lint"),
-        "run the tox environments `lint`"
+        "run the tox environment `lint`"
     );
     unknown("tox --frobnicate");
     assert_eq!(phrase("nox"), "run the nox sessions");
@@ -280,7 +280,7 @@ fn tox_and_nox() {
     );
     assert_eq!(
         phrase("nox -s tests -- -x"),
-        "run the nox sessions `tests` with `-x`"
+        "run the nox session `tests` with `-x`"
     );
     assert_eq!(
         phrase("nox -k 'not slow'"),
@@ -290,7 +290,7 @@ fn tox_and_nox() {
     assert_eq!(read("nox -f ci/noxfile.py"), ["ci/noxfile.py"]);
     assert_eq!(
         phrase("nox --install-only -s tests"),
-        "install the dependencies of the nox sessions `tests`"
+        "install the dependencies of the nox session `tests`"
     );
     unknown("nox --list-sess");
 }
@@ -299,7 +299,7 @@ fn tox_and_nox() {
 fn coverage_and_twine() {
     assert_eq!(
         phrase("coverage run -m pytest -x"),
-        "run the tests, stop at the first failure, via `python -m`, via coverage"
+        "run the tests, stop at the first failure, via coverage"
     );
     assert_eq!(
         phrase("coverage run --branch tools/gen.py"),
@@ -599,8 +599,8 @@ fn profilers_wrap_commands() {
         "run the Python script tools/gen.py with `--fast`, via memray"
     );
     assert_eq!(
-        phrase("memray run -m pytest"),
-        "run the tests, via `python -m`, via memray"
+        phrase("memray run -o build/run.bin -m pytest"),
+        "run the tests, via memray"
     );
     unknown("memray run -c 'import x'");
 }

@@ -794,7 +794,7 @@ fn python_module_tools() {
     );
     assert_eq!(
         phrase("uv run -m pytest tests"),
-        "run the tests in tests, via `python -m`, via uv"
+        "run the tests in tests, via uv"
     );
     // A module that is no tool shlens knows, or an option of the tool it doesn't know.
     assert_eq!(

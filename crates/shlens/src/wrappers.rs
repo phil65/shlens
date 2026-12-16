@@ -972,6 +972,12 @@ pub(crate) struct Files {
 
 pub(crate) fn files(name: &str, args: &[Word]) -> Files {
     let mut f = Files::default();
+    // A runner's own output files (`py-spy record -o FILE`).
+    f.written.extend(
+        crate::runner::written(name, args)
+            .into_iter()
+            .map(|w| (w, false)),
+    );
     let Some((p, words)) = own(name, args) else {
         return f;
     };

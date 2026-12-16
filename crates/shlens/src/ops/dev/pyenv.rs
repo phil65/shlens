@@ -3,7 +3,7 @@
 //! or task of the project when it has one of that name, so they are described here.
 
 use super::pyopts::{self, ARGPARSE, CLAP, CLEO};
-use super::python::{asked, file_targets, in_dir, opts};
+use super::python::{asked, asked_help, file_targets, in_dir, opts};
 use super::*;
 
 pub(super) fn is_tool(name: &str) -> bool {
@@ -96,7 +96,16 @@ fn poetry(cx: &Cx) -> Option<Operation> {
     let dir = a
         .value(&["--directory"])
         .or_else(|| global.value(&["--directory"]));
-    in_dir(cx, dir, |cx| poetry_command(cx, &path, &a))
+    let mut o = in_dir(cx, dir, |cx| poetry_command(cx, &path, &a))?;
+    // `-P DIR`: the project there (the paths stay relative to the current folder).
+    if let Some(p) = a
+        .value(&["--project"])
+        .or_else(|| global.value(&["--project"]))
+    {
+        o.phrase
+            .push_str(&format!(", for the project in {}", p.text));
+    }
+    Some(o)
 }
 
 fn poetry_command(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
@@ -322,18 +331,31 @@ fn pdm(cx: &Cx) -> Option<Operation> {
         if words.is_empty() || rest[at].dynamic {
             return None;
         }
-        return Some(op(
+        let mut o = op(
             Category::RunCode,
             &format!("run {} with pdm", q(&words.join(" "))),
             "pdm run",
-        ));
+        );
+        if let Some(d) = a.value(&["--working-dir"]) {
+            o.phrase.push_str(&format!(", in {}", d.text));
+        }
+        return project_notes(cx, &a, o);
     }
-    let a = opts!(rest, table, ARGPARSE, "pdm", &what);
+    let a = pyopts::read(rest, table, ARGPARSE)?;
+    // `pdm show --version` shows the package's version.
+    let special = if path == "show" {
+        asked_help(&a, &what)
+    } else {
+        asked(&a, "pdm", &what)
+    };
+    if let Some(o) = special {
+        return Some(o);
+    }
     let none = a.operands.is_empty();
     let dry_run = a.has(&["--dry-run"]);
     let names = list(quoted(&a.operands));
     let group = group_of(a.value(&["--group"]), a.has(&["--dev"]));
-    Some(match path.as_str() {
+    let o = match path.as_str() {
         "install" | "sync" if none => {
             if path == "install" && a.has(&["--check"]) {
                 return Some(op(
@@ -427,7 +449,10 @@ fn pdm(cx: &Cx) -> Option<Operation> {
             _ => return None,
         },
         "info" if none => shown("show the pdm project information", "info"),
-        "init" => op(Category::Write, "create a pyproject.toml with pdm", "init"),
+        // A template (`pdm init minimal`, `--copier`, `--cookiecutter`) is fetched and runs.
+        "init" if none && !a.has(&["--copier", "--cookiecutter"]) => {
+            op(Category::Write, "create a pyproject.toml with pdm", "init")
+        }
         "new" => match a.operands.as_slice() {
             [dir] => op(
                 Category::Write,
@@ -473,7 +498,29 @@ fn pdm(cx: &Cx) -> Option<Operation> {
         "cache clear" => op(Category::Delete, "clear the pdm cache", "clear cache"),
         "self update" if none => op(Category::Fetch, "update pdm", "update pdm"),
         _ => return None,
-    })
+    };
+    project_notes(cx, &a, o)
+}
+
+/// pdm's `-p DIR` (another project; a file named relative to the current folder may be
+/// meant relative to it: unknown then), `-g` (the global project), `-L FILE` (another
+/// lock file, read, and written by the commands that lock).
+fn project_notes(cx: &Cx, a: &Args, mut o: Operation) -> Option<Operation> {
+    if let Some(p) = a.value(&["--project"]) {
+        if !o.outputs.iter().all(|t| matches!(t, Target::Stdout)) {
+            return None;
+        }
+        o.phrase
+            .push_str(&format!(", for the project in {}", p.text));
+    } else if a.has(&["--global"]) {
+        o.phrase.push_str(", for the global project");
+    }
+    let locks = file_targets(cx, &a.values(&["--lockfile"]));
+    if matches!(o.category, Category::Edit | Category::Fetch) {
+        o.outputs.extend(locks.iter().cloned());
+    }
+    o.inputs.extend(locks);
+    Some(o)
 }
 
 // ------------------------------------------------------------------ pixi
@@ -576,7 +623,7 @@ fn pixi(cx: &Cx) -> Option<Operation> {
                     "run (dry run)",
                 )
             } else {
-                op(Category::RunCode, &phrase, "pixi run")
+                pixi_where(cx, &a, op(Category::RunCode, &phrase, "pixi run"))
             }
         }
         "add" | "remove" => {
@@ -592,7 +639,11 @@ fn pixi(cx: &Cx) -> Option<Operation> {
             } else {
                 format!("remove {names} from the pixi dependencies{pypi}")
             };
-            op(Category::Edit, &phrase, &format!("{sub} dependency"))
+            pixi_where(
+                cx,
+                &a,
+                op(Category::Edit, &phrase, &format!("{sub} dependency")),
+            )
         }
         "install" => {
             let a = opts!(rest, PIXI_INSTALL, CLAP, "pixi", &what);
@@ -604,17 +655,25 @@ fn pixi(cx: &Cx) -> Option<Operation> {
             } else {
                 format!("the pixi environment{}", env(&a))
             };
-            op(Category::Fetch, &format!("install {what}"), "install")
+            pixi_where(
+                cx,
+                &a,
+                op(Category::Fetch, &format!("install {what}"), "install"),
+            )
         }
         "shell" => {
             let a = opts!(rest, PIXI_SHELL, CLAP, "pixi", &what);
             if !a.operands.is_empty() {
                 return None;
             }
-            op(
-                Category::RunCode,
-                &format!("start a shell in the pixi environment{}", env(&a)),
-                "shell",
+            pixi_where(
+                cx,
+                &a,
+                op(
+                    Category::RunCode,
+                    &format!("start a shell in the pixi environment{}", env(&a)),
+                    "shell",
+                ),
             )
         }
         "global" => {
@@ -622,7 +681,7 @@ fn pixi(cx: &Cx) -> Option<Operation> {
                 return None;
             }
             let a = opts!(
-                &rest[1..],
+                rest.get(1..).unwrap_or_default(),
                 PIXI_GLOBAL_INSTALL,
                 CLAP,
                 "pixi",
@@ -639,6 +698,25 @@ fn pixi(cx: &Cx) -> Option<Operation> {
         }
         _ => return None,
     })
+}
+
+/// pixi's `-m FILE` (the manifest, read), `-w NAME` (a registered workspace), `-s FILE`
+/// (a script's inline manifest, read): where the command works.
+fn pixi_where(cx: &Cx, a: &Args, mut o: Operation) -> Operation {
+    if let Some(m) = a.value(&["--manifest-path"]) {
+        o.phrase
+            .push_str(&format!(", for the workspace of {}", cx.show(m)));
+        o.inputs.push(cx.target(m));
+    } else if let Some(w) = a.value(&["--workspace"]) {
+        o.phrase
+            .push_str(&format!(", for the workspace {}", q(&w.text)));
+    }
+    if let Some(sc) = a.value(&["--script"]) {
+        o.phrase
+            .push_str(&format!(", for the script {}", cx.show(sc)));
+        o.inputs.push(cx.target(sc));
+    }
+    o
 }
 
 // ------------------------------------------------------------------ option tables
@@ -731,14 +809,14 @@ fn pdm_table(sub: &str) -> Option<&'static str> {
         "install" => {
             "--help|-h --verbose|-v --quiet|-q --global|-g --project|-p= --override= \
             --dry-run --lockfile|-L= --frozen-lockfile|--no-lock --skip|-k= --venv=* --check \
-            --plugins --group|--with|-G= --without --no-default --dev|-d --prod|--production \
+            --plugins --group|--with|-G= --without= --no-default --dev|-d --prod|--production \
             --no-editable --no-self --fail-fast|-x --no-isolation --config-setting|-C="
         }
         "lock" => {
             "--help|-h --verbose|-v --quiet|-q --global|-g --project|-p= --lockfile|-L= \
             --no-isolation --config-setting|-C= --override= --skip|-k= --refresh --check \
             --update-reuse --update-reuse-installed --exclude-newer= \
-            --exclude-newer-override=+ --group|--with|-G= --without --no-default --dev|-d \
+            --exclude-newer-override=+ --group|--with|-G= --without= --no-default --dev|-d \
             --prod|--production --strategy|-S= --no-cross-platform --static-urls \
             --no-static-urls --python= --platform= --implementation= --append"
         }
@@ -751,7 +829,7 @@ fn pdm_table(sub: &str) -> Option<&'static str> {
         "sync" => {
             "--help|-h --verbose|-v --quiet|-q --global|-g --project|-p= --dry-run \
             --lockfile|-L= --skip|-k= --clean --only-keep|--clean-unselected --venv=* \
-            --reinstall|-r --group|--with|-G= --without --no-default --dev|-d \
+            --reinstall|-r --group|--with|-G= --without= --no-default --dev|-d \
             --prod|--production --no-editable --no-self --fail-fast|-x --no-isolation \
             --config-setting|-C="
         }
@@ -759,7 +837,7 @@ fn pdm_table(sub: &str) -> Option<&'static str> {
             "--help|-h --verbose|-v --quiet|-q --global|-g --project|-p= --lockfile|-L= \
             --frozen-lockfile|--no-lock --override= --pre|--prerelease --stable \
             --unconstrained|-u --skip|-k= --venv=* --top|-t --dry-run|--outdated --no-sync \
-            --group|--with|-G= --without --no-default --dev|-d --prod|--production \
+            --group|--with|-G= --without= --no-default --dev|-d --prod|--production \
             --no-editable --no-self --fail-fast|-x --no-isolation --config-setting|-C= \
             --save-compatible --save-safe-compatible --save-wildcard --save-exact \
             --save-minimum --update-reuse --update-eager --update-all \
@@ -777,7 +855,7 @@ fn pdm_table(sub: &str) -> Option<&'static str> {
         "export" => {
             "--help|-h --verbose|-v --quiet|-q --global|-g --project|-p= --lockfile|-L= \
             --format|-f= --no-hashes|--without-hashes --no-markers --no-extras --output|-o= \
-            --pyproject --expandvars --self --editable-self --group|--with|-G= --without \
+            --pyproject --expandvars --self --editable-self --group|--with|-G= --without= \
             --no-default --dev|-d --prod|--production"
         }
         "list" => {

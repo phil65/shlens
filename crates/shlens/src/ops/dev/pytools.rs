@@ -79,7 +79,7 @@ fn hatch(cx: &Cx) -> Option<Operation> {
             let start = rest
                 .iter()
                 .position(|w| !(w.text.starts_with('+') || w.text.starts_with('-')))?;
-            let words = &rest[start..];
+            let words = rest.get(start..).unwrap_or_default();
             let first = words.first()?;
             if first.dynamic {
                 return None;
@@ -89,7 +89,13 @@ fn hatch(cx: &Cx) -> Option<Operation> {
                 _ => (env.map(|e| e.text.as_str()), first.text.clone()),
             };
             let shown: Vec<&str> = std::iter::once(name.as_str())
-                .chain(words[1..].iter().map(|w| w.text.as_str()))
+                .chain(
+                    words
+                        .get(1..)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|w| w.text.as_str()),
+                )
                 .collect();
             op(
                 Category::RunCode,
@@ -254,7 +260,7 @@ fn hatch(cx: &Cx) -> Option<Operation> {
                 _ => return None,
             };
             let a = opts!(
-                &rest[at + 1..],
+                rest.get(at + 1..).unwrap_or_default(),
                 table,
                 CLICK,
                 "hatch",
@@ -343,12 +349,16 @@ fn hatch(cx: &Cx) -> Option<Operation> {
                 _ => return None,
             };
             let a = opts!(
-                &rest[at + 1..],
+                rest.get(at + 1..).unwrap_or_default(),
                 table,
                 CLICK,
                 "hatch",
                 &format!("hatch python {inner}")
             );
+            // `-d DIR`: Pythons in another folder: not read.
+            if a.has(&["--dir"]) {
+                return None;
+            }
             let names = texts(&a.operands).join(", ");
             match inner {
                 "show" if a.operands.is_empty() => op(
@@ -379,6 +389,8 @@ fn hatch(cx: &Cx) -> Option<Operation> {
         _ => return None,
     };
     o.phrase.push_str(&project);
+    o.inputs
+        .extend(file_targets(cx, &global.values(&["--config"])));
     Some(o)
 }
 
@@ -389,7 +401,7 @@ fn hatch_args<'a>(words: &'a [Word], table: &'static str) -> Option<(Args<'a>, &
     while let Some(w) = words.get(end) {
         if w.text == "--" {
             let a = pyopts::read(&words[..end], table, CLICK)?;
-            return Some((a, &words[end + 1..]));
+            return Some((a, words.get(end + 1..).unwrap_or_default()));
         }
         let name = w.text.split('=').next().unwrap_or_default();
         let Some(o) = crate::ops::modern::lookup(table, name) else {
@@ -402,7 +414,7 @@ fn hatch_args<'a>(words: &'a [Word], table: &'static str) -> Option<(Args<'a>, &
     }
     let end = end.min(words.len());
     let a = pyopts::read(&words[..end], table, CLICK)?;
-    Some((a, &words[end..]))
+    Some((a, words.get(end..).unwrap_or_default()))
 }
 
 // ------------------------------------------------------------------ python -m (stdlib)
@@ -531,7 +543,13 @@ pub(super) fn stdlib_module(cx: &Cx, module: &str, rest: &[Word]) -> Option<Oper
         "unittest" => {
             let discover = rest.first().is_some_and(|w| w.text == "discover");
             if discover {
-                let a = opts!(&rest[1..], UNITTEST_DISCOVER, ARGPARSE, "python", &what);
+                let a = opts!(
+                    rest.get(1..).unwrap_or_default(),
+                    UNITTEST_DISCOVER,
+                    ARGPARSE,
+                    "python",
+                    &what
+                );
                 let start = a
                     .value(&["--start-directory"])
                     .or(a.operands.first().copied());

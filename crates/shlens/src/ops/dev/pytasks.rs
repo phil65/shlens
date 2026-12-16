@@ -42,7 +42,7 @@ fn tox(cx: &Cx) -> Option<Operation> {
     // own (posargs).
     let (own, posargs) = after_dashdash(cx.args);
     let (sub, table, words) = match own.first().and_then(|w| tox_table(&w.text)) {
-        Some((sub, table)) => (sub, table, &own[1..]),
+        Some((sub, table)) => (sub, table, own.get(1..).unwrap_or_default()),
         None => ("legacy", TOX, own),
     };
     let what = if sub == "legacy" {
@@ -55,9 +55,19 @@ fn tox(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let inputs = file_targets(cx, &a.values(&["--conf"]));
-    let outputs = file_targets(cx, &a.values(&["--result-json"]));
+    // The environments live in `--workdir` (written).
+    let mut outputs = file_targets(cx, &a.values(&["--result-json"]));
+    outputs.extend(file_targets(cx, &a.values(&["--workdir"])));
+    let root = a.value(&["--root"]).map_or(String::new(), |r| {
+        format!(", for the project in {}", r.text)
+    });
     let envs = if let Some(e) = a.value(&["-e"]) {
-        format!("the tox environments {}", q(&e.text))
+        let s = if e.text.contains(',') || e.dynamic {
+            "s"
+        } else {
+            ""
+        };
+        format!("the tox environment{s} {}", q(&e.text))
     } else if !a.values(&["-m"]).is_empty() {
         format!(
             "the tox environments labelled {}",
@@ -88,7 +98,7 @@ fn tox(cx: &Cx) -> Option<Operation> {
             op(
                 Category::RunCode,
                 &format!(
-                    "run {} in the tox environment {}",
+                    "run {} in the tox environment {}{root}",
                     q(&texts(&posargs.iter().collect::<Vec<_>>()).join(" ")),
                     q(&env.text)
                 ),
@@ -101,13 +111,13 @@ fn tox(cx: &Cx) -> Option<Operation> {
     let o = if a.has(&["--notest"]) {
         op(
             Category::Fetch,
-            &format!("set up {envs} without running them"),
+            &format!("set up {envs} without running them{root}"),
             "set up envs",
         )
     } else {
         op(
             Category::RunCode,
-            &format!("run {envs}{}", with_args(posargs)),
+            &format!("run {envs}{}{root}", with_args(posargs)),
             "run tox",
         )
     };
@@ -123,12 +133,21 @@ fn nox(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let inputs = file_targets(cx, &a.values(&["--noxfile"]));
+    // nox runs in the folder of its noxfile; the sessions' environments go to `--envdir`.
+    let place = a
+        .value(&["--noxfile"])
+        .and_then(|f| f.text.rsplit_once('/'))
+        .map_or(String::new(), |(dir, _)| {
+            format!(", in {}", if dir.is_empty() { "/" } else { dir })
+        });
+    let envdirs = file_targets(cx, &a.values(&["--envdir"]));
     if a.has(&["--list-sessions"]) || a.value(&["--usage"]).is_some() {
         return Some(shown("list the nox sessions", "list sessions").inputs(inputs));
     }
     let sessions = a.values(&["--sessions"]);
     let mut what = match sessions.as_slice() {
         [] => "the nox sessions".to_string(),
+        [one] => format!("the nox session {}", q(&one.text)),
         many => format!("the nox sessions {}", list(quoted(many))),
     };
     if let Some(k) = a.value(&["--keywords"]) {
@@ -141,24 +160,24 @@ fn nox(cx: &Cx) -> Option<Operation> {
     let o = if a.has(&["--install-only"]) {
         op(
             Category::Fetch,
-            &format!("install the dependencies of {what}"),
+            &format!("install the dependencies of {what}{place}"),
             "install",
         )
     } else {
         op(
             Category::RunCode,
-            &format!("run {what}{}", with_args(posargs)),
+            &format!("run {what}{}{place}", with_args(posargs)),
             "run nox",
         )
     };
-    Some(o.inputs(inputs))
+    Some(o.inputs(inputs).outputs(envdirs))
 }
 
 // ------------------------------------------------------------------ coverage
 
 fn coverage(cx: &Cx) -> Option<Operation> {
     let sub = cx.args.first()?.text.as_str();
-    let rest = &cx.args[1..];
+    let rest = cx.args.get(1..).unwrap_or_default();
     let table = match sub {
         "report" => COVERAGE_REPORT,
         "html" => COVERAGE_HTML,
@@ -168,9 +187,15 @@ fn coverage(cx: &Cx) -> Option<Operation> {
         "combine" => COVERAGE_COMBINE,
         "erase" => COVERAGE_ERASE,
         "help" => return (rest.len() <= 1).then(|| crate::ops::system::help_op("coverage")),
+        // `coverage run` is a runner; alone, coverage answers help and version.
         _ => {
-            let a = pyopts::read(cx.args, "--help|-h --version", OPTPARSE)?;
-            return asked(&a, "coverage", "coverage");
+            return match cx.args {
+                [w] if matches!(w.text.as_str(), "--help" | "-h") => {
+                    Some(crate::ops::system::help_op("coverage"))
+                }
+                [w] if w.text == "--version" => Some(crate::ops::system::version_op("coverage")),
+                _ => None,
+            };
         }
     };
     let a = opts!(
@@ -230,7 +255,7 @@ fn twine(cx: &Cx) -> Option<Operation> {
         return Some(o);
     }
     let sub = cx.args.get(at)?.text.as_str();
-    let rest = &cx.args[at + 1..];
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
     let table = match sub {
         "upload" => TWINE_UPLOAD,
         "check" => TWINE_CHECK,

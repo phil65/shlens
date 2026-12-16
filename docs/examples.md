@@ -534,7 +534,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `python -m venv .venv` | create a virtual environment in .venv | write |
 | `poetry add -G dev pytest` | add `pytest` to the dependency group `dev` with poetry | edit |
 | `hatch run test` | run `test` in a hatch environment | run_code |
-| `coverage run -m pytest` | run the tests, via `python -m`, via coverage | run_code |
+| `coverage run -m pytest` | run the tests, via coverage | run_code |
 | `uvicorn main:app --reload` | serve the app `main:app` with uvicorn, reloading on changes | run_code |
 | `alembic upgrade head` | migrate the database to `head` with alembic | run_code |
 | `python -c 'import sys; print(sys.version)'` | run Python: `import sys; print(sys.version)` | run_code |

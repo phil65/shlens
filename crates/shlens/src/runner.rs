@@ -102,7 +102,8 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 return None;
             }
             let opts = scan(args, 1, &PY_SPY_RECORD)?;
-            if opts.has(&["-p", "--pid"]) {
+            // Without `-o` the profile goes to a file named at runtime.
+            if opts.has(&["-p", "--pid"]) || !opts.has(&["-o", "--output"]) {
                 return None;
             }
             Some(finish(args, &opts, &[])?.note("py-spy", Vec::new(), Vec::new(), None))
@@ -113,7 +114,8 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 return None;
             }
             let opts = scan(args, 1, &MEMRAY_RUN)?;
-            if opts.dashdash {
+            // Without `-o` the capture goes to a file named at runtime.
+            if opts.dashdash || !opts.has(&["-o", "--output"]) {
                 return None;
             }
             let prefix: &'static [&'static str] = if opts.has(&["-m"]) {
@@ -161,6 +163,42 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
         }
         _ => None,
     }
+}
+
+/// The files a runner (recorded as a wrapper: its name and its own words) writes itself:
+/// `py-spy record -o FILE`, `memray run -o FILE`, `coverage run --data-file FILE`.
+pub(crate) fn written(name: &str, args: &[Word]) -> Vec<Word> {
+    let (known, names): (&Options, &[&str]) = match (name, word(args, 0)) {
+        ("py-spy", Some("record")) => (&PY_SPY_RECORD, &["-o", "--output"]),
+        ("memray", Some("run")) => (&MEMRAY_RUN, &["-o", "--output"]),
+        ("coverage", Some("run")) => (&COVERAGE_RUN, &["--data-file"]),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut i = 1;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t == "--" || t == "-" || !t.starts_with('-') {
+            break;
+        }
+        let mut opts = Vec::new();
+        let Some(next) = option(args, i, known, &mut opts) else {
+            break;
+        };
+        if let Some((flag, Some(value))) = opts.last()
+            && names.contains(&flag.as_str())
+        {
+            out.push(match args.get(i + 1) {
+                Some(v) if next == i + 2 => v.clone(),
+                _ => Word {
+                    text: value.clone(),
+                    ..w.clone()
+                },
+            });
+        }
+        i = next;
+    }
+    out
 }
 
 /// The directory a runner (recorded as a wrapper: its name and its own words) runs its
@@ -345,6 +383,15 @@ fn finish(args: &[Word], opts: &Scan, prefix: &'static [&'static str]) -> Option
     // The prefix replaces at least as many words as it adds (the runner's name and its
     // subcommand or option), so unwrapping always shortens the command.
     if prefix.len() > opts.end {
+        return None;
+    }
+    // `coverage run -- --version` runs a file of that name: in front of it `python` would
+    // read it as its own option.
+    if !prefix.is_empty()
+        && args
+            .get(opts.end)
+            .is_some_and(|w| w.text.len() > 1 && w.text.starts_with('-'))
+    {
         return None;
     }
     Some(Partial {
