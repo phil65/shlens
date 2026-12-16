@@ -7,20 +7,39 @@ What shlens says about typical commands, by kind of tool. Every line on this pag
 
 ## Whole commands
 
-A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the text tree (`shlens explain`) and the files view.
+A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the flow, as the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain -f mermaid`), and the files view.
 
 ```bash
 cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt
 ```
 
-```text
-① read access.log
-  → keep lines matching `500`
-  → sort lines
-  → count repeated lines
-  → sort lines numerically, in reverse
-  → keep the first 5 lines, save to top.txt
-```
+=== "Text"
+
+    ```text
+    ① read access.log
+      → keep lines matching `500`
+      → sort lines
+      → count repeated lines
+      → sort lines numerically, in reverse
+      → keep the first 5 lines, save to top.txt
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["read access.log"]
+        s2["keep lines matching #96;500#96;"]
+        s3["sort lines"]
+        s4["count repeated lines"]
+        s5["sort lines numerically, in reverse"]
+        s6["keep the first 5 lines, save to top.txt"]
+        s1 ==> s2
+        s2 ==> s3
+        s3 ==> s4
+        s4 ==> s5
+        s5 ==> s6
+    ```
 
 ```text
 read: access.log
@@ -31,11 +50,24 @@ written: top.txt
 cd build && rm -rf dist && tar -czf ../release.tgz .
 ```
 
-```text
-in build
-① delete dist (with everything inside)
-② then pack build into ../release.tgz
-```
+=== "Text"
+
+    ```text
+    in build
+    ① delete dist (with everything inside)
+    ② then pack build into ../release.tgz
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["go to build"]
+        s2["delete dist (with everything inside)"]
+        s3["pack build into ../release.tgz"]
+        s1 -->|"then"| s2
+        s2 -->|"then"| s3
+    ```
 
 ```text
 read: build
@@ -47,10 +79,21 @@ deleted: build/dist
 for f in *.md; do sed -i "s/foo/bar/g" "$f"; done
 ```
 
-```text
-for each f in *.md:
-   ① replace `foo` with `bar` in $f
-```
+=== "Text"
+
+    ```text
+    for each f in *.md:
+       ① replace `foo` with `bar` in $f
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        subgraph g1 ["for each f in *.md"]
+            s1["replace #96;foo#96; with #96;bar#96; in $f"]
+        end
+    ```
 
 ```text
 read: $f
@@ -61,12 +104,28 @@ written: $f
 OUT=build/report; mkdir -p "$OUT" && pytest -q > "$OUT/tests.log" 2>&1 || echo failed
 ```
 
-```text
-① set OUT
-② create folder build/report
-③ then run the tests, save to build/report/tests.log
-④ if ② or ③ fails: print `failed`
-```
+=== "Text"
+
+    ```text
+    ① set OUT
+    ② create folder build/report
+    ③ then run the tests, save to build/report/tests.log
+    ④ if ② or ③ fails: print `failed`
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["set OUT"]
+        s2["create folder build/report"]
+        s3["run the tests, save to build/report/tests.log"]
+        s4["print #96;failed#96;"]
+        s1 --> s2
+        s2 -->|"then"| s3
+        s2 -->|"if it fails"| s4
+        s3 -->|"if it fails"| s4
+    ```
 
 ```text
 written: build/report, build/report/tests.log
@@ -76,26 +135,56 @@ written: build/report, build/report/tests.log
 if [ -f uv.lock ]; then uv sync; else npm ci; fi
 ```
 
-```text
-if:
-   ① check: uv.lock is a file
-then:
-   ② install the project's dependencies
-else:
-   ③ install the dependencies
-```
+=== "Text"
+
+    ```text
+    if:
+       ① check: uv.lock is a file
+    then:
+       ② install the project's dependencies
+    else:
+       ③ install the dependencies
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["check: uv.lock is a file"]
+        s2["install the project's dependencies"]
+        s3["install the dependencies"]
+        s1 -->|"then"| s2
+        s1 -->|"else"| s3
+    ```
 
 ```bash
 deploy() { rsync -a dist/ web1:/srv/app/; }; npm run build && deploy
 ```
 
-```text
-define the function deploy:
-   ① upload dist/ to `web1:/srv/app/` (with everything inside)
-② run the package script `build`
-③ then call the function `deploy`:
-   ④ upload dist/ to `web1:/srv/app/` (with everything inside)
-```
+=== "Text"
+
+    ```text
+    define the function deploy:
+       ① upload dist/ to `web1:/srv/app/` (with everything inside)
+    ② run the package script `build`
+    ③ then call the function `deploy`:
+       ④ upload dist/ to `web1:/srv/app/` (with everything inside)
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        subgraph g1 ["define the function deploy"]
+            s1["upload dist/ to #96;web1:/srv/app/#96; (with everything inside)"]
+        end
+        s2["run the package script #96;build#96;"]
+        s3["call the function #96;deploy#96;:"]
+        s4["upload dist/ to #96;web1:/srv/app/#96; (with everything inside)"]
+        g1 --> s2
+        s2 -->|"then"| s3
+        s3 -->|"runs"| s4
+    ```
 
 ```text
 read: dist/
@@ -105,12 +194,25 @@ read: dist/
 git commit -m "fix: $(git diff --cached --name-only | wc -l) files"
 ```
 
-```text
-① commit staged changes: `fix: $(git diff --cached --name-only | wc -l) f…`
-`$(git diff --cached --name-only | wc -l)` comes from:
-   ② list the files with staged changes
-     → count lines
-```
+=== "Text"
+
+    ```text
+    ① commit staged changes: `fix: $(git diff --cached --name-only | wc -l) f…`
+    `$(git diff --cached --name-only | wc -l)` comes from:
+       ② list the files with staged changes
+         → count lines
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["commit staged changes: #96;fix: $(git diff --cached --name-only #124; wc -l) f…#96;"]
+        s2["list the files with staged changes"]
+        s3["count lines"]
+        s2 ==> s3
+        s3 ==>|"$(…)"| s1
+    ```
 
 ```bash
 cat > notes.txt <<EOF
@@ -119,9 +221,18 @@ second line
 EOF
 ```
 
-```text
-① write 2 lines of text to notes.txt
-```
+=== "Text"
+
+    ```text
+    ① write 2 lines of text to notes.txt
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["write 2 lines of text to notes.txt"]
+    ```
 
 ```text
 written: notes.txt
@@ -135,12 +246,27 @@ Code handed to another shell or run once per file is parsed as a flow of its own
 sh -c 'cd /srv/app && rm -rf cache && mkdir cache'
 ```
 
-```text
-① run in a new shell:
-   ② go to /srv/app
-   ③ then delete cache (with everything inside)
-   ④ then create folder cache
-```
+=== "Text"
+
+    ```text
+    ① run in a new shell:
+       ② go to /srv/app
+       ③ then delete cache (with everything inside)
+       ④ then create folder cache
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["run in a new shell:"]
+        s2["go to /srv/app"]
+        s3["delete cache (with everything inside)"]
+        s4["create folder cache"]
+        s1 -->|"runs"| s2
+        s2 -->|"then"| s3
+        s3 -->|"then"| s4
+    ```
 
 ```text
 written: /srv/app/cache
@@ -151,22 +277,48 @@ deleted: /srv/app/cache
 ssh web1 "cd /srv/app && git pull && systemctl restart app"
 ```
 
-```text
-① run on `web1`:
-   ② go to /srv/app, on `web1`
-   ③ then pull changes into the current branch, on `web1`
-   ④ then restart the service `app`, on `web1`
-```
+=== "Text"
+
+    ```text
+    ① run on `web1`:
+       ② go to /srv/app, on `web1`
+       ③ then pull changes into the current branch, on `web1`
+       ④ then restart the service `app`, on `web1`
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["run on #96;web1#96;:"]
+        s2["go to /srv/app, on #96;web1#96;"]
+        s3["pull changes into the current branch, on #96;web1#96;"]
+        s4["restart the service #96;app#96;, on #96;web1#96;"]
+        s1 -->|"runs on #96;web1#96;"| s2
+        s2 -->|"then"| s3
+        s3 -->|"then"| s4
+    ```
 
 ```bash
 find . -name "*.pyc" -exec rm {} +
 ```
 
-```text
-① find `*.pyc` files under the current folder
-for each found file:
-   ② delete each found file
-```
+=== "Text"
+
+    ```text
+    ① find `*.pyc` files under the current folder
+    for each found file:
+       ② delete each found file
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["find #96;*.pyc#96; files under the current folder"]
+        s2["delete each found file"]
+        s1 -->|"for each found file"| s2
+    ```
 
 ```text
 read: .
@@ -177,20 +329,42 @@ deleted (matching): *.pyc in .
 git ls-files '*.py' | xargs ruff format
 ```
 
-```text
-① list tracked files matching `*.py`
-  → format each listed file with ruff
-```
+=== "Text"
+
+    ```text
+    ① list tracked files matching `*.py`
+      → format each listed file with ruff
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["list tracked files matching #96;*.py#96;"]
+        s2["format each listed file with ruff"]
+        s1 ==> s2
+    ```
 
 ```bash
 fd -e log -x gzip -k {}
 ```
 
-```text
-① find `.log` files under the current folder
-for each found file:
-   ② compress each found file (keeping the original)
-```
+=== "Text"
+
+    ```text
+    ① find `.log` files under the current folder
+    for each found file:
+       ② compress each found file (keeping the original)
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["find #96;.log#96; files under the current folder"]
+        s2["compress each found file (keeping the original)"]
+        s1 -->|"for each found file"| s2
+    ```
 
 ```text
 read: .
@@ -204,12 +378,27 @@ cp target/release/app /usr/local/bin/
 EOF
 ```
 
-```text
-① run in a new shell:
-   ② set shell options `-e`
-   ③ build the project in release mode
-   ④ copy target/release/app to /usr/local/bin/
-```
+=== "Text"
+
+    ```text
+    ① run in a new shell:
+       ② set shell options `-e`
+       ③ build the project in release mode
+       ④ copy target/release/app to /usr/local/bin/
+    ```
+
+=== "Diagram"
+
+    ```mermaid
+    flowchart TD
+        s1["run in a new shell:"]
+        s2["set shell options #96;-e#96;"]
+        s3["build the project in release mode"]
+        s4["copy target/release/app to /usr/local/bin/"]
+        s1 -->|"runs"| s2
+        s2 --> s3
+        s3 --> s4
+    ```
 
 ```text
 read: target/release/app

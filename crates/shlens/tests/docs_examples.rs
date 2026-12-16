@@ -27,8 +27,9 @@ struct Trees {
 const STRUCTURE: Trees = Trees {
     title: "Whole commands",
     intro: "A command is read as a flow: what runs after what, what is piped into what, \
-            in which folder, and which files it touches. Below each command is the text \
-            tree (`shlens explain`) and the files view.",
+            in which folder, and which files it touches. Below each command is the flow, as \
+            the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain \
+            -f mermaid`), and the files view.",
     commands: &[
         r#"cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt"#,
         "cd build && rm -rf dist && tar -czf ../release.tgz .",
@@ -442,6 +443,19 @@ fn names(label: &str, items: &[String], lines: &mut Vec<String>) {
     }
 }
 
+/// One tab of a tabbed block (`pymdownx.tabbed`): a fenced block, indented.
+fn tab(title: &str, language: &str, body: &str, out: &mut String) {
+    let _ = writeln!(out, "=== \"{title}\"\n\n    ```{language}");
+    for line in body.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
+    out.push_str("    ```\n\n");
+}
+
 fn trees(t: &Trees, out: &mut String, wrong: &mut Vec<String>) {
     let _ = writeln!(out, "## {}\n\n{}\n", t.title, t.intro);
     for cmd in t.commands {
@@ -461,7 +475,9 @@ fn trees(t: &Trees, out: &mut String, wrong: &mut Vec<String>) {
             .collect();
         names("deleted (matching)", &matching, &mut lines);
         let _ = writeln!(out, "```bash\n{cmd}\n```\n");
-        let _ = writeln!(out, "```text\n{}\n```\n", flow.render().trim_end());
+        // The same flow twice: the text tree and the Mermaid flowchart, as tabs.
+        tab("Text", "text", flow.render().trim_end(), out);
+        tab("Diagram", "mermaid", flow.mermaid().trim_end(), out);
         if !lines.is_empty() {
             let _ = writeln!(out, "```text\n{}\n```\n", lines.join("\n"));
         }
