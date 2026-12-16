@@ -46,6 +46,13 @@ pub(super) const CLICK: Style = Style {
     short_equals: false,
 };
 
+/// cleo (poetry): exact names, no option as a value, `-G=dev` keeps the `=`.
+pub(super) const CLEO: Style = Style {
+    abbreviate: false,
+    dash_values: false,
+    short_equals: false,
+};
+
 /// clap (without `infer_long_args`).
 pub(super) const CLAP: Style = Style {
     abbreviate: false,

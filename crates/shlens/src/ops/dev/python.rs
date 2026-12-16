@@ -23,6 +23,7 @@ pub(super) fn is_tool(name: &str) -> bool {
             | "prek"
             | "pre-commit"
     ) || super::pytools::is_tool(name)
+        || super::pyenv::is_tool(name)
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -36,6 +37,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "duty" => duty(cx),
         "prek" => prek(cx),
         "pre-commit" => pre_commit(cx),
+        "poetry" | "pdm" | "pixi" => super::pyenv::describe(cx),
         _ => super::pytools::describe(cx),
     }
 }
@@ -1303,5 +1305,31 @@ pub(crate) fn python_module(cx: &Cx, module: &Word, rest: &[Word]) -> Option<Ope
     .collect();
     let mut o = crate::ops::describe(&cmd, cx.io)?;
     o.phrase.push_str(&format!(", via `{} -m`", cx.name));
+    Some(o)
+}
+
+/// `f` with the command moved into `dir` (a tool's `--directory`): the paths it names
+/// are relative to that folder, and the phrase says so (", in web1").
+pub(super) fn in_dir(
+    cx: &Cx,
+    dir: Option<&Word>,
+    f: impl FnOnce(&Cx) -> Option<Operation>,
+) -> Option<Operation> {
+    let Some(d) = dir.filter(|d| !d.text.is_empty()) else {
+        return f(cx);
+    };
+    if d.dynamic || d.glob {
+        return None;
+    }
+    let mut cmd = cx.cmd.clone();
+    cmd.cwd = Some(crate::path::join(cx.cmd.cwd.as_deref(), &d.text));
+    let moved = Cx {
+        cmd: &cmd,
+        io: cx.io,
+        name: cx.name,
+        args: cx.args,
+    };
+    let mut o = f(&moved)?;
+    o.phrase.push_str(&format!(", in {}", d.text));
     Some(o)
 }

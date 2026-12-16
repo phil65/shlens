@@ -96,6 +96,20 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
         }
         "mise" => mise(args),
+        "pixi" => {
+            let global = scan(args, 0, &PIXI)?;
+            if global.dashdash || word(args, global.end)? != "exec" {
+                return None;
+            }
+            let own = scan(args, global.end + 1, &PIXI_EXEC)?;
+            let opts = global.merge(own);
+            // `--list` lists the environment's packages.
+            if opts.has(&["--list"]) {
+                return None;
+            }
+            let with = with_parts(&opts, &[], &["-w", "--with"]);
+            Some(finish(args, &opts, &[])?.note("pixi", opts.values(&["-s", "--spec"]), with, None))
+        }
         "bundle" | "bundler" => {
             let global = scan(args, 0, &NONE)?;
             if global.dashdash || word(args, global.end)? != "exec" {
@@ -139,6 +153,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "yarn"
             | "pipx"
             | "poetry"
+            | "pixi"
             | "mise"
             | "bundle"
             | "bundler"
@@ -1049,6 +1064,50 @@ const POETRY: Options = Options {
         "--no-cache",
     ],
     attached: &[],
+};
+
+/// pixi's global options (pixi CLI reference; not installed here).
+const PIXI: Options = Options {
+    value: &["--color"],
+    switch: &["-v", "--verbose", "-q", "--quiet", "--no-progress"],
+    attached: &[],
+};
+
+/// `pixi exec` (pixi CLI reference): the options before the command.
+const PIXI_EXEC: Options = Options {
+    value: &[
+        "-s",
+        "--spec",
+        "-w",
+        "--with",
+        "-c",
+        "--channel",
+        "-p",
+        "--platform",
+        "--auth-file",
+        "--concurrent-downloads",
+        "--concurrent-solves",
+        "--pinning-strategy",
+        "--pypi-keyring-provider",
+        "--tls-root-certs",
+        "--color",
+    ],
+    switch: &[
+        "--force-reinstall",
+        "--no-modify-ps1",
+        "--run-post-link-scripts",
+        "--no-symbolic-links",
+        "--no-hard-links",
+        "--no-ref-links",
+        "--tls-no-verify",
+        "--use-environment-activation-cache",
+        "-v",
+        "--verbose",
+        "-q",
+        "--quiet",
+        "--no-progress",
+    ],
+    attached: &["--list", "--offline"],
 };
 
 /// mise (not installed here): only the options with a value it documents.
