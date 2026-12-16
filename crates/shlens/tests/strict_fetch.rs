@@ -128,7 +128,6 @@ fn curl_files_read() {
         ["cookies.txt"]
     );
     assert!(read("curl -b 'session=1' https://example.com/a").is_empty());
-    assert_eq!(read("curl -K req.cfg https://example.com/a"), ["req.cfg"]);
     assert_eq!(
         read("curl --netrc-file auth.netrc https://example.com/a"),
         ["auth.netrc"]
@@ -137,7 +136,6 @@ fn curl_files_read() {
         read("curl --cacert ca.pem https://example.com/a"),
         ["ca.pem"]
     );
-    assert_eq!(read("curl -w @fmt.txt https://example.com/a"), ["fmt.txt"]);
     assert_eq!(
         read("curl -H @headers.txt https://example.com/a"),
         ["headers.txt"]
@@ -304,4 +302,62 @@ fn wget_files() {
         written("wget --save-cookies jar.txt -O - https://example.com/a"),
         ["jar.txt"]
     );
+}
+
+// ------------------------------------------------------------------ review findings
+
+/// `--NAME` of a switch the table lists as `--no-NAME` is only taken where the tool has
+/// it: wget's `--config` takes a file.
+#[test]
+fn negation_only_of_switches_in_the_table() {
+    unknown("wget --config my.rc https://example.com/a");
+    assert_eq!(
+        url("wget --clobber https://example.com/a.tgz"),
+        "https://example.com/a.tgz"
+    );
+    assert_eq!(
+        url("curl --progress-meter https://example.com/a"),
+        "https://example.com/a"
+    );
+    unknown("curl --no-cacert ca.pem https://example.com/a");
+}
+
+/// The last of `--spider` / `--no-spider` counts.
+#[test]
+fn last_switch_wins() {
+    assert_eq!(
+        written("wget --spider --no-spider https://example.com/a.tgz"),
+        ["a.tgz"]
+    );
+    assert_eq!(
+        written("wget -r --no-recursive https://example.com/a.tgz"),
+        ["a.tgz"]
+    );
+    assert_eq!(
+        written("curl -O --no-remote-name https://example.com/a.tgz"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        written("curl -OJ --no-remote-header-name https://example.com/a.tgz"),
+        ["a.tgz"]
+    );
+}
+
+/// A format from a file or known only at runtime may write files (`%output{…}`).
+#[test]
+fn curl_write_out_formats() {
+    unknown("curl -w @fmt.txt https://example.com/a");
+    unknown("curl -w \"$FMT\" https://example.com/a");
+    unknown("curl --expand-write-out '{{f}}' https://example.com/a");
+    assert_eq!(
+        url("curl -w '%{http_code}' https://example.com/a"),
+        "https://example.com/a"
+    );
+}
+
+/// Options from a file can be anything: outputs, uploads, other URLs.
+#[test]
+fn curl_config_files() {
+    unknown("curl -K req.cfg https://example.com/a");
+    unknown("curl --config req.cfg https://example.com/a");
 }

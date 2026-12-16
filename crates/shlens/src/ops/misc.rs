@@ -329,10 +329,12 @@ pub(crate) fn duration(d: &str) -> String {
 
 /// curl 8.23.0 (`curl --help all`; its own reader: exact long names, `--no-NAME` turns a
 /// switch off, `--expand-NAME` expands `{{variables}}` in the value, short options
-/// clustered, options anywhere; `-h` / `--help` with an optional category).
+/// clustered, options anywhere; `-h` / `--help` with an optional category). Left out:
+/// `-K` / `--config` (options from a file: outputs, uploads, other URLs). `--alpn`, …
+/// at the end turn on the switches listed as `--no-alpn`, ….
 const CURL: &str = "--abstract-unix-socket= --alt-svc= --anyauth -a|--append --aws-sigv4= --basic \
     --ca-native --cacert= --capath= -E|--cert= --cert-status --cert-type= --ciphers= \
-    --compressed --compressed-ssh -K|--config= --connect-timeout= --connect-to= \
+    --compressed --compressed-ssh --connect-timeout= --connect-to= \
     -C|--continue-at= -b|--cookie= -c|--cookie-jar= --create-dirs --create-file-mode= \
     --crlf --crlfile= --curves= -d|--data= --data-ascii= --data-binary= --data-raw= \
     --data-urlencode= --delegation= --digest -q|--disable --disable-eprt --disable-epsv \
@@ -381,7 +383,8 @@ const CURL: &str = "--abstract-unix-socket= --alt-svc= --anyauth -a|--append --a
     --trace-ascii= --trace-config= --trace-ids --trace-time --unix-socket= \
     -T|--upload-file= --upload-flags= --url= --url-query= -B|--use-ascii -u|--user= \
     -A|--user-agent= --variable= -v|--verbose -V|--version --vlan-priority= \
-    -w|--write-out= --xattr";
+    -w|--write-out= --xattr --alpn --buffer --clobber --keepalive --npn --progress-meter \
+    --sessionid";
 
 const CURL_SYNTAX: Syntax = Syntax {
     abbreviate: false,
@@ -390,7 +393,8 @@ const CURL_SYNTAX: Syntax = Syntax {
 };
 
 /// GNU Wget 1.25.0 (`wget --help`; getopt_long: abbreviated long names, options anywhere,
-/// `--no-NAME` / `--NAME` for every switch; `-nv`, `-nc`, … are `-n` with letters).
+/// `--no-NAME` for every switch, and `--NAME` for those listed as `--no-NAME` that are
+/// switches (not `--config`, which takes a file); `-nv`, `-nc`, … are `-n` with letters).
 /// Left out: `--use-askpass` (runs a program), `--config` (options from a file),
 /// `-b` / `--background` (goes on after the command, logging to `wget-log`), the WARC
 /// options (write archives next to the download).
@@ -423,7 +427,10 @@ const WGET: &str = "-V|--version -h|--help -e|--execute= -o|--output-file= \
     -A|--accept= -R|--reject= --accept-regex= --reject-regex= --regex-type= \
     -D|--domains= --exclude-domains= --follow-ftp --follow-tags= --ignore-tags= \
     -H|--span-hosts -L|--relative -I|--include-directories= --trust-server-names \
-    -X|--exclude-directories= --no-parent";
+    -X|--exclude-directories= --no-parent --clobber --netrc --if-modified-since \
+    --use-server-timestamps --proxy --dns-cache --iri --directories --host-directories \
+    --cache --http-keep-alive --cookies --check-certificate --hsts --remove-listing --glob \
+    --passive-ftp --parent";
 
 const WGET_SYNTAX: Syntax = Syntax {
     abbreviate: true,
@@ -504,10 +511,11 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     }) {
         return None;
     }
-    // `--write-out` may write files (`%output{file}`).
+    // `--write-out` may write files (`%output{file}`): also a format from a file
+    // (`@file`) or one known only at runtime.
     if a.values(&["--write-out"])
         .iter()
-        .any(|w| w.text.contains("%output{"))
+        .any(|w| w.dynamic || w.text.starts_with('@') || w.text.contains("%output{"))
     {
         return None;
     }
@@ -582,7 +590,9 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             .filter(|w| w.text != "-")
             .cloned()
     };
-    let remote_name = curl && a.has(&["--remote-name", "--remote-name-all"]);
+    // The last of a switch and its `--no-` form counts.
+    let on = |name: &str| a.on(&[name], &format!("--no-{}", &name[2..]));
+    let remote_name = curl && (on("--remote-name") || on("--remote-name-all"));
     let wget_stdout = !curl
         && a.value(&["--output-document"])
             .is_some_and(|w| w.text == "-");
@@ -591,23 +601,25 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     // site (`-r`, `-x`), or there are several (`-i`); `--spider` and `--delete-after`
     // keep none.
     let named_elsewhere = if curl {
-        a.has(&["--remote-header-name"])
+        on("--remote-header-name")
     } else {
-        a.has(&[
-            "--content-disposition",
-            "--trust-server-names",
-            "--adjust-extension",
-            "--recursive",
-            "--mirror",
-            "--page-requisites",
-            "--force-directories",
-            "--protocol-directories",
-            "--input-file",
-            "--spider",
-            "--delete-after",
-        ])
+        a.has(&["--input-file"])
+            || [
+                "--content-disposition",
+                "--trust-server-names",
+                "--adjust-extension",
+                "--recursive",
+                "--mirror",
+                "--page-requisites",
+                "--force-directories",
+                "--protocol-directories",
+                "--spider",
+                "--delete-after",
+            ]
+            .into_iter()
+            .any(on)
     };
-    let recursive = !curl && a.has(&["--recursive", "--mirror"]);
+    let recursive = !curl && (on("--recursive") || on("--mirror"));
     let mut outputs = Vec::new();
     let phrase = if method == "GET" {
         if let Some(f) = out_file
@@ -617,7 +629,7 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             outputs.push(cx.target(f));
             format!("download {short_url} to {}", f.text)
         } else if remote_name || (!curl && !wget_stdout && out_file.is_none()) {
-            if a.has(&["--spider"]) {
+            if on("--spider") {
                 outputs.push(Target::Stdout);
                 format!("check that {short_url} exists")
             } else if named_elsewhere {
@@ -702,9 +714,10 @@ fn fetch(cx: &Cx) -> Option<Operation> {
         && a.values(if curl { &["--request"] } else { &["--method"] })
             .iter()
             .all(|m| !m.dynamic && matches!(m.text.to_uppercase().as_str(), "GET" | "HEAD"));
-    // Options from a file (`-K`) and commands for the FTP server (`-Q`) can do anything
-    // (wget's `--config` and settings beyond the allowed ones leave it unknown).
-    let hidden = curl && a.has(&["--config", "--quote"]);
+    // Commands for the FTP server (`-Q`) can do anything (options from a file, curl's
+    // `-K` and wget's `--config`, and wget settings beyond the allowed ones leave the
+    // command unknown).
+    let hidden = curl && a.has(&["--quote"]);
     let category = if reads && !body && !hidden {
         Category::Fetch
     } else {
@@ -749,13 +762,12 @@ fn part_file(cx: &Cx, w: &Word, path: &str) -> Target {
 /// The files curl's options read and write, besides the URL and the download.
 fn curl_files(cx: &Cx, a: &super::Args) -> (Vec<Target>, Vec<Target>) {
     let (mut read, mut written) = (Vec::new(), Vec::new());
-    // `@file` (`-` the standard input) for the request body, the format, headers.
+    // `@file` (`-` the standard input) for the request body and headers.
     for name in [
         "--data",
         "--data-binary",
         "--data-ascii",
         "--json",
-        "--write-out",
         "--header",
         "--proxy-header",
     ] {
@@ -796,7 +808,6 @@ fn curl_files(cx: &Cx, a: &super::Args) -> (Vec<Target>, Vec<Target>) {
     }
     for name in [
         "--upload-file",
-        "--config",
         "--netrc-file",
         "--cacert",
         "--capath",

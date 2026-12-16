@@ -13,7 +13,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, xan (`run`, expressions from a file, preprocessing) |
-| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (`-K`) are `send`; wget's `--config` and `-e` settings beyond how it talks to the server leave it unknown) |
+| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (curl's `-K`, wget's `--config`), a `-w` format from a file or known only at runtime and wget's `-e` settings beyond how it talks to the server leave it unknown) |
 
 ## Wrappers
 
@@ -135,16 +135,25 @@ the documentation of its Go and Python versions, where both mean the same). Long
 are abbreviated where the tool allows it (`--recurs`), options may follow operands
 (not after `--`; with `POSIXLY_CORRECT` set where GNU and uutils then differ, the command
 stays unknown), the obsolete counts are read (`head -20`, `tail +3`, `tar czf`'s values
-in order). An option not in a table, a missing value, an option word only known at runtime
-(`-$FLAGS`) or a value the shell may split leaves the command unknown.
+in order). A short option whose long form takes an optional value is a switch unless the
+tool reads an attached value there too (`tail -f`, `ls -F`, `sort -c` are switches; `sed
+-i.bak`, `od -w16`, `hexdump -Lnever` are not); `--no-NAME` (curl, wget) only turns off a
+switch of the table. An option not in a table, a missing value, an option word only known
+at runtime (`-$FLAGS`) or one the shell may glob (an unquoted `-?`), or a value the shell
+may split leaves the command unknown.
 
 What options change is followed: `cp` / `mv` / `ln` with `-t DIR`, backups (`-b`, `-S`,
 `--backup`: "…, keeping backups of replaced files"), `cp -l` / `-s` (links), `mv
 --exchange` ("swap a and b"), a symlink's text (read from the link's folder: not a file
 read here unless absolute or `-r`), `chmod --reference` and modes with a dash (`chmod
 -x f`), `rmdir -p` (the parents), `tar -C DIR` for the names after it, `-T` / `-X` lists,
-`--remove-files` (a `move`), `--delete`, `-O`, `-P`; `zstd -o`, `unzip -d` (the names after
-the archive are inside it), `zip -m` / `-d`; `sed -i SUFFIX` (the backups are written;
+`--add-file`, `--remove-files` (a `move`, also with `-r` / `-u`), `--delete`, `-O`, `-P`;
+what the compressors write and delete (`gzip f`: "compress f into f.gz (replacing it)", a
+`move`; `-k` keeps it, `-c` writes stdout only, `-d` takes the suffix off, `-S` changes it,
+zstd keeps the original unless `--rm`; where the name isn't certain, `-r`, a glob,
+`gunzip -N`, an unknown suffix, the phrase says so and no file is listed), `zstd -o`,
+`unzip -d` (the names after the archive are inside it), `zip -m` / `-d` (a lone `@` ends a
+`-x` / `-i` list); `sed -i SUFFIX` (the backups are written;
 `-in` is the suffix `n`), `sed -f`, `sort -o` / `-c` / `--files0-from`, `uniq IN OUT`, `wc
 --files0-from`, `cmp`'s skip counts, `jq -f` (the filter file is the first operand),
 `--slurpfile` / `--rawfile`, the values after `--args`; curl's `-o` / `-O` with
@@ -156,8 +165,12 @@ Left unknown on purpose: options that run programs (`tar --to-command`, `-I`,
 `--checkpoint-action`, `split --filter`, `sort --compress-program`, `diff -l`, `zip -TT`,
 `wget --use-askpass`) or write files shlens doesn't name (`tar -g`, `--index-file`,
 `tree -R`, `file -C`, `less -o`, curl's `-w '%output{…}'`, wget's WARC options and `-b`),
-sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e`, sqlite3 dot-commands
-beyond those that show things (`.output`, `.import`, `.shell`, …) and `-init`, options
+sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e` and those sed's rules
+don't read to the end (the reader fails closed; an expansion may stand for an address or
+a number or be part of a pattern, replacement or text, not a command or flags: `sed
+"$CMD"` is unknown, `sed -n "${A},${B}p"` is not), sqlite3 dot-commands beyond those that
+show things (`.output`, `.import`, `.shell`, …), SQL that starts with an expansion (it may
+be a dot-command), `-init`, `tar --recursive-unlink`, options
 from the environment (`TAR_OPTIONS`, `GZIP`, `XZ_OPT`, `UNZIP`, `ZIPOPT`, `LESS`,
 `LESSOPEN`, `CURL_HOME`, `WGETRC`) and options two implementations read differently
 (`uniq +1`, `od -w 16`, `ls -T`, `yq -s`).

@@ -190,11 +190,11 @@ $ tar tf archive.tar
   summary: list archive.tar
 
 $ gzip -k data.json
-① compress data.json (keeping the original)
+① compress data.json into data.json.gz (keeping the original)
   summary: compress
 
 $ gunzip logs.gz
-① decompress logs.gz
+① decompress logs.gz into logs (replacing it)
   summary: decompress
 
 $ base64 -d token.b64

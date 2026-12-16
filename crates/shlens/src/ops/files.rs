@@ -57,10 +57,11 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
 
 // ------------------------------------------------------------------ listing
 
-/// `ls` of GNU coreutils 9.7 and uutils 0.10.0 (`--long` is uutils'). Left out: `-T`
-/// (the tab size there, a switch in BSD `ls` that leaves the next word an operand).
+/// `ls` of GNU coreutils 9.7 and uutils 0.10.0 (`--long` is uutils'; `-F` is a switch,
+/// only `--classify` takes a value). Left out: `-T` (the tab size there, a switch in BSD
+/// `ls` that leaves the next word an operand).
 const LS: &str = "-a|--all -A|--almost-all --author -b|--escape --block-size= \
-    -B|--ignore-backups -c -C --color=? -d|--directory -D|--dired -f -F|--classify=? \
+    -B|--ignore-backups -c -C --color=? -d|--directory -D|--dired -f -F --classify=? \
     --file-type --format= --full-time -g --group-directories-first -G|--no-group \
     -h|--human-readable --si -H|--dereference-command-line \
     --dereference-command-line-symlink-to-dir --hide= --hyperlink=? --indicator-style= \
@@ -479,13 +480,15 @@ fn dash_mode(t: &str) -> bool {
 }
 
 fn chmod(cx: &Cx) -> Option<Operation> {
-    // The first word that is a mode with a dash is the mode; the options are read from
-    // the others.
+    // The first word before `--` that is a mode with a dash is the mode (also after an
+    // operand: both chmods read `chmod 644 -x f` as the mode `-x` for 644 and f); the
+    // options are read from the others.
     let mode_at = (cx.name == "chmod")
         .then(|| {
             cx.args
                 .iter()
-                .position(|w| !w.dynamic && dash_mode(&w.text))
+                .take_while(|w| w.text != "--" || w.dynamic)
+                .position(|w| !w.dynamic && !w.glob && dash_mode(&w.text))
         })
         .flatten();
     let words: Vec<Word> = cx
@@ -1096,7 +1099,8 @@ fn parent(p: &str) -> &str {
 /// the options that run programs (`--to-command`, `-I` / `--use-compress-program`,
 /// `--rsh-command`, `--rmt-command`, `-F` / `--info-script`, `--checkpoint-action`) and
 /// those that write files besides the archive (`-g` / `--listed-incremental`,
-/// `--index-file`, `--volno-file`).
+/// `--index-file`, `--volno-file`) or delete what is on disk (`--recursive-unlink`: a
+/// folder of the archive with all that is in it).
 const TAR: &str = "-A|--catenate|--concatenate -c|--create --delete -d|--diff|--compare \
     -r|--append --test-label -t|--list -u|--update -x|--extract|--get --show-defaults \
     --check-device -G|--incremental --hole-detection= --ignore-failed-read --level= \
@@ -1110,7 +1114,7 @@ const TAR: &str = "-A|--catenate|--concatenate -c|--create --delete -d|--diff|--
     --no-ignore-case --no-wildcards --no-wildcards-match-slash --wildcards \
     --wildcards-match-slash --keep-directory-symlink --keep-newer-files \
     -k|--keep-old-files --no-overwrite-dir --one-top-level=? --overwrite --overwrite-dir \
-    --recursive-unlink --remove-files --skip-old-files -U|--unlink-first \
+    --remove-files --skip-old-files -U|--unlink-first \
     --ignore-command-error --no-ignore-command-error -O|--to-stdout --atime-preserve=? \
     --clamp-mtime --delay-directory-restore --group= --group-map= --mode= --mtime= \
     -m|--touch --no-delay-directory-restore --no-same-owner --no-same-permissions \
@@ -1137,8 +1141,12 @@ fn tar_words(args: &[Word]) -> Option<Vec<Word>> {
     let Some(first) = args.first() else {
         return Some(Vec::new());
     };
-    if first.text.starts_with('-') || first.dynamic {
+    if first.text.starts_with('-') {
         return Some(args.to_vec());
+    }
+    // Letters the shell may change (`tar ?f`, `tar $OPTS`).
+    if super::shell_changes(first, &first.text) {
+        return None;
     }
     let mut words = Vec::new();
     let mut rest = args[1..].iter();
@@ -1277,12 +1285,21 @@ fn tar(cx: &Cx) -> Option<Operation> {
         }
         _ => cx.show(w),
     };
-    let names = list(a.operands.iter().map(|w| shown(w)).collect());
+    // `--add-file=NAME` names one more, also one starting with `-`.
+    let mut members: Vec<&Word> = a.operands.clone();
+    members.extend(a.values(&["--add-file"]));
+    members.sort_by_key(|w| w.span.start);
+    let names = list(members.iter().map(|w| shown(w)).collect());
     let lists = a.values(&["--files-from"]);
-    let mut inputs_on_disk: Vec<Target> = a.operands.iter().map(|w| on_disk(w)).collect();
+    let mut inputs_on_disk: Vec<Target> = members.iter().map(|w| on_disk(w)).collect();
+    // With `--remove-files` what is packed goes: the lists are no inputs then (they
+    // would read as moved).
+    let remove = a.has(&["--remove-files"]);
     let mut packed = names.clone();
     for l in &lists {
-        inputs_on_disk.push(listed(cx, l));
+        if !remove {
+            inputs_on_disk.push(listed(cx, l));
+        }
         let listed_phrase = listed_phrase(cx, l);
         packed = if packed.is_empty() {
             listed_phrase
@@ -1290,7 +1307,11 @@ fn tar(cx: &Cx) -> Option<Operation> {
             format!("{packed} and {listed_phrase}")
         };
     }
-    for f in a.values(&["--exclude-from"]) {
+    for f in a
+        .values(&["--exclude-from"])
+        .into_iter()
+        .filter(|_| !remove)
+    {
         inputs_on_disk.push(cx.target(f));
     }
     let (category, phrase, short, inputs, outputs) = match *mode {
@@ -1299,7 +1320,6 @@ fn tar(cx: &Cx) -> Option<Operation> {
             if a.operands.iter().any(|w| w.text.starts_with('@')) {
                 return None;
             }
-            let remove = a.has(&["--remove-files"]);
             let (verb, category) = if remove {
                 ("move", Category::Move)
             } else {
@@ -1386,7 +1406,15 @@ fn tar(cx: &Cx) -> Option<Operation> {
             Vec::new(),
             archive_target.into_iter().collect(),
         ),
-        // `--append`, `--update`, `--catenate` (the operands are archives).
+        // `--append`, `--update`, `--catenate` (the operands are archives); with
+        // `--remove-files` what is added goes.
+        _ if remove => (
+            Category::Move,
+            format!("move {packed} into {archive}"),
+            format!("add to {archive}"),
+            inputs_on_disk,
+            archive_target.into_iter().collect(),
+        ),
         _ => (
             Category::Archive,
             format!("add {packed} to {archive}"),
@@ -1453,7 +1481,12 @@ fn compress(cx: &Cx) -> Option<Operation> {
     if super::modern::env_set(cx, env) {
         return None;
     }
-    let a = args!(cx, table, syntax);
+    let words = if cx.name.ends_with("zstd") {
+        zstd_words(cx.args)?
+    } else {
+        cx.args.to_vec()
+    };
+    let a = args!(cx, &words, table, syntax);
     if a.has(&[
         "--license",
         "--long-help",
@@ -1474,11 +1507,8 @@ fn compress(cx: &Cx) -> Option<Operation> {
     let what = cx
         .source_phrase(&a.operands)
         .unwrap_or_else(|| "the input".into());
-    let rec = if a.has(&["--recursive", "-r"]) {
-        " (recursively)"
-    } else {
-        ""
-    };
+    let recursive = a.has(&["--recursive", "-r"]);
+    let rec = if recursive { " (recursively)" } else { "" };
     if list_only || test {
         let phrase = if list_only {
             format!("show compression details of {what}{rec}")
@@ -1500,27 +1530,204 @@ fn compress(cx: &Cx) -> Option<Operation> {
         );
     }
     let verb = if decompress { "decompress" } else { "compress" };
-    let mut phrase = format!("{verb} {what}{rec}");
-    let mut outputs = Vec::new();
+    let tool = match cx.name {
+        "gzip" | "gunzip" => "gzip",
+        "bzip2" | "bunzip2" => "bzip2",
+        "xz" | "unxz" => "xz",
+        _ => "zstd",
+    };
+    let zstd = tool == "zstd";
+    let stored_name = tool == "gzip" && decompress && a.has(&["--name"]);
+    // zstd keeps what it reads unless `--rm`, the others unless `-k`.
+    let keep = if zstd {
+        !a.has(&["--rm"])
+    } else {
+        a.has(&["--keep"])
+    };
+    let inputs = cx.inputs(&a.operands);
+    let stdin_only = a.operands.iter().all(|w| w.text == "-" && !w.dynamic);
     if let Some(o) = out_file {
-        phrase = format!("{phrase} into {}", cx.show(o));
-        outputs.push(cx.target(o));
-    } else if to_stdout || a.operands.is_empty() {
+        let replacing = if keep { "" } else { " (deleting the original)" };
+        return Some(
+            op(
+                if keep {
+                    Category::Archive
+                } else {
+                    Category::Move
+                },
+                &format!("{verb} {what} into {}{replacing}", cx.show(o)),
+                verb,
+            )
+            .inputs(inputs)
+            .outputs(vec![cx.target(o)]),
+        );
+    }
+    if to_stdout || stdin_only {
+        let mut phrase = format!("{verb} {what}{rec}");
         if to_stdout && !cx.in_pipe() {
             phrase.push_str(" to stdout");
         }
-        outputs.push(Target::Stdout);
+        return Some(
+            op(Category::Archive, &phrase, verb)
+                .inputs(inputs)
+                .outputs(vec![Target::Stdout]),
+        );
     }
-    if a.has(&["--keep"]) {
-        phrase.push_str(" (keeping the original)");
-    } else if a.has(&["--rm"]) {
-        phrase.push_str(" (deleting the original)");
+    // Each file becomes one with the suffix added or taken off, where that name is
+    // certain: not under a folder (`-r`), for a glob, with another format, or with the
+    // name stored in a gzip file (`-N`).
+    let suffix = a.value(&["--suffix"]);
+    let uncertain = recursive
+        || a.has(&["--format"])
+        || stored_name
+        || suffix.is_some_and(|s| s.dynamic || s.glob);
+
+    let names: Vec<Option<Word>> = a
+        .operands
+        .iter()
+        .map(|w| {
+            if uncertain || w.glob || (w.text == "-" && !w.dynamic) {
+                return None;
+            }
+            let name = compressed_name(tool, decompress, &w.text, suffix.map(|s| s.text.as_str()))?;
+            Some(sub_word(w, &name))
+        })
+        .collect();
+    let certain = names.iter().all(Option::is_some);
+    let outputs: Vec<Target> = names.iter().flatten().map(|n| cx.target(n)).collect();
+    let several = a.operands.len() > 1 || a.operands.iter().any(|w| w.glob) || recursive;
+    let into = match names.as_slice() {
+        [Some(n)] => format!(" into {}", cx.show(n)),
+        _ => String::new(),
+    };
+    let how = match (keep, several) {
+        _ if stored_name && !keep => " (under the name stored in it, replacing it)",
+        _ if stored_name => " (under the name stored in it, keeping the original)",
+        (true, _) if zstd && !a.has(&["--keep"]) => "",
+        (true, false) => " (keeping the original)",
+        (true, true) => " (keeping the originals)",
+        (false, false) => " (replacing it)",
+        (false, true) => " (each replaced by its compressed file)",
+    };
+    let how = if recursive {
+        how.replacen(" (", " (recursively, ", 1)
+            .replace("(recursively, each", "(recursively, each file")
+    } else {
+        how.to_string()
+    };
+    let how = if decompress {
+        how.replace("its compressed file", "the file it holds")
+    } else {
+        how
+    };
+    let phrase = format!("{verb} {what}{into}{how}");
+    // What it reads goes, where each name is certain: a move.
+    let category = if !keep && certain {
+        Category::Move
+    } else {
+        Category::Archive
+    };
+    Some(op(category, &phrase, verb).inputs(inputs).outputs(outputs))
+}
+
+/// The file `gzip`, `bzip2`, `xz` or `zstd` makes of `name` (checked with gzip 1.14,
+/// bzip2 1.0.8, xz 5.8.4 and zstd 1.6.0): the suffix added, or on decompressing taken off
+/// (`.tgz` / `.txz` / `.tbz2` / `.tzst` give `.tar`). `None` where the tool skips the
+/// file (a compressed suffix it already has, an unknown one) or the name is not certain.
+fn compressed_name(
+    tool: &str,
+    decompress: bool,
+    name: &str,
+    suffix: Option<&str>,
+) -> Option<String> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let (add, known): (&str, &[(&str, &str)]) = match tool {
+        "gzip" => (
+            ".gz",
+            &[
+                (".gz", ""),
+                ("-gz", ""),
+                (".z", ""),
+                ("-z", ""),
+                ("_z", ""),
+                (".Z", ""),
+                (".tgz", ".tar"),
+                (".taz", ".tar"),
+            ],
+        ),
+        "bzip2" => (
+            ".bz2",
+            &[
+                (".bz2", ""),
+                (".bz", ""),
+                (".tbz2", ".tar"),
+                (".tbz", ".tar"),
+            ],
+        ),
+        "xz" => (
+            ".xz",
+            &[
+                (".xz", ""),
+                (".lzma", ""),
+                (".txz", ".tar"),
+                (".tlz", ".tar"),
+            ],
+        ),
+        _ => (".zst", &[(".zst", ""), (".tzst", ".tar")]),
+    };
+    let add = suffix.unwrap_or(add);
+    if add.is_empty() || add.contains('/') {
+        return None;
     }
-    Some(
-        op(Category::Archive, &phrase, verb)
-            .inputs(cx.inputs(&a.operands))
-            .outputs(outputs),
-    )
+    if !decompress {
+        // gzip, bzip2 and xz skip a file that has the suffix already.
+        return (!name.ends_with(add) || tool == "zstd").then(|| format!("{name}{add}"));
+    }
+    let custom = suffix.map(|s| (s, ""));
+    for (end, then) in custom.iter().copied().chain(known.iter().copied()) {
+        if let Some(stem) = name.strip_suffix(end)
+            && base.len() > end.len()
+        {
+            return Some(format!("{stem}{then}"));
+        }
+    }
+    // bzip2 names what it can't guess `NAME.out`.
+    (tool == "bzip2").then(|| format!("{name}.out"))
+}
+
+/// zstd's clusters as separate options (`-19dk` is `-19 -d -k`, `-T4` keeps its digits,
+/// `-3o out` gives `-o` the next word). `None` for `-o` or `-D` inside a cluster.
+fn zstd_words(args: &[Word]) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut options = true;
+    for w in args {
+        let t = w.text.as_str();
+        if t == "--" {
+            options = false;
+        }
+        if !options || !t.starts_with('-') || t.starts_with("--") || t == "-" || w.dynamic || w.glob
+        {
+            words.push(w.clone());
+            continue;
+        }
+        let chars: Vec<char> = t[1..].chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let start = i;
+            i += 1;
+            if c.is_ascii_digit() || "TMBbei".contains(c) {
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+            } else if matches!(c, 'o' | 'D') && i < chars.len() {
+                return None;
+            }
+            let part: String = chars[start..i].iter().collect();
+            words.push(sub_word(w, &format!("-{part}")));
+        }
+    }
+    Some(words)
 }
 
 /// The options of Info-ZIP's zip 3.0 that shlens reads (`zip -h2`; its own reader:
@@ -1540,6 +1747,10 @@ fn zip(cx: &Cx) -> Option<Operation> {
     let mut only_operands = false;
     while let Some(w) = words.next() {
         let t = w.text.as_str();
+        // A lone `@` only ends a list.
+        if t == "@" && !w.dynamic && !only_operands {
+            return None;
+        }
         if only_operands || t == "-" || !t.starts_with('-') {
             operands.push(w);
             continue;
@@ -1548,9 +1759,20 @@ fn zip(cx: &Cx) -> Option<Operation> {
             only_operands = true;
             continue;
         }
+        if super::shell_changes(w, t) {
+            return None;
+        }
         if t == "-x" || t == "-i" {
-            // Patterns of names inside the archive, up to the next option.
-            while words.next_if(|n| !n.text.starts_with('-')).is_some() {}
+            // Patterns of names inside the archive, up to the next option or a lone `@`
+            // (`zip -h2`), which ends the list.
+            while let Some(n) = words.next_if(|n| !n.text.starts_with('-')) {
+                if n.dynamic && n.text.starts_with(['$', '`']) {
+                    return None;
+                }
+                if n.text == "@" && !n.dynamic {
+                    break;
+                }
+            }
             continue;
         }
         let cluster = &t[1..];
@@ -1649,6 +1871,9 @@ fn unzip(cx: &Cx) -> Option<Operation> {
         }
         if archive.is_none() {
             if t.starts_with('-') && t != "-" {
+                if super::shell_changes(w, t) {
+                    return None;
+                }
                 let cluster = &t[1..];
                 if cluster.is_empty() || !cluster.chars().all(|c| UNZIP_SWITCHES.contains(c)) {
                     return None;

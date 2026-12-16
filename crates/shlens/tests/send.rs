@@ -337,9 +337,6 @@ fn curl_options_that_bring_a_body_back_or_hide_the_request() {
         ("curl -G --no-get -d x=1 https://example.com/api", Send),
         ("curl --data-ascii x=1 https://example.com/api", Send),
         ("curl --form-string a=1 https://example.com/api", Send),
-        // Options from a file: the request is not known.
-        ("curl -K req.cfg https://example.com/api", Send),
-        ("curl --config req.cfg https://example.com/api", Send),
         // Commands for the FTP / SFTP server.
         ("curl -Q 'DELE f' ftp://example.com/", Send),
         ("curl -X GET -X DELETE https://example.com/api/1", Send),
@@ -364,8 +361,9 @@ fn curl_options_that_bring_a_body_back_or_hide_the_request() {
     ]);
 }
 
-/// wget's options from a file and its settings beyond how it talks to the server may
-/// change the request and where it writes: the command stays unknown.
+/// Options from a file (wget's `--config`, curl's `-K`) and wget's settings beyond how it
+/// talks to the server may change the request and where it writes: the command stays
+/// unknown.
 #[test]
 fn wget_settings_that_hide_the_request() {
     for cmd in [
@@ -376,6 +374,13 @@ fn wget_settings_that_hide_the_request() {
         assert_eq!(category(cmd), None, "{cmd}");
     }
     check(&[("wget -e robots=off https://example.com/a", Fetch)]);
+    // curl's options from a file too.
+    for cmd in [
+        "curl -K req.cfg https://example.com/api",
+        "curl --config req.cfg https://example.com/api",
+    ] {
+        assert_eq!(category(cmd), None, "{cmd}");
+    }
 }
 
 #[test]

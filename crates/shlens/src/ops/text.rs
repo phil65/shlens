@@ -200,10 +200,11 @@ fn cat(cx: &Cx) -> Option<Operation> {
 }
 
 /// `head` / `tail` of GNU coreutils 9.7 and uutils 0.10.0 (`--debug` and `--use-polling`
-/// are uutils'), and their obsolete first word (`head -20`, `tail -5f`, `tail +3`).
+/// are uutils'; `-f` is a switch, only `--follow` takes a value), and their obsolete
+/// first word (`head -20`, `tail -5f`, `tail +3`).
 const HEAD: &str = "-c|--bytes= -n|--lines= -q|--quiet|--silent -v|--verbose \
     -z|--zero-terminated --help --version";
-const TAIL: &str = "-c|--bytes= -f|--follow=? -F -n|--lines= --max-unchanged-stats= \
+const TAIL: &str = "-c|--bytes= -f --follow=? -F -n|--lines= --max-unchanged-stats= \
     --pid= -q|--quiet|--silent --retry -s|--sleep-interval= -v|--verbose \
     -z|--zero-terminated --debug --use-polling --help --version";
 
@@ -228,7 +229,7 @@ fn head_tail(cx: &Cx) -> Option<Operation> {
         None => args!(cx, table, GNU),
     };
     let (obsolete_count, obsolete_letters) = obsolete.unwrap_or_default();
-    let follow = !head && (a.has(&["--follow", "-F"]) || obsolete_letters.contains('f'));
+    let follow = !head && (a.has(&["-f", "--follow", "-F"]) || obsolete_letters.contains('f'));
     let bytes_obsolete = obsolete_letters.contains(['c', 'b', 'k', 'm']) && !head
         || head && obsolete_letters.contains('c');
     let (count, unit) = if let Some(c) = a.value(&["--bytes"]) {
@@ -317,10 +318,10 @@ fn read_op(cx: &Cx, operands: &[&Word], with_source: &str, piped: &str, short: &
 }
 
 /// `od` of GNU coreutils 9.7 and uutils 0.10.0 (`-D`, `-F`, `-H`, `-I`, `-L`, `-O`, `-X`,
-/// `-e`, `-h` are uutils'). `-S` and `-w` take a value only attached in GNU od, also
-/// the next word in uutils': taken only attached.
+/// `-e`, `-h` are uutils'). `-S` takes a value in both; `-w` and `--strings` take one
+/// only attached in GNU od, also the next word in uutils': taken only attached.
 const OD: &str = "-A|--address-radix= --endian= -j|--skip-bytes= -N|--read-bytes= \
-    -S|--strings=? -t|--format= -v|--output-duplicates -w|--width=? --traditional --help \
+    -S= --strings=? -t|--format= -v|--output-duplicates -w|--width=? --traditional --help \
     --version -a -b -c -d -f -i -l -o -s -x -D -F -H -I -L -O -X -e -h";
 
 fn od(cx: &Cx) -> Option<Operation> {
@@ -704,13 +705,11 @@ fn sed(cx: &Cx) -> Option<Operation> {
     } else {
         return None;
     };
-    // Scripts that read or write files or run commands.
-    if scripts
-        .iter()
-        .copied()
-        .chain(script_word)
-        .any(sed_touches_files)
-    {
+    // Only scripts read to the end by sed's rules, that neither read nor write files
+    // nor run commands.
+    let script_words: Vec<&Word> = scripts.iter().copied().chain(script_word).collect();
+    let placeholder = cx.io.placeholder.as_ref().map(|(token, _)| token.as_str());
+    if !script_words.is_empty() && !sed_script_is_plain(&script_words, placeholder) {
         return None;
     }
     // `-` among the files is the standard input; nothing of it is edited in place.
@@ -865,150 +864,353 @@ fn sed(cx: &Cx) -> Option<Operation> {
     Some(o)
 }
 
-/// Whether a sed script reads or writes files or runs commands: the commands `r`, `R`,
-/// `w`, `W` and `e`, and an `s` with the flag `w` or `e`. In a script the shell expands
-/// (`"${n}p"`) each expansion counts as a number. Text of `a`, `i` and `c` that looks
-/// like such a command, and what shlens can't split into commands, count too: such a
-/// script is not described.
-fn sed_touches_files(script: &Word) -> bool {
-    let text = if script.dynamic {
-        expansions_as_numbers(&script.text)
-    } else {
-        script.text.clone()
-    };
-    for line in text.lines() {
-        for part in split_sed(line) {
-            let mut p = part.trim();
-            loop {
-                p = p.trim_start_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
-                let Some(rest) = after_address(p) else {
-                    return true;
-                };
-                let block = rest.len() != p.len();
-                p = rest.trim_start().trim_start_matches('!').trim_start();
-                if !block || !p.starts_with('{') {
-                    break;
-                }
+/// Stands for a shell expansion in a script the shell expands (`"${n}p"`).
+const EXPANSION: char = '\u{0}';
+
+/// Whether the sed script of `words` (`-e` pieces are joined with line breaks, as sed
+/// does) reads by GNU sed 4.9's rules to the end and only works on the text: no `r`, `R`,
+/// `w`, `W`, `e`, nor an `s` with the flag `w` or `e`. A script it can't read fully is no
+/// plain one (fails closed). An expansion may stand for an address or a number, or be
+/// part of a pattern, a replacement or a text; anywhere else (a command, `s` flags, a
+/// delimiter) the script is no plain one. What `find -exec` / `xargs -I` put in
+/// (`placeholder`) is such a value too.
+fn sed_script_is_plain(words: &[&Word], placeholder: Option<&str>) -> bool {
+    let text: Vec<String> = words
+        .iter()
+        .map(|w| {
+            let t = if w.dynamic {
+                expansions_marked(&w.text)
+            } else {
+                w.text.clone()
+            };
+            match placeholder {
+                Some(p) if !p.is_empty() => t.replace(p, &EXPANSION.to_string()),
+                _ => t,
             }
-            match p.chars().next() {
-                Some('r' | 'R' | 'w' | 'W' | 'e') => return true,
-                Some('s') => {
-                    let body = &p[1..];
-                    let Some(delim) = body.chars().next() else {
-                        continue;
-                    };
-                    let parts = split_unescaped(&body[delim.len_utf8()..], delim);
-                    if parts.get(2).is_some_and(|f| f.contains(['w', 'e'])) {
-                        return true;
+        })
+        .collect();
+    let chars: Vec<char> = text.join("\n").chars().collect();
+    SedReader { s: &chars, i: 0 }.plain().unwrap_or(false)
+}
+
+struct SedReader<'a> {
+    s: &'a [char],
+    i: usize,
+}
+
+impl SedReader<'_> {
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+
+    fn skip_blanks(&mut self) {
+        while self.peek().is_some_and(|c| c == ' ' || c == '\t') {
+            self.i += 1;
+        }
+    }
+
+    /// `Some(true)`: a plain script; `Some(false)`: one that touches files or runs
+    /// commands; `None`: not read to the end.
+    fn plain(&mut self) -> Option<bool> {
+        let mut depth = 0usize;
+        loop {
+            while self.peek().is_some_and(|c| c.is_whitespace() || c == ';') {
+                self.i += 1;
+            }
+            let Some(c) = self.peek() else {
+                return (depth == 0).then_some(true);
+            };
+            if c == '#' {
+                while self.next().is_some_and(|c| c != '\n') {}
+                continue;
+            }
+            let addressed = self.address(false)?;
+            if addressed {
+                self.skip_blanks();
+                if self.peek() == Some(',') {
+                    self.i += 1;
+                    self.skip_blanks();
+                    if !self.address(true)? {
+                        return None;
                     }
                 }
+            }
+            self.skip_blanks();
+            while self.peek() == Some('!') {
+                self.i += 1;
+                self.skip_blanks();
+            }
+            match self.next()? {
+                '{' => {
+                    depth += 1;
+                    continue;
+                }
+                '}' if !addressed && depth > 0 => depth -= 1,
+                '=' | 'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z'
+                | 'F' => {}
+                'l' | 'L' | 'q' | 'Q' => {
+                    self.skip_blanks();
+                    while self
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_digit() || c == EXPANSION)
+                    {
+                        self.i += 1;
+                    }
+                }
+                ':' if !addressed => {
+                    self.skip_blanks();
+                    let start = self.i;
+                    while self.peek().is_some_and(|c| c != '\n' && c != ';') {
+                        self.i += 1;
+                    }
+                    if self.i == start {
+                        return None;
+                    }
+                }
+                'b' | 't' | 'T' | 'v' => {
+                    while self
+                        .peek()
+                        .is_some_and(|c| c != '\n' && c != ';' && c != '}')
+                    {
+                        self.i += 1;
+                    }
+                }
+                'a' | 'i' | 'c' => {
+                    self.text();
+                    continue;
+                }
+                'r' | 'R' | 'w' | 'W' | 'e' => return Some(false),
+                's' => {
+                    let delim = self.delimiter()?;
+                    self.part(delim, true)?;
+                    self.part(delim, false)?;
+                    loop {
+                        match self.peek() {
+                            Some('g' | 'p' | 'i' | 'I' | 'm' | 'M') => self.i += 1,
+                            Some(c) if c.is_ascii_digit() => self.i += 1,
+                            Some('e' | 'w') => return Some(false),
+                            _ => break,
+                        }
+                    }
+                }
+                'y' => {
+                    let delim = self.delimiter()?;
+                    self.part(delim, false)?;
+                    self.part(delim, false)?;
+                }
+                _ => return None,
+            }
+            // The end of a command: a `;`, a line break, a `}` or a comment.
+            self.skip_blanks();
+            match self.peek() {
+                None | Some(';' | '\n' | '}' | '#') => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// An address (`3`, `$`, `/re/I`, `\%re%`, `1~2`; as the second also `+3`, `~4`).
+    /// `Some(false)`: none.
+    fn address(&mut self, second: bool) -> Option<bool> {
+        let numbers = |r: &mut Self| {
+            while r
+                .peek()
+                .is_some_and(|c| c.is_ascii_digit() || c == EXPANSION)
+            {
+                r.i += 1;
+            }
+        };
+        match self.peek() {
+            Some(c) if c.is_ascii_digit() || c == EXPANSION => {
+                numbers(self);
+                if self.peek() == Some('~') {
+                    self.i += 1;
+                    numbers(self);
+                }
+            }
+            Some('$') => self.i += 1,
+            Some('+' | '~') if second => {
+                self.i += 1;
+                numbers(self);
+            }
+            Some('/') => {
+                self.i += 1;
+                self.part('/', true)?;
+                self.address_flags();
+            }
+            Some('\\') => {
+                self.i += 1;
+                let delim = self.delimiter()?;
+                self.part(delim, true)?;
+                self.address_flags();
+            }
+            _ => return Some(false),
+        }
+        Some(true)
+    }
+
+    fn address_flags(&mut self) {
+        while self.peek().is_some_and(|c| c == 'I' || c == 'M') {
+            self.i += 1;
+        }
+    }
+
+    /// The delimiter of `s`, `y` or `\cREc`: no line break, backslash or expansion.
+    fn delimiter(&mut self) -> Option<char> {
+        self.next()
+            .filter(|c| !matches!(*c, '\n' | '\\' | EXPANSION))
+    }
+
+    /// A pattern, replacement or set up to the unescaped `delim`; a pattern's bracket
+    /// expressions (`[/]`) don't end it. A line break must be escaped.
+    fn part(&mut self, delim: char, pattern: bool) -> Option<()> {
+        loop {
+            match self.next()? {
+                '\\' => {
+                    self.next()?;
+                }
+                '\n' => return None,
+                '[' if pattern => {
+                    // `[^]…]`, `[]…]`, classes `[:alpha:]`.
+                    if self.peek() == Some('^') {
+                        self.i += 1;
+                    }
+                    if self.peek() == Some(']') {
+                        self.i += 1;
+                    }
+                    loop {
+                        match self.next()? {
+                            '\n' => return None,
+                            ']' => break,
+                            '[' if matches!(self.peek(), Some(':' | '.' | '=')) => {
+                                let kind = self.next()?;
+                                while !(self.next()? == kind && self.peek() == Some(']')) {}
+                                self.i += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                c if c == delim => return Some(()),
                 _ => {}
             }
         }
     }
-    false
-}
 
-/// The rest of a sed command after its address or range (`3`, `$`, `/re/I`, `\%re%`,
-/// `1~2`, `a,b`, `a,+3`, `a,~4`); the command itself when it has none. `None` for a
-/// regular expression that doesn't end.
-fn after_address(p: &str) -> Option<&str> {
-    let first = after_one_address(p, false)?;
-    if first.len() == p.len() {
-        return Some(p);
-    }
-    match first.strip_prefix(',') {
-        Some(r) => after_one_address(r, true),
-        None => Some(first),
-    }
-}
-
-fn after_one_address(p: &str, second: bool) -> Option<&str> {
-    let digits = |s: &str| s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let regex = |s: &str, delim: char| -> Option<usize> {
-        let mut chars = s.char_indices();
-        while let Some((i, c)) = chars.next() {
-            if c == '\\' {
-                chars.next();
-            } else if c == delim {
-                return Some(i + c.len_utf8());
+    /// The text of `a`, `i` or `c`: to the end of the line, a line ending in a backslash
+    /// going on.
+    fn text(&mut self) {
+        self.skip_blanks();
+        if self.peek() == Some('\\') {
+            self.i += 1;
+            if self.peek() == Some('\n') {
+                self.i += 1;
             }
         }
-        None
-    };
-    match p.chars().next() {
-        Some('/') => Some(regex_flags(&p[1 + regex(&p[1..], '/')?..])),
-        Some('\\') => {
-            let delim = p[1..].chars().next()?;
-            let start = 1 + delim.len_utf8();
-            Some(regex_flags(&p[start + regex(&p[start..], delim)?..]))
-        }
-        Some('$') => Some(&p[1..]),
-        Some(c) if c.is_ascii_digit() => {
-            let rest = &p[p.len() - digits(p)..];
-            match rest.strip_prefix('~') {
-                Some(step) => Some(&step[step.len() - digits(step)..]),
-                None => Some(rest),
+        while let Some(c) = self.next() {
+            match c {
+                '\\' => {
+                    self.next();
+                }
+                '\n' => break,
+                _ => {}
             }
         }
-        Some('+' | '~') if second => Some(&p[p.len() - digits(&p[1..])..]),
-        _ => Some(p),
     }
 }
 
-/// After a regular expression address: its flags `I` and `M`.
-fn regex_flags(s: &str) -> &str {
-    s.trim_start_matches(['I', 'M'])
-}
-
-/// A script with every shell expansion in it (`$n`, `${n}`, `$(…)`, `` `…` ``) as `1`.
-fn expansions_as_numbers(text: &str) -> String {
+/// A script with every shell expansion in it (`$n`, `${n}`, `$(…)`, `$((…))`) as
+/// [`EXPANSION`]. The word's text has lost its escapes (`"\$p"` reads `$p`): a `$` and
+/// one of sed's commands that end there (`$p`, `$d`, …) count as the last line and a
+/// command, a backtick as itself (where it can stand for a command or flags, sed's
+/// reader refuses it).
+fn expansions_marked(text: &str) -> String {
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('$', Some('{' | '(')) => {
-                let (open, close) = if chars.next() == Some('{') {
-                    ('{', '}')
-                } else {
-                    ('(', ')')
-                };
-                let mut depth = 1;
-                for n in chars.by_ref() {
-                    if n == open {
-                        depth += 1;
-                    } else if n == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                out.push('1');
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.get(i) {
+            Some(&open @ ('{' | '(')) => {
+                let close = if open == '{' { '}' } else { ')' };
+                i = after_closing(&chars, i + 1, open, close);
+                out.push(EXPANSION);
             }
-            ('$', Some(n)) if n.is_ascii_alphabetic() || *n == '_' => {
+            Some(n) if n.is_ascii_alphabetic() || *n == '_' => {
+                let single = !chars
+                    .get(i + 1)
+                    .is_some_and(|m| m.is_ascii_alphanumeric() || *m == '_');
+                let ends = chars
+                    .get(i + 1)
+                    .is_none_or(|m| matches!(m, ';' | '}' | '\n' | ' ' | '\t'));
+                if single && ends && "pdDgGhHnNxzFlqQ=".contains(*n) {
+                    out.push('$');
+                    continue;
+                }
                 while chars
-                    .next_if(|n| n.is_ascii_alphanumeric() || *n == '_')
-                    .is_some()
-                {}
-                out.push('1');
-            }
-            ('$', Some(n)) if n.is_ascii_digit() || "?#@*!-$".contains(*n) => {
-                chars.next();
-                out.push('1');
-            }
-            ('`', _) => {
-                for n in chars.by_ref() {
-                    if n == '`' {
-                        break;
-                    }
+                    .get(i)
+                    .is_some_and(|m| m.is_ascii_alphanumeric() || *m == '_')
+                {
+                    i += 1;
                 }
-                out.push('1');
+                out.push(EXPANSION);
+            }
+            Some(n) if n.is_ascii_digit() || "?#@*!-$".contains(*n) => {
+                i += 1;
+                out.push(EXPANSION);
             }
             _ => out.push(c),
         }
     }
     out
+}
+
+/// Where the `close` that ends an expansion opened at `start - 1` stands, plus one:
+/// nested pairs and quoted text (`$(grep 'f(' x)`) skipped.
+fn after_closing(chars: &[char], start: usize, open: char, close: char) -> usize {
+    let mut depth = 1;
+    let mut i = start;
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        match c {
+            '\\' => i += 1,
+            '\'' => {
+                while chars.get(i).is_some_and(|&q| q != '\'') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                while let Some(&q) = chars.get(i) {
+                    i += 1;
+                    if q == '\\' {
+                        i += 1;
+                    } else if q == '"' {
+                        break;
+                    }
+                }
+            }
+            _ if c == open => depth += 1,
+            _ if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.len()
 }
 
 /// "show lines 10–40 of f", "show f from the line matching `a` to the line matching `b`".
@@ -1365,12 +1567,13 @@ fn is_print_columns(s: &str) -> Option<Vec<String>> {
 
 // ------------------------------------------------------------------ sort & co
 
-/// `sort` of GNU coreutils 9.7 and uutils 0.10.0 (`--check-silent` is uutils'). Left
-/// out: `--compress-program` (runs a program on the temporary files).
+/// `sort` of GNU coreutils 9.7 and uutils 0.10.0 (`--check-silent` is uutils'; `-c` is a
+/// switch, only `--check` takes a value). Left out: `--compress-program` (runs a program
+/// on the temporary files).
 const SORT: &str = "-b|--ignore-leading-blanks -d|--dictionary-order -f|--ignore-case \
     -g|--general-numeric-sort -i|--ignore-nonprinting -M|--month-sort \
     -h|--human-numeric-sort -n|--numeric-sort -R|--random-sort --random-source= \
-    -r|--reverse --sort= -V|--version-sort --batch-size= -c|--check=? -C|--check-silent \
+    -r|--reverse --sort= -V|--version-sort --batch-size= -c --check=? -C|--check-silent \
     --debug --files0-from= -k|--key= -m|--merge -o|--output= -s|--stable \
     -S|--buffer-size= -t|--field-separator= -T|--temporary-directory= --parallel= \
     -u|--unique -z|--zero-terminated --help --version";
@@ -1421,7 +1624,7 @@ fn sort(cx: &Cx) -> Option<Operation> {
     if let Some(r) = a.value(&["--random-source"]) {
         inputs.push(cx.target(r));
     }
-    if a.has(&["--check", "--check-silent"]) {
+    if a.has(&["-c", "--check", "--check-silent"]) {
         return Some(
             op(
                 Category::Compare,
@@ -1549,6 +1752,9 @@ fn xxd(cx: &Cx) -> Option<Operation> {
         if t == "-" || !t.starts_with('-') {
             operands.extend(&cx.args[i - 1..]);
             break;
+        }
+        if super::shell_changes(w, t) {
+            return None;
         }
         match t {
             "-h" | "-help" => return Some(super::system::help_op(cx.name)),
@@ -1961,6 +2167,9 @@ fn sqlite(cx: &Cx) -> Option<Operation> {
             operands.push(w);
             continue;
         }
+        if super::shell_changes(w, t) {
+            return None;
+        }
         let name = t
             .strip_prefix('-')
             .filter(|n| n.starts_with('-'))
@@ -2000,7 +2209,8 @@ fn sqlite(cx: &Cx) -> Option<Operation> {
         .filter_map(|(_, v)| *v)
         .collect();
     let embedded = cx.cmd.embedded.as_ref().map(|e| e.source.clone());
-    // Dot-commands that touch files or run programs.
+    // Dot-commands that touch files or run programs; an expansion at the start of the
+    // text or of a line may be one.
     let texts = commands
         .iter()
         .chain(&cmd_options)
@@ -2008,7 +2218,11 @@ fn sqlite(cx: &Cx) -> Option<Operation> {
         .chain(embedded.clone());
     for text in texts {
         for line in text.lines() {
-            if let Some(dot) = line.trim_start().strip_prefix('.') {
+            let line = line.trim_start();
+            if line.starts_with(['$', '`']) {
+                return None;
+            }
+            if let Some(dot) = line.strip_prefix('.') {
                 let name = dot.split_whitespace().next().unwrap_or("");
                 if !SQLITE_DOT.contains(&name) {
                     return None;

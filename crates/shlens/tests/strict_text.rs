@@ -414,3 +414,84 @@ fn sqlite_options() {
     unknown("sqlite3 -init setup.sql app.db");
     unknown("sqlite3 -frobnicate app.db");
 }
+
+// ------------------------------------------------------------------ review findings
+
+#[test]
+fn short_switches_of_optional_long_values() {
+    assert_eq!(read("tail -fn 20 app.log"), ["app.log"]);
+    assert_eq!(phrase("tail -fn 20 app.log"), "follow app.log as it grows");
+    assert_eq!(read("sort -ck 2 data.txt"), ["data.txt"]);
+    // `-S` takes a value in both ods.
+    assert_eq!(read("od -S 4 notes.bin"), ["notes.bin"]);
+}
+
+/// The sed script reader fails closed: what it can't read by the rules it knows leaves
+/// the command unknown.
+#[test]
+fn sed_scripts_it_cannot_read() {
+    unknown("sed '1, 2w out.txt' notes.txt");
+    unknown("sed 's/[/]/x/e' notes.txt");
+    unknown("sed $'s/a/b\\\\\\nc/e' notes.txt");
+    unknown("sed 's/a/b/q' notes.txt");
+    unknown("sed '/a/{p' notes.txt");
+    unknown("sed 'k' notes.txt");
+    // `i` after an address is the insert command: its text is no command.
+    assert_eq!(
+        phrase("sed '/foo/ie id' notes.txt"),
+        "transform notes.txt with sed: `/foo/ie id`"
+    );
+    assert_eq!(
+        phrase("sed '1,3{s/a/b/;p}' notes.txt"),
+        "transform notes.txt with sed: `1,3{s/a/b/;p}`"
+    );
+    assert_eq!(
+        phrase("sed -n '0,/re/p' notes.txt"),
+        "show notes.txt from line 0 to the line matching `re`"
+    );
+}
+
+#[test]
+fn sed_dynamic_scripts() {
+    unknown("sed \"$CMD\" notes.txt");
+    unknown("sed \"s/a/b/$F\" notes.txt");
+    unknown("sed \"1$X\" notes.txt");
+    unknown("sed \"$A\"p notes.txt");
+    // Expansions as addresses, numbers, patterns and replacements.
+    assert_eq!(read("sed -n \"${A},${B}p\" notes.txt"), ["notes.txt"]);
+    assert_eq!(read("sed \"s/$OLD/$NEW/g\" notes.txt"), ["notes.txt"]);
+    assert_eq!(read("sed -n \"/$PAT/p\" notes.txt"), ["notes.txt"]);
+    // Common shapes: the escaped last line (`\$p` reads `$p`), a line number from
+    // `$(…)` with quoted parentheses in it, escaped backticks in a pattern, what
+    // `xargs -I` puts in.
+    assert_eq!(read("sed -n \"$((n+1)),\\$p\" notes.txt"), ["notes.txt"]);
+    assert!(
+        shlens::parse("sed -n \"$(grep -n 'f(' notes.txt | cut -d: -f1),+6p\" notes.txt")
+            .steps()
+            .iter()
+            .all(|s| s.op.is_some())
+    );
+    assert_eq!(
+        read("sed -i \"s/\\`\\`\\`a/\\`\\`\\`$lang/\" notes.md"),
+        ["notes.md"]
+    );
+    assert!(
+        shlens::parse("seq 3 | xargs -I{} sed -n '{}p' notes.txt").steps()[1]
+            .op
+            .is_some()
+    );
+}
+
+#[test]
+fn sqlite_dynamic_commands() {
+    unknown("sqlite3 -$MODE app.db 'SELECT 1'");
+    unknown("xxd -$o notes.bin");
+    unknown("less -? notes.txt");
+    unknown("sqlite3 app.db \"$CMD\"");
+    unknown("sqlite3 -cmd \"$CMD\" app.db 'SELECT 1'");
+    unknown("sqlite3 app.db \"SELECT 1;\n$MORE\"");
+    assert_eq!(
+        phrase("sqlite3 app.db \"SELECT * FROM t WHERE id = $ID\""),
+        "query SQLite app.db: `SELECT * FROM t WHERE id = $ID`"
+    );
+}

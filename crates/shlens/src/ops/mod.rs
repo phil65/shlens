@@ -689,8 +689,10 @@ pub(crate) struct Syntax {
     /// Options may follow operands (getopt_long and clap; not when `POSIXLY_CORRECT` is
     /// set for GNU getopt, see [`Cx::strict_words`]).
     pub permute: bool,
-    /// A switch `--NAME` may be turned off as `--no-NAME`, and a switch `--no-NAME` on as
-    /// `--NAME` (curl, wget): [`Args`] lists the name as given.
+    /// A switch `--NAME` of the table may be turned off as `--no-NAME` (curl, wget):
+    /// [`Args`] lists the name as given. (`--NAME` for a listed `--no-NAME` is not taken:
+    /// wget's `--config` takes a file where `--no-config` is a switch. The tables list
+    /// those that are switches.)
     pub negate: bool,
 }
 
@@ -751,8 +753,12 @@ pub(crate) fn strict<'a>(
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
+            // A name the shell may change (`--$OPT`, `--he?p`).
+            if shell_changes(w, name) {
+                return None;
+            }
             let Some(o) = long_option(table, name, syntax.abbreviate) else {
-                // `--no-NAME` / `--NAME` of a switch listed the other way.
+                // `--no-NAME` of a switch of the table.
                 let negated = syntax.negate.then(|| negated(table, name)).flatten();
                 match (negated, attached) {
                     (Some(n), None) => flags.push((n, None)),
@@ -781,6 +787,9 @@ pub(crate) fn strict<'a>(
         }
         let cluster = &t[1..];
         for (pos, c) in cluster.char_indices() {
+            if shell_changes(w, &c.to_string()) {
+                return None;
+            }
             let o = modern::lookup(table, &format!("-{c}"))?;
             let canonical = o.canonical.to_string();
             let rest = &cluster[pos + c.len_utf8()..];
@@ -812,18 +821,17 @@ pub(crate) fn strict<'a>(
 /// `--no-NAME` when the table has the switch `--NAME`, `--NAME` when it has the switch
 /// `--no-NAME`: the name as given (`--no-` and the option's first long name).
 fn negated(table: &'static str, name: &str) -> Option<String> {
-    use modern::Takes;
-    match name.strip_prefix("no-") {
-        Some(base) => {
-            let o = modern::lookup(table, &format!("--{base}"))?;
-            (o.takes == Takes::Nothing && o.canonical.starts_with("--"))
-                .then(|| format!("--no-{}", &o.canonical[2..]))
-        }
-        None => {
-            let o = modern::lookup(table, &format!("--no-{name}"))?;
-            (o.takes == Takes::Nothing).then(|| format!("--{name}"))
-        }
-    }
+    let base = name.strip_prefix("no-").filter(|b| !b.starts_with("no-"))?;
+    let o = modern::lookup(table, &format!("--{base}"))?;
+    (o.takes == modern::Takes::Nothing && o.canonical.starts_with("--"))
+        .then(|| format!("--no-{}", &o.canonical[2..]))
+}
+
+/// Whether the shell may make something else of the option letters or name `part` of
+/// `w`: a glob character in a word it globs (`-?`, `tar ?f`), an expansion in a word only
+/// known at runtime (`-$l`).
+pub(crate) fn shell_changes(w: &Word, part: &str) -> bool {
+    w.glob && part.contains(['*', '?', '[']) || w.dynamic && part.contains(['$', '`'])
 }
 
 /// The long option `--name` of `table`: its exact name, else (with `abbreviate`) the one

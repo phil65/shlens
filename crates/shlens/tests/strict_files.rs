@@ -543,31 +543,40 @@ fn tar_reads_a_glob_archive() {
 
 #[test]
 fn compressor_options() {
-    assert_eq!(read("gzip -S .z notes.txt"), ["notes.txt"]);
-    assert_eq!(read("gzip --suffix .z notes.txt"), ["notes.txt"]);
+    assert_eq!(deleted("gzip -S .z notes.txt"), ["notes.txt"]);
+    assert_eq!(written("gzip --suffix .z notes.txt"), ["notes.txt.z"]);
     assert_eq!(
         phrase("gzip -9k notes.txt"),
-        "compress notes.txt (keeping the original)"
+        "compress notes.txt into notes.txt.gz (keeping the original)"
     );
     assert_eq!(
         phrase("gzip -t notes.txt.gz"),
         "test the integrity of notes.txt.gz"
     );
-    assert_eq!(phrase("gzip -r build"), "compress build (recursively)");
+    assert_eq!(
+        phrase("gzip -r build"),
+        "compress build (recursively, each file replaced by its compressed file)"
+    );
     assert_eq!(
         phrase("gzip -dc notes.txt.gz"),
         "decompress notes.txt.gz to stdout"
     );
-    assert_eq!(phrase("xz -T 4 notes.txt"), "compress notes.txt");
+    assert_eq!(
+        phrase("xz -T 4 notes.txt"),
+        "compress notes.txt into notes.txt.xz (replacing it)"
+    );
     assert_eq!(
         phrase("xz --memlimit 1G -d notes.txt.xz"),
-        "decompress notes.txt.xz"
+        "decompress notes.txt.xz into notes.txt (replacing it)"
     );
     assert_eq!(
         phrase("bzip2 -dk notes.txt.bz2"),
-        "decompress notes.txt.bz2 (keeping the original)"
+        "decompress notes.txt.bz2 into notes.txt (keeping the original)"
     );
-    assert_eq!(phrase("zstd -19 -T0 notes.txt"), "compress notes.txt");
+    assert_eq!(
+        phrase("zstd -19 -T0 notes.txt"),
+        "compress notes.txt into notes.txt.zst"
+    );
     assert_eq!(
         phrase("zstd -o notes.zst notes.txt"),
         "compress notes.txt into notes.zst"
@@ -575,7 +584,7 @@ fn compressor_options() {
     assert_eq!(written("zstd -o notes.zst notes.txt"), ["notes.zst"]);
     assert_eq!(
         phrase("zstd --rm notes.txt"),
-        "compress notes.txt (deleting the original)"
+        "compress notes.txt into notes.txt.zst (replacing it)"
     );
     assert_eq!(phrase("gzip --help"), "show the help of `gzip`");
     unknown("gzip --frobnicate notes.txt");
@@ -629,4 +638,138 @@ fn unzip_options() {
     unknown("unzip -P secret a.zip");
     unknown("unzip -Z a.zip");
     unknown("UNZIP=-o unzip a.zip");
+}
+
+// ------------------------------------------------------------------ review findings
+
+/// A word in option position that is only known at runtime, or that the shell may turn
+/// into file names (`-?`), is no option shlens knows.
+#[test]
+fn option_words_the_shell_changes() {
+    unknown("unzip -$l archive.zip");
+    unknown("tar ?f a.tar build");
+    unknown("tar -?");
+    unknown("zip -$m out.zip notes.txt");
+    unknown("ls -$FLAGS src");
+    // Quoted, `-?` is tar's help.
+    assert_eq!(phrase("tar '-?'"), "show the help of `tar`");
+}
+
+/// A switch whose long form takes an optional value: the short one takes none, the rest
+/// of its cluster are more options.
+#[test]
+fn short_switches_of_optional_long_values() {
+    assert_eq!(read("ls -FI '*.bak' build"), ["build"]);
+    assert_eq!(
+        phrase("ls -Fla build"),
+        "list build (with details, including hidden files)"
+    );
+    unknown("ls -FZq9 build");
+    assert_eq!(read("zstd -3o out.zst in.txt"), ["in.txt"]);
+    assert_eq!(written("zstd -3o out.zst in.txt"), ["out.zst"]);
+    assert_eq!(
+        phrase("zstd -1d notes.zst"),
+        "decompress notes.zst into notes"
+    );
+    assert_eq!(
+        phrase("zstd -T2kf notes.txt"),
+        "compress notes.txt into notes.txt.zst (keeping the original)"
+    );
+    unknown("zstd -of2.zst in.txt");
+}
+
+#[test]
+fn tar_findings() {
+    assert_eq!(read("tar -cf a.tar --add-file=notes.txt"), ["notes.txt"]);
+    assert_eq!(read("tar -cf a.tar -C src --add-file=lib"), ["src/lib"]);
+    assert_eq!(
+        phrase("tar -rf a.tar --remove-files notes.txt"),
+        "move notes.txt into a.tar"
+    );
+    assert_eq!(
+        deleted("tar -rf a.tar --remove-files notes.txt"),
+        ["notes.txt"]
+    );
+    assert_eq!(
+        deleted("tar -uf a.tar --remove-files notes.txt"),
+        ["notes.txt"]
+    );
+    // It deletes folders on disk that are in the archive, with what is in them.
+    unknown("tar -xf a.tar --recursive-unlink");
+    assert_eq!(
+        phrase("tar -xf a.tar -C out --overwrite"),
+        "unpack a.tar into out"
+    );
+    assert_eq!(phrase("tar -xUf a.tar -C out"), "unpack a.tar into out");
+}
+
+/// A lone `@` ends zip's `-x` / `-i` lists (`zip -h2`).
+#[test]
+fn zip_lists_end_at_at() {
+    assert_eq!(
+        phrase("zip -m a.zip -x '*.tmp' @ notes.txt"),
+        "move notes.txt into a.zip"
+    );
+    assert_eq!(
+        deleted("zip -m a.zip -x '*.tmp' @ notes.txt"),
+        ["notes.txt"]
+    );
+    unknown("zip a.zip @ notes.txt");
+}
+
+/// The mode with a dash is looked for before `--` only.
+#[test]
+fn chmod_dash_mode_before_double_dash() {
+    assert_eq!(phrase("chmod 644 -- -x"), "set permissions of -x to `644`");
+    assert_eq!(written("chmod 644 -- -x"), ["-x"]);
+    // Both chmods take `-x` as the mode here, `644` as a file.
+    assert_eq!(
+        phrase("chmod 644 -x notes.txt"),
+        "set permissions of 644 and notes.txt to `-x`"
+    );
+}
+
+/// What the compressors write and delete: the name is certain from the suffix.
+#[test]
+fn compressor_files() {
+    assert_eq!(written("gzip notes.txt"), ["notes.txt.gz"]);
+    assert_eq!(deleted("gzip notes.txt"), ["notes.txt"]);
+    assert_eq!(
+        phrase("gzip notes.txt"),
+        "compress notes.txt into notes.txt.gz (replacing it)"
+    );
+    assert_eq!(written("gzip -k notes.txt"), ["notes.txt.gz"]);
+    assert!(deleted("gzip -k notes.txt").is_empty());
+    assert!(written("gzip -c notes.txt").is_empty());
+    assert!(deleted("gzip -c notes.txt").is_empty());
+    assert_eq!(written("gzip -S .z notes.txt"), ["notes.txt.z"]);
+    assert_eq!(written("gunzip notes.txt.gz"), ["notes.txt"]);
+    assert_eq!(deleted("gunzip notes.txt.gz"), ["notes.txt.gz"]);
+    assert_eq!(written("gzip -d build.tgz"), ["build.tar"]);
+    assert_eq!(written("gzip -dS .zz notes.txt.zz"), ["notes.txt"]);
+    // gzip skips a file with an unknown suffix; -N takes the name from the archive.
+    assert!(written("gunzip notes.txt").is_empty());
+    assert!(written("gunzip -N notes.gz").is_empty());
+    assert_eq!(
+        phrase("gunzip -N notes.gz"),
+        "decompress notes.gz (under the name stored in it, replacing it)"
+    );
+    // A folder or a glob: the names are not known.
+    assert!(written("gzip -r build").is_empty());
+    assert!(written("gzip *.log").is_empty());
+    assert_eq!(
+        phrase("gzip *.log"),
+        "compress *.log (each replaced by its compressed file)"
+    );
+    assert_eq!(written("bzip2 notes.txt"), ["notes.txt.bz2"]);
+    assert_eq!(written("bunzip2 notes.txt.bz2"), ["notes.txt"]);
+    assert_eq!(written("bunzip2 notes.foo"), ["notes.foo.out"]);
+    assert_eq!(written("xz notes.txt"), ["notes.txt.xz"]);
+    assert_eq!(written("unxz build.txz"), ["build.tar"]);
+    assert!(written("unxz notes.foo").is_empty());
+    // zstd keeps the original unless --rm.
+    assert_eq!(written("zstd notes.txt"), ["notes.txt.zst"]);
+    assert!(deleted("zstd notes.txt").is_empty());
+    assert_eq!(deleted("zstd --rm notes.txt"), ["notes.txt"]);
+    assert_eq!(written("unzstd notes.txt.zst"), ["notes.txt"]);
 }
