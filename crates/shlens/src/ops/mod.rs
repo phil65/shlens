@@ -689,18 +689,23 @@ pub(crate) struct Syntax {
     /// Options may follow operands (getopt_long and clap; not when `POSIXLY_CORRECT` is
     /// set for GNU getopt, see [`Cx::strict_words`]).
     pub permute: bool,
+    /// A switch `--NAME` may be turned off as `--no-NAME`, and a switch `--no-NAME` on as
+    /// `--NAME` (curl, wget): [`Args`] lists the name as given.
+    pub negate: bool,
 }
 
 /// GNU getopt_long and uutils' clap: abbreviated long options, options after operands.
 pub(crate) const GNU: Syntax = Syntax {
     abbreviate: true,
     permute: true,
+    negate: false,
 };
 
 /// Exact long names only, options after operands.
 pub(crate) const EXACT: Syntax = Syntax {
     abbreviate: false,
     permute: true,
+    negate: false,
 };
 
 /// The arguments of a command whose complete option set is `table`, read as getopt_long
@@ -746,7 +751,15 @@ pub(crate) fn strict<'a>(
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            let o = long_option(table, name, syntax.abbreviate)?;
+            let Some(o) = long_option(table, name, syntax.abbreviate) else {
+                // `--no-NAME` / `--NAME` of a switch listed the other way.
+                let negated = syntax.negate.then(|| negated(table, name)).flatten();
+                match (negated, attached) {
+                    (Some(n), None) => flags.push((n, None)),
+                    _ => return None,
+                }
+                continue;
+            };
             let canonical = o.canonical.to_string();
             match (o.takes, attached) {
                 (Takes::Nothing, Some(_)) => return None,
@@ -794,6 +807,23 @@ pub(crate) fn strict<'a>(
         }
     }
     Some(Args { flags, operands })
+}
+
+/// `--no-NAME` when the table has the switch `--NAME`, `--NAME` when it has the switch
+/// `--no-NAME`: the name as given (`--no-` and the option's first long name).
+fn negated(table: &'static str, name: &str) -> Option<String> {
+    use modern::Takes;
+    match name.strip_prefix("no-") {
+        Some(base) => {
+            let o = modern::lookup(table, &format!("--{base}"))?;
+            (o.takes == Takes::Nothing && o.canonical.starts_with("--"))
+                .then(|| format!("--no-{}", &o.canonical[2..]))
+        }
+        None => {
+            let o = modern::lookup(table, &format!("--no-{name}"))?;
+            (o.takes == Takes::Nothing).then(|| format!("--{name}"))
+        }
+    }
 }
 
 /// The long option `--name` of `table`: its exact name, else (with `abbreviate`) the one

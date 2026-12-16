@@ -1,12 +1,12 @@
 //! Network, running code, shell state and small utilities.
 
-use super::{Cx, OpExt, Stdin, line_count, list, op, plural, q, trunc};
+use super::{Cx, OpExt, Stdin, Syntax, line_count, list, op, plural, q, sub_word, trunc};
 use crate::ir::{Category, Command, Details, Operation, Target, Word};
 use crate::parse::interpreter_args;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     Some(match cx.name {
-        "curl" | "wget" => fetch(cx),
+        "curl" | "wget" => fetch(cx)?,
         "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
             run_code(cx)
         }
@@ -325,115 +325,227 @@ pub(crate) fn duration(d: &str) -> String {
     }
 }
 
-fn fetch(cx: &Cx) -> Operation {
+// ------------------------------------------------------------------ curl / wget
+
+/// curl 8.23.0 (`curl --help all`; its own reader: exact long names, `--no-NAME` turns a
+/// switch off, `--expand-NAME` expands `{{variables}}` in the value, short options
+/// clustered, options anywhere; `-h` / `--help` with an optional category).
+const CURL: &str = "--abstract-unix-socket= --alt-svc= --anyauth -a|--append --aws-sigv4= --basic \
+    --ca-native --cacert= --capath= -E|--cert= --cert-status --cert-type= --ciphers= \
+    --compressed --compressed-ssh -K|--config= --connect-timeout= --connect-to= \
+    -C|--continue-at= -b|--cookie= -c|--cookie-jar= --create-dirs --create-file-mode= \
+    --crlf --crlfile= --curves= -d|--data= --data-ascii= --data-binary= --data-raw= \
+    --data-urlencode= --delegation= --digest -q|--disable --disable-eprt --disable-epsv \
+    --disallow-username-in-url --dns-interface= --dns-ipv4-addr= --dns-ipv6-addr= \
+    --dns-servers= --doh-cert-status --doh-insecure --doh-url= --dump-ca-embed \
+    -D|--dump-header= --ech= --egd-file= --engine= --etag-compare= --etag-save= \
+    --expect100-timeout= -f|--fail --fail-early --fail-with-body --false-start --follow \
+    -F|--form= --form-escape --form-string= --ftp-account= --ftp-alternative-to-user= \
+    --ftp-create-dirs --ftp-method= --ftp-pasv -P|--ftp-port= --ftp-pret \
+    --ftp-skip-pasv-ip --ftp-ssl-ccc --ftp-ssl-ccc-mode= --ftp-ssl-control -G|--get \
+    -g|--globoff --happy-eyeballs-timeout-ms= --haproxy-clientip= --haproxy-protocol \
+    -I|--head -H|--header= -h|--help --hostpubmd5= --hostpubsha256= --hsts= --http0.9 \
+    -0|--http1.0 --http1.1 --http2 --http2-prior-knowledge --http3 --http3-only \
+    --ignore-content-length -k|--insecure --interface= --ip-tos= --ipfs-gateway= \
+    -4|--ipv4 -6|--ipv6 --json= -j|--junk-session-cookies --keepalive-cnt= \
+    --keepalive-time= --key= --key-type= --knownhosts= --krb= --libcurl= --limit-rate= \
+    -l|--list-only --local-port= -L|--location --location-trusted --login-options= \
+    --mail-auth= --mail-from= --mail-rcpt= --mail-rcpt-allowfails -M|--manual \
+    --max-filesize= --max-redirs= -m|--max-time= --metalink --mptcp --negotiate \
+    -n|--netrc --netrc-file= --netrc-optional -:|--next --no-alpn -N|--no-buffer \
+    --no-clobber --no-keepalive --no-npn --no-progress-meter --no-sessionid --noproxy= \
+    --ntlm --ntlm-wb --oauth2-bearer= --out-null -o|--output= --output-dir= \
+    -Z|--parallel --parallel-immediate --parallel-max= --parallel-max-host= --pass= \
+    --path-as-is --pinnedpubkey= --post301 --post302 --post303 --preproxy= \
+    -#|--progress-bar --proto= --proto-default= --proto-redir= -x|--proxy= \
+    --proxy-anyauth --proxy-basic --proxy-ca-native --proxy-cacert= --proxy-capath= \
+    --proxy-cert= --proxy-cert-type= --proxy-ciphers= --proxy-crlfile= --proxy-digest \
+    --proxy-header= --proxy-http2 --proxy-http3 --proxy-insecure --proxy-key= \
+    --proxy-key-type= --proxy-negotiate --proxy-ntlm --proxy-pass= --proxy-pinnedpubkey= \
+    --proxy-service-name= --proxy-ssl-allow-beast --proxy-ssl-auto-client-cert \
+    --proxy-tls13-ciphers= --proxy-tlsauthtype= --proxy-tlspassword= --proxy-tlsuser= \
+    --proxy-tlsv1 -U|--proxy-user= --proxy1.0= -p|--proxytunnel --pubkey= -Q|--quote= \
+    --random-file= -r|--range= --rate= --raw -e|--referer= -J|--remote-header-name \
+    -O|--remote-name --remote-name-all -R|--remote-time --remove-on-error -X|--request= \
+    --request-target= --resolve= --retry= --retry-all-errors --retry-connrefused \
+    --retry-delay= --retry-max-time= --sasl-authzid= --sasl-ir --service-name= \
+    -S|--show-error -i|--show-headers --sigalgs= -s|--silent --skip-existing --socks4= \
+    --socks4a= --socks5= --socks5-basic --socks5-gssapi --socks5-gssapi-nec \
+    --socks5-gssapi-service= --socks5-hostname= -Y|--speed-limit= -y|--speed-time= --ssl \
+    --ssl-allow-beast --ssl-auto-client-cert --ssl-no-revoke --ssl-reqd \
+    --ssl-revoke-best-effort --ssl-sessions= -2|--sslv2 -3|--sslv3 --stderr= \
+    --styled-output --suppress-connect-headers --tcp-fastopen --tcp-nodelay \
+    -t|--telnet-option= --tftp-blksize= --tftp-no-options -z|--time-cond= \
+    --tls-earlydata --tls-max= --tls13-ciphers= --tlsauthtype= --tlspassword= --tlsuser= \
+    -1|--tlsv1 --tlsv1.0 --tlsv1.1 --tlsv1.2 --tlsv1.3 --tr-encoding --trace= \
+    --trace-ascii= --trace-config= --trace-ids --trace-time --unix-socket= \
+    -T|--upload-file= --upload-flags= --url= --url-query= -B|--use-ascii -u|--user= \
+    -A|--user-agent= --variable= -v|--verbose -V|--version --vlan-priority= \
+    -w|--write-out= --xattr";
+
+const CURL_SYNTAX: Syntax = Syntax {
+    abbreviate: false,
+    permute: true,
+    negate: true,
+};
+
+/// GNU Wget 1.25.0 (`wget --help`; getopt_long: abbreviated long names, options anywhere,
+/// `--no-NAME` / `--NAME` for every switch; `-nv`, `-nc`, … are `-n` with letters).
+/// Left out: `--use-askpass` (runs a program), `--config` (options from a file),
+/// `-b` / `--background` (goes on after the command, logging to `wget-log`), the WARC
+/// options (write archives next to the download).
+const WGET: &str = "-V|--version -h|--help -e|--execute= -o|--output-file= \
+    -a|--append-output= -d|--debug -q|--quiet -v|--verbose -n= --no-verbose \
+    --report-speed= -i|--input-file= -F|--force-html -B|--base= --no-config \
+    --rejected-log= -t|--tries= --retry-connrefused --retry-on-host-error \
+    --retry-on-http-error= -O|--output-document= --no-clobber --no-netrc -c|--continue \
+    --start-pos= --progress= --show-progress -N|--timestamping --no-if-modified-since \
+    --no-use-server-timestamps -S|--server-response --spider -T|--timeout= \
+    --dns-timeout= --connect-timeout= --read-timeout= -w|--wait= --waitretry= \
+    --random-wait --no-proxy -Q|--quota= --bind-address= --limit-rate= --no-dns-cache \
+    --restrict-file-names= --ignore-case -4|--inet4-only -6|--inet6-only \
+    --prefer-family= --user= --password= --ask-password --no-iri --local-encoding= \
+    --remote-encoding= --unlink --xattr --no-directories -x|--force-directories \
+    --no-host-directories --protocol-directories -P|--directory-prefix= --cut-dirs= \
+    --http-user= --http-password= --no-cache --default-page= -E|--adjust-extension \
+    --ignore-length --header= --compression= --max-redirect= --proxy-user= \
+    --proxy-password= --referer= --save-headers -U|--user-agent= --no-http-keep-alive \
+    --no-cookies --load-cookies= --save-cookies= --keep-session-cookies --post-data= \
+    --post-file= --method= --body-data= --body-file= --content-disposition \
+    --content-on-error --auth-no-challenge --secure-protocol= --https-only \
+    --no-check-certificate --certificate= --certificate-type= --private-key= \
+    --private-key-type= --ca-certificate= --ca-directory= --crl-file= --pinnedpubkey= \
+    --ciphers= --no-hsts --hsts-file= --ftp-user= --ftp-password= --no-remove-listing \
+    --no-glob --no-passive-ftp --preserve-permissions --retr-symlinks --ftps-implicit \
+    --ftps-resume-ssl --ftps-clear-data-connection --ftps-fallback-to-ftp \
+    -r|--recursive -l|--level= --delete-after -k|--convert-links --convert-file-only \
+    --backups= -K|--backup-converted -m|--mirror -p|--page-requisites --strict-comments \
+    -A|--accept= -R|--reject= --accept-regex= --reject-regex= --regex-type= \
+    -D|--domains= --exclude-domains= --follow-ftp --follow-tags= --ignore-tags= \
+    -H|--span-hosts -L|--relative -I|--include-directories= --trust-server-names \
+    -X|--exclude-directories= --no-parent";
+
+const WGET_SYNTAX: Syntax = Syntax {
+    abbreviate: true,
+    permute: true,
+    negate: true,
+};
+
+/// The settings of `wget -e` that only change how it talks to the server; others may
+/// change where it writes (`-e output_document=x`).
+const WGET_SETTINGS: &[&str] = &[
+    "robots",
+    "use_proxy",
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "no_proxy",
+    "check_certificate",
+    "tries",
+    "timeout",
+    "wait",
+    "user_agent",
+];
+
+/// `--expand-NAME` written as `--NAME`, its value (expanded from `{{variables}}` at
+/// runtime) dynamic. `None` for an option that takes no value.
+fn curl_words(args: &[Word]) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(w) = it.next() {
+        let Some(rest) = w.text.strip_prefix("--expand-") else {
+            words.push(w.clone());
+            continue;
+        };
+        let name = rest.split_once('=').map_or(rest, |(n, _)| n);
+        let o = super::modern::lookup(CURL, &format!("--{name}"))?;
+        if o.takes != super::modern::Takes::Value {
+            return None;
+        }
+        let mut option = sub_word(w, &format!("--{rest}"));
+        if rest.contains('=') {
+            option.dynamic = true;
+            words.push(option);
+        } else {
+            words.push(option);
+            let mut value = it.next()?.clone();
+            value.dynamic = true;
+            words.push(value);
+        }
+    }
+    Some(words)
+}
+
+fn fetch(cx: &Cx) -> Option<Operation> {
     let curl = cx.name == "curl";
-    let value_flags: &[&str] = if curl {
-        &[
-            "-o",
-            "-X",
-            "-d",
-            "-H",
-            "-u",
-            "-A",
-            "-e",
-            "-F",
-            "-T",
-            "-w",
-            "-m",
-            "-x",
-            "-b",
-            "-c",
-            "-K",
-            "-Q",
-            "-r",
-            "-E",
-            "-U",
-            "--output",
-            "--request",
-            "--data",
-            "--data-raw",
-            "--data-binary",
-            "--data-urlencode",
-            "--data-ascii",
-            "--form-string",
-            "--quote",
-            "--json",
-            "--header",
-            "--user",
-            "--user-agent",
-            "--referer",
-            "--form",
-            "--upload-file",
-            "--write-out",
-            "--max-time",
-            "--connect-timeout",
-            "--proxy",
-            "--cookie",
-            "--cookie-jar",
-            "--retry",
-            "--config",
-            "--range",
-            "--cert",
-            "--cacert",
-            "--resolve",
-            "--url",
-            "--output-dir",
-            "--variable",
-            "--expand-url",
-        ]
+    let words = if curl {
+        curl_words(cx.args)?
     } else {
-        &[
-            "-O",
-            "-o",
-            "-P",
-            "-U",
-            "-T",
-            "-t",
-            "--output-document",
-            "--directory-prefix",
-            "--header",
-            "--user-agent",
-            "--post-data",
-            "--post-file",
-            "--method",
-            "--body-data",
-            "--body-file",
-            "--config",
-            "-e",
-            "--execute",
-            "--timeout",
-            "--tries",
-            "--user",
-            "--password",
-        ]
+        cx.args.to_vec()
     };
-    let a = cx.parse(value_flags);
+    let a = if curl {
+        args!(cx, &words, CURL, CURL_SYNTAX)
+    } else {
+        args!(cx, &words, WGET, WGET_SYNTAX)
+    };
+    if a.has(&["--manual", "--dump-ca-embed"]) {
+        return Some(super::system::help_op(cx.name));
+    }
+    // A configuration from the environment adds options.
+    if curl && super::modern::env_set(cx, &["CURL_HOME"])
+        || !curl && super::modern::env_set(cx, &["WGETRC"])
+    {
+        return None;
+    }
+    // `wget -e SETTING` beyond those that only change how it talks to the server.
+    if a.values(&["--execute"]).iter().any(|v| {
+        let name = v.text.split('=').next().unwrap_or("").trim();
+        v.dynamic || !WGET_SETTINGS.contains(&name.replace('-', "_").to_lowercase().as_str())
+    }) {
+        return None;
+    }
+    // `--write-out` may write files (`%output{file}`).
+    if a.values(&["--write-out"])
+        .iter()
+        .any(|w| w.text.contains("%output{"))
+    {
+        return None;
+    }
     let urls: Vec<&Word> = a
         .values(&["--url"])
         .into_iter()
         .chain(a.operands.iter().copied())
         .collect();
-    let url = urls.first().map_or(String::new(), |w| w.text.clone());
+    let url_list = if curl {
+        None
+    } else {
+        a.value(&["--input-file"])
+    };
+    let url = match (urls.first(), url_list) {
+        (Some(w), _) => w.text.clone(),
+        (None, Some(l)) => format!("the URLs listed in {}", cx.show(l)),
+        (None, None) => String::new(),
+    };
     let short_url = trunc(&url, 60);
     let method_word = if curl {
-        a.value(&["-X", "--request"])
+        a.value(&["--request"])
     } else {
         a.value(&["--method"])
     };
     // `-G` puts the `-d` data into the URL's query string: no body, and the method stays
     // GET. A form is posted all the same, and with `--next` the options count per transfer,
     // which isn't followed here.
-    let several = curl && a.has(&["-:", "--next"]);
-    let get = curl && a.on(&["-G", "--get"], "--no-get") && !several;
+    let several = curl && a.has(&["--next"]);
+    let get = curl && a.on(&["--get"], "--no-get") && !several;
     let data = a.has(CURL_DATA) && !get || curl && a.has(CURL_FORM);
     let method = if curl {
         if let Some(m) = method_word {
             m.text.to_uppercase()
         } else if data {
             "POST".into()
-        } else if a.has(&["-T", "--upload-file"]) {
+        } else if a.has(&["--upload-file"]) {
             "PUT".into()
-        } else if a.has(&["-I", "--head"]) {
+        } else if a.on(&["--head"], "--no-head") {
             "HEAD".into()
         } else {
             "GET".into()
@@ -445,35 +557,94 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         "GET".into()
     };
-    let out_file: Option<&Word> = if curl {
-        a.value(&["-o", "--output"])
+    // Where downloads go: `--output-dir` (curl) / `-P` (wget) for names that are
+    // relative.
+    let out_dir = a.value(&[if curl {
+        "--output-dir"
     } else {
-        a.value(&["-O", "--output-document"])
-            .filter(|w| w.text != "-")
+        "--directory-prefix"
+    }]);
+    let in_dir = |w: &Word| -> Word {
+        match out_dir {
+            Some(d) if !w.text.starts_with('/') => {
+                let mut joined =
+                    sub_word(w, &format!("{}/{}", d.text.trim_end_matches('/'), w.text));
+                joined.dynamic |= d.dynamic;
+                joined
+            }
+            _ => w.clone(),
+        }
     };
-    let remote_name = curl && a.has(&["-O", "--remote-name", "--remote-name-all"]);
+    let out_file: Option<Word> = if curl {
+        a.value(&["--output"]).map(&in_dir)
+    } else {
+        a.value(&["--output-document"])
+            .filter(|w| w.text != "-")
+            .cloned()
+    };
+    let remote_name = curl && a.has(&["--remote-name", "--remote-name-all"]);
     let wget_stdout = !curl
-        && a.value(&["-O", "--output-document"])
+        && a.value(&["--output-document"])
             .is_some_and(|w| w.text == "-");
+    // The name of a download is not the URL's last segment: the server's
+    // (`-J`, `--content-disposition`), with an extension added (`-E`), in folders of the
+    // site (`-r`, `-x`), or there are several (`-i`); `--spider` and `--delete-after`
+    // keep none.
+    let named_elsewhere = if curl {
+        a.has(&["--remote-header-name"])
+    } else {
+        a.has(&[
+            "--content-disposition",
+            "--trust-server-names",
+            "--adjust-extension",
+            "--recursive",
+            "--mirror",
+            "--page-requisites",
+            "--force-directories",
+            "--protocol-directories",
+            "--input-file",
+            "--spider",
+            "--delete-after",
+        ])
+    };
+    let recursive = !curl && a.has(&["--recursive", "--mirror"]);
     let mut outputs = Vec::new();
     let phrase = if method == "GET" {
-        if let Some(f) = out_file.filter(|f| f.text != "-" && f.text != "/dev/null") {
+        if let Some(f) = out_file
+            .as_ref()
+            .filter(|f| f.text != "-" && !super::is_device(f))
+        {
             outputs.push(cx.target(f));
             format!("download {short_url} to {}", f.text)
-        } else if remote_name || (!curl && !wget_stdout) {
-            let name = url
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("a file");
-            let name = name.split('?').next().unwrap_or(name);
-            outputs.push(cx.target(&Word {
-                text: name.to_string(),
-                dynamic: false,
-                glob: false,
-                span: cx.cmd.span,
-            }));
-            format!("download {short_url} to {name}")
+        } else if remote_name || (!curl && !wget_stdout && out_file.is_none()) {
+            if a.has(&["--spider"]) {
+                outputs.push(Target::Stdout);
+                format!("check that {short_url} exists")
+            } else if named_elsewhere {
+                if let Some(d) = out_dir {
+                    outputs.push(cx.target(d));
+                }
+                let how = if recursive { " recursively" } else { "" };
+                format!(
+                    "download {short_url}{how}{}",
+                    super::suffix("into", out_dir.map(|d| d.text.clone()))
+                )
+            } else {
+                let name = url
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("a file");
+                let name = name.split('?').next().unwrap_or(name);
+                let file = in_dir(&Word {
+                    text: name.to_string(),
+                    dynamic: urls.first().is_some_and(|w| w.dynamic),
+                    glob: false,
+                    span: cx.cmd.span,
+                });
+                outputs.push(cx.target(&file));
+                format!("download {short_url} to {}", file.text)
+            }
         } else {
             outputs.push(Target::Stdout);
             format!("fetch {short_url}")
@@ -484,7 +655,7 @@ fn fetch(cx: &Cx) -> Operation {
     } else {
         outputs.push(Target::Stdout);
         let body = a
-            .value(&["-d", "--data", "--data-raw", "--data-binary", "--json"])
+            .value(&["--data", "--data-binary", "--json", "--data-ascii"])
             .map(|d| {
                 if let Some(f) = d.text.strip_prefix('@') {
                     format!(" with the contents of {f}")
@@ -495,36 +666,17 @@ fn fetch(cx: &Cx) -> Operation {
             .unwrap_or_default();
         format!("send a {method} request to {short_url}{body}")
     };
-    let mut inputs = vec![Target::Url { url: url.clone() }];
-    for d in a.values(&[
-        "-d",
-        "--data",
-        "--data-binary",
-        "-T",
-        "--upload-file",
-        "--post-file",
-        "-F",
-        "--form",
-    ]) {
-        if let Some(f) = d.text.strip_prefix('@') {
-            inputs.push(cx.target(&Word {
-                text: f.to_string(),
-                dynamic: d.dynamic,
-                glob: false,
-                span: d.span,
-            }));
-        } else if cx.name == "wget" || d.text.contains('@') && d.text.contains('=') {
-            // form fields `name=@file`
-            if let Some((_, f)) = d.text.split_once("=@") {
-                inputs.push(cx.target(&Word {
-                    text: f.to_string(),
-                    dynamic: d.dynamic,
-                    glob: false,
-                    span: d.span,
-                }));
-            }
-        }
-    }
+    let mut inputs = match url_list {
+        Some(l) if urls.is_empty() => vec![file_or_stdin(cx, l)],
+        _ => vec![Target::Url { url: url.clone() }],
+    };
+    let (read, written) = if curl {
+        curl_files(cx, &a)
+    } else {
+        wget_files(cx, &a)
+    };
+    inputs.extend(read);
+    outputs.extend(written);
     let host = url
         .split("://")
         .nth(1)
@@ -541,41 +693,34 @@ fn fetch(cx: &Cx) -> Operation {
     // A body or an upload counts as a change whatever the method (`-X GET -d x`), and so
     // does a method known only at runtime (`-X "$M"`).
     let body = if curl {
-        data || a.has(&["-T", "--upload-file"])
+        data || a.has(&["--upload-file"])
     } else {
         a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
     };
     // Every method given has to be a reading one (`--next` starts another request).
     let reads = matches!(method.as_str(), "GET" | "HEAD")
-        && a.values(if curl {
-            &["-X", "--request"]
-        } else {
-            &["--method"]
-        })
-        .iter()
-        .all(|m| !m.dynamic && matches!(m.text.to_uppercase().as_str(), "GET" | "HEAD"));
-    // Options from a file (`-K`, wget's `--config` and `-e`) and commands for the FTP
-    // server (`-Q`) can do anything.
-    let hidden = if curl {
-        a.has(&["-K", "--config", "-Q", "--quote"])
-    } else {
-        a.has(&["--config", "-e", "--execute"])
-    };
+        && a.values(if curl { &["--request"] } else { &["--method"] })
+            .iter()
+            .all(|m| !m.dynamic && matches!(m.text.to_uppercase().as_str(), "GET" | "HEAD"));
+    // Options from a file (`-K`) and commands for the FTP server (`-Q`) can do anything
+    // (wget's `--config` and settings beyond the allowed ones leave it unknown).
+    let hidden = curl && a.has(&["--config", "--quote"]);
     let category = if reads && !body && !hidden {
         Category::Fetch
     } else {
         Category::Send
     };
-    op(category, &phrase, &short)
-        .inputs(inputs)
-        .outputs(outputs)
-        .details(Details::Fetch { url, method })
+    Some(
+        op(category, &phrase, &short)
+            .inputs(inputs)
+            .outputs(outputs)
+            .details(Details::Fetch { url, method }),
+    )
 }
 
 /// The options that give curl a request body (and make the method POST), unless `-G`
 /// moves it into the URL.
 const CURL_DATA: &[&str] = &[
-    "-d",
     "--data",
     "--data-raw",
     "--data-binary",
@@ -585,7 +730,145 @@ const CURL_DATA: &[&str] = &[
 ];
 
 /// A multipart form: posted with or without `-G`.
-const CURL_FORM: &[&str] = &["-F", "--form", "--form-string"];
+const CURL_FORM: &[&str] = &["--form", "--form-string"];
+
+/// A file an option names, `-` being the standard input.
+fn file_or_stdin(cx: &Cx, w: &Word) -> Target {
+    if w.text == "-" && !w.dynamic {
+        cx.stdin_target()
+    } else {
+        cx.target(w)
+    }
+}
+
+/// The file in part of an option's value (`@data.json` → `data.json`).
+fn part_file(cx: &Cx, w: &Word, path: &str) -> Target {
+    file_or_stdin(cx, &sub_word(w, path))
+}
+
+/// The files curl's options read and write, besides the URL and the download.
+fn curl_files(cx: &Cx, a: &super::Args) -> (Vec<Target>, Vec<Target>) {
+    let (mut read, mut written) = (Vec::new(), Vec::new());
+    // `@file` (`-` the standard input) for the request body, the format, headers.
+    for name in [
+        "--data",
+        "--data-binary",
+        "--data-ascii",
+        "--json",
+        "--write-out",
+        "--header",
+        "--proxy-header",
+    ] {
+        for v in a.values(&[name]) {
+            if let Some(f) = v.text.strip_prefix('@') {
+                read.push(part_file(cx, v, f));
+            }
+        }
+    }
+    // `--data-urlencode [name]@file` (no `=` before it), `--url-query` the same with an
+    // optional `+`, `--variable [%]name@file`.
+    for name in ["--data-urlencode", "--url-query", "--variable"] {
+        for v in a.values(&[name]) {
+            let t = v.text.trim_start_matches(['+', '%']);
+            let at = t.find('@');
+            let eq = t.find('=');
+            if let Some(i) = at
+                && eq.is_none_or(|e| e > i)
+            {
+                read.push(part_file(cx, v, &t[i + 1..]));
+            }
+        }
+    }
+    // `-F name=@file;type=…` and `name=<file`: the file up to a `;`.
+    for v in a.values(&["--form"]) {
+        if let Some((_, rest)) = v.text.split_once('=')
+            && let Some(f) = rest.strip_prefix(['@', '<'])
+        {
+            let f = f.split(';').next().unwrap_or(f);
+            read.push(part_file(cx, v, f.trim_matches('"')));
+        }
+    }
+    // A cookie value without `=` is a file of cookies.
+    for v in a.values(&["--cookie"]) {
+        if !v.text.contains('=') && !v.dynamic {
+            read.push(file_or_stdin(cx, v));
+        }
+    }
+    for name in [
+        "--upload-file",
+        "--config",
+        "--netrc-file",
+        "--cacert",
+        "--capath",
+        "--crlfile",
+        "--etag-compare",
+        "--proxy-cacert",
+        "--knownhosts",
+    ] {
+        read.extend(a.values(&[name]).iter().map(|w| file_or_stdin(cx, w)));
+    }
+    // Files written; `-` is stdout.
+    for name in [
+        "--cookie-jar",
+        "--dump-header",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "--libcurl",
+        "--etag-save",
+        "--hsts",
+        "--alt-svc",
+        "--ssl-sessions",
+    ] {
+        for w in a.values(&[name]) {
+            if w.text == "-" || w.text == "%" || super::is_device(w) {
+                continue;
+            }
+            if matches!(name, "--hsts" | "--alt-svc" | "--ssl-sessions") {
+                read.push(cx.target(w));
+            }
+            written.push(cx.target(w));
+        }
+    }
+    (read, written)
+}
+
+/// The files wget's options read and write, besides the URL and the download.
+fn wget_files(cx: &Cx, a: &super::Args) -> (Vec<Target>, Vec<Target>) {
+    let (mut read, mut written) = (Vec::new(), Vec::new());
+    for name in [
+        "--post-file",
+        "--body-file",
+        "--load-cookies",
+        "--ca-certificate",
+        "--certificate",
+        "--private-key",
+        "--crl-file",
+        "--hsts-file",
+    ] {
+        read.extend(a.values(&[name]).iter().map(|w| file_or_stdin(cx, w)));
+    }
+    if let Some(l) = a.value(&["--input-file"])
+        && !a.operands.is_empty()
+    {
+        read.push(file_or_stdin(cx, l));
+    }
+    for name in [
+        "--output-file",
+        "--append-output",
+        "--save-cookies",
+        "--rejected-log",
+        "--hsts-file",
+    ] {
+        written.extend(
+            a.values(&[name])
+                .iter()
+                .filter(|w| !super::is_device(w))
+                .map(|w| cx.target(w)),
+        );
+    }
+    (read, written)
+}
 
 fn language(name: &str) -> &'static str {
     match name {

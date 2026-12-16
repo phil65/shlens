@@ -272,6 +272,7 @@ const WHEREIS: &str = "-b -m -s -u -l -g -h|--help -V|--version";
 const BUILTIN: Syntax = Syntax {
     abbreviate: false,
     permute: false,
+    negate: false,
 };
 
 fn locate(cx: &Cx) -> Option<Operation> {

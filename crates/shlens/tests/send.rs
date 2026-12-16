@@ -343,8 +343,6 @@ fn curl_options_that_bring_a_body_back_or_hide_the_request() {
         // Commands for the FTP / SFTP server.
         ("curl -Q 'DELE f' ftp://example.com/", Send),
         ("curl -X GET -X DELETE https://example.com/api/1", Send),
-        ("wget --config=w.cfg https://example.com/api", Send),
-        ("wget -e method=DELETE https://example.com/api/1", Send),
         // Several transfers: one of them changes something.
         (
             "curl -G https://example.com/a --next -d x=1 https://example.com/b",
@@ -364,6 +362,20 @@ fn curl_options_that_bring_a_body_back_or_hide_the_request() {
             Send,
         ),
     ]);
+}
+
+/// wget's options from a file and its settings beyond how it talks to the server may
+/// change the request and where it writes: the command stays unknown.
+#[test]
+fn wget_settings_that_hide_the_request() {
+    for cmd in [
+        "wget --config=w.cfg https://example.com/api",
+        "wget -e method=DELETE https://example.com/api/1",
+        "wget -e output_document=x https://example.com/a",
+    ] {
+        assert_eq!(category(cmd), None, "{cmd}");
+    }
+    check(&[("wget -e robots=off https://example.com/a", Fetch)]);
 }
 
 #[test]
