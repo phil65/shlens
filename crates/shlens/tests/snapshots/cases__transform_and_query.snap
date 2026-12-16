@@ -7,7 +7,7 @@ $ sed -i 's/old/new/g' a.py b.py
   summary: replace `old`
 
 $ sed -i.bak -e 's|/usr/local|/opt|' conf
-① replace `/usr/local` with `/opt` in conf (first match per line)
+① replace `/usr/local` with `/opt` in conf (first match per line), keeping backups with the suffix `.bak`
   summary: replace `/usr/local`
 
 $ sed 's/foo/bar/' input.txt

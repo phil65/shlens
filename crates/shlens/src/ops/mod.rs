@@ -1,5 +1,21 @@
 //! The operation registry: what a known command does, in plain terms.
 
+/// The arguments of the command of `$cx` read with an option table ([`Cx::strict`], or
+/// [`Cx::strict_words`] over `$words`); returns `None` from the handler when they don't
+/// fit the table, and the help or version operation when they ask for it.
+macro_rules! args {
+    ($cx:expr, $table:expr, $syntax:expr) => {
+        args!($cx, $cx.args, $table, $syntax)
+    };
+    ($cx:expr, $words:expr, $table:expr, $syntax:expr) => {{
+        let a = $cx.strict_words($words, $table, $syntax)?;
+        if let Some(o) = a.special($cx.name) {
+            return Some(o);
+        }
+        a
+    }};
+}
+
 mod browser;
 mod dev;
 mod docker;
@@ -315,15 +331,10 @@ impl Cx<'_> {
         a
     }
 
-    /// The arguments read with the tool's complete option `table` ([`strict`]); `None`
-    /// when one is not in it. With `POSIXLY_CORRECT` set for the command GNU getopt stops
-    /// at the first operand, uutils' clap does not: where the two readings differ the
-    /// command stays unknown.
-    fn strict(&self, table: &'static str, syntax: Syntax) -> Option<Args<'_>> {
-        self.strict_words(self.args, table, syntax)
-    }
-
-    /// [`Cx::strict`] over other words than the command's arguments.
+    /// `words` (the command's arguments, or words made from them) read with the tool's
+    /// complete option `table` ([`strict`]); `None` when one is not in it. With
+    /// `POSIXLY_CORRECT` set for the command GNU getopt stops at the first operand,
+    /// uutils' clap does not: where the two readings differ the command stays unknown.
     fn strict_words<'w>(
         &self,
         words: &'w [Word],
@@ -647,6 +658,15 @@ impl<'a> Args<'a> {
 }
 
 impl Args<'_> {
+    /// Whether one of `names` was given without an attached value, where the
+    /// implementations of a tool read the next word differently (`mkdir --context X`:
+    /// the context for uutils, a folder for GNU).
+    pub fn detached(&self, names: &[&str]) -> bool {
+        self.flags
+            .iter()
+            .any(|(f, v)| v.is_none() && names.contains(&f.as_str()))
+    }
+
     /// The help or the version, when the first of them asks for it (the tools answer
     /// the first one they read and stop).
     pub fn special(&self, name: &str) -> Option<Operation> {
@@ -667,7 +687,7 @@ pub(crate) struct Syntax {
     /// (getopt_long; clap's `infer_long_args`, which uutils turns on).
     pub abbreviate: bool,
     /// Options may follow operands (getopt_long and clap; not when `POSIXLY_CORRECT` is
-    /// set for GNU getopt, see [`Cx::strict`]).
+    /// set for GNU getopt, see [`Cx::strict_words`]).
     pub permute: bool,
 }
 

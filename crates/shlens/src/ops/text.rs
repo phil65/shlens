@@ -1,199 +1,163 @@
 //! Reading, searching, transforming and querying text.
+//!
+//! The option tables follow `--help` of GNU coreutils 9.7 and uutils coreutils 0.10.0
+//! (`cat`, `head`, `sort`, …), checked against both binaries, as in `files.rs`; the
+//! other tools name their implementation and version at their table. An option not in
+//! a table leaves the command unknown, and so do options and scripts that run programs
+//! or write files shlens doesn't describe (`sort --compress-program`, sed's `w` and `e`
+//! commands).
 
-use super::{Cx, OpExt, Stdin, dash_files, line_count, list, op, plural, q, suffix};
+use super::{
+    Cx, EXACT, GNU, OpExt, Stdin, Syntax, dash_files, line_count, list, op, plural, q, sub_word,
+    suffix,
+};
 use crate::ir::{Category, Details, Operation, Target, Word};
 use crate::parse::awk_script;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    Some(match cx.name {
+    match cx.name {
         "cat" => cat(cx),
         "head" | "tail" => head_tail(cx),
         "tac" => simple_read(
             cx,
-            &[],
+            TAC,
             "show {} in reverse line order",
             "reverse the line order",
             "reverse lines",
         ),
         "nl" => simple_read(
             cx,
-            &["-b", "-s", "-w", "-v", "-i", "-n"],
+            NL,
             "show {} with line numbers",
             "number the lines",
             "number lines",
         ),
         "xxd" => xxd(cx),
-        "od" | "hexdump" => simple_read(
-            cx,
-            &["-t", "-N", "-j", "-A", "-w"],
-            "dump the bytes of {}",
-            "dump the bytes",
-            "dump bytes",
-        ),
-        "strings" => simple_read(
-            cx,
-            &["-n", "-t"],
-            "extract printable strings from {}",
-            "extract printable strings",
-            "extract strings",
-        ),
-        "zcat" => simple_read(cx, &[], "show {} decompressed", "decompress", "decompress"),
-        "less" | "more" => {
-            simple_read(cx, &[], "page through {}", "page through the input", "page")
-        }
+        "od" => od(cx),
+        "hexdump" => hexdump(cx),
+        "strings" => strings(cx),
+        "zcat" => zcat(cx),
+        "less" | "more" => pager(cx),
         "sed" => sed(cx),
-        "awk" | "gawk" | "mawk" => awk(cx),
+        "awk" | "gawk" | "mawk" => Some(awk(cx)),
         "sort" => sort(cx),
         "uniq" => uniq(cx),
         "cut" => cut(cx),
         "tr" => tr(cx),
-        "rev" => transform(cx, &[], "reverse each line", "reverse lines"),
-        "fold" => {
-            let a = cx.parse(&["-w", "--width"]);
-            let w = a
-                .value(&["-w", "--width"])
-                .map_or("80".into(), |w| w.text.clone());
-            let a2 = cx.parse(&["-w", "--width"]);
-            let what = cx
-                .files_phrase(&a2.operands)
-                .map(|f| format!(" of {f}"))
-                .unwrap_or_default();
-            op(
-                Category::Transform,
-                &format!("wrap the lines{what} at {w} characters"),
-                "wrap lines",
-            )
-            .inputs(cx.inputs(&a2.operands))
-            .outputs(vec![Target::Stdout])
-        }
-        "expand" => transform(cx, &["-t"], "convert tabs to spaces", "tabs to spaces"),
-        "unexpand" => transform(cx, &["-t"], "convert spaces to tabs", "spaces to tabs"),
+        "rev" => transform(cx, REV, EXACT, "reverse each line", "reverse lines"),
+        "fold" => fold(cx),
+        "expand" | "unexpand" => expand(cx),
         "paste" => {
-            let a = cx.parse(&["-d", "--delimiters"]);
+            let a = args!(cx, PASTE, GNU);
             let what = cx
                 .files_phrase(&a.operands)
                 .unwrap_or_else(|| "input lines".into());
-            op(
-                Category::Transform,
-                &format!("merge lines of {what} side by side"),
-                "merge lines",
+            Some(
+                op(
+                    Category::Transform,
+                    &format!("merge lines of {what} side by side"),
+                    "merge lines",
+                )
+                .inputs(cx.inputs(&a.operands))
+                .outputs(vec![Target::Stdout]),
             )
-            .inputs(cx.inputs(&a.operands))
-            .outputs(vec![Target::Stdout])
         }
         "column" => {
-            let a = cx.parse(&["-s", "-o", "-c", "-N", "--separator", "--output-separator"]);
+            let a = args!(cx, COLUMN, GNU);
             let what = cx
                 .files_phrase(&a.operands)
                 .unwrap_or_else(|| "the input".into());
-            let phrase = if a.has(&["-t", "--table"]) {
+            let phrase = if a.has(&["--table"]) {
                 format!("align {what} as a table")
             } else {
                 format!("arrange {what} in columns")
             };
-            op(Category::Transform, &phrase, "align columns")
-                .inputs(cx.inputs(&a.operands))
-                .outputs(vec![Target::Stdout])
+            Some(
+                op(Category::Transform, &phrase, "align columns")
+                    .inputs(cx.inputs(&a.operands))
+                    .outputs(vec![Target::Stdout]),
+            )
         }
         "join" => {
-            let a = cx.parse(&["-1", "-2", "-t", "-j", "-o", "-a", "-e", "-v"]);
-            op(
-                Category::Transform,
-                &format!(
-                    "join {} on a common field",
-                    list(a.operands.iter().map(|w| cx.show(w)).collect())
-                ),
-                "join files",
+            let a = args!(cx, JOIN, GNU);
+            if a.operands.len() != 2 {
+                return None;
+            }
+            Some(
+                op(
+                    Category::Transform,
+                    &format!(
+                        "join {} on a common field",
+                        list(a.operands.iter().map(|w| cx.show(w)).collect())
+                    ),
+                    "join files",
+                )
+                .inputs(cx.inputs(&a.operands))
+                .outputs(vec![Target::Stdout]),
             )
-            .inputs(cx.inputs(&a.operands))
-            .outputs(vec![Target::Stdout])
         }
         "wc" => wc(cx),
-        "comm" => {
-            let a = cx.parse(&[]);
-            let what = list(a.operands.iter().map(|w| cx.show(w)).collect());
-            // `-12` arrives as the numeric-shorthand flag `-#`: read the raw words.
-            let digits: String = cx
-                .args
-                .iter()
-                .filter(|w| {
-                    w.text.starts_with('-') && w.text[1..].chars().all(|c| c.is_ascii_digit())
-                })
-                .flat_map(|w| w.text[1..].chars().collect::<Vec<_>>())
-                .collect();
-            let hide = |c: char| digits.contains(c);
-            let mode = match (hide('1'), hide('2'), hide('3')) {
-                (true, true, false) => "lines in both",
-                (false, true, true) => "lines only in the first",
-                (true, false, true) => "lines only in the second",
-                _ => "common and unique lines",
-            };
-            op(
-                Category::Compare,
-                &format!("compare sorted {what}: {mode}"),
-                &format!("compare {what}"),
-            )
-            .inputs(cx.inputs(&a.operands))
-            .outputs(vec![Target::Stdout])
-        }
-        "diff" | "cmp" => {
-            let a = cx.parse(&["-U", "-C", "-x", "--exclude", "-I", "--label"]);
-            let what = list(a.operands.iter().map(|w| cx.show(w)).collect());
-            let mut phrase = format!("compare {what}");
-            if a.has(&["-r", "--recursive"]) {
-                phrase.push_str(" (recursively)");
-            }
-            if a.has(&["-q", "--brief"]) || cx.name == "cmp" {
-                phrase.push_str(", report only whether they differ");
-            }
-            op(Category::Compare, &phrase, &format!("compare {what}"))
-                .inputs(cx.inputs(&a.operands))
-                .outputs(vec![Target::Stdout])
-        }
-        "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "b2sum" => {
-            let a = cx.parse(&[]);
-            let algo = cx.name.trim_end_matches("sum");
-            let algo = if algo.is_empty() || algo == "ck" {
-                "checksum"
-            } else {
-                algo
-            };
-            let what = cx
-                .source_phrase(&a.operands)
-                .unwrap_or_else(|| "the input".into());
-            let phrase = if a.has(&["-c", "--check"]) {
-                format!("verify {} checksums listed in {what}", algo.to_uppercase())
-            } else {
-                format!("compute {} checksum of {what}", algo.to_uppercase())
-            };
-            op(Category::Compare, &phrase, "checksum")
-                .inputs(cx.inputs(&a.operands))
-                .outputs(vec![Target::Stdout])
-        }
+        "comm" => comm(cx),
+        "diff" | "cmp" => diff(cx),
+        "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum" | "b2sum" => checksum(cx),
         "jq" => jq(cx),
         "yq" => yq(cx),
         "sqlite3" => sqlite(cx),
         "html-to-markdown" => {
-            let a = cx.parse(&[]);
-            op(
-                Category::Transform,
-                &format!(
-                    "convert{} from HTML to Markdown",
-                    suffix("", cx.files_phrase(&a.operands))
-                ),
-                "HTML to Markdown",
+            // No implementation is known well enough to read options: none are taken.
+            let a = args!(cx, "", EXACT);
+            Some(
+                op(
+                    Category::Transform,
+                    &format!(
+                        "convert{} from HTML to Markdown",
+                        suffix("", cx.files_phrase(&a.operands))
+                    ),
+                    "HTML to Markdown",
+                )
+                .inputs(cx.inputs(&a.operands))
+                .outputs(vec![Target::Stdout]),
             )
-            .inputs(cx.inputs(&a.operands))
-            .outputs(vec![Target::Stdout])
         }
-        _ => return None,
-    })
+        _ => None,
+    }
 }
 
-fn cat(cx: &Cx) -> Operation {
-    let a = cx.parse(&[]);
+/// `-NUM` (and `+NUM` where `plus`) as the first word, followed by letters of `letters`:
+/// the obsolete count of head, tail, fold, expand and strings. The digits and the
+/// letters, and the other words.
+fn obsolete_count<'w>(
+    words: &'w [Word],
+    plus: bool,
+    letters: &str,
+) -> Option<(String, String, &'w [Word])> {
+    let first = words.first()?;
+    if first.dynamic {
+        return None;
+    }
+    let rest = first
+        .text
+        .strip_prefix('-')
+        .or_else(|| first.text.strip_prefix('+').filter(|_| plus))?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let after = &rest[digits.len()..];
+    if digits.is_empty() || !after.chars().all(|c| letters.contains(c)) {
+        return None;
+    }
+    let sign = if first.text.starts_with('+') { "+" } else { "" };
+    Some((format!("{sign}{digits}"), after.to_string(), &words[1..]))
+}
+
+// ------------------------------------------------------------------ reading
+
+/// `cat` of GNU coreutils 9.7 and uutils 0.10.0.
+const CAT: &str = "-A|--show-all -b|--number-nonblank -e -E|--show-ends -n|--number \
+    -s|--squeeze-blank -t -T|--show-tabs -u -v|--show-nonprinting --help --version";
+
+fn cat(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, CAT, GNU);
     if a.operands.is_empty() && !cx.io.args_from_stdin {
-        return match &cx.io.stdin {
+        return Some(match &cx.io.stdin {
             Stdin::Text(t) => {
                 let n = line_count(&t.text);
                 op(
@@ -213,7 +177,7 @@ fn cat(cx: &Cx) -> Operation {
             _ => op(Category::Read, "pass the input through", "pass through")
                 .inputs(vec![Target::Stdin])
                 .outputs(vec![Target::Stdout]),
-        };
+        });
     }
     let files = cx.files_phrase(&a.operands).unwrap_or_default();
     let (phrase, short) = if a.operands.len() > 1 && cx.io.stdout_to.is_some() {
@@ -223,35 +187,63 @@ fn cat(cx: &Cx) -> Operation {
     } else {
         (format!("show {files}"), format!("read {files}"))
     };
-    let phrase = if a.has(&["-n", "--number"]) {
+    let phrase = if a.has(&["--number", "--number-nonblank"]) {
         format!("{phrase} with line numbers")
     } else {
         phrase
     };
-    op(Category::Read, &phrase, &short)
-        .inputs(cx.inputs(&a.operands))
-        .outputs(vec![Target::Stdout])
+    Some(
+        op(Category::Read, &phrase, &short)
+            .inputs(cx.inputs(&a.operands))
+            .outputs(vec![Target::Stdout]),
+    )
 }
 
-fn head_tail(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-n",
-        "-c",
-        "--lines",
-        "--bytes",
-        "-s",
-        "--sleep-interval",
-        "--pid",
-    ]);
+/// `head` / `tail` of GNU coreutils 9.7 and uutils 0.10.0 (`--debug` and `--use-polling`
+/// are uutils'), and their obsolete first word (`head -20`, `tail -5f`, `tail +3`).
+const HEAD: &str = "-c|--bytes= -n|--lines= -q|--quiet|--silent -v|--verbose \
+    -z|--zero-terminated --help --version";
+const TAIL: &str = "-c|--bytes= -f|--follow=? -F -n|--lines= --max-unchanged-stats= \
+    --pid= -q|--quiet|--silent --retry -s|--sleep-interval= -v|--verbose \
+    -z|--zero-terminated --debug --use-polling --help --version";
+
+fn head_tail(cx: &Cx) -> Option<Operation> {
     let head = cx.name == "head";
-    let follow = !head && a.has(&["-f", "-F", "--follow"]);
-    let (count, unit) = if let Some(c) = a.value(&["-c", "--bytes"]) {
-        (c.text.clone(), "bytes")
+    let (table, letters) = if head {
+        (HEAD, "bkmclqvz")
     } else {
-        let n = a
-            .value(&["-n", "--lines", "-#"])
-            .map_or("10".into(), |w| w.text.clone());
-        (n, "lines")
+        (TAIL, "bclf")
+    };
+    let mut obsolete: Option<(String, String)> = None;
+    let a = match obsolete_count(cx.args, !head, letters) {
+        Some((count, after, rest)) => {
+            obsolete = Some((count, after));
+            let a = args!(cx, rest, table, GNU);
+            // tail takes the old form only alone with one file.
+            if !head && (!a.flags.is_empty() || a.operands.len() > 1) {
+                return None;
+            }
+            a
+        }
+        None => args!(cx, table, GNU),
+    };
+    let (obsolete_count, obsolete_letters) = obsolete.unwrap_or_default();
+    let follow = !head && (a.has(&["--follow", "-F"]) || obsolete_letters.contains('f'));
+    let bytes_obsolete = obsolete_letters.contains(['c', 'b', 'k', 'm']) && !head
+        || head && obsolete_letters.contains('c');
+    let (count, unit) = if let Some(c) = a.value(&["--bytes"]) {
+        (c.text.clone(), "bytes")
+    } else if let Some(n) = a.value(&["--lines"]) {
+        (n.text.clone(), "lines")
+    } else if !obsolete_count.is_empty() {
+        let unit = if bytes_obsolete { "bytes" } else { "lines" };
+        let multiplier: String = obsolete_letters
+            .chars()
+            .filter(|c| head && "bkm".contains(*c))
+            .collect();
+        (format!("{obsolete_count}{multiplier}"), unit)
+    } else {
+        ("10".into(), "lines")
     };
     let src = cx.source_phrase(&a.operands);
     let (phrase, short) = if follow {
@@ -288,78 +280,416 @@ fn head_tail(cx: &Cx) -> Operation {
             (format!("show the {amount}{}", suffix("of", src)), amount)
         }
     };
-    op(Category::Read, &phrase, &short)
-        .inputs(cx.inputs(&a.operands))
-        .outputs(vec![Target::Stdout])
+    Some(
+        op(Category::Read, &phrase, &short)
+            .inputs(cx.inputs(&a.operands))
+            .outputs(vec![Target::Stdout]),
+    )
 }
+
+/// `tac` and `nl` of GNU coreutils 9.7 and uutils 0.10.0.
+const TAC: &str = "-b|--before -r|--regex -s|--separator= --help --version";
+const NL: &str = "-b|--body-numbering= -d|--section-delimiter= -f|--footer-numbering= \
+    -h|--header-numbering= -i|--line-increment= -l|--join-blank-lines= \
+    -n|--number-format= -p|--no-renumber -s|--number-separator= \
+    -v|--starting-line-number= -w|--number-width= --help --version";
 
 /// `with_source` has a `{}` for the file; `piped` is used without one.
 fn simple_read(
     cx: &Cx,
-    value_flags: &[&str],
+    table: &'static str,
     with_source: &str,
     piped: &str,
     short: &str,
-) -> Operation {
-    let a = cx.parse(value_flags);
-    let phrase = match cx.source_phrase(&a.operands) {
+) -> Option<Operation> {
+    let a = args!(cx, table, GNU);
+    Some(read_op(cx, &a.operands, with_source, piped, short))
+}
+
+fn read_op(cx: &Cx, operands: &[&Word], with_source: &str, piped: &str, short: &str) -> Operation {
+    let phrase = match cx.source_phrase(operands) {
         Some(src) => with_source.replace("{}", &src),
         None => piped.to_string(),
     };
     op(Category::Read, &phrase, short)
-        .inputs(cx.inputs(&a.operands))
+        .inputs(cx.inputs(operands))
         .outputs(vec![Target::Stdout])
 }
 
-fn transform(cx: &Cx, value_flags: &[&str], phrase: &str, short: &str) -> Operation {
-    let a = cx.parse(value_flags);
-    let phrase = format!("{phrase}{}", suffix("of", cx.files_phrase(&a.operands)));
+/// `od` of GNU coreutils 9.7 and uutils 0.10.0 (`-D`, `-F`, `-H`, `-I`, `-L`, `-O`, `-X`,
+/// `-e`, `-h` are uutils'). `-S` and `-w` take a value only attached in GNU od, also
+/// the next word in uutils': taken only attached.
+const OD: &str = "-A|--address-radix= --endian= -j|--skip-bytes= -N|--read-bytes= \
+    -S|--strings=? -t|--format= -v|--output-duplicates -w|--width=? --traditional --help \
+    --version -a -b -c -d -f -i -l -o -s -x -D -F -H -I -L -O -X -e -h";
+
+fn od(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, OD, GNU);
+    if a.detached(&["--strings", "--width"]) && !a.operands.is_empty() {
+        return None;
+    }
+    // `od [FILE] [[+]OFFSET[.][b]]`: an operand after the first that may be an offset.
+    if a.operands.iter().skip(1).any(|w| {
+        w.text.starts_with('+') || w.text.chars().next().is_some_and(|c| c.is_ascii_digit())
+    }) || a.has(&["--traditional"])
+    {
+        return None;
+    }
+    Some(read_op(
+        cx,
+        &a.operands,
+        "dump the bytes of {}",
+        "dump the bytes",
+        "dump bytes",
+    ))
+}
+
+/// `hexdump` of util-linux 2.42.
+const HEXDUMP: &str = "-b|--one-byte-octal -X|--one-byte-hex -c|--one-byte-char \
+    -C|--canonical -d|--two-bytes-decimal -o|--two-bytes-octal -x|--two-bytes-hex \
+    -L|--color=? -e|--format= -f|--format-file= -n|--length= -s|--skip= \
+    -v|--no-squeezing -h|--help -V|--version";
+
+fn hexdump(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, HEXDUMP, GNU);
+    let mut o = read_op(
+        cx,
+        &a.operands,
+        "dump the bytes of {}",
+        "dump the bytes",
+        "dump bytes",
+    );
+    if let Some(f) = a.value(&["--format-file"]) {
+        o.inputs.push(cx.target(f));
+    }
+    Some(o)
+}
+
+/// `strings` of GNU binutils 2.46 (getopt_long; `-NUM` is `-n NUM`). Left out: `@FILE`
+/// (options read from a file) and `-` (an option there, `--all`).
+const STRINGS: &str = "-a|--all -d|--data -f|--print-file-name -n|--bytes= -t|--radix= \
+    -w|--include-all-whitespace -o -T|--target= -e|--encoding= --unicode= -U= \
+    -s|--output-separator= -h|--help -v|-V|--version";
+
+fn strings(cx: &Cx) -> Option<Operation> {
+    let a = match obsolete_count(cx.args, false, "") {
+        Some((_, _, rest)) => args!(cx, rest, STRINGS, GNU),
+        None => args!(cx, STRINGS, GNU),
+    };
+    if a.operands
+        .iter()
+        .any(|w| w.text.starts_with('@') || w.text == "-")
+    {
+        return None;
+    }
+    Some(read_op(
+        cx,
+        &a.operands,
+        "extract printable strings from {}",
+        "extract printable strings",
+        "extract strings",
+    ))
+}
+
+fn zcat(cx: &Cx) -> Option<Operation> {
+    if super::modern::env_set(cx, &["GZIP"]) {
+        return None;
+    }
+    let a = args!(cx, super::files::GZIP, GNU);
+    // They make zcat list, test or compress instead.
+    if a.has(&["--list", "--test", "--license", "--recursive", "--force"]) {
+        return None;
+    }
+    Some(read_op(
+        cx,
+        &a.operands,
+        "show {} decompressed",
+        "decompress",
+        "decompress",
+    ))
+}
+
+/// The options of less 668 that only change how it shows the text (`less --help`; long
+/// names abbreviated). Others leave the command unknown: `-o` / `-O` write a log file,
+/// `-k` reads key bindings, `-t` / `-T` tags, `+CMD` runs commands, and a `LESS`,
+/// `LESSOPEN` or `LESSKEYIN` from the command's environment adds options or runs a
+/// program. `more` of util-linux 2.42 (`-NUM`, `+NUM` and `+/PATTERN` say where it
+/// starts).
+const LESS: &str = "-R|--RAW-CONTROL-CHARS -r|--raw-control-chars -S|--chop-long-lines \
+    -N|--LINE-NUMBERS -n|--line-numbers -F|--quit-if-one-screen -X|--no-init \
+    -i|--ignore-case -I|--IGNORE-CASE -M|--LONG-PROMPT -m|--long-prompt -E|--QUIT-AT-EOF \
+    -e|--quit-at-eof -K|--quit-on-intr -Q|--QUIET|--SILENT -q|--quiet|--silent \
+    -s|--squeeze-blank-lines -w|--hilite-unread -W|--HILITE-UNREAD -x|--tabs= \
+    -j|--jump-target= -z|--window= -y|--max-forw-scroll= -h|--max-back-scroll= \
+    -b|--buffers= -p|--pattern= -P|--prompt= -#|--shift= -?|--help -V|--version";
+const MORE: &str = "-d|--silent -f|--logical -l|--no-pause -c|--print-over \
+    -p|--clean-print -e|--exit-on-eof -s|--squeeze -u|--plain -n|--lines= -h|--help \
+    -V|--version";
+
+fn pager(cx: &Cx) -> Option<Operation> {
+    if super::modern::env_set(cx, &["LESS", "LESSOPEN", "LESSKEYIN", "MORE"]) {
+        return None;
+    }
+    let a = if cx.name == "less" {
+        args!(cx, LESS, GNU)
+    } else {
+        let words = obsolete_count(cx.args, false, "").map_or(cx.args, |(_, _, rest)| rest);
+        args!(cx, words, MORE, GNU)
+    };
+    // `more +NUM` / `+/PATTERN`: where it starts.
+    let operands: Vec<&Word> = a
+        .operands
+        .iter()
+        .copied()
+        .filter(|w| cx.name == "less" || !w.text.starts_with('+'))
+        .collect();
+    if operands.iter().any(|w| w.text.starts_with('+')) {
+        return None;
+    }
+    Some(read_op(
+        cx,
+        &operands,
+        "page through {}",
+        "page through the input",
+        "page",
+    ))
+}
+
+/// `rev` of util-linux 2.42.
+const REV: &str = "-0|--zero -h|--help -V|--version";
+
+fn transform(
+    cx: &Cx,
+    table: &'static str,
+    syntax: Syntax,
+    phrase: &str,
+    short: &str,
+) -> Option<Operation> {
+    let a = args!(cx, table, syntax);
+    Some(transform_op(cx, &a.operands, phrase, short))
+}
+
+fn transform_op(cx: &Cx, operands: &[&Word], phrase: &str, short: &str) -> Operation {
+    let phrase = format!("{phrase}{}", suffix("of", cx.files_phrase(operands)));
     op(Category::Transform, &phrase, short)
-        .inputs(cx.inputs(&a.operands))
+        .inputs(cx.inputs(operands))
         .outputs(vec![Target::Stdout])
+}
+
+/// `fold` of GNU coreutils 9.7 and uutils 0.10.0 (`-c` is uutils'; `-NUM` is the width).
+const FOLD: &str = "-b|--bytes -c|--characters -s|--spaces -w|--width= --help --version";
+
+fn fold(cx: &Cx) -> Option<Operation> {
+    let (width, a) = match obsolete_count(cx.args, false, "") {
+        Some((n, _, rest)) => (Some(n), args!(cx, rest, FOLD, GNU)),
+        None => (None, args!(cx, FOLD, GNU)),
+    };
+    let w = a
+        .value(&["--width"])
+        .map(|w| w.text.clone())
+        .or(width)
+        .unwrap_or_else(|| "80".into());
+    let what = cx
+        .files_phrase(&a.operands)
+        .map(|f| format!(" of {f}"))
+        .unwrap_or_default();
+    Some(
+        op(
+            Category::Transform,
+            &format!("wrap the lines{what} at {w} characters"),
+            "wrap lines",
+        )
+        .inputs(cx.inputs(&a.operands))
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `expand` / `unexpand` of GNU coreutils 9.7 and uutils 0.10.0 (`-U` and unexpand's
+/// `-f` are uutils'; `-NUM` is the tab size).
+const EXPAND: &str = "-i|--initial -t|--tabs= -U|--no-utf8 --help --version";
+const UNEXPAND: &str = "-a|--all -f|--first-only -t|--tabs= -U|--no-utf8 --help --version";
+
+fn expand(cx: &Cx) -> Option<Operation> {
+    let (table, phrase, short) = if cx.name == "expand" {
+        (EXPAND, "convert tabs to spaces", "tabs to spaces")
+    } else {
+        (UNEXPAND, "convert spaces to tabs", "spaces to tabs")
+    };
+    let words = obsolete_count(cx.args, false, "").map_or(cx.args, |(_, _, rest)| rest);
+    let a = args!(cx, words, table, GNU);
+    Some(transform_op(cx, &a.operands, phrase, short))
+}
+
+/// `paste` and `join` of GNU coreutils 9.7 and uutils 0.10.0.
+const PASTE: &str = "-d|--delimiters= -s|--serial -z|--zero-terminated --help --version";
+const JOIN: &str = "-a= -e= -i|--ignore-case -j= -o= -t= -v= -1= -2= --check-order \
+    --nocheck-order --header -z|--zero-terminated --help --version";
+
+/// `column` of util-linux 2.42. Left out: `-n` (a value here, a switch in BSD `column`).
+const COLUMN: &str = "-t|--table --table-name= -O|--table-order= --table-colorscheme= \
+    -C|--table-column= -N|--table-columns= -l|--table-columns-limit= \
+    -E|--table-noextreme= -d|--table-noheadings -m|--table-maxout \
+    -e|--table-header-repeat -K|--table-header-as-columns -H|--table-hide= \
+    -R|--table-right= -T|--table-truncate= -W|--table-wrap= --wrap-separator= \
+    -L|--keep-empty-lines -J|--json -r|--tree= -i|--tree-id= -p|--tree-parent= \
+    -c|--output-width= -o|--output-separator= -s|--input-separator|--separator= \
+    -x|--fillrows -S|--use-spaces= --color=? -h|--help -V|--version";
+
+/// `comm` of GNU coreutils 9.7 and uutils 0.10.0.
+const COMM: &str = "-1 -2 -3 --check-order --nocheck-order --output-delimiter= --total \
+    -z|--zero-terminated --help --version";
+
+fn comm(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, COMM, GNU);
+    if a.operands.len() != 2 {
+        return None;
+    }
+    let what = list(a.operands.iter().map(|w| cx.show(w)).collect());
+    let hide = |c: &str| a.has(&[c]);
+    let mode = match (hide("-1"), hide("-2"), hide("-3")) {
+        (true, true, false) => "lines in both",
+        (false, true, true) => "lines only in the first",
+        (true, false, true) => "lines only in the second",
+        _ => "common and unique lines",
+    };
+    Some(
+        op(
+            Category::Compare,
+            &format!("compare sorted {what}: {mode}"),
+            &format!("compare {what}"),
+        )
+        .inputs(cx.inputs(&a.operands))
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `diff` of GNU diffutils 3.12 (`-NUM` is no longer an option there). Left out: `-l` /
+/// `--paginate` (runs `pr`).
+const DIFF: &str = "--normal -q|--brief -s|--report-identical-files -c -C= --context=? \
+    -u -U= --unified=? -e|--ed -n|--rcs -y|--side-by-side -W|--width= --left-column \
+    --suppress-common-lines -p|--show-c-function -F|--show-function-line= --label= \
+    -t|--expand-tabs -T|--initial-tab --tabsize= --suppress-blank-empty -r|--recursive \
+    --no-dereference -N|--new-file --unidirectional-new-file --ignore-file-name-case \
+    --no-ignore-file-name-case -x|--exclude= -X|--exclude-from= -S|--starting-file= \
+    --from-file= --to-file= -i|--ignore-case -E|--ignore-tab-expansion \
+    -Z|--ignore-trailing-space -b|--ignore-space-change -w|--ignore-all-space \
+    -B|--ignore-blank-lines -I|--ignore-matching-lines= -a|--text --strip-trailing-cr \
+    -D|--ifdef= --old-group-format= --new-group-format= --unchanged-group-format= \
+    --changed-group-format= --line-format= --old-line-format= --new-line-format= \
+    --unchanged-line-format= -d|--minimal --horizon-lines= --speed-large-files --color=? \
+    --palette= --help -v|--version";
+
+/// `cmp` of GNU diffutils 3.12.
+const CMP: &str = "-b|--print-bytes -i|--ignore-initial= -l|--verbose -n|--bytes= \
+    -s|--quiet|--silent --help -v|--version";
+
+fn diff(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, if cx.name == "diff" { DIFF } else { CMP }, GNU);
+    // `cmp FILE1 [FILE2 [SKIP1 [SKIP2]]]`
+    let files: Vec<&Word> = if cx.name == "cmp" {
+        if a.operands.len() > 4 {
+            return None;
+        }
+        a.operands.iter().take(2).copied().collect()
+    } else {
+        a.operands.clone()
+    };
+    let mut inputs = cx.inputs(&files);
+    let mut what = list(files.iter().map(|w| cx.show(w)).collect());
+    for f in a.values(&["--from-file", "--to-file"]) {
+        inputs.push(cx.target(f));
+        what = if what.is_empty() {
+            cx.show(f)
+        } else {
+            format!("{what} with {}", cx.show(f))
+        };
+    }
+    if let Some(f) = a.value(&["--exclude-from"]) {
+        inputs.push(cx.target(f));
+    }
+    let mut phrase = format!("compare {what}");
+    if a.has(&["--recursive"]) {
+        phrase.push_str(" (recursively)");
+    }
+    if a.has(&["--brief", "--quiet"]) || cx.name == "cmp" {
+        phrase.push_str(", report only whether they differ");
+    }
+    Some(
+        op(Category::Compare, &phrase, &format!("compare {what}"))
+            .inputs(inputs)
+            .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `md5sum`, `sha1sum`, `sha256sum`, `sha512sum`, `b2sum` (`-l`) and `cksum` of GNU
+/// coreutils 9.7 and uutils 0.10.0 (`-b` is GNU's).
+const SUM: &str = "-b|--binary -c|--check --tag -t|--text -z|--zero --ignore-missing \
+    --quiet --status --strict -w|--warn --help --version";
+const B2SUM: &str = "-b|--binary -c|--check -l|--length= --tag -t|--text -z|--zero \
+    --ignore-missing --quiet --status --strict -w|--warn --help --version";
+const CKSUM: &str = "-a|--algorithm= --base64 -c|--check -l|--length= --raw --tag \
+    --untagged -z|--zero --ignore-missing --quiet --status --strict -w|--warn --debug \
+    --help --version";
+
+fn checksum(cx: &Cx) -> Option<Operation> {
+    let table = match cx.name {
+        "cksum" => CKSUM,
+        "b2sum" => B2SUM,
+        _ => SUM,
+    };
+    let a = args!(cx, table, GNU);
+    let algo = cx.name.trim_end_matches("sum");
+    let algo = if algo.is_empty() || algo == "ck" {
+        "checksum"
+    } else {
+        algo
+    };
+    let what = cx
+        .source_phrase(&a.operands)
+        .unwrap_or_else(|| "the input".into());
+    let phrase = if a.has(&["--check"]) {
+        format!("verify {} checksums listed in {what}", algo.to_uppercase())
+    } else {
+        format!("compute {} checksum of {what}", algo.to_uppercase())
+    };
+    Some(
+        op(Category::Compare, &phrase, "checksum")
+            .inputs(cx.inputs(&a.operands))
+            .outputs(vec![Target::Stdout]),
+    )
 }
 
 // ------------------------------------------------------------------ sed / awk
 
-fn sed(cx: &Cx) -> Operation {
-    // `-i[SUFFIX]` / `--in-place[=SUFFIX]` take an optional attached suffix (`-i.bak`), and
-    // BSD sed an empty word (`-i ''`): take them out before the generic parsing, which
-    // would read the suffix as clustered flags.
+/// GNU sed 4.9 (getopt_long; `-i[SUFFIX]` / `--in-place[=SUFFIX]` take the suffix only
+/// attached). BSD sed's `-i ''` (no backup, the empty word is no script) is read too.
+const SED: &str = "-n|--quiet|--silent --debug -e|--expression= -f|--file= \
+    --follow-symlinks -i|--in-place=? -l|--line-length= --posix -E|-r|--regexp-extended \
+    -s|--separate --sandbox -u|--unbuffered -z|--null-data --help --version";
+
+fn sed(cx: &Cx) -> Option<Operation> {
+    // BSD sed's `-i ''`: drop the empty word after an `-i` that ends its word.
     let mut words: Vec<Word> = Vec::new();
-    let mut in_place = false;
     let mut it = cx.args.iter().peekable();
     while let Some(w) = it.next() {
         let t = w.text.as_str();
-        if t == "-i" || t == "--in-place" {
-            in_place = true;
-            if it.peek().is_some_and(|n| n.text.is_empty()) {
-                it.next();
-            }
-        } else if t.starts_with("--in-place=") || (t.starts_with("-i") && !t.starts_with("--")) {
-            in_place = true;
-        } else if t.len() > 2
-            && t.starts_with('-')
-            && !t.starts_with("--")
-            && t.ends_with('i')
-            && t[1..].chars().all(|c| "nEsrzu".contains(c) || c == 'i')
-        {
-            // `-ni`, `-Ei`
-            in_place = true;
-            let mut rest = w.clone();
-            rest.text = t.trim_end_matches('i').to_string();
-            words.push(rest);
-        } else {
-            words.push(w.clone());
+        let ends_in_place = t == "--in-place"
+            || (t.len() > 1 && t.starts_with('-') && !t.starts_with("--") && t.ends_with('i'));
+        words.push(w.clone());
+        if ends_in_place && it.peek().is_some_and(|n| n.text.is_empty() && !n.dynamic) {
+            it.next();
         }
     }
-    let a = super::Args::parse(
-        &words,
-        &["-e", "-f", "-l", "--expression", "--file", "--line-length"],
-    );
-    let quiet = a.has(&["-n", "--quiet", "--silent"]);
+    let a = args!(cx, &words, SED, GNU);
+    let in_place = a.has(&["--in-place"]);
+    let quiet = a.has(&["--quiet"]);
     let mut operands = a.operands.clone();
-    let scripts: Vec<&Word> = a.values(&["-e", "--expression"]);
-    let script: Option<String> = if !scripts.is_empty() {
+    let scripts: Vec<&Word> = a.values(&["--expression"]);
+    let script_files: Vec<&Word> = a.values(&["--file"]);
+    let mut script_word: Option<&Word> = None;
+    let script: Option<String> = if !script_files.is_empty() {
+        None
+    } else if !scripts.is_empty() {
         Some(
             scripts
                 .iter()
@@ -367,13 +697,22 @@ fn sed(cx: &Cx) -> Operation {
                 .collect::<Vec<_>>()
                 .join("\n"),
         )
-    } else if a.value(&["-f", "--file"]).is_some() {
-        None
     } else if !operands.is_empty() {
-        Some(operands.remove(0).text.clone())
+        let w = operands.remove(0);
+        script_word = Some(w);
+        Some(w.text.clone())
     } else {
-        None
+        return None;
     };
+    // Scripts that read or write files or run commands.
+    if scripts
+        .iter()
+        .copied()
+        .chain(script_word)
+        .any(sed_touches_files)
+    {
+        return None;
+    }
     // `-` among the files is the standard input; nothing of it is edited in place.
     if in_place {
         operands.retain(|w| w.text != "-" || w.dynamic);
@@ -381,11 +720,24 @@ fn sed(cx: &Cx) -> Operation {
         dash_files(&mut operands, 0);
     }
     let files = cx.files_phrase(&operands);
-    let inputs = cx.inputs(&operands);
-    let outputs = if in_place {
+    let mut inputs = cx.inputs(&operands);
+    inputs.extend(script_files.iter().map(|f| cx.target(f)));
+    let mut outputs = if in_place {
         cx.targets(&operands)
     } else {
         vec![Target::Stdout]
+    };
+    // `-i.bak`: the files as they were are kept next to them.
+    let backup = match a.value(&["--in-place"]) {
+        Some(s) if in_place => {
+            if !s.dynamic && !s.text.contains(['*', '/']) {
+                for w in &operands {
+                    outputs.push(cx.target(&sub_word(w, &format!("{}{}", w.text, s.text))));
+                }
+            }
+            format!(", keeping backups with the suffix {}", q(&s.text))
+        }
+        _ => String::new(),
     };
     let mut category = if in_place {
         Category::Edit
@@ -394,17 +746,17 @@ fn sed(cx: &Cx) -> Operation {
     };
 
     let Some(script) = script else {
-        let f = a
-            .value(&["-f", "--file"])
-            .map_or(String::new(), |w| w.text.clone());
+        let f = list(script_files.iter().map(|w| cx.show(w)).collect());
         let what = files.map(|f| format!(" {f}")).unwrap_or_default();
-        return op(
-            category,
-            &format!("edit{what} with the sed script {f}"),
-            "sed script",
-        )
-        .inputs(inputs)
-        .outputs(outputs);
+        return Some(
+            op(
+                category,
+                &format!("edit{what} with the sed script {f}{backup}"),
+                "sed script",
+            )
+            .inputs(inputs)
+            .outputs(outputs),
+        );
     };
     let cmds = sed_commands(&script);
     let subs: Vec<&SedCmd> = cmds
@@ -506,11 +858,157 @@ fn sed(cx: &Cx) -> Operation {
             format!("sed {}", q(&script)),
         )
     };
-    let mut o = op(category, &phrase, &short)
+    let mut o = op(category, &format!("{phrase}{backup}"), &short)
         .inputs(inputs)
         .outputs(outputs);
     o.details = details;
-    o
+    Some(o)
+}
+
+/// Whether a sed script reads or writes files or runs commands: the commands `r`, `R`,
+/// `w`, `W` and `e`, and an `s` with the flag `w` or `e`. In a script the shell expands
+/// (`"${n}p"`) each expansion counts as a number. Text of `a`, `i` and `c` that looks
+/// like such a command, and what shlens can't split into commands, count too: such a
+/// script is not described.
+fn sed_touches_files(script: &Word) -> bool {
+    let text = if script.dynamic {
+        expansions_as_numbers(&script.text)
+    } else {
+        script.text.clone()
+    };
+    for line in text.lines() {
+        for part in split_sed(line) {
+            let mut p = part.trim();
+            loop {
+                p = p.trim_start_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
+                let Some(rest) = after_address(p) else {
+                    return true;
+                };
+                let block = rest.len() != p.len();
+                p = rest.trim_start().trim_start_matches('!').trim_start();
+                if !block || !p.starts_with('{') {
+                    break;
+                }
+            }
+            match p.chars().next() {
+                Some('r' | 'R' | 'w' | 'W' | 'e') => return true,
+                Some('s') => {
+                    let body = &p[1..];
+                    let Some(delim) = body.chars().next() else {
+                        continue;
+                    };
+                    let parts = split_unescaped(&body[delim.len_utf8()..], delim);
+                    if parts.get(2).is_some_and(|f| f.contains(['w', 'e'])) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// The rest of a sed command after its address or range (`3`, `$`, `/re/I`, `\%re%`,
+/// `1~2`, `a,b`, `a,+3`, `a,~4`); the command itself when it has none. `None` for a
+/// regular expression that doesn't end.
+fn after_address(p: &str) -> Option<&str> {
+    let first = after_one_address(p, false)?;
+    if first.len() == p.len() {
+        return Some(p);
+    }
+    match first.strip_prefix(',') {
+        Some(r) => after_one_address(r, true),
+        None => Some(first),
+    }
+}
+
+fn after_one_address(p: &str, second: bool) -> Option<&str> {
+    let digits = |s: &str| s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let regex = |s: &str, delim: char| -> Option<usize> {
+        let mut chars = s.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == delim {
+                return Some(i + c.len_utf8());
+            }
+        }
+        None
+    };
+    match p.chars().next() {
+        Some('/') => Some(regex_flags(&p[1 + regex(&p[1..], '/')?..])),
+        Some('\\') => {
+            let delim = p[1..].chars().next()?;
+            let start = 1 + delim.len_utf8();
+            Some(regex_flags(&p[start + regex(&p[start..], delim)?..]))
+        }
+        Some('$') => Some(&p[1..]),
+        Some(c) if c.is_ascii_digit() => {
+            let rest = &p[p.len() - digits(p)..];
+            match rest.strip_prefix('~') {
+                Some(step) => Some(&step[step.len() - digits(step)..]),
+                None => Some(rest),
+            }
+        }
+        Some('+' | '~') if second => Some(&p[p.len() - digits(&p[1..])..]),
+        _ => Some(p),
+    }
+}
+
+/// After a regular expression address: its flags `I` and `M`.
+fn regex_flags(s: &str) -> &str {
+    s.trim_start_matches(['I', 'M'])
+}
+
+/// A script with every shell expansion in it (`$n`, `${n}`, `$(…)`, `` `…` ``) as `1`.
+fn expansions_as_numbers(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('$', Some('{' | '(')) => {
+                let (open, close) = if chars.next() == Some('{') {
+                    ('{', '}')
+                } else {
+                    ('(', ')')
+                };
+                let mut depth = 1;
+                for n in chars.by_ref() {
+                    if n == open {
+                        depth += 1;
+                    } else if n == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                out.push('1');
+            }
+            ('$', Some(n)) if n.is_ascii_alphabetic() || *n == '_' => {
+                while chars
+                    .next_if(|n| n.is_ascii_alphanumeric() || *n == '_')
+                    .is_some()
+                {}
+                out.push('1');
+            }
+            ('$', Some(n)) if n.is_ascii_digit() || "?#@*!-$".contains(*n) => {
+                chars.next();
+                out.push('1');
+            }
+            ('`', _) => {
+                for n in chars.by_ref() {
+                    if n == '`' {
+                        break;
+                    }
+                }
+                out.push('1');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// "show lines 10–40 of f", "show f from the line matching `a` to the line matching `b`".
@@ -867,69 +1365,116 @@ fn is_print_columns(s: &str) -> Option<Vec<String>> {
 
 // ------------------------------------------------------------------ sort & co
 
-fn sort(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-k",
-        "-t",
-        "-o",
-        "-S",
-        "-T",
-        "--key",
-        "--field-separator",
-        "--output",
-        "--buffer-size",
-        "--parallel",
-    ]);
+/// `sort` of GNU coreutils 9.7 and uutils 0.10.0 (`--check-silent` is uutils'). Left
+/// out: `--compress-program` (runs a program on the temporary files).
+const SORT: &str = "-b|--ignore-leading-blanks -d|--dictionary-order -f|--ignore-case \
+    -g|--general-numeric-sort -i|--ignore-nonprinting -M|--month-sort \
+    -h|--human-numeric-sort -n|--numeric-sort -R|--random-sort --random-source= \
+    -r|--reverse --sort= -V|--version-sort --batch-size= -c|--check=? -C|--check-silent \
+    --debug --files0-from= -k|--key= -m|--merge -o|--output= -s|--stable \
+    -S|--buffer-size= -t|--field-separator= -T|--temporary-directory= --parallel= \
+    -u|--unique -z|--zero-terminated --help --version";
+
+fn sort(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, SORT, GNU);
     let mut how = Vec::new();
-    if a.has(&["-n", "--numeric-sort", "-g", "--general-numeric-sort"]) {
+    if a.has(&["--numeric-sort", "--general-numeric-sort"]) {
         how.push("numerically".to_string());
     }
-    if a.has(&["-h", "--human-numeric-sort"]) {
+    if a.has(&["--human-numeric-sort"]) {
         how.push("by size".to_string());
     }
-    if a.has(&["-V", "--version-sort"]) {
+    if a.has(&["--version-sort"]) {
         how.push("by version".to_string());
     }
-    if let Some(k) = a.value(&["-k", "--key"]) {
+    if let Some(k) = a.value(&["--key"]) {
         how.push(format!(
             "by field {}",
             k.text.split(',').next().unwrap_or(&k.text)
         ));
     }
-    if a.has(&["-r", "--reverse"]) {
+    if a.has(&["--reverse"]) {
         how.push("in reverse".to_string());
     }
-    let unique = a.has(&["-u", "--unique"]);
+    let unique = a.has(&["--unique"]);
     let verb = if unique {
         "sort and deduplicate"
     } else {
         "sort"
     };
-    let what = cx
-        .files_phrase(&a.operands)
-        .unwrap_or_else(|| "lines".into());
+    let (what, mut inputs) = match a.value(&["--files0-from"]) {
+        Some(l) if a.operands.is_empty() => (
+            listed_phrase(cx, l),
+            vec![if l.text == "-" && !l.dynamic {
+                cx.stdin_target()
+            } else {
+                cx.target(l)
+            }],
+        ),
+        Some(_) => return None,
+        None => (
+            cx.files_phrase(&a.operands)
+                .unwrap_or_else(|| "lines".into()),
+            cx.inputs(&a.operands),
+        ),
+    };
+    if let Some(r) = a.value(&["--random-source"]) {
+        inputs.push(cx.target(r));
+    }
+    if a.has(&["--check", "--check-silent"]) {
+        return Some(
+            op(
+                Category::Compare,
+                &format!("check whether {what} is sorted"),
+                "check sorted",
+            )
+            .inputs(inputs)
+            .outputs(vec![Target::Stdout]),
+        );
+    }
     let mut phrase = format!("{verb} {what}");
     if !how.is_empty() {
         phrase.push(' ');
         phrase.push_str(&how.join(", "));
     }
     let mut outputs = vec![Target::Stdout];
-    if let Some(o) = a.value(&["-o", "--output"]) {
+    if let Some(o) = a.value(&["--output"]) {
         phrase.push_str(&format!(", save to {}", o.text));
         outputs = vec![cx.target(o)];
     }
-    op(Category::Transform, &phrase, verb)
-        .inputs(cx.inputs(&a.operands))
-        .outputs(outputs)
+    Some(
+        op(Category::Transform, &phrase, verb)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
-fn uniq(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-f", "-s", "-w"]);
-    let (phrase, short) = if a.has(&["-c", "--count"]) {
+/// "the files listed in F" (`-`: the input).
+fn listed_phrase(cx: &Cx, w: &Word) -> String {
+    if w.text == "-" && !w.dynamic {
+        "the files listed in the input".into()
+    } else {
+        format!("the files listed in {}", cx.show(w))
+    }
+}
+
+/// `uniq` of GNU coreutils 9.7 and uutils 0.10.0; `-NUM` skips fields in both (GNU's
+/// `+NUM` is a file for uutils, and its second operand is written).
+const UNIQ: &str = "-c|--count -d|--repeated -D --all-repeated=? -f|--skip-fields= \
+    --group=? -i|--ignore-case -s|--skip-chars= -u|--unique -z|--zero-terminated \
+    -w|--check-chars= --help --version";
+
+fn uniq(cx: &Cx) -> Option<Operation> {
+    let words = obsolete_count(cx.args, false, "").map_or(cx.args, |(_, _, rest)| rest);
+    let a = args!(cx, words, UNIQ, GNU);
+    if a.operands.len() > 2 || a.operands.iter().any(|w| w.text.starts_with('+')) {
+        return None;
+    }
+    let (phrase, short) = if a.has(&["--count"]) {
         ("count repeated lines", "count repeats")
-    } else if a.has(&["-d", "--repeated"]) {
+    } else if a.has(&["--repeated", "-D", "--all-repeated"]) {
         ("show only repeated lines", "repeated lines")
-    } else if a.has(&["-u", "--unique"]) {
+    } else if a.has(&["--unique"]) {
         ("show only lines that aren't repeated", "unique lines")
     } else {
         ("remove repeated lines", "deduplicate")
@@ -939,45 +1484,94 @@ fn uniq(cx: &Cx) -> Operation {
     dash_files(&mut input, 0);
     let mut phrase = format!("{phrase}{}", suffix("of", cx.files_phrase(&input)));
     let mut outputs = vec![Target::Stdout];
-    if let Some(o) = a.operands.get(1) {
+    if let Some(o) = a.operands.get(1).filter(|w| !(w.text == "-" && !w.dynamic)) {
         phrase.push_str(&format!(", save to {}", cx.show(o)));
         outputs = vec![cx.target(o)];
     }
-    op(Category::Transform, &phrase, short)
-        .inputs(cx.inputs(&input))
-        .outputs(outputs)
+    Some(
+        op(Category::Transform, &phrase, short)
+            .inputs(cx.inputs(&input))
+            .outputs(outputs),
+    )
 }
 
-/// `xxd [options] [infile [outfile]]`; its long options have one dash (`-len 16`).
-fn xxd(cx: &Cx) -> Operation {
-    const VALUE: &[&str] = &[
-        "-c",
-        "-cols",
-        "-g",
-        "-groupsize",
-        "-l",
-        "-len",
-        "-n",
-        "-name",
-        "-o",
-        "-s",
-        "-seek",
-        "-R",
-    ];
+/// The options of xxd 2025-11-26 (`xxd -h`), each a word of its own (xxd reads an
+/// option by its first letters and ignores the rest of the word, so `-rp` is `-r`:
+/// other words leave the command unknown); values follow, or are attached to the letter
+/// (`-c16`). `xxd [options] [infile [outfile]]`: options before the files.
+const XXD_SWITCHES: &[&str] = &[
+    "-a",
+    "-autoskip",
+    "-b",
+    "-bits",
+    "-C",
+    "-capitalize",
+    "-E",
+    "-EBCDIC",
+    "-e",
+    "-i",
+    "-include",
+    "-p",
+    "-ps",
+    "-postscript",
+    "-plain",
+    "-r",
+    "-revert",
+    "-d",
+    "-u",
+];
+const XXD_VALUES: &[&str] = &[
+    "-c",
+    "-cols",
+    "-g",
+    "-groupsize",
+    "-l",
+    "-len",
+    "-n",
+    "-name",
+    "-o",
+    "-s",
+    "-seek",
+    "-R",
+];
+
+fn xxd(cx: &Cx) -> Option<Operation> {
     let mut operands: Vec<&Word> = Vec::new();
     let mut revert = false;
-    let mut words = cx.args.iter();
-    while let Some(w) = words.next() {
-        if w.text == "--" {
-            operands.extend(words.by_ref());
-        } else if w.text.len() > 1 && w.text.starts_with('-') {
-            revert |= w.text.starts_with("-r");
-            if VALUE.contains(&w.text.as_str()) {
-                words.next();
-            }
-        } else {
-            operands.push(w);
+    let mut i = 0;
+    while let Some(w) = cx.args.get(i) {
+        i += 1;
+        let t = w.text.as_str();
+        if t == "--" {
+            operands.extend(&cx.args[i..]);
+            break;
         }
+        if t == "-" || !t.starts_with('-') {
+            operands.extend(&cx.args[i - 1..]);
+            break;
+        }
+        match t {
+            "-h" | "-help" => return Some(super::system::help_op(cx.name)),
+            "-v" | "-version" => return Some(super::system::version_op(cx.name)),
+            _ if XXD_SWITCHES.contains(&t) => revert |= matches!(t, "-r" | "-revert"),
+            _ if XXD_VALUES.contains(&t) => {
+                super::search::next_value(cx.args, &mut i)?;
+            }
+            // `-c16`, `-s+32`, `-l-1`
+            _ if XXD_VALUES[..].iter().any(|v| {
+                v.len() == 2
+                    && t.strip_prefix(v).is_some_and(|r| {
+                        r.trim_start_matches(['+', '-'])
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit())
+                    })
+            }) => {}
+            _ => return None,
+        }
+    }
+    if operands.len() > 2 {
+        return None;
     }
     let mut input: Vec<&Word> = operands.iter().take(1).copied().collect();
     dash_files(&mut input, 0);
@@ -1003,56 +1597,60 @@ fn xxd(cx: &Cx) -> Operation {
     } else {
         Category::Read
     };
-    op(category, &phrase, short)
-        .inputs(cx.inputs(&input))
-        .outputs(outputs)
+    Some(
+        op(category, &phrase, short)
+            .inputs(cx.inputs(&input))
+            .outputs(outputs),
+    )
 }
 
-fn cut(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-d",
-        "-f",
-        "-c",
-        "-b",
-        "--delimiter",
-        "--fields",
-        "--characters",
-        "--bytes",
-        "--output-delimiter",
-    ]);
-    let (what, short) = if let Some(f) = a.value(&["-f", "--fields"]) {
+/// `cut` of GNU coreutils 9.7 and uutils 0.10.0 (`-w` and `-O` are uutils').
+const CUT: &str = "-b|--bytes= -c|--characters= -d|--delimiter= -f|--fields= -n \
+    --complement -s|--only-delimited -O|--output-delimiter= -z|--zero-terminated -w \
+    --help --version";
+
+fn cut(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, CUT, GNU);
+    let (what, short) = if let Some(f) = a.value(&["--fields"]) {
         let plural = f.text.contains([',', '-']);
         (
             format!("field{} {}", if plural { "s" } else { "" }, f.text),
             "extract fields",
         )
-    } else if let Some(c) = a.value(&["-c", "--characters", "-b", "--bytes"]) {
+    } else if let Some(c) = a.value(&["--characters", "--bytes"]) {
         (format!("characters {}", c.text), "extract characters")
     } else {
         ("parts".into(), "cut")
     };
     let sep = a
-        .value(&["-d", "--delimiter"])
+        .value(&["--delimiter"])
         .map(|d| format!(" (split on {})", q(&d.text)))
         .unwrap_or_default();
-    op(
-        Category::Transform,
-        &format!(
-            "extract {what}{}{sep}",
-            suffix("of", cx.files_phrase(&a.operands))
-        ),
-        short,
+    Some(
+        op(
+            Category::Transform,
+            &format!(
+                "extract {what}{}{sep}",
+                suffix("of", cx.files_phrase(&a.operands))
+            ),
+            short,
+        )
+        .inputs(cx.inputs(&a.operands))
+        .outputs(vec![Target::Stdout]),
     )
-    .inputs(cx.inputs(&a.operands))
-    .outputs(vec![Target::Stdout])
 }
 
-fn tr(cx: &Cx) -> Operation {
-    let a = cx.parse(&[]);
+/// `tr` of GNU coreutils 9.7 and uutils 0.10.0: it reads the standard input only, its
+/// operands are sets of characters.
+const TR: &str = "-c|-C|--complement -d|--delete -s|--squeeze-repeats -t|--truncate-set1 \
+    --help --version";
+
+fn tr(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, TR, GNU);
     let sets: Vec<&str> = a.operands.iter().map(|w| w.text.as_str()).collect();
-    let delete = a.has(&["-d", "--delete"]);
-    let squeeze = a.has(&["-s", "--squeeze-repeats"]);
-    let complement = if a.has(&["-c", "-C", "--complement"]) {
+    let delete = a.has(&["--delete"]);
+    let squeeze = a.has(&["--squeeze-repeats"]);
+    let complement = if a.has(&["--complement"]) {
         "all but "
     } else {
         ""
@@ -1075,9 +1673,11 @@ fn tr(cx: &Cx) -> Operation {
     } else {
         "translate characters".into()
     };
-    op(Category::Transform, &phrase, &short)
-        .inputs(cx.inputs(&[]))
-        .outputs(vec![Target::Stdout])
+    Some(
+        op(Category::Transform, &phrase, &short)
+            .inputs(cx.inputs(&[]))
+            .outputs(vec![Target::Stdout]),
+    )
 }
 
 fn is_case(a: &str, b: &str) -> bool {
@@ -1087,67 +1687,91 @@ fn is_case(a: &str, b: &str) -> bool {
     set(a) && set(b)
 }
 
-fn wc(cx: &Cx) -> Operation {
-    let a = cx.parse(&["--files0-from"]);
+/// `wc` of GNU coreutils 9.7 and uutils 0.10.0.
+const WC: &str = "-c|--bytes -m|--chars -l|--lines --files0-from= -L|--max-line-length \
+    -w|--words --total= --help --version";
+
+fn wc(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, WC, GNU);
     let mut what = Vec::new();
-    if a.has(&["-l", "--lines"]) {
+    if a.has(&["--lines"]) {
         what.push("lines");
     }
-    if a.has(&["-w", "--words"]) {
+    if a.has(&["--words"]) {
         what.push("words");
     }
-    if a.has(&["-c", "--bytes"]) {
+    if a.has(&["--bytes"]) {
         what.push("bytes");
     }
-    if a.has(&["-m", "--chars"]) {
+    if a.has(&["--chars"]) {
         what.push("characters");
     }
-    if a.has(&["-L", "--max-line-length"]) {
+    if a.has(&["--max-line-length"]) {
         what.push("the longest line");
     }
     if what.is_empty() {
         what = vec!["lines", "words", "bytes"];
     }
     let what = list(what.into_iter().map(str::to_string).collect());
-    op(
-        Category::Transform,
-        &format!("count {what}{}", suffix("in", cx.files_phrase(&a.operands))),
-        &format!("count {what}"),
+    let (source, inputs) = match a.value(&["--files0-from"]) {
+        Some(l) if a.operands.is_empty() => (
+            Some(listed_phrase(cx, l)),
+            vec![if l.text == "-" && !l.dynamic {
+                cx.stdin_target()
+            } else {
+                cx.target(l)
+            }],
+        ),
+        Some(_) => return None,
+        None => (cx.files_phrase(&a.operands), cx.inputs(&a.operands)),
+    };
+    Some(
+        op(
+            Category::Transform,
+            &format!("count {what}{}", suffix("in", source)),
+            &format!("count {what}"),
+        )
+        .inputs(inputs)
+        .outputs(vec![Target::Stdout]),
     )
-    .inputs(cx.inputs(&a.operands))
-    .outputs(vec![Target::Stdout])
 }
 
 // ------------------------------------------------------------------ structured data
 
-fn jq(cx: &Cx) -> Operation {
-    // `--arg name value` and friends take two values.
-    let mut args: Vec<Word> = Vec::new();
-    let mut i = 0;
-    let mut filter_file = None;
-    while i < cx.args.len() {
-        let t = cx.args[i].text.as_str();
-        match t {
-            "--arg" | "--argjson" | "--slurpfile" | "--rawfile" => i += 3,
-            "--indent" | "--tab" if t == "--indent" => i += 2,
-            "-f" | "--from-file" => {
-                filter_file = cx.args.get(i + 1).cloned();
-                i += 2;
-            }
-            "-L" => i += 2,
-            _ => {
-                args.push(cx.args[i].clone());
-                i += 1;
-            }
-        }
+/// jq 1.8.1 (`jq --help`; exact long names, short switches clustered, options anywhere,
+/// `--` ends them). `-f` is a switch: the first operand is then the file with the
+/// filter. Left out: the hidden debugging options (`--debug-dump-disasm`,
+/// `--debug-trace`, `--run-tests`).
+const JQ: &str = "-n|--null-input -R|--raw-input -s|--slurp -c|--compact-output \
+    -r|--raw-output --raw-output0 -j|--join-output -a|--ascii-output -S|--sort-keys \
+    -C|--color-output -M|--monochrome-output --tab --indent= --unbuffered --stream \
+    --stream-errors --seq -f|--from-file -L|--library-path= --arg=2 --argjson=2 \
+    --slurpfile=2 --rawfile=2 --args --jsonargs -e|--exit-status -V|--version \
+    --build-configuration -h|--help";
+
+fn jq(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, JQ, EXACT);
+    if a.has(&["--build-configuration"]) {
+        return Some(super::system::version_op(cx.name));
     }
-    let a = super::Args::parse(&args, &[]);
+    // After `--args` / `--jsonargs` the operands are values for `$ARGS`, not files.
+    let values_from = cx
+        .args
+        .iter()
+        .find(|w| !w.dynamic && matches!(w.text.as_str(), "--args" | "--jsonargs"))
+        .map(|w| w.span.start);
     let mut operands = a.operands.clone();
-    let null_input = a.has(&["-n", "--null-input"]);
-    let filter = match filter_file {
-        Some(f) => format!("filter from {}", f.text),
-        None if !operands.is_empty() => operands.remove(0).text.clone(),
-        None => ".".into(),
+    let from_file = a.has(&["--from-file"]);
+    let null_input = a.has(&["--null-input"]);
+    if operands.is_empty() && from_file {
+        return None;
+    }
+    let first = (!operands.is_empty()).then(|| operands.remove(0));
+    operands.retain(|w| values_from.is_none_or(|start| w.span.start < start));
+    let (filter, filter_file) = match first {
+        Some(f) if from_file => (format!("filter from {}", f.text), Some(f)),
+        Some(f) => (f.text.clone(), None),
+        None => (".".into(), None),
     };
     let files = cx.files_phrase(&operands);
     let phrase = if null_input {
@@ -1175,7 +1799,7 @@ fn jq(cx: &Cx) -> Operation {
         )
     };
     let mut phrase = phrase;
-    if a.has(&["-r", "--raw-output", "-j", "--join-output"]) && filter.trim() != "." {
+    if a.has(&["--raw-output", "--join-output", "--raw-output0"]) && filter.trim() != "." {
         phrase.push_str(" (as plain text)");
     }
     let short = if null_input {
@@ -1185,25 +1809,42 @@ fn jq(cx: &Cx) -> Operation {
     } else {
         format!("query JSON {}", q(&filter))
     };
-    op(Category::Query, &phrase, &short)
-        .inputs(cx.inputs(&operands))
-        .outputs(vec![Target::Stdout])
-        .details(Details::Query {
-            language: "jq".into(),
-            expression: filter,
-        })
+    let mut inputs = cx.inputs(&operands);
+    inputs.extend(filter_file.map(|f| cx.target(f)));
+    // `--slurpfile NAME FILE`, `--rawfile NAME FILE`: every second value is a file.
+    for name in ["--slurpfile", "--rawfile"] {
+        inputs.extend(
+            a.values(&[name])
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(|f| cx.target(f)),
+        );
+    }
+    Some(
+        op(Category::Query, &phrase, &short)
+            .inputs(inputs)
+            .outputs(vec![Target::Stdout])
+            .details(Details::Query {
+                language: "jq".into(),
+                expression: filter,
+            }),
+    )
 }
 
-fn yq(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-p",
-        "-o",
-        "--input-format",
-        "--output-format",
-        "-I",
-        "--indent",
-        "--from-file",
-    ]);
+/// yq: the options of mikefarah's yq 4 (Go; pflag: exact long names, switches clustered,
+/// options anywhere) and of kislyuk's yq 3 (Python, a jq wrapper) where they mean the
+/// same, read from their documentation (neither is installed here). Left out where the
+/// two differ: `-s` (a split into files there, `--slurp` here), `-f` (front matter /
+/// the filter from a file), `-j`, `-0`, `--from-file`; and `--split-exp` (writes files).
+const YQ: &str = "-i|--inplace|--in-place -n|--null-input -e|--exit-status -C|--colors \
+    -M|--no-colors -r|--raw-output --unwrapScalar=? -I|--indent= -p|--input-format= \
+    -o|--output-format= -P|--prettyPrint -N|--no-doc --expression= -v|--verbose \
+    -y|--yaml-output -Y|--yaml-roundtrip -w|--width= --indentless-lists \
+    --explicit-start --explicit-end -c|--compact-output -h|--help -V|--version";
+
+fn yq(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, YQ, EXACT);
     let mut operands = a.operands.clone();
     if operands
         .first()
@@ -1211,13 +1852,14 @@ fn yq(cx: &Cx) -> Operation {
     {
         operands.remove(0);
     }
-    let expr = if operands.len() > 1 || (operands.len() == 1 && !looks_like_file(&operands[0].text))
-    {
+    let expr = if let Some(e) = a.value(&["--expression"]) {
+        e.text.clone()
+    } else if operands.len() > 1 || (operands.len() == 1 && !looks_like_file(&operands[0].text)) {
         operands.remove(0).text.clone()
     } else {
         ".".into()
     };
-    let in_place = a.has(&["-i", "--inplace"]);
+    let in_place = a.has(&["--inplace"]);
     let files = cx.files_phrase(&operands);
     let (category, phrase) = if in_place {
         (
@@ -1240,13 +1882,15 @@ fn yq(cx: &Cx) -> Operation {
     } else {
         format!("query YAML {}", q(&expr))
     };
-    op(category, &phrase, &short)
-        .inputs(cx.inputs(&operands))
-        .outputs(outputs)
-        .details(Details::Query {
-            language: "yq".into(),
-            expression: expr,
-        })
+    Some(
+        op(category, &phrase, &short)
+            .inputs(cx.inputs(&operands))
+            .outputs(outputs)
+            .details(Details::Query {
+                language: "yq".into(),
+                expression: expr,
+            }),
+    )
 }
 
 fn looks_like_file(s: &str) -> bool {
@@ -1258,14 +1902,125 @@ fn looks_like_file(s: &str) -> bool {
         || s.ends_with(".xml")
 }
 
-fn sqlite(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-cmd", "-separator", "-newline", "-nullvalue", "-init"]);
-    let db = a.operands.first().copied();
-    let sql = a
-        .operands
-        .get(1)
+/// sqlite3 3.54.1 (`sqlite3 -help`; its own reader: names with one dash or two, exact,
+/// options anywhere, `--` ends them). Left out: `-A` (archive commands), `-init` (runs
+/// the commands of a file), `-unsafe-testing`.
+const SQLITE: &str = "-append -ascii -bail -batch -box -cmd= -cmdline-edit= -column -csv \
+    -deserialize -echo -escape= -header -noheader -help -html -ifexists -interactive -json \
+    -line -list -lookaside=2 -markdown -maxsize= -memtrace -mmap= -newline= -nofollow \
+    -noinit -nonce= -no-rowid-in-view -nullvalue= -pagecache=2 -pcachetrace -quote \
+    -readonly -safe -screenwidth= -separator= -stats -table -tabs -version -vfs= \
+    -vfstrace -zip";
+
+/// The dot-commands of the sqlite3 shell that only show or set how it shows results;
+/// others read or write files or run programs (`.output`, `.import`, `.shell`, …).
+const SQLITE_DOT: &[&str] = &[
+    "tables",
+    "schema",
+    "fullschema",
+    "indexes",
+    "indices",
+    "headers",
+    "header",
+    "mode",
+    "help",
+    "databases",
+    "dbinfo",
+    "timer",
+    "width",
+    "show",
+    "quit",
+    "exit",
+    "print",
+    "stats",
+    "eqp",
+    "explain",
+    "nullvalue",
+    "separator",
+    "changes",
+    "bail",
+    "echo",
+    "dump",
+    "limit",
+    "timeout",
+    "version",
+];
+
+fn sqlite(cx: &Cx) -> Option<Operation> {
+    let mut flags: Vec<(&str, Option<&Word>)> = Vec::new();
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = cx.args.get(i) {
+        i += 1;
+        let t = w.text.as_str();
+        if t == "--" {
+            operands.extend(&cx.args[i..]);
+            break;
+        }
+        if t == "-" || !t.starts_with('-') {
+            operands.push(w);
+            continue;
+        }
+        let name = t
+            .strip_prefix('-')
+            .filter(|n| n.starts_with('-'))
+            .unwrap_or(t);
+        let o = super::modern::lookup(SQLITE, name)?;
+        match o.takes {
+            super::modern::Takes::Nothing => flags.push((o.canonical, None)),
+            super::modern::Takes::Value => {
+                flags.push((
+                    o.canonical,
+                    Some(super::search::next_value(cx.args, &mut i)?),
+                ));
+            }
+            super::modern::Takes::Count(n) => {
+                for _ in 0..n {
+                    flags.push((
+                        o.canonical,
+                        Some(super::search::next_value(cx.args, &mut i)?),
+                    ));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let has = |n: &str| flags.iter().any(|(f, _)| *f == n);
+    if has("-help") {
+        return Some(super::system::help_op(cx.name));
+    }
+    if has("-version") {
+        return Some(super::system::version_op(cx.name));
+    }
+    let db = operands.first().copied();
+    let commands: Vec<&Word> = operands.iter().skip(1).copied().collect();
+    let cmd_options: Vec<&Word> = flags
+        .iter()
+        .filter(|(f, _)| *f == "-cmd")
+        .filter_map(|(_, v)| *v)
+        .collect();
+    let embedded = cx.cmd.embedded.as_ref().map(|e| e.source.clone());
+    // Dot-commands that touch files or run programs.
+    let texts = commands
+        .iter()
+        .chain(&cmd_options)
         .map(|w| w.text.clone())
-        .or_else(|| cx.cmd.embedded.as_ref().map(|e| e.source.clone()));
+        .chain(embedded.clone());
+    for text in texts {
+        for line in text.lines() {
+            if let Some(dot) = line.trim_start().strip_prefix('.') {
+                let name = dot.split_whitespace().next().unwrap_or("");
+                if !SQLITE_DOT.contains(&name) {
+                    return None;
+                }
+            }
+        }
+    }
+    let sql = commands
+        .first()
+        .map(|w| w.text.clone())
+        .or_else(|| cmd_options.first().map(|w| w.text.clone()))
+        .or(embedded);
     let db_name = db.map_or("an in-memory database".to_string(), |d| d.text.clone());
     let phrase = match &sql {
         Some(s) => {
@@ -1282,11 +2037,13 @@ fn sqlite(cx: &Cx) -> Operation {
         }
         None => format!("open SQLite {db_name}"),
     };
-    op(Category::Query, &phrase, "query SQLite")
-        .inputs(db.map(|d| vec![cx.target(d)]).unwrap_or_default())
-        .outputs(vec![Target::Stdout])
-        .details(Details::Query {
-            language: "sql".into(),
-            expression: sql.unwrap_or_default(),
-        })
+    Some(
+        op(Category::Query, &phrase, "query SQLite")
+            .inputs(db.map(|d| vec![cx.target(d)]).unwrap_or_default())
+            .outputs(vec![Target::Stdout])
+            .details(Details::Query {
+                language: "sql".into(),
+                expression: sql.unwrap_or_default(),
+            }),
+    )
 }

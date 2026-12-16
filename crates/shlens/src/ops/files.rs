@@ -12,7 +12,7 @@
 //! describe (`tree -R`, `tar -g`). The other tools name their implementation and version
 //! at their table.
 
-use super::{Args, Cx, EXACT, GNU, OpExt, Stdin, Syntax, list, op, q, sub_word, suffix};
+use super::{Cx, EXACT, GNU, OpExt, Stdin, Syntax, list, op, q, sub_word, suffix};
 use crate::ir::{Category, Details, Matching, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -53,38 +53,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "base64" | "base32" => base64(cx),
         _ => None,
     }
-}
-
-/// The arguments read with `table`; `Err` with the operation when they ask for the help
-/// or the version.
-fn read<'a>(
-    cx: &'a Cx,
-    table: &'static str,
-    syntax: Syntax,
-) -> Option<Result<Args<'a>, Operation>> {
-    let a = cx.strict(table, syntax)?;
-    Some(match a.special(cx.name) {
-        Some(o) => Err(o),
-        None => Ok(a),
-    })
-}
-
-/// Reads the arguments with `table`, returning the help or version operation when asked.
-macro_rules! args {
-    ($cx:expr, $table:expr, $syntax:expr) => {
-        match read($cx, $table, $syntax)? {
-            Ok(a) => a,
-            Err(o) => return Some(o),
-        }
-    };
-}
-
-/// Whether one of `names` was given without an attached value where implementations
-/// read the next word differently (see the module docs).
-fn detached(a: &Args, names: &[&str]) -> bool {
-    a.flags
-        .iter()
-        .any(|(f, v)| v.is_none() && names.contains(&f.as_str()))
 }
 
 // ------------------------------------------------------------------ listing
@@ -376,7 +344,7 @@ const MKDIR: &str = "-m|--mode= -p|--parents -v|--verbose -Z --context=? --help 
 
 fn mkdir(cx: &Cx) -> Option<Operation> {
     let a = args!(cx, MKDIR, GNU);
-    if detached(&a, &["--context"]) {
+    if a.detached(&["--context"]) {
         return None;
     }
     let dirs = list(a.operands.iter().map(|w| cx.show(w)).collect());
@@ -527,10 +495,7 @@ fn chmod(cx: &Cx) -> Option<Operation> {
         .map(|(_, w)| w.clone())
         .collect();
     let table = if cx.name == "chmod" { CHMOD } else { CHOWN };
-    let a = cx.strict_words(&words, table, GNU)?;
-    if let Some(o) = a.special(cx.name) {
-        return Some(o);
-    }
+    let a = args!(cx, &words, table, GNU);
     let mut files = a.operands.clone();
     let reference = a.value(&["--reference"]);
     let mode = match (mode_at, reference) {
@@ -993,7 +958,7 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
         _ => LN,
     };
     let a = args!(cx, table, GNU);
-    if cx.name == "cp" && detached(&a, &["--no-preserve"]) {
+    if cx.name == "cp" && a.detached(&["--no-preserve"]) {
         return None;
     }
     let target_dir = a.value(&["--target-directory"]);
@@ -1431,7 +1396,7 @@ fn tar(cx: &Cx) -> Option<Operation> {
 
 /// gzip 1.14 (getopt_long; `gunzip` is `gzip -d`). Left out: `-b` / `--bits` and `-Z` /
 /// `--lzw` (refused by this build).
-const GZIP: &str = "-a|--ascii -c|--stdout|--to-stdout -d|--decompress|--uncompress \
+pub(super) const GZIP: &str = "-a|--ascii -c|--stdout|--to-stdout -d|--decompress|--uncompress \
     -f|--force -h|--help -k|--keep -l|--list -L|--license -n|--no-name -N|--name \
     -q|--quiet|--silent -r|--recursive --rsyncable -S|--suffix= --synchronous -t|--test \
     -v|--verbose -V|--version -1|--fast -2 -3 -4 -5 -6 -7 -8 -9|--best";

@@ -50,7 +50,7 @@ $ sed -i '' 's/old/new/g' a.py
   summary: replace `old`
 
 $ sed -i.new 's/old/new/g' a.py
-① replace `old` with `new` in a.py
+① replace `old` with `new` in a.py, keeping backups with the suffix `.new`
   summary: replace `old`
 
 $ sed -ni 's/a/b/p' f
