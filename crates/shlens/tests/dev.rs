@@ -333,7 +333,10 @@ fn cargo() {
     );
     assert_eq!(phrase("cargo install ripgrep"), "install `ripgrep`");
     assert_eq!(category("cargo install ripgrep"), Some(Category::Fetch));
-    assert_eq!(phrase("cargo doc --open"), "build the docs of the project");
+    assert_eq!(
+        phrase("cargo doc --open"),
+        "build the docs of the project and open them"
+    );
     assert_eq!(
         phrase("cargo +nightly fmt"),
         "format the project with rustfmt"

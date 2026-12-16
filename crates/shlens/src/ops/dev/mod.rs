@@ -5,6 +5,7 @@
 //! unwraps. The Python tools (`python.rs`, `uv.rs`, `pytools.rs`) read their options
 //! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
+mod cargo_plugins;
 mod deno;
 mod js;
 mod jsargs;
@@ -29,7 +30,6 @@ use js::*;
 use jstools::*;
 use node::*;
 use pm::*;
-use rust::*;
 
 pub(super) use python::python_module;
 
@@ -45,6 +45,10 @@ pub(super) fn js_runtime_ok(name: &str, args: &[Word]) -> bool {
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    // The Rust tools read their help and version flags with their options.
+    if let Some(o) = rust::describe(cx) {
+        return o;
+    }
     if python::is_tool(cx.name) {
         return python::describe(cx);
     }
@@ -81,10 +85,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "prettier" => prettier(cx),
         "biome" => biome(cx),
         "tsc" | "tsgo" | "vue-tsc" => tsc(cx),
-        "cargo" => {
-            let subs = ["add", "update", "install", "remove"];
-            cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, CARGO_VALUE, &subs, o))
-        }
         "npm" => npm(cx),
         "pnpm" => pnpm(cx),
         "yarn" => yarn(cx),
@@ -118,7 +118,6 @@ fn is_tool(name: &str) -> bool {
             | "tsc"
             | "tsgo"
             | "vue-tsc"
-            | "cargo"
             | "npm"
             | "pnpm"
             | "yarn"
