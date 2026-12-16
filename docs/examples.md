@@ -513,7 +513,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 
 ## Python
 
-`uv` (also as a runner: `uv run`, `uvx`), `pytest`, `ruff`, `ty`, `mypy`, `pyright`, `python`, `maturin`, `prek` / `pre-commit`, `duty`, `copier`, `mkdocs`, `zensical`.
+`uv` (also as a runner: `uv run`, `uvx`), `pytest`, `ruff`, `ty`, `mypy`, `pyright`, `python` (also `python -m`), `maturin`, `prek` / `pre-commit`, `duty`, `hatch`, `poetry`, `pdm`, `pixi`, `tox`, `nox`, `coverage`, `twine`, app servers, `marimo`, `alembic`, `copier`, `mkdocs`, `zensical`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -529,6 +529,14 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `uvx ruff check .` | lint the current folder with ruff, via uvx | other |
 | `uv pip install -e .` | install `.` (editable) | fetch |
 | `pytest -k login --cov=src` | run the tests matching `login` | run_code |
+| `pytest --junitxml=build/junit.xml tests` | run the tests in tests, writing a JUnit report to build/junit.xml | run_code |
+| `ty check --fix src` | type-check and fix src with ty | edit |
+| `python -m venv .venv` | create a virtual environment in .venv | write |
+| `poetry add -G dev pytest` | add `pytest` to the dependency group `dev` with poetry | edit |
+| `hatch run test` | run `test` in a hatch environment | run_code |
+| `coverage run -m pytest` | run the tests, via `python -m`, via coverage | run_code |
+| `uvicorn main:app --reload` | serve the app `main:app` with uvicorn, reloading on changes | run_code |
+| `alembic upgrade head` | migrate the database to `head` with alembic | run_code |
 | `python -c 'import sys; print(sys.version)'` | run Python: `import sys; print(sys.version)` | run_code |
 | `python scripts/migrate.py --dry-run` | run the Python script scripts/migrate.py with `--dry-run` | run_code |
 | `maturin develop --release` | build the Python extension in release mode and install it into the virtual environment | fetch |

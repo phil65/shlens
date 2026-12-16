@@ -225,8 +225,17 @@ builtins (cd, export, test / `[ ]`, read, …), and the common dev tools: test r
 oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
 tsc), cargo, package managers (uv, npm, pnpm, yarn, bun), task runners (duty, prek /
 pre-commit), project templates (copier), docs builders (mkdocs, mknodes, zensical),
-tombi, deptry, knip, esbuild, dpkg-deb, maturin and tsx ("lint and fix src with ruff", "run
-`test_login` in tests/test_api.py"), and
+tombi, deptry, knip, esbuild, dpkg-deb and tsx ("lint and fix src with ruff", "run
+`test_login` in tests/test_api.py"), the modern Python stack beyond that: every
+subcommand of uv, ruff, ty and prek, poetry, pdm, pixi, hatch, tox, nox, coverage, twine,
+maturin, pyrefly, the app servers (uvicorn, gunicorn, granian, hypercorn, `fastapi`,
+`streamlit run`), marimo, Jupyter's nbconvert, IPython, alembic, profilers (py-spy,
+memray), checkers (pip-audit, bandit, vulture, codespell, pyupgrade, nbstripout),
+builders and generators (cibuildwheel, `pyproject-build`, sphinx-build,
+datamodel-codegen, cookiecutter) and `python -m` of these tools and of `venv`,
+`http.server`, `json.tool`, `unittest` and `zipfile` ("add `httpx` to the dependency group
+`lint`", "serve the app `main:app` with uvicorn"; see
+[Operations](https://phil65.github.io/shlens/operations/#python-tools)), and
 system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killall, top),
 the machine (uptime, free, df, nproc, uname, lscpu, lsblk), the network (ip, dig, host,
 nslookup, ping), services and logs (systemctl, journalctl) and tmux ("list the listening
@@ -250,8 +259,10 @@ the command they run; one that changes how it runs adds a note (`sudo rm -rf x`:
 options are read as the tools read them: one they don't know leaves the command unknown
 (see [Operations](https://phil65.github.io/shlens/operations/#wrappers)).
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
-`dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --` and
-`bundle exec` ("search src for `foo`, via uv"). Their own options are read (one they
+`dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `pixi exec`, `coverage run`,
+`py-spy record`, `memray run`, `mise exec --` and `bundle exec` ("search src for `foo`, via
+uv"; `hatch run`, `pdm run` and `pixi run` may run a script of the project and are described
+instead). Their own options are read (one they
 don't have leaves the command unknown),
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python

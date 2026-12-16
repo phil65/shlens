@@ -56,7 +56,7 @@ wrapper opens (`time -o`, `flock`, `xargs -a`, `sshpass -f`) are resolved where 
 wrapper runs, the redirects where the shell is. A word the shell makes several (`env {A=1,rm} …`, `flock lk -c *`) is no assignment,
 value or code of a wrapper: the command stays unknown. Runner options that run the
 command elsewhere leave it unknown too: `pnpm -w` / `-r` / `--filter`, `npm exec -w` /
-`--workspaces` / `--prefix`, `bun --filter`, `hatch -p`. A function of the flow with a wrapper's
+`--workspaces` / `--prefix`, `bun --filter`. A function of the flow with a wrapper's
 name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not a function
 (`sudo f`).
 
@@ -70,14 +70,10 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
 | `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
 | `cargo fetch` / `search` / `info`; `generate-lockfile` / `fix`; `metadata`; `new` / `init`; `package` (`--list`: `find`) | `fetch`; `edit`; `print`; `write`; `archive` | "search crates.io for `serde`", "create the Cargo package demo (library)" (only the options of `cargo SUB --help`) |
-| `uv pip compile` | `fetch` | "pin the requirements in requirements.in to requirements.txt" (inputs, `-o` output; unknown under `--directory`) |
-| `uv export`, `uv pip tree`, `uv cache dir`, `uv help` | `print`; `write` with `-o` | "export the locked dependencies to requirements.txt", "show the dependency tree of `httpx` (inverted)" |
-| `uv pip check` | `other` | "check that the installed packages have compatible dependencies" |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
-| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
-| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
-| `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
-| duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
+| `npm install`, `bun add`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
+| `npm` / `pnpm` / `yarn` / `bun` / `cargo` publish | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
+| `npm version` | `edit` | "bump the package version (patch)" |
 | `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust` (also with `--pretend`: the template's extensions run while rendering); `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
 | `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
 | `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
@@ -87,12 +83,11 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
 | `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
-| `maturin develop` (`fetch`: installs), `maturin build` / `sdist` (`write` with `--out`, else `other`) | `fetch` / `write` | "build the wheels in release mode into dist" |
 | `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
 
 The project tools of the rows from copier on take only the options of their `--help`
 (copier 9.19, mkdocs 1.6, mknodes 4, zensical, tombi 1.12, deptry, knip, esbuild, dpkg-deb,
-tsx, rustfmt, maturin 1.16); another option or a wrong number of operands leaves the command unknown.
+tsx, rustfmt); another option or a wrong number of operands leaves the command unknown.
 A help flag is help only as an option among the options, read with the tool's value
 table (`mkdocs gh-deploy -m --help` deploys with that message); a short option with
 `=` (`-d=site`, which click and getopt read as the folder `=site`) leaves it unknown. Targets are
@@ -108,6 +103,57 @@ note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@late
 ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
 `cargo clean`"). The command runs in a runner's directory (`uv run --directory sub`,
 `env -C sub`), its redirects stay where the shell is.
+
+## Python tools
+
+The Python tools read their options with each tool's complete table, the way its parser
+reads them (`ops/dev/pyopts.rs`): argparse (abbreviated long options where the tool allows
+them, no option word as a value, `-k=v`), click (exact names, the next word is the value
+whatever it looks like), optparse, cleo (poetry) and clap. The tables come from `--help`
+of the tools (uv 0.13.15, ruff 0.17, ty 1.4, mypy 2.4, pyright 1.1.414, prek 0.6, duty 1.10,
+hatch 1.18, maturin 1.16 installed here; pytest 9.2 with pytest-cov, -xdist, -timeout,
+-asyncio, -rerunfailures, -benchmark, -randomly, -repeat, syrupy and inline-snapshot,
+pre-commit 4.7, poetry 2.5, pdm 2.29, tox 4, nox, coverage 7.18, twine 7.0, marimo 0.26,
+uvicorn 0.58, gunicorn 27, granian 2.8, hypercorn, streamlit 1.68, fastapi-cli, alembic 1.20,
+nbconvert 7.18, IPython 9.19, pyrefly 1.5, py-spy 0.4, memray 1.21, pip-audit 2.10, bandit 1.9,
+vulture 2.16, codespell 2.4, pyupgrade, nbstripout 0.9, cibuildwheel, build 1.6, Sphinx 9.2,
+datamodel-code-generator 0.112, cookiecutter 2.7 read with `uvx`; pixi from its CLI
+reference), with the hidden options the tools take where they could be tried (uv's
+aliases and `--no-*` negations, mypy's inverse flags, ruff's `--line-length`, prek's
+pre-commit compatibility options). An option not in a table, an option of a pytest plugin
+not listed, a value given to a switch or a missing value leave the command unknown.
+
+| Tool | Category | Phrase |
+|---|---|---|
+| uv `sync` / `add` / `remove` / `lock` / `version` / `export` / `tree` / `build` / `publish` / `venv` / `init` / `format` / `check` / `audit` | `fetch`, `edit`, `print` / `write` (`-o`), `send`, `write`, `run_code` | "install the dependencies of the script tools/gen.py", "add `httpx` to the dependency group `lint`", "check that the lock file is up to date", "build the package into build/dist" |
+| `uv pip install` / `sync` / `uninstall` / `compile` / `list` / `freeze` / `show` / `tree` / `check` | `fetch`, `other`, `print` | "install `httpx` into build/lib", "install exactly the packages in requirements.txt, removing others" |
+| `uv tool`, `uv python`, `uv cache`, `uv self`, `uv auth`, `uv workspace` | `fetch`, `delete`, `edit` (`update-shell`), `print` | "upgrade the installed Python versions", "remove `httpx` from the uv cache" |
+| pytest | `run_code` (also `--co`, `--fixtures`: collecting imports the tests) | "run the tests in tests, writing a JUnit report to build/junit.xml", "run the tests, changing the inline snapshots in the code (`fix`)" |
+| ruff `check` / `format` / `rule` / `config` / `linter` / `clean` / `server` / `analyze graph` / `version` | `other`; `edit` (`--fix`, `--add-noqa`, `format`); `delete` (`clean`); `print` | "add `noqa` comments for the ruff findings in src", "explain the ruff rule `E501`" |
+| `ty check` / `server` / `version` / `explain rule`, mypy, pyright / basedpyright, `pyrefly check` | `other`; `edit` (`ty --fix` / `--add-ignore`, pyrefly `--suppress-errors`); `fetch` (`mypy --install-types`); `write` (`pyright --createstub`) | "type-check and fix src with ty", "type-check src with mypy, writing reports to build/mypy" |
+| prek / pre-commit, duty, hatch (`run`, `test`, `fmt`, `build`, `clean`, `version`, `publish`, `shell`, `env`, `new`, `python`) | `run_code`, `other`, `edit`, `delete`, `fetch`, `send` | "run the pre-commit hooks on the files of the last commit", "run `cov` in the hatch environment `test`" |
+| poetry, pdm, pixi | `fetch`, `edit`, `other` / `write`, `send`, `print`, `run_code` | "add `pytest` to the dev dependencies with poetry", "run `test -x` in the pixi environment `py314`" |
+| tox, nox | `run_code`; `print` (`-l`); `fetch` (`--notest`, `--install-only`) | "run the tox environments `py314` with `-x tests`", "run the nox sessions `tests`" |
+| coverage `report` / `html` / `xml` / `json` / `lcov` / `combine` / `erase`, twine `upload` / `check` | `print`, `write`, `edit`, `delete`; `send` | "write the XML coverage report to build/coverage.xml", "upload dist/* to the repository `testpypi`" |
+| uvicorn, gunicorn, granian, hypercorn, `fastapi dev` / `run`, `streamlit run` | `run_code` | "serve the app `main:app` with uvicorn, reloading on changes" |
+| marimo, `jupyter nbconvert` / `lab` / `notebook`, IPython | `run_code` (the notebook runs), `write`, `edit` (`--inplace`, `--clear-output`, `marimo check --fix`) | "export the marimo notebook notes.py as HTML to build/notes.html", "run notes.ipynb and save the results in place" |
+| alembic `upgrade` / `downgrade` / `stamp` / `current` / `check` / `revision` / `history` / `heads` | `run_code` (the project's env.py runs); `write` (`revision`); `print` (`--sql`, `history`) | "migrate the database to `head` with alembic" |
+| pip-audit, bandit, vulture, codespell (`-w`: `edit`), pyupgrade, nbstripout (`edit`) | `fetch` / `other` / `edit` | "fix the spelling in src with codespell", "strip the outputs of notes.ipynb" |
+| py-spy `record` / `top` / `dump` with `--pid`, cibuildwheel, pyproject-build, sphinx-build, datamodel-codegen, cookiecutter (its hooks run), maturin | `other`, `run_code`, `write`, `transform`, `send` (`maturin publish` / `upload`) | "build the Sphinx docs in docs into build/html (`html`)", "generate data models from schema.json into models.py" |
+| `python -m MODULE` | as the tool, "via `python -m`"; `venv` `write`, `http.server` `other`, `json.tool` `transform` / `write`, `unittest` `run_code`, `compileall` / `py_compile` `other`, `zipfile` `archive` / `print` | "run the tests, via `python -m`", "create a virtual environment in .venv", "serve the current folder over HTTP on port 8000" |
+
+Runners among them: `coverage run` (around `python`: `coverage run -m pytest` runs the
+tests), `pixi exec`, `py-spy record [--] CMD`, `memray run`, and `poetry run`; `hatch
+run NAME`, `pdm run NAME` and `pixi run NAME` are not unwrapped, since NAME may be a
+script or task of the project. The options that change what is read, written,
+installed or where a command runs are read: uv `--directory` (the paths are relative to
+it, ", in web1") / `--project` / `--script`, `poetry -C`, `-o` / `--out-dir` / `--target`
+and the files a tool names (`pytest --junitxml`, `--cov-report=xml:F`, `--basetemp`, `-c`;
+`ruff --config FILE` (a `KEY = VALUE` is no file), `--output-file`; mypy's report folders;
+`tox --result-json`; `uvicorn --env-file`). Not read: the default files a tool writes
+when a configuration may move them (`.coverage`, `htmlcov/`, `.ruff_cache`), and a
+configuration that turns on fixing (`fix = true` in ruff's settings: `ruff check` is
+still "lint").
 
 ## Inputs and outputs
 

@@ -174,8 +174,9 @@ const TABLES: &[Table] = &[
     Table {
         title: "Python",
         intro: "`uv` (also as a runner: `uv run`, `uvx`), `pytest`, `ruff`, `ty`, `mypy`, \
-                `pyright`, `python`, `maturin`, `prek` / `pre-commit`, `duty`, `copier`, \
-                `mkdocs`, `zensical`.",
+                `pyright`, `python` (also `python -m`), `maturin`, `prek` / `pre-commit`, \
+                `duty`, `hatch`, `poetry`, `pdm`, `pixi`, `tox`, `nox`, `coverage`, `twine`, \
+                app servers, `marimo`, `alembic`, `copier`, `mkdocs`, `zensical`.",
         known: true,
         commands: &[
             "uv sync --all-extras",
@@ -190,6 +191,14 @@ const TABLES: &[Table] = &[
             "uvx ruff check .",
             "uv pip install -e .",
             "pytest -k login --cov=src",
+            "pytest --junitxml=build/junit.xml tests",
+            "ty check --fix src",
+            "python -m venv .venv",
+            "poetry add -G dev pytest",
+            "hatch run test",
+            "coverage run -m pytest",
+            "uvicorn main:app --reload",
+            "alembic upgrade head",
             "python -c 'import sys; print(sys.version)'",
             "python scripts/migrate.py --dry-run",
             "maturin develop --release",

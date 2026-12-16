@@ -229,8 +229,19 @@ text").
 Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
 unknown option is a switch). In the order to do them:
 
-1. `ops/dev/` (33; `python.rs`, `js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, uv,
-   pytest, ruff, the package managers, …
+1. `ops/dev/` (`js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, the JavaScript
+   package managers, … The Python part is done (2026-12-16): uv, pytest, ruff, ty, mypy,
+   pyright, prek / pre-commit, duty, hatch, maturin and the rest of the stack (poetry,
+   pdm, pixi, tox, nox, coverage, twine, app servers, marimo, nbconvert, IPython, alembic,
+   profilers, checkers, builders) read strict tables (`pyopts.rs`; see the operations
+   docs, "Python tools"). Left there: `pip`, `pipx` (but `pipx run`), black, isort,
+   flake8, pylint, conda / mamba (not started); scalene, griffe, `jupyter lab` options,
+   the rest of pixi's subcommands (`update`, `upgrade`, `lock`, `global` but `install`,
+   `list`, `tree`, `clean`, `init`, `info`, `task`) and of poetry / pdm (`source`,
+   `debug`, `config`, `search`, `self` but `update`); pixi's tables come from its CLI
+   reference, not the binary. The runner tables of `uv run` / `uvx` (`runner.rs`) lack
+   the hidden switches found since (`--no-frozen`, `--compile`, …): such a command stays
+   unknown.
 2. `ops/git.rs` (40)
 3. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
 
