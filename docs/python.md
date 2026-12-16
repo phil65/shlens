@@ -16,7 +16,7 @@ pip install shlens
 | `flow.steps()` | `list[Step]` |
 | `flow.graph()` | `Graph` with `nodes` and `edges` |
 | `flow.files()` | `Files` with `read`, `written`, `deleted` and `deleted_matching` |
-| `flow.summary()`, `flow.render()`, `flow.mermaid()` | strings |
+| `flow.summary()`, `flow.render()`, `flow.mermaid()` | strings; `flow.mermaid(direction="LR")` lays the flowchart out left to right (default `"TD"`) |
 
 `Flow`, `Step`, `Operation`, `Category`, `Graph`, `GraphNode`, `Edge` and `Files` can be imported from
 `shlens`; the other models (tree nodes, conditions, blocks, details) are in `shlens.models`.

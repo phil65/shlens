@@ -7,7 +7,7 @@ What shlens says about typical commands, by kind of tool. Every line on this pag
 
 ## Whole commands
 
-A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the flow, as the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain -f mermaid`; drawn left to right here, the library's own first line is `flowchart TD`), and the files view.
+A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the flow, as the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain -f mermaid`; drawn left to right here: `--direction lr`, the default is top to bottom), and the files view.
 
 ```bash
 cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt

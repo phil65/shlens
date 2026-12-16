@@ -27,6 +27,9 @@ enum Cmd {
         /// The directory the command starts in (resolves paths in `files`).
         #[arg(long)]
         cwd: Option<String>,
+        /// The layout of the Mermaid flowchart (with `-f mermaid`).
+        #[arg(long, value_enum, default_value_t = Direction::Td)]
+        direction: Direction,
     },
     /// Print the JSON Schema of the flow and its views.
     Schema,
@@ -48,6 +51,14 @@ enum Format {
     Files,
     /// A Mermaid flowchart.
     Mermaid,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Direction {
+    /// Top to bottom.
+    Td,
+    /// Left to right.
+    Lr,
 }
 
 /// Runs the CLI with `args` (including the program name); returns the exit code.
@@ -72,6 +83,7 @@ where
             command,
             format,
             cwd,
+            direction,
         } => {
             let source = match command.as_deref() {
                 Some("-") | None => {
@@ -92,7 +104,13 @@ where
                 Format::Steps => pretty(&flow.steps()),
                 Format::Graph => pretty(&flow.graph()),
                 Format::Files => pretty(&flow.files()),
-                Format::Mermaid => flow.mermaid().trim_end().to_string(),
+                Format::Mermaid => {
+                    let direction = match direction {
+                        Direction::Td => shlens::Direction::TopDown,
+                        Direction::Lr => shlens::Direction::LeftRight,
+                    };
+                    flow.mermaid_with(direction).trim_end().to_string()
+                }
             };
             println!("{out}");
             0

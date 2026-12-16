@@ -21,6 +21,7 @@ mod views;
 mod wrappers;
 
 pub use ir::*;
+pub use mermaid::Direction;
 pub use views::{Block, Condition, Edge, EdgeKind, Files, Graph, GraphNode, Step};
 
 /// Parses a shell command. Never fails: unfinished or unknown parts become
@@ -124,7 +125,7 @@ pub fn analyze_json(source: &str, cwd: Option<&str>, offsets: Offsets) -> String
         files: views::files(&flow, &steps),
         summary: views::summary(&steps),
         render: render::render(&flow, &steps),
-        mermaid: mermaid::mermaid(&flow, &steps),
+        mermaid: mermaid::mermaid(&flow, &steps, Direction::default()),
     };
     // In ASCII text all three units are the same.
     if offsets == Offsets::Bytes || source.is_ascii() {
@@ -214,7 +215,13 @@ impl Flow {
     /// arrows for files handed from one step to a later one, subgraphs for loops,
     /// subshells and background jobs. Always valid Mermaid, also for incomplete input.
     pub fn mermaid(&self) -> String {
-        mermaid::mermaid(self, &self.steps())
+        self.mermaid_with(Direction::default())
+    }
+
+    /// [`Flow::mermaid`] laid out in `direction`: only the first line differs
+    /// (`flowchart LR`).
+    pub fn mermaid_with(&self, direction: Direction) -> String {
+        mermaid::mermaid(self, &self.steps(), direction)
     }
 }
 

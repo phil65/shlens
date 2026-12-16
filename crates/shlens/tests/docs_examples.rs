@@ -29,8 +29,8 @@ const STRUCTURE: Trees = Trees {
     intro: "A command is read as a flow: what runs after what, what is piped into what, \
             in which folder, and which files it touches. Below each command is the flow, as \
             the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain \
-            -f mermaid`; drawn left to right here, the library's own first line is \
-            `flowchart TD`), and the files view.",
+            -f mermaid`; drawn left to right here: `--direction lr`, the default is top to \
+            bottom), and the files view.",
     commands: &[
         r#"cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt"#,
         "cd build && rm -rf dist && tar -czf ../release.tgz .",
@@ -478,15 +478,9 @@ fn trees(t: &Trees, out: &mut String, wrong: &mut Vec<String>) {
         let _ = writeln!(out, "```bash\n{cmd}\n```\n");
         // The same flow twice: the text tree and the Mermaid flowchart, as tabs.
         tab("Text", "text", flow.render().trim_end(), out);
-        // Left to right fits a page better than the library's top to bottom (chosen
-        // for narrow panes); the direction is the first line, the rest is the same.
-        let mermaid = flow.mermaid();
-        let diagram = mermaid.replacen("flowchart TD\n", "flowchart LR\n", 1);
-        if diagram == mermaid {
-            wrong.push(format!(
-                "{cmd:?}: the diagram doesn't start with `flowchart TD`"
-            ));
-        }
+        // Left to right fits a page better than the default (top to bottom, for narrow
+        // panes).
+        let diagram = flow.mermaid_with(shlens::Direction::LeftRight);
         tab("Diagram", "mermaid", diagram.trim_end(), out);
         if !lines.is_empty() {
             let _ = writeln!(out, "```text\n{}\n```\n", lines.join("\n"));

@@ -39,7 +39,7 @@ every command. Everything else is derived from it:
 | `files()` | files and folders of this machine read / written / deleted, resolved against each step's working directory; entries deleted inside a folder that stays (`find out -name '*.png' -delete`, `rm build/*.log`) as the folder with its filter; nothing of what runs on another machine (`ssh host '…'`) | ACP `locations`, "touched files" lists |
 | `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
 | `render()` | the text tree shown above | CLI, logs, hooks |
-| `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs | Markdown, docs, chat UIs that render Mermaid |
+| `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs; top to bottom, or left to right on request (`mermaid(direction="LR")` in Python, `mermaid("LR")` in TypeScript, `mermaid_with(Direction::LeftRight)` in Rust, `--direction lr` on the command line) | Markdown, docs, chat UIs that render Mermaid |
 
 `shlens explain -f mermaid "curl -s localhost:3000/health > h.json && jq .status h.json | grep -q ok || echo down"`:
 
@@ -286,7 +286,7 @@ The working directory is followed through the flow (`cd x &&`, `pushd`), so path
 $ shlens explain '<cmd>'                 # text tree
 $ shlens explain -f summary '<cmd>'      # one line
 $ shlens explain -f json|steps|graph|files '<cmd>'
-$ shlens explain -f mermaid '<cmd>'      # Mermaid flowchart
+$ shlens explain -f mermaid '<cmd>'      # Mermaid flowchart (--direction lr: left to right)
 $ echo '<cmd>' | shlens explain          # from stdin
 $ shlens schema                          # JSON Schema
 ```

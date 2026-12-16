@@ -1,9 +1,10 @@
 //! Mermaid flowchart of the flow: control flow and data flow in one diagram.
 //!
-//! Layout is `flowchart TD`: node labels are sentences ("search src for `x`, list matching
-//! files"), so stacking the usual 2–6 steps top to bottom keeps the diagram as narrow as
-//! its longest phrase, which fits chat and side panes; with `LR` the same chain grows
-//! sideways by a full sentence per step.
+//! Layout is `flowchart TD` unless asked otherwise ([`Direction`]): node labels are
+//! sentences ("search src for `x`, list matching files"), so stacking the usual 2–6 steps
+//! top to bottom keeps the diagram as narrow as its longest phrase, which fits chat and
+//! side panes; with `LR` the same chain grows sideways by a full sentence per step, which
+//! suits a wide page. The direction is the first line only; the rest is the same.
 //!
 //! - one node per command, labelled with its phrase; unparsed parts are dashed and grey,
 //!   and unfinished input without one ends in a grey "… (incomplete)" node
@@ -76,7 +77,29 @@ struct Builder<'a> {
     decisions: usize,
 }
 
-pub(crate) fn mermaid(flow: &Flow, steps: &[Step]) -> String {
+/// The direction a Mermaid flowchart is laid out in ([`Flow::mermaid_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Direction {
+    /// Top to bottom (`flowchart TD`): as narrow as the longest phrase, for chat and
+    /// side panes.
+    #[default]
+    TopDown,
+    /// Left to right (`flowchart LR`): for a wide page.
+    LeftRight,
+}
+
+impl Direction {
+    /// The keyword Mermaid uses: `TD` or `LR`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::TopDown => "TD",
+            Direction::LeftRight => "LR",
+        }
+    }
+}
+
+pub(crate) fn mermaid(flow: &Flow, steps: &[Step], direction: Direction) -> String {
     let mut b = Builder {
         flow,
         steps: steps
@@ -115,7 +138,7 @@ pub(crate) fn mermaid(flow: &Flow, steps: &[Step]) -> String {
             }
         }
     }
-    let mut out = String::from("flowchart TD\n");
+    let mut out = format!("flowchart {}\n", direction.as_str());
     for l in &b.lines {
         out.push_str(l);
         out.push('\n');

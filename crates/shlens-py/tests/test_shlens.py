@@ -152,6 +152,28 @@ def test_mermaid() -> None:
     assert "(incomplete)" in shlens.parse("for f in a b; do").mermaid()
 
 
+def test_mermaid_direction() -> None:
+    flow = shlens.parse("cat a.txt | wc -l && echo done")
+    down, right = flow.mermaid(), flow.mermaid(direction="LR")
+    assert down.splitlines()[0] == "flowchart TD"
+    assert right.splitlines()[0] == "flowchart LR"
+    assert right.splitlines()[1:] == down.splitlines()[1:]
+    assert flow.mermaid(direction="TD") == down
+    with pytest.raises(ValueError, match="direction"):
+        flow.mermaid(direction="sideways")  # ty: ignore[invalid-argument-type]
+
+
+def test_cli_mermaid_direction() -> None:
+    out = subprocess.run(
+        [sys.executable, "-m", "shlens", "explain", "-f", "mermaid", "--direction", "lr", "a || b"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.splitlines()[0] == "flowchart LR"
+    assert out.stdout.splitlines()[-1] == '    s1 -->|"if it fails"| s2'
+
+
 def test_flow_json_round_trip() -> None:
     flow = shlens.parse('for f in *.md; do wc -l "$f"; done')
     again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))

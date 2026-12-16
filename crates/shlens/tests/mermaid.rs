@@ -136,3 +136,21 @@ fn mermaid_prefixes_parse() {
         }
     }
 }
+
+/// The direction is the first line; the diagram is the same.
+#[test]
+fn direction_is_an_option() {
+    let cmd = "cat a.txt | wc -l && echo done; for f in *.md; do wc -l \"$f\"; done";
+    let flow = shlens::parse(cmd);
+    let down = flow.mermaid();
+    let right = flow.mermaid_with(shlens::Direction::LeftRight);
+    assert!(down.starts_with("flowchart TD\n"), "{down}");
+    assert!(right.starts_with("flowchart LR\n"), "{right}");
+    assert_eq!(
+        down.split_once('\n').map(|(_, body)| body),
+        right.split_once('\n').map(|(_, body)| body)
+    );
+    assert_eq!(flow.mermaid_with(shlens::Direction::TopDown), down);
+    assert_eq!(flow.mermaid_with(shlens::Direction::default()), down);
+    check(&Renderer::new(), cmd, &right);
+}

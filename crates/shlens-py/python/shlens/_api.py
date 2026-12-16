@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import PrivateAttr
 
@@ -36,9 +36,26 @@ class Flow(models.Flow):
         """The flow as an indented text tree."""
         return self._views["render"]
 
-    def mermaid(self) -> str:
-        """The flow as a Mermaid flowchart (control flow, pipes, files, loops)."""
-        return self._views["mermaid"]
+    def mermaid(self, direction: Literal["TD", "LR"] = "TD") -> str:
+        """The flow as a Mermaid flowchart (control flow, pipes, files, loops).
+
+        Args:
+            direction: Top to bottom (`"TD"`, as narrow as the longest phrase) or left to
+                right (`"LR"`, for a wide page).
+        """
+        return _with_direction(self._views["mermaid"], direction)
+
+
+def _with_direction(chart: str, direction: str) -> str:
+    """The chart laid out in `direction`: Mermaid names it in the first line only."""
+    if direction not in {"TD", "LR"}:
+        msg = f"direction must be 'TD' or 'LR', not {direction!r}"
+        raise ValueError(msg)
+    first, _, rest = chart.partition("\n")
+    if first != "flowchart TD":  # the layout the library emits
+        msg = f"unexpected first line of the flowchart: {first!r}"
+        raise RuntimeError(msg)
+    return f"flowchart {direction}\n{rest}"
 
 
 def parse(command: str, cwd: str | None = None) -> Flow:

@@ -88,6 +88,16 @@ test("deep input is cut off", () => {
   }
 });
 
+test("mermaid direction", () => {
+  const flow = parse("cat a.txt | wc -l && echo done");
+  const down = flow.mermaid();
+  const right = flow.mermaid("LR");
+  expect(down.split("\n")[0]).toBe("flowchart TD");
+  expect(right.split("\n")[0]).toBe("flowchart LR");
+  expect(right.split("\n").slice(1)).toEqual(down.split("\n").slice(1));
+  expect(flow.mermaid("TD")).toBe(down);
+});
+
 test("mermaid flowchart", () => {
   const chart = parse("cat a.txt | wc -l && echo 'done | \"ok\"'").mermaid();
   expect(chart.split("\n")).toEqual([

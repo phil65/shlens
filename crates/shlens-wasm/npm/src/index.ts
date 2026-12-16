@@ -41,9 +41,17 @@ export interface Flow extends FlowData {
   summary(): string;
   /** The flow as an indented text tree. */
   render(): string;
-  /** The flow as a Mermaid flowchart (control flow, pipes, files, loops). */
-  mermaid(): string;
+  /**
+   * The flow as a Mermaid flowchart (control flow, pipes, files, loops).
+   *
+   * @param direction Top to bottom (`"TD"`, the default: as narrow as the longest phrase)
+   *   or left to right (`"LR"`, for a wide page).
+   */
+  mermaid(direction?: Direction): string;
 }
+
+/** The layout of a Mermaid flowchart: top to bottom or left to right. */
+export type Direction = "TD" | "LR";
 
 interface Analysis {
   flow: FlowData;
@@ -72,8 +80,18 @@ export function parse(command: string, cwd?: string): Flow {
     files: () => a.files,
     summary: () => a.summary,
     render: () => a.render,
-    mermaid: () => a.mermaid,
+    mermaid: (direction: Direction = "TD") => withDirection(a.mermaid, direction),
   });
+}
+
+/** The chart laid out in `direction`: Mermaid names it in the first line only. */
+function withDirection(chart: string, direction: Direction): string {
+  if (direction !== "TD" && direction !== "LR") {
+    throw new RangeError(`direction must be "TD" or "LR", not ${JSON.stringify(direction)}`);
+  }
+  const first = "flowchart TD\n"; // the layout the library emits
+  if (!chart.startsWith(first)) throw new Error("unexpected first line of the flowchart");
+  return `flowchart ${direction}\n${chart.slice(first.length)}`;
 }
 
 /** The JSON Schema of the flow and its views. */
