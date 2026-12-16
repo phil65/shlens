@@ -22,6 +22,7 @@ mod pytasks;
 mod python;
 mod pytools;
 mod rust;
+mod rust_tools;
 mod rustup;
 mod uv;
 

@@ -21,6 +21,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
         "mbx" => super::mbx::mbx(cx),
         "rustup" => super::rustup::rustup(cx),
         "rustc" => super::rustup::rustc(cx),
+        "wasm-bindgen" => super::rust_tools::wasm_bindgen(cx),
+        "wasm-opt" => super::rust_tools::wasm_opt(cx),
+        "mdbook" => super::rust_tools::mdbook(cx),
+        "tspin" => super::rust_tools::tspin(cx),
         _ => return None,
     })
 }

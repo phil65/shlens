@@ -1004,3 +1004,111 @@ fn cargo_llvm_cov() {
     unknown("cargo llvm-cov --frob");
     unknown("cargo llvm-cov --target-dir x");
 }
+
+// ------------------------------------------------------------------ wasm and others
+
+#[test]
+fn wasm_tools() {
+    says(
+        "wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/app.wasm",
+        "generate the JavaScript bindings of target/wasm32-unknown-unknown/release/app.wasm into pkg",
+        Category::Write,
+    );
+    let f = files("wasm-bindgen --out-dir pkg app.wasm");
+    assert_eq!(f.read, ["/w/app.wasm"]);
+    assert_eq!(f.written, ["/w/pkg"]);
+    says(
+        "wasm-bindgen --version",
+        "print the wasm-bindgen version",
+        Category::Print,
+    );
+    unknown("wasm-bindgen --frob --out-dir pkg app.wasm");
+    unknown("wasm-bindgen --out-dir pkg a.wasm b.wasm");
+    says(
+        "wasm-opt -Oz --enable-bulk-memory in.wasm -o out.wasm",
+        "optimize in.wasm into out.wasm",
+        Category::Write,
+    );
+    let f = files("wasm-opt -O3 in.wasm -o out.wasm");
+    assert_eq!(f.read, ["/w/in.wasm"]);
+    assert_eq!(f.written, ["/w/out.wasm"]);
+    says(
+        "wasm-opt --version",
+        "print the wasm-opt version",
+        Category::Print,
+    );
+    unknown("wasm-opt --frob in.wasm -o out.wasm");
+    // Without `-o` it writes nothing (or prints, with other options).
+    unknown("wasm-opt -O3 in.wasm");
+}
+
+#[test]
+fn mdbook_and_tspin() {
+    says(
+        "mdbook build",
+        "build the book in the current folder",
+        Category::Write,
+    );
+    says(
+        "mdbook build guide -d ../site",
+        "build the book in guide into ../site",
+        Category::Write,
+    );
+    assert_eq!(files("mdbook build guide -d out").written, ["/w/guide/out"]);
+    says(
+        "mdbook serve -p 3001 --open",
+        "serve the book in the current folder on port 3001 and open it",
+        Category::Other,
+    );
+    says(
+        "mdbook test guide",
+        "run the code examples of the book in guide",
+        Category::RunCode,
+    );
+    says(
+        "mdbook init notes --title Notes",
+        "create a book in notes",
+        Category::Write,
+    );
+    says("mdbook clean", "delete the built book", Category::Delete);
+    unknown("mdbook build --frob");
+    says(
+        "tspin app.log",
+        "show app.log with log highlighting",
+        Category::Read,
+    );
+    says(
+        "tspin -f app.log",
+        "follow app.log with log highlighting",
+        Category::Read,
+    );
+    // `--exec` and `--pager` run commands.
+    unknown("tspin -e 'tail -f x'");
+    unknown("tspin --pager less app.log");
+}
+
+#[test]
+fn cmake_and_ninja() {
+    says(
+        "cmake --build build -j 8 --target server",
+        "build the target `server` of the CMake project in build",
+        Category::RunCode,
+    );
+    says(
+        "cmake --build build",
+        "build the CMake project in build",
+        Category::RunCode,
+    );
+    says(
+        "ninja -C build",
+        "build the default ninja targets, in build",
+        Category::RunCode,
+    );
+    says(
+        "ninja -C build test",
+        "build the ninja target `test`, in build",
+        Category::RunCode,
+    );
+    unknown("cmake --build build --frob");
+    unknown("ninja --frob");
+}

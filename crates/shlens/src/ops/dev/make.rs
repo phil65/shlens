@@ -1,4 +1,5 @@
-//! Task runners used across the stack: GNU make (4.4.1) and Task (go-task 3.55). They
+//! Task runners and build tools used across the stack: GNU make (4.4.1), Task (go-task
+//! 3.55), `cmake --build` (CMake 4.2.3) and ninja (1.12, from its documentation). They
 //! run the recipes of a makefile / Taskfile, which shlens can't see: a target or a task
 //! is described by its name. Reading the file already runs code (`$(shell …)`, Task's
 //! `sh:` variables), so dry runs and status checks are `run_code` too.
@@ -13,6 +14,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
     Some(match cx.name {
         "make" | "gmake" => make(cx),
         "task" | "go-task" => task(cx),
+        "cmake" => cmake(cx),
+        "ninja" => ninja(cx),
         _ => return None,
     })
 }
@@ -359,3 +362,135 @@ const TASK_SWITCHES: &[&str] = &[
     "--watch",
     "--yes",
 ];
+
+/// `cmake --build DIR [OPTIONS] [-- NATIVE OPTIONS]` (`cmake --build` without a folder
+/// prints its options). Other forms of cmake (configure, `-E`, `--install`) are unknown.
+fn cmake(cx: &Cx) -> Option<Operation> {
+    match cx.args {
+        [w] if w.text == "--version" => return Some(version_op("cmake")),
+        [w] if matches!(w.text.as_str(), "--help" | "-h") => return Some(help_op("cmake")),
+        _ => {}
+    }
+    let (own, _) = after_dashdash(cx.args);
+    if own.first()?.text != "--build" {
+        return None;
+    }
+    let dir = own.get(1)?;
+    if dir.text.starts_with('-') || may_split(dir) {
+        return None;
+    }
+    let mut targets: Vec<&Word> = Vec::new();
+    let mut i = 2;
+    while let Some(w) = own.get(i) {
+        i += 1;
+        let t = w.text.as_str();
+        if w.dynamic || may_split(w) {
+            return None;
+        }
+        match t {
+            "-j" | "--parallel" => {
+                // The number of jobs is optional.
+                if own
+                    .get(i)
+                    .is_some_and(|n| n.text.chars().all(|c| c.is_ascii_digit()))
+                {
+                    i += 1;
+                }
+            }
+            "-t" | "--target" => {
+                let start = targets.len();
+                while let Some(n) = own.get(i).filter(|n| !n.text.starts_with('-')) {
+                    targets.push(n);
+                    i += 1;
+                }
+                if targets.len() == start {
+                    return None;
+                }
+            }
+            "--config" => {
+                own.get(i)?;
+                i += 1;
+            }
+            "--clean-first" | "-v" | "--verbose" => {}
+            _ if t.starts_with("--config=")
+                || t.starts_with("--parallel=")
+                || t.starts_with("--resolve-package-references=") => {}
+            _ => return None,
+        }
+    }
+    let what = match targets.as_slice() {
+        [] => "the CMake project".to_string(),
+        [one] => format!("the target {} of the CMake project", q(&one.text)),
+        many => format!("the targets {} of the CMake project", list(quoted(many))),
+    };
+    let clean = if own.iter().any(|w| w.text == "--clean-first") {
+        ", cleaning it first"
+    } else {
+        ""
+    };
+    Some(
+        op(
+            Category::RunCode,
+            &format!("build {what} in {}{clean}", cx.show(dir)),
+            "build",
+        )
+        .inputs(vec![cx.target(dir)]),
+    )
+}
+
+/// ninja 1.12 (`ninja -h`, from its documentation: getopt `d:f:j:k:l:nt:vw:C:h` and
+/// `--version`, `--verbose`, `--quiet`). Left out: `-t TOOL` (its tools).
+const NINJA: &str = "-d= -f= -j= -k= -l= -n -v|--verbose --quiet -w= -C= -h|--help --version";
+
+fn ninja(cx: &Cx) -> Option<Operation> {
+    let a = cx.strict_words(cx.args, NINJA, crate::ops::EXACT)?;
+    for (f, _) in &a.flags {
+        match f.as_str() {
+            "--help" => return Some(help_op("ninja")),
+            "--version" => return Some(version_op("ninja")),
+            _ => {}
+        }
+    }
+    if a.operands.iter().any(|w| may_split(w)) {
+        return None;
+    }
+    let what = match a.operands.as_slice() {
+        [] => "the default ninja targets".to_string(),
+        [one] => format!("the ninja target {}", q(&one.text)),
+        many => format!("the ninja targets {}", list(quoted(many))),
+    };
+    let mut dir: Option<String> = None;
+    for d in a.values(&["-C"]) {
+        if d.dynamic || d.text.is_empty() {
+            return None;
+        }
+        dir = Some(crate::path::join(dir.as_deref(), &d.text));
+    }
+    let mut o = if a.has(&["-n"]) {
+        op(
+            Category::Other,
+            &format!("show what building {what} would run"),
+            "dry run",
+        )
+    } else {
+        op(Category::RunCode, &format!("build {what}"), "build")
+    };
+    if let Some(d) = &dir {
+        o.phrase = format!("{}, in {d}", o.phrase);
+    }
+    let base = cx.cmd.cwd.as_deref();
+    let inputs = a
+        .values(&["-f"])
+        .iter()
+        .map(|f| Target::Path {
+            path: f.text.clone(),
+            resolved: crate::path::join(
+                Some(&crate::path::join(base, dir.as_deref().unwrap_or("."))),
+                &f.text,
+            ),
+            glob: f.glob,
+            dynamic: f.dynamic,
+        })
+        .collect();
+    Some(o.inputs(inputs))
+}
