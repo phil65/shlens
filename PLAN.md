@@ -229,8 +229,8 @@ text").
 Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
 unknown option is a switch). In the order to do them:
 
-1. `ops/dev/` (`js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, the JavaScript
-   package managers, … The Python part is done (2026-12-16): uv, pytest, ruff, ty, mypy,
+1. `ops/dev/` (`rust.rs`, shared parts in `mod.rs`): cargo, …
+   The Python part is done (2026-12-16): uv, pytest, ruff, ty, mypy,
    pyright, prek / pre-commit, duty, hatch, maturin and the rest of the stack (poetry,
    pdm, pixi, tox, nox, coverage, twine, app servers, marimo, nbconvert, IPython, alembic,
    profilers, checkers, builders) read strict tables (`pyopts.rs`; see the operations
@@ -242,6 +242,22 @@ unknown option is a switch). In the order to do them:
    reference, not the binary. The runner tables of `uv run` / `uvx` (`runner.rs`) lack
    the hidden switches found since (`--no-frozen`, `--compile`, …): such a command stays
    unknown.
+   The JavaScript part is done (2026-12-16): vitest, jest, playwright, prettier,
+   biome, oxlint, eslint, oxfmt, tsc, next, npm, pnpm, yarn, bun, corepack, node and deno
+   read their options with the parser each uses (`ops/dev/jsargs.rs`); vite, tsup,
+   tsdown, turbo, drizzle-kit, changeset, wrangler, cross-env and dotenv were added.
+   Left of the JavaScript stack: `c8` / `nyc` (yargs arrays: the inner command's start
+   is unclear without a tested table), `concurrently` (shell code per argument),
+   `nodemon`, `npm-run-all` / `run-s` / `run-p`, `wait-on`, `env-cmd`, rollup / rolldown
+   / webpack / rspack / parcel / swc / unbuild / pkgroll, nx / lerna, prisma (its CLI
+   was rewritten as the Prisma Platform CLI), astro, svelte-kit, nuxt, remix, expo,
+   vercel / netlify, `ts-node`, storybook, cypress, mocha, ava, husky, lint-staged,
+   commitlint, typedoc, publint, attw, size-limit, ncu / taze / syncpack, degit / giget,
+   stylelint, markdownlint, cspell, tailwindcss, sass, postcss, openapi-typescript,
+   graphql-codegen, zx, pm2, nvm / fnm / volta, electron, tauri; wrangler beyond deploy /
+   dev / pages deploy / d1 execute / migrations apply / kv key put / secret put / tail /
+   types / login; `npm team` / `org` / `profile` / `hook` / `access` / `token`; deno's
+   `--unstable-*` feature flags; yarn plugin commands.
 2. `ops/git.rs` (40)
 3. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
 

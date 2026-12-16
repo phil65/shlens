@@ -544,7 +544,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 
 ## JavaScript and TypeScript
 
-`bun`, `npm`, `pnpm`, `yarn` (also as runners: `bunx`, `npx`, `pnpm dlx`), `node`, `tsx`, `tsc` / `tsgo`, `vitest`, `jest`, Playwright, `oxlint`, `oxfmt`, `eslint`, `prettier`, `biome`, `esbuild`, `next`, `knip`.
+`bun`, `npm`, `pnpm`, `yarn`, `corepack` (also as runners: `bunx`, `npx`, `pnpm dlx`, `deno x`), `node`, `deno`, `tsx`, `tsc` / `tsgo`, `vitest`, `jest`, Playwright, `oxlint`, `oxfmt`, `eslint`, `prettier`, `biome`, `esbuild`, `vite`, `tsup`, `tsdown`, `turbo`, `next`, `knip`, `drizzle-kit`, `changeset`, `wrangler`, `cross-env`, `dotenv`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -564,7 +564,16 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `biome check --write src` | check and fix src with biome | edit |
 | `playwright test --headed` | run the Playwright tests | run_code |
 | `node -e 'console.log(process.version)'` | run JavaScript: `console.log(process.version)` | run_code |
+| `node --test --watch test/` | run the tests in test/ in watch mode | run_code |
 | `tsx scripts/seed.ts` | run the TypeScript script scripts/seed.ts | run_code |
+| `deno run --allow-read main.ts` | run the JavaScript script main.ts, allowed to read files | run_code |
+| `deno task build` | run the deno task `build` | run_code |
+| `pnpm --filter web build` | run the package script `build` in the workspace packages matching `web` | run_code |
+| `npm version patch` | bump the package version (patch), with a git commit and tag | edit |
+| `vite build --outDir build` | build the Vite app into build | write |
+| `turbo run lint test` | run the tasks `lint` and `test` in the workspace packages | run_code |
+| `drizzle-kit push` | change the database to match the schema | send |
+| `wrangler deploy` | deploy the Worker to Cloudflare | send |
 
 ## Rust
 

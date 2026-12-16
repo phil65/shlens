@@ -70,10 +70,20 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
 | `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
 | `cargo fetch` / `search` / `info`; `generate-lockfile` / `fix`; `metadata`; `new` / `init`; `package` (`--list`: `find`) | `fetch`; `edit`; `print`; `write`; `archive` | "search crates.io for `serde`", "create the Cargo package demo (library)" (only the options of `cargo SUB --help`) |
-| `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
-| `npm install`, `bun add`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
-| `npm` / `pnpm` / `yarn` / `bun` / `cargo` publish | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
-| `npm version` | `edit` | "bump the package version (patch)" |
+| `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test`, `node --run`, `deno task`, `turbo run TASK…` | `run_code` | "run the package script `build` in the workspace `web`", "run the tasks `build` and `test` in the workspace packages matching `web`" (`bun run file.ts` runs the file) |
+| `npm install` / `ci`, `bun add`, `pnpm add`, `yarn add`, `deno add`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency globally", "install the dependencies from the lockfile in web", "check what installing `zod` would do" |
+| `npm` / `pnpm` / `yarn` / `bun` / `cargo publish`, `yarn npm publish`, `deno publish`, `changeset publish`, `wrangler deploy` / `secret put`, `drizzle-kit migrate` / `push` | `send`; with `--dry-run` `other` | "publish the package", "deploy the Worker to Cloudflare", "change the database to match the schema" |
+| `npm version` (with a git commit and tag unless `--no-git-tag-version`), `npm pkg set`, `npm config set`, `changeset version` | `edit` | "bump the package version (patch), with a git commit and tag", "set `scripts.lint=eslint` in package.json" |
+| npm `ls` / `why` / `root` / `prefix` / `query` / `sbom` / `config get`, pnpm `list` / `why` / `licenses`, `bun pm ls` / `bin` / `untrusted`, `bun why` | `print` | "list the installed versions of `zod`", "explain why `zod` is installed" |
+| `npm init PKG` / `create`, `pnpm create`, `bun create`, `deno init --npm` | `run_code` | "run the project initializer `create-vite` with `web`" (`npm init` alone writes package.json) |
+| `npm cache clean`, `pnpm store prune`, `bun pm cache rm`, `yarn cache clean`, `deno clean`, `npm prune` | `delete` | "delete the npm cache" |
+| `npm login` / `logout` / `dist-tag add` / `deprecate` / `unpublish` / `owner add` / `star` | `send` | "deprecate `zod@1` in the npm registry" |
+| `deno run` / `serve` / `SCRIPT` / `eval`, `node`, `bun FILE` | `run_code` | "run the JavaScript script main.ts, with all permissions", "fetch and run the script `https://…`", "run the JavaScript script x.ts, loading `tsx` first" |
+| `deno test` / `bench` / `fmt` / `lint` / `check` / `compile -o` / `bundle -o`, `node --test` / `--check`, `bun check` / `fmt` | as the test runners, formatters, linters; `write` | "compile main.ts into an executable build/app" (`bun check` / `fmt` run the package script of that name if there is one) |
+| `vite` / `dev` / `preview`, `vite build`, tsup, tsdown, `bun build` | `run_code`; `write` / `other` | "start the Vite development server", "build the Vite app into build", "bundle src/index.ts with tsup into dist" |
+| `drizzle-kit generate` / `pull`, `changeset` / `add`, `wrangler types` | `write` | "generate SQL migrations from the schema into migrations", "write a changeset" |
+| `wrangler dev`, `d1 execute`, `kv key put`, `tail` | `run_code`; `send` with `--remote`; `fetch` | "run the SQL `select 1` on the remote D1 database `web1`" |
+| `corepack enable` / `use` / `prepare`; `corepack pnpm …`, `cross-env A=1 …`, `dotenv -e F -- …`, `deno x` / `dx` (runners) | `write`, `edit`, `fetch` | "install the dependencies, via corepack", "build the Vite app, via cross-env with `NODE_ENV=production`" |
 | `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust` (also with `--pretend`: the template's extensions run while rendering); `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
 | `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
 | `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
@@ -84,6 +94,31 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
 | `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
 | `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
+
+The JavaScript tools read their options with the parser each uses (`ops/dev/jsargs.rs`):
+cac (vitest, vite, tsup, tsdown, changeset: `--kebab-case` names the camel-case option,
+`[value]` takes the next word unless it is an option: `vitest -u src` updates with the
+value `src`), yargs (jest, wrangler: `[array]` options take every word up to the next
+option), commander (playwright, next), bpaf / clap (biome, oxlint, oxfmt, bun, deno,
+turbo), nopt (npm, pnpm: every configuration key, anywhere; abbreviations, which nopt
+also resolves, leave the command unknown) and TypeScript's own (tsc, tsgo, vue-tsc: names
+in any case, a boolean may take `true` / `false`). The tables follow the tools' `--help`
+(vitest 5.1, jest 30.5, Playwright 1.66, prettier 3.10, biome 2.6, oxlint 1.97, oxfmt
+0.83, eslint 10.17, TypeScript 7.0 and 5.9, Next.js 16.5, npm 11.6, pnpm 10.12, yarn 1.22
+and 4.12 (an option both lines read), bun 1.4.5, deno 2.9.9, node 24.0 with its V8 flags,
+vite 8.4, tsup 9.0, tsdown 0.23, turbo 2.11, drizzle-kit 0.31, @changesets/cli 3.2,
+wrangler 4.175, corepack 0.34, dotenv-cli 11.1); another option leaves the command
+unknown. Where a package manager works is part of its phrase: `--prefix` / `-C` / `--dir`
+/ `--cwd` ("in web"), `-w` / `--workspace` ("in the workspace `web`"), `--workspaces` /
+`-r` ("in every workspace package"), `--filter` ("in the workspace packages matching
+`web`"), `-g` ("globally"). What a command writes is read: snapshot updates ("updating the
+snapshots"), `--outputFile`, tsc `--outDir` / `--outFile` (not with `--noEmit`), `tsc
+--init`, `tsc -b --clean` (`delete`), `playwright codegen -o`, `eslint -o`, `biome init` /
+`migrate --write`, `oxfmt --migrate`, `bun build --outfile` / `--outdir` / `--compile`,
+`npm pack --pack-destination`, `npm shrinkwrap`, `pnpm import` / `deploy`. A bun command
+bun refuses (an unknown option) is no package script of that name, and a file named like
+one (`bun pm.ts`) is the file. node's and bun's options before the script are read too:
+a value option's value is no script (`node --inspect-port 9229 x.js`).
 
 The project tools of the rows from copier on take only the options of their `--help`
 (copier 9.19, mkdocs 1.6, mknodes 4, zensical, tombi 1.12, deptry, knip, esbuild, dpkg-deb,

@@ -221,12 +221,16 @@ a GraphQL document from a file), it is `send`.
 Coverage: the command set of [just-bash](https://github.com/vercel-labs/just-bash)
 (grep, rg, sed, awk, jq, yq, xan, sqlite3, find, xargs, tar, curl, python3, …), plus shell
 builtins (cd, export, test / `[ ]`, read, …), and the common dev tools: test runners
-(pytest, vitest, jest, `bun test`, Playwright, `cargo test`), linters and formatters (ruff,
-oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
-tsc), cargo, package managers (uv, npm, pnpm, yarn, bun), task runners (duty, prek /
-pre-commit), project templates (copier), docs builders (mkdocs, mknodes, zensical),
-tombi, deptry, knip, esbuild, dpkg-deb and tsx ("lint and fix src with ruff", "run
-`test_login` in tests/test_api.py"), the modern Python stack beyond that: every
+(pytest, vitest, jest, `bun test`, `node --test`, `deno test`, Playwright, `cargo test`),
+linters and formatters (ruff, oxlint, oxfmt, eslint, prettier, biome, `deno fmt` / `lint`,
+clippy, rustfmt), type checkers (ty, mypy, pyright, tsc / tsgo), cargo, package managers
+(uv, npm, pnpm, yarn 1 and 2+, bun, deno, corepack; where they work: "in the workspace
+`web`"), the JavaScript runtimes (node, bun, deno with the permissions it grants), build
+tools (vite, tsup, tsdown, esbuild, `bun build`, `deno compile`), task runners (duty, prek
+/ pre-commit, turbo, `deno task`), drizzle-kit, changeset, wrangler, project templates
+(copier), docs builders (mkdocs, mknodes, zensical), tombi, deptry, knip, dpkg-deb and tsx
+("lint and fix src with ruff", "run `test_login` in tests/test_api.py", "deploy the Worker
+to Cloudflare"), the modern Python stack beyond that: every
 subcommand of uv, ruff, ty and prek, poetry, pdm, pixi, hatch, tox, nox, coverage, twine,
 maturin, pyrefly, the app servers (uvicorn, gunicorn, granian, hypercorn, `fastapi`,
 `streamlit run`), marimo, Jupyter's nbconvert, IPython, alembic, profilers (py-spy,
@@ -259,7 +263,8 @@ the command they run; one that changes how it runs adds a note (`sudo rm -rf x`:
 options are read as the tools read them: one they don't know leaves the command unknown
 (see [Operations](https://phil65.github.io/shlens/operations/#wrappers)).
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
-`dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `pixi exec`, `coverage run`,
+`dlx`, `yarn exec` / `dlx`, `deno x` / `dx`, `corepack pnpm`, `cross-env`, `dotenv`,
+`pipx run`, `poetry run`, `pixi exec`, `coverage run`,
 `py-spy record`, `memray run`, `mise exec --` and `bundle exec` ("search src for `foo`, via
 uv"; `hatch run`, `pdm run` and `pixi run` may run a script of the project and are described
 instead). Their own options are read (one they

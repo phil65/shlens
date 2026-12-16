@@ -207,9 +207,11 @@ const TABLES: &[Table] = &[
     },
     Table {
         title: "JavaScript and TypeScript",
-        intro: "`bun`, `npm`, `pnpm`, `yarn` (also as runners: `bunx`, `npx`, `pnpm dlx`), \
-                `node`, `tsx`, `tsc` / `tsgo`, `vitest`, `jest`, Playwright, `oxlint`, \
-                `oxfmt`, `eslint`, `prettier`, `biome`, `esbuild`, `next`, `knip`.",
+        intro: "`bun`, `npm`, `pnpm`, `yarn`, `corepack` (also as runners: `bunx`, `npx`, \
+                `pnpm dlx`, `deno x`), `node`, `deno`, `tsx`, `tsc` / `tsgo`, `vitest`, \
+                `jest`, Playwright, `oxlint`, `oxfmt`, `eslint`, `prettier`, `biome`, \
+                `esbuild`, `vite`, `tsup`, `tsdown`, `turbo`, `next`, `knip`, \
+                `drizzle-kit`, `changeset`, `wrangler`, `cross-env`, `dotenv`.",
         known: true,
         commands: &[
             "bun install",
@@ -228,7 +230,16 @@ const TABLES: &[Table] = &[
             "biome check --write src",
             "playwright test --headed",
             "node -e 'console.log(process.version)'",
+            "node --test --watch test/",
             "tsx scripts/seed.ts",
+            "deno run --allow-read main.ts",
+            "deno task build",
+            "pnpm --filter web build",
+            "npm version patch",
+            "vite build --outDir build",
+            "turbo run lint test",
+            "drizzle-kit push",
+            "wrangler deploy",
         ],
     },
     Table {
