@@ -195,6 +195,13 @@ fn marimo(cx: &Cx) -> Option<Operation> {
         "convert" => MARIMO_CONVERT,
         "check" => MARIMO_CHECK,
         "export" => {
+            let (a, at) = pyopts::before_operand(rest, "--help|-h", CLICK)?;
+            if let Some(o) = asked(&a, "marimo", "marimo export") {
+                return Some(o);
+            }
+            if at != 0 {
+                return None;
+            }
             let fmt = rest.first()?.text.as_str();
             rest = &rest[1..];
             what = format!("marimo export {fmt}");

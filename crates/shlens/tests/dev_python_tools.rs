@@ -708,3 +708,14 @@ fn maturin() {
     unknown("maturin build --frobnicate");
     unknown("maturin build -- -C opt-level=3");
 }
+
+#[test]
+fn help_and_version_of_runners_alone() {
+    assert_eq!(phrase("uvx --help"), "show the help of `uvx`");
+    assert_eq!(phrase("uvx -V"), "print the uvx version");
+    assert_eq!(
+        phrase("marimo export --help"),
+        "show the help of `marimo export`"
+    );
+    unknown("uvx");
+}

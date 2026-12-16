@@ -19,6 +19,7 @@ pub(super) fn is_tool(name: &str) -> bool {
             | "pyright"
             | "basedpyright"
             | "uv"
+            | "uvx"
             | "duty"
             | "prek"
             | "pre-commit"
@@ -37,6 +38,12 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "mypy" => mypy(cx),
         "pyright" | "basedpyright" => pyright(cx),
         "uv" => super::uv::uv(cx),
+        // What `uvx` runs is unwrapped (`runner.rs`); alone it answers help and version.
+        "uvx" => match cx.args {
+            [w] if matches!(w.text.as_str(), "--help" | "-h") => Some(help_op("uvx")),
+            [w] if matches!(w.text.as_str(), "--version" | "-V") => Some(version_op("uvx")),
+            _ => None,
+        },
         "duty" => duty(cx),
         "prek" => prek(cx),
         "pre-commit" => pre_commit(cx),
