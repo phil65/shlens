@@ -1281,3 +1281,71 @@ fn cargo_plugins_from_their_source() {
         Category::RunCode,
     );
 }
+
+#[test]
+fn odd_arguments_never_panic() {
+    let heads = [
+        "cargo",
+        "cargo +x",
+        "cargo -C",
+        "cargo test",
+        "cargo run",
+        "cargo fmt",
+        "cargo clippy",
+        "cargo nextest",
+        "cargo nextest run",
+        "cargo insta",
+        "cargo llvm-cov",
+        "cargo miri",
+        "cargo deny",
+        "cargo audit",
+        "cargo machete",
+        "mbx",
+        "mbx +x",
+        "mbx cache",
+        "mbx settings",
+        "mbx exec",
+        "mbx reserve",
+        "rustup",
+        "rustup run",
+        "rustup target",
+        "rustc",
+        "make",
+        "task",
+        "mise",
+        "mise run",
+        "cmake --build",
+        "ninja",
+        "wasm-opt",
+        "wasm-bindgen",
+        "mdbook",
+        "tspin",
+        "bacon",
+    ];
+    let tokens = [
+        "",
+        "--",
+        "-",
+        "-p",
+        "-j",
+        "--help",
+        "-C",
+        "x",
+        "=",
+        "--x=",
+        "$x",
+        "*",
+        "é",
+        "test",
+        "--release",
+        ":::",
+    ];
+    for head in heads {
+        for a in tokens {
+            for b in tokens {
+                let flow = shlens::parse(&format!("{head} {a} {b}"));
+                let _ = (flow.steps(), flow.render(), flow.files(), flow.summary());
+            }
+        }
+    }
+}
