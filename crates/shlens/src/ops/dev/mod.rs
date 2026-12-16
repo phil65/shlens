@@ -5,8 +5,10 @@
 //! unwraps. The Python tools (`python.rs`, `uv.rs`, `pytools.rs`) read their options
 //! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
+mod deno;
 mod js;
 mod jsargs;
+mod node;
 mod pm;
 mod pyapps;
 mod pycheck;
@@ -22,7 +24,9 @@ use super::{Args, Cx, OpExt, list, misc, op, q};
 use crate::ir::{Category, Operation, Target, Word};
 use crate::runner::BUN_VALUE;
 
+use deno::*;
 use js::*;
+use node::*;
 use pm::*;
 use rust::*;
 
@@ -31,6 +35,12 @@ pub(super) use python::python_module;
 /// Whether `bun ARGS` runs one of bun's commands rather than a file.
 pub(super) fn bun_runs_command(args: &[Word]) -> bool {
     bun_command(args)
+}
+
+/// Whether node's or bun's options before the script are known and agree with where
+/// `misc` takes the script to be.
+pub(super) fn js_runtime_ok(name: &str, args: &[Word]) -> bool {
+    runtime_args_ok(name, args)
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -72,6 +82,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "yarn" => yarn(cx),
         "bun" => bun(cx),
         "corepack" => corepack(cx),
+        "deno" => deno(cx),
+        "node" => node(cx),
         "next" => next(cx),
         _ => None,
     }
@@ -98,6 +110,8 @@ fn is_tool(name: &str) -> bool {
             | "yarn"
             | "bun"
             | "corepack"
+            | "deno"
+            | "node"
             | "next"
     )
 }
@@ -109,6 +123,7 @@ fn help(cx: &Cx) -> Option<Operation> {
     let (words, _) = after_dashdash(cx.args);
     let limit = match cx.name {
         "npm" | "pnpm" | "yarn" | "bun" => 2,
+        "deno" | "node" => 1,
         _ => usize::MAX,
     };
     let mut operands = 0;

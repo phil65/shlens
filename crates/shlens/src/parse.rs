@@ -3975,7 +3975,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     cmd.inner = Some(Box::new(self.nested(&code, cwd, params)));
                 }
             }
-            "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
+            "python" | "python3" | "node" | "js-exec" | "bun" | "ruby" | "perl" => {
                 let lang = match name.as_str() {
                     "python" | "python3" => "python",
                     "ruby" => "ruby",

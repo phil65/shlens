@@ -123,7 +123,7 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
             };
             match (takes, attached) {
                 // `--ci=false` (cac and yargs read a boolean's value).
-                (Takes::Nothing, Some(v)) if style.camel => match v {
+                (Takes::Nothing, Some(v)) if style.camel || style.bool_word => match v {
                     "true" => flags.push((canonical, None)),
                     "false" => flags.push((format!("--no-{}", &canonical[2..]), None)),
                     _ => return None,

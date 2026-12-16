@@ -608,3 +608,136 @@ fn corepack_commands_and_its_runner() {
     assert_eq!(category("corepack enable"), Some(Category::Write));
     unknown("corepack frobnicate");
 }
+
+// ------------------------------------------------------------------ runtimes
+
+#[test]
+fn deno_has_subcommands() {
+    assert_eq!(
+        phrase("deno run -A main.ts"),
+        "run the JavaScript script main.ts, with all permissions"
+    );
+    assert_eq!(read("deno run -A main.ts"), ["main.ts"]);
+    assert_eq!(
+        phrase("deno run --allow-read --allow-net=example.com main.ts --port 8000"),
+        "run the JavaScript script main.ts with `--port 8000`, allowed to read files and use the network"
+    );
+    assert_eq!(
+        phrase("deno -A main.ts"),
+        "run the JavaScript script main.ts, with all permissions"
+    );
+    assert_eq!(
+        phrase("deno run https://example.com/x.ts"),
+        "fetch and run the script `https://example.com/x.ts`"
+    );
+    assert_eq!(
+        phrase("deno run npm:cowsay hi"),
+        "run the package `npm:cowsay` with `hi`"
+    );
+    assert_eq!(
+        phrase("deno run dev"),
+        "run the task `dev` (or the script of that name)"
+    );
+    assert_eq!(
+        phrase("deno test --allow-read src/"),
+        "run the Deno tests in src/, allowed to read files"
+    );
+    assert_eq!(phrase("deno fmt"), "format the current folder with deno");
+    assert_eq!(category("deno fmt"), Some(Category::Edit));
+    assert_eq!(
+        phrase("deno fmt --check src"),
+        "check the formatting of src with deno"
+    );
+    assert_eq!(
+        phrase("deno lint --fix"),
+        "lint and fix the current folder with deno"
+    );
+    assert_eq!(phrase("deno check main.ts"), "type-check main.ts with deno");
+    assert_eq!(phrase("deno task build"), "run the deno task `build`");
+    assert_eq!(phrase("deno task"), "list the deno tasks");
+    assert_eq!(
+        phrase("deno add -D npm:vitest"),
+        "install `npm:vitest` as a dev dependency"
+    );
+    assert_eq!(
+        phrase("deno compile -A -o build/app main.ts"),
+        "compile main.ts into an executable build/app"
+    );
+    assert_eq!(
+        written("deno compile -A -o build/app main.ts"),
+        ["build/app"]
+    );
+    assert_eq!(written("deno bundle -o dist/x.js main.ts"), ["dist/x.js"]);
+    assert_eq!(
+        phrase("deno eval 'console.log(1)'"),
+        "run JavaScript: `console.log(1)`"
+    );
+    assert_eq!(category("deno publish"), Some(Category::Send));
+    assert_eq!(
+        phrase("deno publish --dry-run"),
+        "check what publishing the package to JSR would do"
+    );
+    assert_eq!(phrase("deno clean"), "delete the Deno cache");
+    assert_eq!(phrase("deno upgrade"), "upgrade deno");
+    assert_eq!(
+        phrase("deno x eslint src"),
+        "lint src with eslint, via deno x"
+    );
+    assert_eq!(phrase("deno --quiet fmt src"), "format src with deno");
+    assert_eq!(phrase("deno run --help"), "show the help of `deno run`");
+    unknown("deno run --frobnicate main.ts");
+    // `run`'s options only before a script.
+    unknown("deno -A fmt");
+}
+
+#[test]
+fn node_modes_and_options() {
+    assert_eq!(phrase("node --test"), "run the tests");
+    assert_eq!(
+        phrase("node --test --watch test/"),
+        "run the tests in test/ in watch mode"
+    );
+    assert_eq!(phrase("node --run build"), "run the package script `build`");
+    assert_eq!(phrase("node -c x.js"), "check the syntax of x.js");
+    assert_eq!(
+        phrase("node --watch x.js"),
+        "run the JavaScript script x.js in watch mode"
+    );
+    assert_eq!(
+        phrase("node --import tsx x.ts"),
+        "run the JavaScript script x.ts, loading `tsx` first"
+    );
+    assert_eq!(read("node --env-file .env x.js"), ["x.js", ".env"]);
+    // A value option of node's: its value is no script.
+    assert_eq!(
+        phrase("node --inspect-port 9229 x.js a"),
+        "run the JavaScript script x.js with `a`"
+    );
+    assert_eq!(
+        phrase("node --max-old-space-size=4096 x.js"),
+        "run the JavaScript script x.js"
+    );
+    // After the script, the words are the script's.
+    assert_eq!(
+        phrase("node x.js --help"),
+        "run the JavaScript script x.js with `--help`"
+    );
+    assert_eq!(phrase("node -v"), "print the node version");
+    unknown("node --frobnicate x.js");
+}
+
+#[test]
+fn bun_runs_files_and_commands() {
+    assert_eq!(
+        phrase("bun --define a=b x.ts"),
+        "run the JavaScript script x.ts"
+    );
+    assert_eq!(
+        phrase("bun --hot server.ts"),
+        "run the JavaScript script server.ts in watch mode"
+    );
+    assert_eq!(
+        phrase("bun test --frobnicate"),
+        "run `bun test --frobnicate`"
+    );
+}

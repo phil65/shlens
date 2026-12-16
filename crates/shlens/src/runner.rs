@@ -78,6 +78,25 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 None,
             ))
         }
+        // `deno x PKG …`, `dx PKG …` (deno 2.9): a package's binary, like `npx`.
+        "deno" | "dx" => {
+            let start = if name == "deno" {
+                (word(args, 0)? == "x").then_some(1)?
+            } else {
+                0
+            };
+            let opts = scan(args, start, &DENO_X)?;
+            // `npm:pkg`, `jsr:@scope/pkg`: no command of that name.
+            if args.get(opts.end)?.text.contains(':') {
+                return None;
+            }
+            Some(finish(args, &opts, &[])?.note(
+                if name == "deno" { "deno x" } else { "dx" },
+                opts.values(&["-p", "--package"]),
+                Vec::new(),
+                None,
+            ))
+        }
         "yarn" => {
             let global = scan(args, 0, &YARN)?;
             match word(args, global.end)? {
@@ -247,6 +266,8 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "pnpm"
             | "yarn"
             | "corepack"
+            | "deno"
+            | "dx"
             | "pipx"
             | "poetry"
             | "pixi"
@@ -1120,6 +1141,87 @@ const YARN: Options = Options {
         "--no-node-version-check",
     ],
     attached: &[],
+};
+
+/// `deno x --help` (deno 2.9.9); `--lock [<VALUE>]` is left out (it may take the next
+/// word or not), as are values only attached to a short option (`-R=/tmp`).
+const DENO_X: Options = Options {
+    value: &[
+        "--package",
+        "-p",
+        "--import-map",
+        "--node-modules-linker",
+        "--config",
+        "-c",
+        "--cert",
+        "--min-dep-age",
+        "--location",
+        "--seed",
+        "--preload",
+        "--require",
+        "--conditions",
+        "--inspect-publish-uid",
+        "--log-level",
+        "-L",
+    ],
+    switch: &[
+        "--yes",
+        "-y",
+        "--no-remote",
+        "--no-npm",
+        "--no-config",
+        "--no-lock",
+        "--cached-only",
+        "--allow-all",
+        "-A",
+        "--no-prompt",
+        "--quiet",
+        "-q",
+        "--unstable",
+        "-r",
+        "-P",
+        "-R",
+        "-W",
+        "-I",
+        "-N",
+        "-E",
+        "-S",
+    ],
+    attached: &[
+        "--ignore-scripts",
+        "--check",
+        "--env-file",
+        "--allow-scripts",
+        "--no-check",
+        "--node-modules-dir",
+        "--vendor",
+        "--reload",
+        "--frozen-lockfile",
+        "--unsafely-ignore-certificate-errors",
+        "--v8-flags",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
+        "--permission-set",
+        "--allow-read",
+        "--allow-write",
+        "--allow-import",
+        "--allow-net",
+        "--allow-env",
+        "--allow-sys",
+        "--allow-run",
+        "--allow-ffi",
+        "--deny-read",
+        "--deny-write",
+        "--deny-net",
+        "--deny-env",
+        "--deny-sys",
+        "--deny-run",
+        "--deny-ffi",
+        "--deny-import",
+        "--ignore-env",
+        "--ignore-read",
+    ],
 };
 
 /// `pipx run --help` (pipx 1.21).

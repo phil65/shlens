@@ -8,10 +8,15 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     Some(match cx.name {
         "curl" | "wget" => fetch(cx)?,
         // One of bun's commands that its handler (`dev`) could not describe.
-        "bun" if super::dev::bun_runs_command(cx.args) => return None,
-        "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
-            run_code(cx)
+        "bun"
+            if super::dev::bun_runs_command(cx.args)
+                || !super::dev::js_runtime_ok("bun", cx.args) =>
+        {
+            return None;
         }
+        // Options node doesn't have, or a script found elsewhere than node finds it.
+        "node" if !super::dev::js_runtime_ok("node", cx.args) => return None,
+        "python" | "python3" | "node" | "js-exec" | "bun" | "ruby" | "perl" => run_code(cx),
         "sh" | "bash" | "zsh" | "dash" => shell(cx),
         "sudo" | "sudoedit" if crate::wrappers::sudoedit(cx.name, cx.args).is_some() => {
             sudoedit(cx)?

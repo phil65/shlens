@@ -204,14 +204,16 @@ fn a_dry_run_of_an_install_installs_nothing() {
     );
 }
 
-/// npm and bun let an option take the `--dry-run` after it as its value.
+/// npm and bun let an option take the `--dry-run` after it as its value: never a dry run
+/// then (shlens leaves such a command unknown: whether the option takes the word is up
+/// to the tool).
 #[test]
 fn a_dry_run_flag_taken_as_a_value_is_no_dry_run() {
     let category = |cmd: &str| {
-        let step = shlens::parse(cmd).steps()[0].clone();
-        step.op
-            .unwrap_or_else(|| panic!("{cmd}: no description"))
-            .category
+        shlens::parse(cmd).steps()[0]
+            .op
+            .as_ref()
+            .map(|o| o.category)
     };
     for cmd in [
         "npm install --prefix --dry-run left-pad",
@@ -220,16 +222,12 @@ fn a_dry_run_flag_taken_as_a_value_is_no_dry_run() {
         "npm install $OPTS --dry-run left-pad",
         "bun add --cwd --dry-run zod",
         "bun install --registry --dry-run",
-    ] {
-        assert_eq!(category(cmd), shlens::Category::Fetch, "{cmd}");
-    }
-    for cmd in [
         "npm publish --tag --dry-run",
         "npm publish --otp --dry-run",
         "bun publish --tag --dry-run",
         "pnpm publish --some-option --dry-run",
     ] {
-        assert_eq!(category(cmd), shlens::Category::Send, "{cmd}");
+        assert_ne!(category(cmd), Some(shlens::Category::Other), "{cmd}");
     }
     // After a switch or an option with its value attached it is a dry run.
     for cmd in [
@@ -240,7 +238,7 @@ fn a_dry_run_flag_taken_as_a_value_is_no_dry_run() {
         "bun add -d --dry-run zod",
         "npm publish --access public --dry-run",
     ] {
-        assert_eq!(category(cmd), shlens::Category::Other, "{cmd}");
+        assert_eq!(category(cmd), Some(shlens::Category::Other), "{cmd}");
     }
 }
 

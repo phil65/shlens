@@ -46,6 +46,14 @@ fn would(o: Operation) -> Operation {
     )
 }
 
+/// Whether a `--dry-run` follows a word only known at runtime: an option there may take
+/// it as its value (`npm install $OPTS --dry-run`, with `OPTS=--prefix`).
+fn dry_run_taken(words: &[Word]) -> bool {
+    words
+        .windows(2)
+        .any(|w| w[0].dynamic && w[1].text.split('=').next() == Some("--dry-run"))
+}
+
 /// The phrase with `suffix` added: where the command works.
 fn at(mut o: Operation, suffix: &str) -> Operation {
     o.phrase.push_str(suffix);
@@ -55,7 +63,7 @@ fn at(mut o: Operation, suffix: &str) -> Operation {
 // ------------------------------------------------------------------ shared
 
 /// `bun run X`: a file (`scripts/x.ts`, `./x.js`) rather than a script name.
-fn looks_like_file(s: &str) -> bool {
+pub(super) fn looks_like_file(s: &str) -> bool {
     s.contains('/')
         || [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
             .iter()
@@ -63,7 +71,7 @@ fn looks_like_file(s: &str) -> bool {
 }
 
 /// "run the package script `build` with `--watch`".
-fn script_op(name: &str, rest: &[Word]) -> Operation {
+pub(super) fn script_op(name: &str, rest: &[Word]) -> Operation {
     let args = match rest.first() {
         Some(w) if w.text == "--" => rest.get(1..).unwrap_or_default(),
         _ => rest,
@@ -76,7 +84,7 @@ fn script_op(name: &str, rest: &[Word]) -> Operation {
 }
 
 /// `install` with no packages: all dependencies.
-fn install(packages: &[&Word]) -> Operation {
+pub(super) fn install(packages: &[&Word]) -> Operation {
     if packages.is_empty() {
         return op(
             Category::Fetch,
@@ -101,7 +109,7 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
     let rest: Vec<&Word> = rest.to_vec();
     let sub = npm_command(&sub.text)?;
     let here = scope(cx, &a, &["--prefix"], &["--workspace"], &["--workspaces"]);
-    let dry = a.on(&["--dry-run"], "--no-dry-run");
+    let dry = a.on(&["--dry-run"], "--no-dry-run") && !dry_run_taken(cx.args);
     let o = match sub {
         "install" => {
             let mut o = install(&rest);
@@ -530,7 +538,7 @@ fn remove(packages: &[&Word], here: &str) -> Option<Operation> {
     ))
 }
 
-fn update(packages: &[&Word]) -> Operation {
+pub(super) fn update(packages: &[&Word]) -> Operation {
     let phrase = if packages.is_empty() {
         "update the dependencies".to_string()
     } else {
@@ -539,7 +547,7 @@ fn update(packages: &[&Word]) -> Operation {
     op(Category::Fetch, &phrase, "update dependencies")
 }
 
-fn outdated(packages: &[&Word]) -> Operation {
+pub(super) fn outdated(packages: &[&Word]) -> Operation {
     let phrase = if packages.is_empty() {
         "list outdated dependencies".to_string()
     } else {
@@ -828,7 +836,7 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
     let here = pnpm_scope(cx, &[&global, &own]);
     let a = Merged(&global, &own);
     let rest = &own.operands;
-    let dry = a.has(&["--dry-run"]);
+    let dry = a.has(&["--dry-run"]) && !dry_run_taken(cx.args);
     let o = match sub {
         "add" => {
             if rest.is_empty() {
@@ -1471,7 +1479,6 @@ fn yarn_other(cx: &Cx, sub: &str, after: &[Word], here: &str) -> Option<Operatio
     if after.iter().any(|w| w.dynamic) {
         return None;
     }
-    let _ = cx;
     let o = match (sub, words.as_slice()) {
         ("test" | "start", _) => script_op(sub, after),
         ("set", ["version", v]) if !v.starts_with('-') => op(
@@ -1487,6 +1494,16 @@ fn yarn_other(cx: &Cx, sub: &str, after: &[Word], here: &str) -> Option<Operatio
             }
             let o = op(Category::Send, "publish the package", "publish");
             if a.has(&["--dry-run"]) { would(o) } else { o }
+        }
+        // yarn 1 (yarn 2+: `yarn npm publish`).
+        ("publish", _) => {
+            let a = jsargs::read(after, YARN_PUBLISH, COMMANDER)?;
+            let what = match a.operands.as_slice() {
+                [] => "the package".to_string(),
+                [one] => cx.show(one),
+                _ => return None,
+            };
+            op(Category::Send, &format!("publish {what}"), "publish")
         }
         ("cache", ["clean"]) => op(Category::Delete, "delete the yarn cache", "clean cache"),
         ("global", ["add", pkgs @ ..])
@@ -1565,8 +1582,19 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
         "x" | "exec" | "feedback" | "completions" | "getcompletes" | "discord" | "help" => {
             return None;
         }
-        // `bun file.ts`: `misc` describes running the file.
-        s if looks_like_file(s) => return None,
+        // `bun file.ts`: `misc` describes running the file (where it finds the file bun
+        // runs), in watch mode here.
+        s if looks_like_file(s) => {
+            let watch = global.has(&["--watch", "--hot"]);
+            if runtime_args_ok("bun", cx.args) && !watch {
+                return None;
+            }
+            let mut o = run_script(cx, word, after);
+            if watch {
+                o.phrase.push_str(" in watch mode");
+            }
+            return Some(o);
+        }
         // `bun build-docs`: a package script (or a file or a package binary of that
         // name, which bun tries next).
         s => {
@@ -1580,7 +1608,7 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
     }
     let here = bun_scope(cx, &[&global, &a]);
     let rest = &a.operands;
-    let dry = a.has(&["--dry-run"]);
+    let dry = a.has(&["--dry-run"]) && !dry_run_taken(cx.args);
     let o = match sub {
         "install" | "i" | "add" | "a" => {
             if matches!(sub, "add" | "a") && rest.is_empty() {
@@ -2280,6 +2308,13 @@ const YARN_FOREACH: &str = "\
      --from= --all|-A --recursive|-R --worktree|-W --verbose|-v --parallel|-p --interlaced|-i \
      --jobs|-j= --topological|-t --topological-dev --include= --exclude= --no-private --since \
      --dry-run|-n";
+
+/// `yarn publish --help` (yarn 1.22).
+const YARN_PUBLISH: &str = concat!(
+    yarn_global!(),
+    " --new-version=* --message=* --no-git-tag-version --no-commit-hooks --access=* --tag=* \
+     --major --minor --patch --premajor --preminor --prepatch --prerelease --preid=*"
+);
 
 /// `yarn npm publish --help` (yarn 4.12).
 const YARN_NPM_PUBLISH: &str = "\
