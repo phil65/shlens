@@ -89,6 +89,8 @@ pub fn deep_shapes() -> Vec<String> {
         nest("{ P=x > f; ", "; }", n),
         nest("( P=x > f\n", " )", n),
         format!("echo {}", nest("$(a; P=x > f; echo ", ")", n)),
+        requote(7, |code| format!("sh -c {code}; P=x > f")),
+        format!("sh -c '{}'", "P=x > f; ".repeat(n)),
         // Substitutions, wherever a word can stand.
         format!("echo {}", nest("$(echo ", ")", n)),
         format!("echo {}", nest("$(a; echo ", ")", n)),

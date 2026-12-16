@@ -1080,7 +1080,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let Some(tree) = parse_tree(&code) else {
             return node;
         };
-        if tree.root_node().has_error() {
+        if has_real_error(tree.root_node(), &code) {
             self.counters.error = true;
         }
         let leaf = if matches!(node, Node::Command(_)) {
@@ -3978,7 +3978,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
         };
-        if tree.root_node().has_error() || !prepared.complete() {
+        if has_real_error(tree.root_node(), &prepared.text) || !prepared.complete() {
             self.counters.error = true;
         }
         let counters = &mut *self.counters;

@@ -124,3 +124,33 @@ fn an_inner_redirect_still_follows_the_inner_cd() {
     assert_eq!(f.read, ["/x/notes.txt"]);
     assert_eq!(f.written, ["/w/out.txt"]);
 }
+
+// ------------------------------------------------ assignments with a redirect only
+
+fn complete(cmd: &str) -> bool {
+    shlens::parse(cmd).complete
+}
+
+#[test]
+fn an_assignment_with_a_redirect_in_nested_code_is_complete() {
+    // bash sets P and creates f.
+    for cmd in [
+        "sh -c 'P=new > f'",
+        "bash -c 'P=new > f; echo $P'",
+        "sh -c 'a && P=new > f'",
+        "sh -c 'a | P=new > f'",
+        "sh -c 'P=new > f\necho done'",
+        "ssh web1 'P=new > f'",
+        "cat <<EOF; P=new > f\nx\nEOF",
+    ] {
+        assert!(complete(cmd), "{cmd}");
+        let flow = shlens::parse(cmd);
+        let steps = flow.steps();
+        assert!(
+            steps.iter().any(|s| s.phrase.starts_with("set P, save to f")),
+            "{cmd}: {:?}",
+            steps.iter().map(|s| &s.phrase).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(files("sh -c 'P=new > f'").written, ["f"]);
+}
