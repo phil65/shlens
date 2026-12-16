@@ -71,7 +71,7 @@ $ ls --color src
   summary: list src
 
 $ cp --backup a.txt b.txt
-① copy a.txt to b.txt
+① copy a.txt to b.txt, keeping backups of replaced files
   summary: copy a.txt
 
 $ diff --unified a.txt b.txt

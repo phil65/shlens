@@ -1,293 +1,648 @@
 //! Finding, listing, creating, moving and packing files.
+//!
+//! The option tables follow `--help` of GNU coreutils 9.7 and uutils coreutils 0.10.0 (the
+//! two `ls`, `cp`, … of Linux), checked against both binaries: both read long options
+//! abbreviated to an unambiguous prefix and options after operands. An option only one of
+//! them has is in a table when the other doesn't give it another meaning (uutils' `cp -g`;
+//! BSD's `ls -T`, a switch there and a value option here, is left out). Options the two
+//! read differently are taken only with an attached value (`--context` of mkdir, cp and
+//! mv, cp's `--no-preserve`: uutils takes the next word as the value, GNU as an operand).
+//! An option not in a table leaves the command unknown, and so do options that run a
+//! program (`split --filter`, `tar --to-command`) or whose effect on files shlens doesn't
+//! describe (`tree -R`, `tar -g`). The other tools name their implementation and version
+//! at their table.
 
-use super::{Cx, OpExt, Stdin, list, op, q, suffix};
+use super::{Args, Cx, EXACT, GNU, OpExt, Stdin, Syntax, list, op, q, sub_word, suffix};
 use crate::ir::{Category, Details, Matching, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    Some(match cx.name {
-        "find" => find(cx),
-        "ls" => ls(cx),
-        "tree" => {
-            let a = cx.parse(&["-L", "-I", "-P", "--filelimit"]);
-            let dir = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
-            let depth = a
-                .value(&["-L"])
-                .map(|d| format!(" ({} levels deep)", d.text))
-                .unwrap_or_default();
+    match cx.name {
+        "find" => Some(find(cx)),
+        "echo" => Some(echo(cx)),
+        "pwd" => Some(
             op(
-                Category::Find,
-                &format!("show the folder tree of {dir}{depth}"),
-                "show tree",
+                Category::Print,
+                "print the current folder",
+                "current folder",
             )
-            .inputs(cx.targets(&a.operands))
-            .outputs(vec![Target::Stdout])
-        }
-        "du" => {
-            let a = cx.parse(&[
-                "-d",
-                "--max-depth",
-                "-B",
-                "--block-size",
-                "-t",
-                "--threshold",
-                "--exclude",
-            ]);
-            let what = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
-            let each = if a.has(&["-s", "--summarize"]) {
-                ""
-            } else {
-                " and everything inside"
-            };
-            op(
-                Category::Find,
-                &format!("measure the size of {what}{each}"),
-                "disk usage",
-            )
-            .inputs(cx.targets(&a.operands))
-            .outputs(vec![Target::Stdout])
-        }
-        "stat" => info(
-            cx,
-            &["-c", "-f", "--format", "--printf"],
-            "show file details of",
-            "file details",
+            .outputs(vec![Target::Stdout]),
         ),
-        "file" => info(cx, &["-m", "-F"], "detect the file type of", "file type"),
-        "readlink" | "realpath" => info(cx, &[], "resolve the path of", "resolve path"),
-        "which" | "type" | "whereis" => {
-            let a = cx.parse(&[]);
-            let names = list(a.operands.iter().map(|w| q(&w.text)).collect());
-            op(
-                Category::Find,
-                &format!("locate the command {names}"),
-                "locate command",
-            )
-            .outputs(vec![Target::Stdout])
-        }
-        "pwd" => op(
-            Category::Print,
-            "print the current folder",
-            "current folder",
-        )
-        .outputs(vec![Target::Stdout]),
-        "basename" | "dirname" => {
-            let a = cx.parse(&["-s", "--suffix"]);
-            let what = cx
-                .files_phrase(&a.operands)
-                .unwrap_or_else(|| "the input".into());
-            let phrase = if cx.name == "basename" {
-                format!("get the file name of {what}")
-            } else {
-                format!("get the parent folder of {what}")
-            };
-            op(
-                Category::Transform,
-                &phrase,
-                if cx.name == "basename" {
-                    "file name"
-                } else {
-                    "parent folder"
-                },
-            )
-            .outputs(vec![Target::Stdout])
-        }
-        "echo" => echo(cx),
-        "printf" => {
-            let a = cx.parse(&["-v"]);
-            let fmt = a
-                .operands
-                .first()
-                .map(|w| w.text.clone())
-                .unwrap_or_default();
-            let values: Vec<String> = a.operands.iter().skip(1).map(|w| w.text.clone()).collect();
-            let phrase = if values.is_empty() {
-                format!("print {}", q(&fmt))
-            } else {
-                format!("print {} formatted as {}", q(&values.join(" ")), q(&fmt))
-            };
-            let outputs = match a.value(&["-v"]) {
-                Some(_) => Vec::new(),
-                None => vec![Target::Stdout],
-            };
-            op(Category::Print, &phrase, "print").outputs(outputs)
-        }
-        "mkdir" => {
-            let a = cx.parse(&["-m", "--mode"]);
-            let dirs = list(a.operands.iter().map(|w| cx.show(w)).collect());
-            let noun = if a.operands.len() > 1 {
-                "folders"
-            } else {
-                "folder"
-            };
-            op(
-                Category::Write,
-                &format!("create {noun} {dirs}"),
-                &format!("create {dirs}"),
-            )
-            .outputs(cx.targets(&a.operands))
-        }
-        "mktemp" => {
-            let a = cx.parse(&["-p", "--tmpdir", "--suffix", "-t"]);
-            let what = if a.has(&["-d", "--directory"]) {
-                "folder"
-            } else {
-                "file"
-            };
-            op(
-                Category::Write,
-                &format!("create a temporary {what}"),
-                &format!("temp {what}"),
-            )
-            .outputs(vec![Target::Stdout])
-        }
-        "touch" => {
-            let a = cx.parse(&["-d", "-t", "-r", "--date", "--reference"]);
-            let files = cx.files_phrase(&a.operands).unwrap_or_default();
-            op(
-                Category::Write,
-                &format!("create {files} or update its timestamp"),
-                &format!("touch {files}"),
-            )
-            .outputs(cx.targets(&a.operands))
-        }
-        "rm" | "unlink" => {
-            let a = cx.parse(&[]);
-            let files = cx.files_phrase(&a.operands).unwrap_or_default();
-            let rec = if a.has(&["-r", "-R", "--recursive"]) {
-                " (with everything inside)"
-            } else {
-                ""
-            };
-            op(
-                Category::Delete,
-                &format!("delete {files}{rec}"),
-                &format!("delete {files}"),
-            )
-            .inputs(Vec::new())
-            .outputs(cx.deleted_targets(&a.operands))
-        }
-        "rmdir" => {
-            let a = cx.parse(&[]);
-            let files = cx.files_phrase(&a.operands).unwrap_or_default();
-            op(
-                Category::Delete,
-                &format!("delete the empty folder {files}"),
-                &format!("delete {files}"),
-            )
-            .outputs(cx.deleted_targets(&a.operands))
-        }
-        "cp" | "mv" | "ln" => copy_move(cx)?,
-        "chmod" | "chown" | "chgrp" => {
-            let a = cx.parse(&["--reference"]);
-            let mut ops = a.operands.clone();
-            let mode = if ops.is_empty() {
-                String::new()
-            } else {
-                ops.remove(0).text.clone()
-            };
-            let files = cx.files_phrase(&ops).unwrap_or_default();
-            let phrase = match cx.name {
-                "chmod" if mode == "+x" || mode == "u+x" || mode == "a+x" => {
-                    format!("make {files} executable")
-                }
-                "chmod" => format!("set permissions of {files} to {}", q(&mode)),
-                _ => format!("change the owner of {files} to {}", q(&mode)),
-            };
-            op(Category::Write, &phrase, "permissions").outputs(cx.targets(&ops))
-        }
-        "tee" => {
-            let a = cx.parse(&[]);
-            let files = cx.files_phrase(&a.operands).unwrap_or_default();
-            let verb = if a.has(&["-a", "--append"]) {
-                "append"
-            } else {
-                "write"
-            };
-            let mut outputs = cx.targets(&a.operands);
-            outputs.push(Target::Stdout);
-            op(
-                Category::Write,
-                &format!("{verb} the input to {files} and pass it on"),
-                &format!("{verb} {files}"),
-            )
-            .inputs(vec![Target::Stdin])
-            .outputs(outputs)
-        }
-        "split" => {
-            let a = cx.parse(&[
-                "-l",
-                "-b",
-                "-n",
-                "-C",
-                "-a",
-                "--lines",
-                "--bytes",
-                "--number",
-                "--additional-suffix",
-            ]);
-            let src = cx
-                .source_phrase(&a.operands.iter().take(1).copied().collect::<Vec<_>>())
-                .unwrap_or_else(|| "the input".into());
-            let by = if let Some(l) = a.value(&["-l", "--lines"]) {
-                format!(" of {} lines", l.text)
-            } else if let Some(b) = a.value(&["-b", "--bytes"]) {
-                format!(" of {}", b.text)
-            } else if let Some(n) = a.value(&["-n", "--number"]) {
-                format!(" ({} parts)", n.text)
-            } else {
-                String::new()
-            };
-            op(
-                Category::Write,
-                &format!("split {src} into pieces{by}"),
-                "split",
-            )
-            .inputs(cx.inputs(&a.operands.iter().take(1).copied().collect::<Vec<_>>()))
-        }
+        "ls" => ls(cx),
+        "tree" => tree(cx),
+        "du" => du(cx),
+        "stat" => info(cx, STAT, "show file details of", "file details"),
+        "file" => file(cx),
+        "readlink" => info(cx, READLINK, "resolve the path of", "resolve path"),
+        "realpath" => info(cx, REALPATH, "resolve the path of", "resolve path"),
+        "which" | "type" | "whereis" => locate(cx),
+        "basename" | "dirname" => base_dir_name(cx),
+        "printf" => printf(cx),
+        "mkdir" => mkdir(cx),
+        "mktemp" => mktemp(cx),
+        "touch" => touch(cx),
+        "rm" | "unlink" => rm(cx),
+        "rmdir" => rmdir(cx),
+        "cp" | "mv" | "ln" => copy_move(cx),
+        "chmod" | "chown" | "chgrp" => chmod(cx),
+        "tee" => tee(cx),
+        "split" => split(cx),
         "tar" => tar(cx),
         "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz" | "zstd" | "unzstd" => compress(cx),
-        "zip" | "unzip" => {
-            let a = cx.parse(&["-d", "-x"]);
-            let files = list(a.operands.iter().map(|w| cx.show(w)).collect());
-            let phrase = if cx.name == "zip" {
-                format!("pack into the zip archive {files}")
-            } else if a.has(&["-l"]) {
-                format!("list the contents of {files}")
-            } else {
-                format!(
-                    "unpack {files}{}",
-                    suffix("into", a.value(&["-d"]).map(|d| d.text.clone()))
-                )
-            };
-            op(Category::Archive, &phrase, cx.name).inputs(cx.targets(&a.operands))
-        }
-        "base64" | "base32" => {
-            let a = cx.parse(&["-w", "--wrap"]);
-            let what = cx
-                .source_phrase(&a.operands)
-                .unwrap_or_else(|| "the input".into());
-            let enc = cx.name.trim_start_matches("base");
-            let phrase = if a.has(&["-d", "--decode", "-D"]) {
-                format!("decode {what} from base{enc}")
-            } else {
-                format!("encode {what} as base{enc}")
-            };
-            op(Category::Archive, &phrase, &format!("base{enc}"))
-                .inputs(cx.inputs(&a.operands))
-                .outputs(vec![Target::Stdout])
-        }
-        _ => return None,
+        "zip" => zip(cx),
+        "unzip" => unzip(cx),
+        "base64" | "base32" => base64(cx),
+        _ => None,
+    }
+}
+
+/// The arguments read with `table`; `Err` with the operation when they ask for the help
+/// or the version.
+fn read<'a>(
+    cx: &'a Cx,
+    table: &'static str,
+    syntax: Syntax,
+) -> Option<Result<Args<'a>, Operation>> {
+    let a = cx.strict(table, syntax)?;
+    Some(match a.special(cx.name) {
+        Some(o) => Err(o),
+        None => Ok(a),
     })
 }
 
-fn info(cx: &Cx, value_flags: &[&str], verb: &str, short: &str) -> Operation {
-    let a = cx.parse(value_flags);
+/// Reads the arguments with `table`, returning the help or version operation when asked.
+macro_rules! args {
+    ($cx:expr, $table:expr, $syntax:expr) => {
+        match read($cx, $table, $syntax)? {
+            Ok(a) => a,
+            Err(o) => return Some(o),
+        }
+    };
+}
+
+/// Whether one of `names` was given without an attached value where implementations
+/// read the next word differently (see the module docs).
+fn detached(a: &Args, names: &[&str]) -> bool {
+    a.flags
+        .iter()
+        .any(|(f, v)| v.is_none() && names.contains(&f.as_str()))
+}
+
+// ------------------------------------------------------------------ listing
+
+/// `ls` of GNU coreutils 9.7 and uutils 0.10.0 (`--long` is uutils'). Left out: `-T`
+/// (the tab size there, a switch in BSD `ls` that leaves the next word an operand).
+const LS: &str = "-a|--all -A|--almost-all --author -b|--escape --block-size= \
+    -B|--ignore-backups -c -C --color=? -d|--directory -D|--dired -f -F|--classify=? \
+    --file-type --format= --full-time -g --group-directories-first -G|--no-group \
+    -h|--human-readable --si -H|--dereference-command-line \
+    --dereference-command-line-symlink-to-dir --hide= --hyperlink=? --indicator-style= \
+    -i|--inode -I|--ignore= -k|--kibibytes -l|--long -L|--dereference -m \
+    -n|--numeric-uid-gid -N|--literal -o -p -q|--hide-control-chars --show-control-chars \
+    -Q|--quote-name --quoting-style= -r|--reverse -R|--recursive -s|--size -S --sort= \
+    --time= --time-style= -t --tabsize= -u -U -v -w|--width= -x -X -Z|--context --zero -1 \
+    --help --version";
+
+fn ls(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, LS, GNU);
+    let what = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
+    let mut notes = Vec::new();
+    if a.has(&["--long", "-g", "-o"]) {
+        notes.push("with details");
+    }
+    if a.has(&["--all", "--almost-all", "-f"]) {
+        notes.push("including hidden files");
+    }
+    if a.has(&["--recursive"]) {
+        notes.push("recursively");
+    }
+    if a.has(&["-t"]) {
+        notes.push("newest first");
+    }
+    if a.has(&["-S"]) {
+        notes.push("largest first");
+    }
+    if a.has(&["--directory"]) {
+        return Some(
+            op(
+                Category::Find,
+                &format!("show the entry for {what}"),
+                "list",
+            )
+            .inputs(cx.targets(&a.operands))
+            .outputs(vec![Target::Stdout]),
+        );
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    Some(
+        op(
+            Category::Find,
+            &format!("list {what}{notes}"),
+            &format!("list {what}"),
+        )
+        .inputs(cx.targets(&a.operands))
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// tree 2.3.1 (`tree --help`; its own reader: exact long names, `--opt=v` or `--opt v`,
+/// clusters, options anywhere). Left out: `-R` (writes a `00Tree.html` into folders),
+/// `--fromfile` / `--fromtabfile` / `--fflinks` (the operands become listings to read),
+/// `--opt-toggle` (options turn each other off).
+const TREE: &str = "-a -d -l -f -x -L= -P= -I= --gitignore --gitfile= --ignore-case \
+    --matchdirs --metafirst --prune --info --infofile= --noreport --charset= --filelimit= \
+    --condense -o= -q -N -Q -p -u -g -s -h --si --du -D --timefmt= -F --inodes --device \
+    --acl --selinux -v -t -c -U -r --dirsfirst --filesfirst --sort= -i -A -S -n -C \
+    --compress= -X -J -H= -T= --nolinks --hintro= --houtro= --hyperlink --scheme= \
+    --authority= --version --help";
+
+fn tree(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, TREE, EXACT);
+    let dir = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
+    let depth = a
+        .value(&["-L"])
+        .map(|d| format!(" ({} levels deep)", d.text))
+        .unwrap_or_default();
+    let mut phrase = format!("show the folder tree of {dir}{depth}");
+    let mut outputs = vec![Target::Stdout];
+    if let Some(f) = a.value(&["-o"]) {
+        phrase = format!("write the folder tree of {dir}{depth} to {}", cx.show(f));
+        outputs = vec![cx.target(f)];
+    }
+    Some(
+        op(Category::Find, &phrase, "show tree")
+            .inputs(cx.targets(&a.operands))
+            .outputs(outputs),
+    )
+}
+
+/// `du` of GNU coreutils 9.7 and uutils 0.10.0 (`-A` and `-v` are uutils').
+const DU: &str = "-0|--null -a|--all -A|--apparent-size -B|--block-size= -b|--bytes \
+    -c|--total -D|--dereference-args -d|--max-depth= --files0-from= -H \
+    -h|--human-readable --inodes -k -L|--dereference -l|--count-links -m \
+    -P|--no-dereference -S|--separate-dirs --si -s|--summarize -t|--threshold= --time=? \
+    --time-style= -X|--exclude-from= --exclude= -x|--one-file-system -v|--verbose --help \
+    --version";
+
+fn du(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, DU, GNU);
+    let (what, mut inputs) = match a.value(&["--files0-from"]) {
+        Some(list) => (listed_phrase(cx, list), vec![listed(cx, list)]),
+        None => (
+            cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here()),
+            cx.targets(&a.operands),
+        ),
+    };
+    if let Some(f) = a.value(&["--exclude-from"]) {
+        inputs.push(cx.target(f));
+    }
+    let each = if a.has(&["--summarize"]) {
+        ""
+    } else {
+        " and everything inside"
+    };
+    Some(
+        op(
+            Category::Find,
+            &format!("measure the size of {what}{each}"),
+            "disk usage",
+        )
+        .inputs(inputs)
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// A file that lists names (`--files0-from=F`; `-` is the standard input).
+/// "the files listed in F" (`-`: the input).
+fn listed_phrase(cx: &Cx, w: &Word) -> String {
+    if w.text == "-" && !w.dynamic {
+        "the files listed in the input".into()
+    } else {
+        format!("the files listed in {}", cx.show(w))
+    }
+}
+
+fn listed(cx: &Cx, w: &Word) -> Target {
+    if w.text == "-" && !w.dynamic {
+        cx.stdin_target()
+    } else {
+        cx.target(w)
+    }
+}
+
+/// `stat` of GNU coreutils 9.7 and uutils 0.10.0.
+const STAT: &str = "-L|--dereference -f|--file-system --cached= -c|--format= --printf= \
+    -t|--terse --help --version";
+
+/// `readlink` of GNU coreutils 9.7 and uutils 0.10.0.
+const READLINK: &str = "-f|--canonicalize -e|--canonicalize-existing \
+    -m|--canonicalize-missing -n|--no-newline -q|--quiet -s|--silent -v|--verbose \
+    -z|--zero --help --version";
+
+/// `realpath` of GNU coreutils 9.7 and uutils 0.10.0 (`-E` is uutils').
+const REALPATH: &str = "-E|--canonicalize -e|--canonicalize-existing \
+    -m|--canonicalize-missing -L|--logical -P|--physical -q|--quiet --relative-to= \
+    --relative-base= -s|--strip|--no-symlinks -z|--zero --help --version";
+
+fn info(cx: &Cx, table: &'static str, verb: &str, short: &str) -> Option<Operation> {
+    let a = args!(cx, table, GNU);
     let what = cx
         .files_phrase(&a.operands)
         .unwrap_or_else(|| "the input".into());
-    op(Category::Find, &format!("{verb} {what}"), short)
-        .inputs(cx.targets(&a.operands))
-        .outputs(vec![Target::Stdout])
+    Some(
+        op(Category::Find, &format!("{verb} {what}"), short)
+            .inputs(cx.targets(&a.operands))
+            .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// file 5.46 (getopt_long). Left out: `-C` (compiles the magic file into `*.mgc`).
+const FILE: &str = "--help -v|--version -m|--magic-file= -z|--uncompress \
+    -Z|--uncompress-noreport -b|--brief -c|--checking-printout -e|--exclude= \
+    --exclude-quiet= -f|--files-from= -F|--separator= -i|--mime --apple --extension \
+    --mime-type --mime-encoding -k|--keep-going -l|--list -L|--dereference \
+    -h|--no-dereference -n|--no-buffer -N|--no-pad -0|--print0 -p|--preserve-date \
+    -P|--parameter= -r|--raw -s|--special-files -S|--no-sandbox -d|--debug";
+
+fn file(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, FILE, GNU);
+    let mut what = cx.files_phrase(&a.operands);
+    let mut inputs = cx.targets(&a.operands);
+    if let Some(list) = a.value(&["--files-from"]) {
+        let listed_phrase = listed_phrase(cx, list);
+        what = Some(match what {
+            Some(w) => format!("{w} and {listed_phrase}"),
+            None => listed_phrase,
+        });
+        inputs.push(listed(cx, list));
+    }
+    let what = what.unwrap_or_else(|| "the input".into());
+    Some(
+        op(
+            Category::Find,
+            &format!("detect the file type of {what}"),
+            "file type",
+        )
+        .inputs(inputs)
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `which` of debianutils (`-a`, `-s`) and of GNU which 2.21 (the long options, from its
+/// documentation); bash's `type` (a builtin: short options before the names); `whereis`
+/// of util-linux 2.42 (left out: `-B`, `-M`, `-S`, which take folders up to `-f`).
+const WHICH: &str = "-a|--all -s --skip-alias --skip-functions --skip-dot --skip-tilde \
+    --show-dot --show-tilde --tty-only -i|--read-alias --read-functions -v|-V|--version \
+    --help";
+const TYPE: &str = "-a -f -p -P -t --help";
+const WHEREIS: &str = "-b -m -s -u -l -g -h|--help -V|--version";
+
+/// A bash builtin: short options only, up to the first word that is none.
+const BUILTIN: Syntax = Syntax {
+    abbreviate: false,
+    permute: false,
+};
+
+fn locate(cx: &Cx) -> Option<Operation> {
+    let a = match cx.name {
+        "which" => args!(cx, WHICH, GNU),
+        "type" => args!(cx, TYPE, BUILTIN),
+        _ => args!(cx, WHEREIS, GNU),
+    };
+    let names = list(a.operands.iter().map(|w| q(&w.text)).collect());
+    Some(
+        op(
+            Category::Find,
+            &format!("locate the command {names}"),
+            "locate command",
+        )
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `basename` / `dirname` of GNU coreutils 9.7 and uutils 0.10.0.
+const BASENAME: &str = "-a|--multiple -s|--suffix= -z|--zero --help --version";
+const DIRNAME: &str = "-z|--zero --help --version";
+
+fn base_dir_name(cx: &Cx) -> Option<Operation> {
+    let basename = cx.name == "basename";
+    let a = args!(cx, if basename { BASENAME } else { DIRNAME }, GNU);
+    // `basename NAME [SUFFIX]`: without `-a` / `-s` the second operand is a suffix.
+    let names: &[&Word] = if basename && !a.has(&["--multiple", "--suffix"]) {
+        &a.operands[..a.operands.len().min(1)]
+    } else {
+        &a.operands
+    };
+    let what = cx.files_phrase(names).unwrap_or_else(|| "the input".into());
+    let (phrase, short) = if basename {
+        (format!("get the file name of {what}"), "file name")
+    } else {
+        (format!("get the parent folder of {what}"), "parent folder")
+    };
+    Some(op(Category::Transform, &phrase, short).outputs(vec![Target::Stdout]))
+}
+
+/// bash's `printf` builtin (`-v VAR`); coreutils' `printf` takes no options but `--help`
+/// and `--version`.
+const PRINTF: &str = "-v= --help";
+
+fn printf(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, PRINTF, BUILTIN);
+    let fmt = a
+        .operands
+        .first()
+        .map(|w| w.text.clone())
+        .unwrap_or_default();
+    let values: Vec<String> = a.operands.iter().skip(1).map(|w| w.text.clone()).collect();
+    let phrase = if values.is_empty() {
+        format!("print {}", q(&fmt))
+    } else {
+        format!("print {} formatted as {}", q(&values.join(" ")), q(&fmt))
+    };
+    let outputs = match a.value(&["-v"]) {
+        Some(_) => Vec::new(),
+        None => vec![Target::Stdout],
+    };
+    Some(op(Category::Print, &phrase, "print").outputs(outputs))
+}
+
+// ------------------------------------------------------------------ creating and deleting
+
+/// `mkdir` of GNU coreutils 9.7 and uutils 0.10.0.
+const MKDIR: &str = "-m|--mode= -p|--parents -v|--verbose -Z --context=? --help --version";
+
+fn mkdir(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, MKDIR, GNU);
+    if detached(&a, &["--context"]) {
+        return None;
+    }
+    let dirs = list(a.operands.iter().map(|w| cx.show(w)).collect());
+    let noun = if a.operands.len() > 1 {
+        "folders"
+    } else {
+        "folder"
+    };
+    Some(
+        op(
+            Category::Write,
+            &format!("create {noun} {dirs}"),
+            &format!("create {dirs}"),
+        )
+        .outputs(cx.targets(&a.operands)),
+    )
+}
+
+/// `mktemp` of GNU coreutils 9.7 and uutils 0.10.0 (`-p DIR`, but `--tmpdir[=DIR]`).
+const MKTEMP: &str = "-d|--directory -u|--dry-run -q|--quiet --suffix= -p= --tmpdir=? -t \
+    --help --version";
+
+fn mktemp(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, MKTEMP, GNU);
+    let what = if a.has(&["--directory"]) {
+        "folder"
+    } else {
+        "file"
+    };
+    Some(
+        op(
+            Category::Write,
+            &format!("create a temporary {what}"),
+            &format!("temp {what}"),
+        )
+        .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// `touch` of GNU coreutils 9.7 and uutils 0.10.0.
+const TOUCH: &str = "-a -c|--no-create -d|--date= -f -h|--no-dereference -m \
+    -r|--reference= -t= --time= --help --version";
+
+fn touch(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, TOUCH, GNU);
+    let files = cx.files_phrase(&a.operands).unwrap_or_default();
+    let inputs = a
+        .value(&["--reference"])
+        .map(|r| vec![cx.target(r)])
+        .unwrap_or_default();
+    Some(
+        op(
+            Category::Write,
+            &format!("create {files} or update its timestamp"),
+            &format!("touch {files}"),
+        )
+        .inputs(inputs)
+        .outputs(cx.targets(&a.operands)),
+    )
+}
+
+/// `rm` / `unlink` of GNU coreutils 9.7 and uutils 0.10.0 (`-g` is uutils').
+const RM: &str = "-f|--force -i -I --interactive=? --one-file-system --no-preserve-root \
+    --preserve-root=? -r|-R|--recursive -d|--dir -v|--verbose -g|--progress --help --version";
+const UNLINK: &str = "--help --version";
+
+fn rm(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, if cx.name == "rm" { RM } else { UNLINK }, GNU);
+    let files = cx.files_phrase(&a.operands).unwrap_or_default();
+    let rec = if a.has(&["--recursive"]) {
+        " (with everything inside)"
+    } else {
+        ""
+    };
+    Some(
+        op(
+            Category::Delete,
+            &format!("delete {files}{rec}"),
+            &format!("delete {files}"),
+        )
+        .inputs(Vec::new())
+        .outputs(cx.deleted_targets(&a.operands)),
+    )
+}
+
+/// `rmdir` of GNU coreutils 9.7 and uutils 0.10.0.
+const RMDIR: &str = "--ignore-fail-on-non-empty -p|--parents -v|--verbose --help --version";
+
+fn rmdir(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, RMDIR, GNU);
+    let files = cx.files_phrase(&a.operands).unwrap_or_default();
+    let mut outputs = cx.deleted_targets(&a.operands);
+    let mut phrase = format!("delete the empty folder {files}");
+    // `-p a/b/c` also deletes `a/b` and `a` when they are left empty.
+    if a.has(&["--parents"]) {
+        phrase.push_str(" and its empty parents");
+        for w in &a.operands {
+            if w.glob || w.dynamic {
+                continue;
+            }
+            let mut p = w.text.trim_end_matches('/');
+            while let Some((parent, _)) = p.rsplit_once('/') {
+                let parent = parent.trim_end_matches('/');
+                if parent.is_empty() || parent == "." {
+                    break;
+                }
+                outputs.push(cx.target(&sub_word(w, parent)));
+                p = parent;
+            }
+        }
+    }
+    Some(op(Category::Delete, &phrase, &format!("delete {files}")).outputs(outputs))
+}
+
+/// `chmod` / `chown` / `chgrp` of GNU coreutils 9.7 and uutils 0.10.0.
+const CHMOD: &str = "-c|--changes -f|--silent|--quiet -v|--verbose --dereference \
+    -h|--no-dereference --no-preserve-root --preserve-root --reference= -R|--recursive -H \
+    -L -P --help --version";
+const CHOWN: &str = "-c|--changes -f|--silent|--quiet -v|--verbose --dereference \
+    -h|--no-dereference --from= --no-preserve-root --preserve-root --reference= \
+    -R|--recursive -H -L -P --help --version";
+
+/// A symbolic mode that starts with a dash (`chmod -x f`, `chmod -w,o+r f`): both
+/// implementations take it as the mode, not as options.
+fn dash_mode(t: &str) -> bool {
+    t.strip_prefix('-').is_some_and(|m| {
+        !m.is_empty()
+            && !m.starts_with('-')
+            && m.chars().all(|c| "rwxXstugoa+-=,01234567".contains(c))
+    })
+}
+
+fn chmod(cx: &Cx) -> Option<Operation> {
+    // The first word that is a mode with a dash is the mode; the options are read from
+    // the others.
+    let mode_at = (cx.name == "chmod")
+        .then(|| {
+            cx.args
+                .iter()
+                .position(|w| !w.dynamic && dash_mode(&w.text))
+        })
+        .flatten();
+    let words: Vec<Word> = cx
+        .args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != mode_at)
+        .map(|(_, w)| w.clone())
+        .collect();
+    let table = if cx.name == "chmod" { CHMOD } else { CHOWN };
+    let a = cx.strict_words(&words, table, GNU)?;
+    if let Some(o) = a.special(cx.name) {
+        return Some(o);
+    }
+    let mut files = a.operands.clone();
+    let reference = a.value(&["--reference"]);
+    let mode = match (mode_at, reference) {
+        (Some(i), None) => Some(cx.args[i].text.clone()),
+        (Some(_), Some(_)) => return None,
+        (None, Some(_)) => None,
+        (None, None) if files.is_empty() => return None,
+        (None, None) => Some(files.remove(0).text.clone()),
+    };
+    let names = cx.files_phrase(&files).unwrap_or_default();
+    let rec = if a.has(&["--recursive"]) {
+        " (with everything inside)"
+    } else {
+        ""
+    };
+    let phrase = match (cx.name, mode.as_deref(), reference) {
+        (_, _, Some(r)) if cx.name == "chmod" => {
+            format!("copy the permissions of {} to {names}{rec}", cx.show(r))
+        }
+        (_, _, Some(r)) => format!("copy the owner of {} to {names}{rec}", cx.show(r)),
+        ("chmod", Some("+x" | "u+x" | "a+x"), None) => format!("make {names} executable{rec}"),
+        ("chmod", Some(m), None) => format!("set permissions of {names} to {}{rec}", q(m)),
+        (_, Some(m), None) => format!("change the owner of {names} to {}{rec}", q(m)),
+        (_, None, None) => return None,
+    };
+    let inputs = reference.map(|r| vec![cx.target(r)]).unwrap_or_default();
+    Some(
+        op(Category::Write, &phrase, "permissions")
+            .inputs(inputs)
+            .outputs(cx.targets(&files)),
+    )
+}
+
+/// `tee` of GNU coreutils 9.7 and uutils 0.10.0.
+const TEE: &str = "-a|--append -i|--ignore-interrupts -p --output-error=? --help --version";
+
+fn tee(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, TEE, GNU);
+    let files = cx.files_phrase(&a.operands).unwrap_or_default();
+    let verb = if a.has(&["--append"]) {
+        "append"
+    } else {
+        "write"
+    };
+    let mut outputs = cx.targets(&a.operands);
+    outputs.push(Target::Stdout);
+    Some(
+        op(
+            Category::Write,
+            &format!("{verb} the input to {files} and pass it on"),
+            &format!("{verb} {files}"),
+        )
+        .inputs(vec![Target::Stdin])
+        .outputs(outputs),
+    )
+}
+
+/// `split` of GNU coreutils 9.7 and uutils 0.10.0. Left out: `--filter` (runs a command
+/// for each piece).
+const SPLIT: &str = "-a|--suffix-length= --additional-suffix= -b|--bytes= \
+    -C|--line-bytes= -d --numeric-suffixes=? -x --hex-suffixes=? -e|--elide-empty-files \
+    -l|--lines= -n|--number= -t|--separator= -u|--unbuffered --verbose --help --version";
+
+fn split(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, SPLIT, GNU);
+    // `split [FILE [PREFIX]]`
+    if a.operands.len() > 2 {
+        return None;
+    }
+    let mut input: Vec<&Word> = a.operands.iter().take(1).copied().collect();
+    super::dash_files(&mut input, 0);
+    let src = cx
+        .source_phrase(&input)
+        .unwrap_or_else(|| "the input".into());
+    let by = if let Some(l) = a.value(&["--lines"]) {
+        format!(" of {} lines", l.text)
+    } else if let Some(b) = a.value(&["--bytes"]) {
+        format!(" of {}", b.text)
+    } else if let Some(n) = a.value(&["--number"]) {
+        format!(" ({} parts)", n.text)
+    } else {
+        String::new()
+    };
+    Some(
+        op(
+            Category::Write,
+            &format!("split {src} into pieces{by}"),
+            "split",
+        )
+        .inputs(cx.inputs(&input)),
+    )
+}
+
+fn base64(cx: &Cx) -> Option<Operation> {
+    /// `base64` / `base32` of GNU coreutils 9.7 and uutils 0.10.0 (`-D` is uutils' and
+    /// BSD's decode).
+    const BASE64: &str = "-d|-D|--decode -i|--ignore-garbage -w|--wrap= --help --version";
+    let a = args!(cx, BASE64, GNU);
+    let what = cx
+        .source_phrase(&a.operands)
+        .unwrap_or_else(|| "the input".into());
+    let enc = cx.name.trim_start_matches("base");
+    let phrase = if a.has(&["--decode"]) {
+        format!("decode {what} from base{enc}")
+    } else {
+        format!("encode {what} as base{enc}")
+    };
+    Some(
+        op(Category::Archive, &phrase, &format!("base{enc}"))
+            .inputs(cx.inputs(&a.operands))
+            .outputs(vec![Target::Stdout]),
+    )
 }
 
 fn echo(cx: &Cx) -> Operation {
@@ -306,56 +661,6 @@ fn echo(cx: &Cx) -> Operation {
         format!("print {}", q(&text))
     };
     op(Category::Print, &phrase, "print").outputs(vec![Target::Stdout])
-}
-
-fn ls(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-I",
-        "--ignore",
-        "--sort",
-        "--format",
-        "-w",
-        "--width",
-        "--time-style",
-    ]);
-    let what = cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here());
-    let mut notes = Vec::new();
-    if a.has(&["-l", "-g", "-o"]) {
-        notes.push("with details");
-    }
-    if a.has(&["-a", "-A", "--all", "--almost-all"]) {
-        notes.push("including hidden files");
-    }
-    if a.has(&["-R", "--recursive"]) {
-        notes.push("recursively");
-    }
-    if a.has(&["-t"]) {
-        notes.push("newest first");
-    }
-    if a.has(&["-S"]) {
-        notes.push("largest first");
-    }
-    if a.has(&["-d", "--directory"]) {
-        return op(
-            Category::Find,
-            &format!("show the entry for {what}"),
-            "list",
-        )
-        .inputs(cx.targets(&a.operands))
-        .outputs(vec![Target::Stdout]);
-    }
-    let notes = if notes.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", notes.join(", "))
-    };
-    op(
-        Category::Find,
-        &format!("list {what}{notes}"),
-        &format!("list {what}"),
-    )
-    .inputs(cx.targets(&a.operands))
-    .outputs(vec![Target::Stdout])
 }
 
 /// A parsed `find` command line.
@@ -656,84 +961,154 @@ fn find_time(flag: &str, v: &str) -> String {
     }
 }
 
+// ------------------------------------------------------------------ copying and moving
+
+/// `cp` of GNU coreutils 9.7 and uutils 0.10.0 (`-g` and `--preserve-default-attributes`
+/// are uutils').
+const CP: &str = "-a|--archive --attributes-only --backup=? -b --copy-contents -d --debug \
+    -f|--force -i|--interactive -H -l|--link -L|--dereference -n|--no-clobber \
+    -P|--no-dereference -p|--preserve-default-attributes --preserve=? --no-preserve=? \
+    --parents -R|-r|--recursive --reflink=? --remove-destination --sparse= \
+    --strip-trailing-slashes -s|--symbolic-link -S|--suffix= -t|--target-directory= \
+    -T|--no-target-directory --update=? -u -v|--verbose --keep-directory-symlink \
+    -x|--one-file-system -Z --context=? -g|--progress --help --version";
+
+/// `mv` of GNU coreutils 9.7 and uutils 0.10.0 (`-g` is uutils'; GNU's `--context` takes
+/// no value).
+const MV: &str = "--backup=? -b --debug --exchange -f|--force -i|--interactive \
+    -n|--no-clobber --no-copy --strip-trailing-slashes -S|--suffix= -t|--target-directory= \
+    -T|--no-target-directory --update=? -u -v|--verbose -Z --context=? -g|--progress --help \
+    --version";
+
+/// `ln` of GNU coreutils 9.7 and uutils 0.10.0 (`-d` / `-F` are GNU's).
+const LN: &str = "--backup=? -b -d|-F|--directory -f|--force -i|--interactive \
+    -L|--logical -n|--no-dereference -P|--physical -r|--relative -s|--symbolic \
+    -S|--suffix= -t|--target-directory= -T|--no-target-directory -v|--verbose --help \
+    --version";
+
 fn copy_move(cx: &Cx) -> Option<Operation> {
-    let a = cx.parse(&["-t", "--target-directory", "-S", "--suffix"]);
-    let target_dir = a.value(&["-t", "--target-directory"]);
+    let table = match cx.name {
+        "cp" => CP,
+        "mv" => MV,
+        _ => LN,
+    };
+    let a = args!(cx, table, GNU);
+    if cx.name == "cp" && detached(&a, &["--no-preserve"]) {
+        return None;
+    }
+    let target_dir = a.value(&["--target-directory"]);
+    if target_dir.is_some() && a.has(&["--no-target-directory"]) {
+        return None;
+    }
     // Without `-t` the last word is the destination: one the shell may make several
     // (`mv file.{txt,bak}`, `cp a *.bak`) moves it among the sources.
     if target_dir.is_none() && a.operands.last().is_some_and(|w| super::may_split(w)) {
         return None;
     }
-    // A value the shell makes several (`-t {d1,d2}`, `-S {.bak,x}`): the other words
-    // become operands.
-    let values = a.values(&["-t", "--target-directory", "-S", "--suffix"]);
-    if values.iter().any(|w| super::may_split(w)) {
-        return None;
-    }
     let (sources, dest): (Vec<&Word>, Option<&Word>) = match target_dir {
         Some(t) => (a.operands.clone(), Some(t)),
         None if a.operands.len() >= 2 => {
-            let (last, rest) = a.operands.split_last().unwrap();
+            let (last, rest) = a.operands.split_last()?;
             (rest.to_vec(), Some(*last))
         }
         None => (a.operands.clone(), None),
     };
+    // `-b`, `-S SUFFIX` or `--backup` (but `--backup=none`/`off`): a destination that is
+    // replaced is kept as a backup next to it.
+    let backup = a.has(&["-b", "--suffix"])
+        || a.flags.iter().any(|(f, v)| {
+            f == "--backup"
+                && v.as_ref()
+                    .is_none_or(|v| v.dynamic || !matches!(v.text.as_str(), "none" | "off"))
+        });
+    let backup = if backup {
+        ", keeping backups of replaced files"
+    } else {
+        ""
+    };
     let src = cx.files_phrase(&sources).unwrap_or_default();
     let dst = dest.map(|d| cx.show(d)).unwrap_or_else(|| cx.here());
-    let (category, phrase, short) = match cx.name {
-        "cp" => {
-            let rec = if a.has(&["-r", "-R", "-a", "--recursive", "--archive"]) {
-                " (with everything inside)"
-            } else {
-                ""
-            };
-            (
-                Category::Write,
-                format!("copy {src} to {dst}{rec}"),
-                format!("copy {src}"),
-            )
-        }
-        "mv" => {
-            let same_dir = sources.len() == 1
-                && dest.is_some_and(|d| {
-                    parent(&d.text) == parent(&sources[0].text) && !d.text.ends_with('/')
-                });
-            if same_dir {
-                (
-                    Category::Move,
-                    format!("rename {src} to {dst}"),
-                    format!("rename {src}"),
-                )
-            } else {
-                (
-                    Category::Move,
-                    format!("move {src} to {dst}"),
-                    format!("move {src}"),
-                )
-            }
-        }
-        _ => {
-            let kind = if a.has(&["-s", "--symbolic"]) {
-                "symlink"
-            } else {
-                "hard link"
-            };
-            (
-                Category::Write,
-                format!("create a {kind} {dst} pointing to {src}"),
-                format!("link {dst}"),
-            )
-        }
-    };
     let inputs = if sources.is_empty() && cx.io.args_from_stdin {
         vec![Target::Stdin]
     } else {
         cx.targets(&sources)
     };
     let mut outputs: Vec<Target> = dest.map(|d| vec![cx.target(d)]).unwrap_or_default();
-    if cx.name == "mv" {
-        outputs.extend(inputs.iter().cloned());
-    }
+    let (category, phrase, short, inputs) = match cx.name {
+        "cp" => {
+            let rec = if a.has(&["--recursive", "--archive"]) {
+                " (with everything inside)"
+            } else {
+                ""
+            };
+            let (verb, short) = if a.has(&["--symbolic-link"]) {
+                ("create symlinks to", "link")
+            } else if a.has(&["--link"]) {
+                ("create hard links to", "link")
+            } else {
+                ("copy", "copy")
+            };
+            let into = if verb == "copy" { "to" } else { "in" };
+            (
+                Category::Write,
+                format!("{verb} {src} {into} {dst}{rec}{backup}"),
+                format!("{short} {src}"),
+                inputs,
+            )
+        }
+        "mv" if a.has(&["--exchange"]) => {
+            // `mv --exchange a b` swaps the two.
+            let [x, y] = a.operands.as_slice() else {
+                return None;
+            };
+            if target_dir.is_some() {
+                return None;
+            }
+            outputs = cx.targets(&[x, y]);
+            (
+                Category::Write,
+                format!("swap {} and {}", cx.show(x), cx.show(y)),
+                format!("swap {}", cx.show(x)),
+                cx.targets(&[x, y]),
+            )
+        }
+        "mv" => {
+            let same_dir = target_dir.is_none()
+                && sources.len() == 1
+                && dest.is_some_and(|d| {
+                    parent(&d.text) == parent(&sources[0].text) && !d.text.ends_with('/')
+                });
+            outputs.extend(inputs.iter().cloned());
+            let verb = if same_dir { "rename" } else { "move" };
+            (
+                Category::Move,
+                format!("{verb} {src} to {dst}{backup}"),
+                format!("{verb} {src}"),
+                inputs,
+            )
+        }
+        _ => {
+            let symbolic = a.has(&["--symbolic"]);
+            let kind = if symbolic { "symlink" } else { "hard link" };
+            // The text of a symlink is read from the link's folder, not from here: shlens
+            // names what it points to only when that is the same (`-r`, an absolute path).
+            let inputs = if symbolic && !a.has(&["--relative"]) {
+                sources
+                    .iter()
+                    .filter(|w| w.text.starts_with('/'))
+                    .map(|w| cx.target(w))
+                    .collect()
+            } else {
+                inputs
+            };
+            let phrase = if target_dir.is_some() || dest.is_none() {
+                format!("create a {kind} in {dst} pointing to {src}{backup}")
+            } else {
+                format!("create a {kind} {dst} pointing to {src}{backup}")
+            };
+            (Category::Write, phrase, format!("link {dst}"), inputs)
+        }
+    };
     Some(
         op(category, &phrase, &short)
             .inputs(inputs)
@@ -747,33 +1122,136 @@ fn parent(p: &str) -> &str {
         .map_or("", |(d, _)| d)
 }
 
-fn tar(cx: &Cx) -> Operation {
-    // Old style: `tar czf x.tar.gz dir` (first word without a dash is a flag cluster).
-    let mut words: Vec<Word> = cx.args.to_vec();
-    if let Some(first) = words.first_mut()
-        && !first.text.starts_with('-')
-        && first.text.chars().all(|c| "cxtrufvzjJapkhwO".contains(c))
-    {
-        first.text = format!("-{}", first.text);
+// ------------------------------------------------------------------ archives
+
+/// GNU tar 1.35 (`tar --help`, getopt_long), without what bsdtar 3.8 reads otherwise: `-s`
+/// (a switch here, bsdtar's substitution takes a value), `-H` and `-L` (value options
+/// here, switches there), `-n` (`--seek` here, `--no-recursion` there), `-W`. Left out:
+/// the options that run programs (`--to-command`, `-I` / `--use-compress-program`,
+/// `--rsh-command`, `--rmt-command`, `-F` / `--info-script`, `--checkpoint-action`) and
+/// those that write files besides the archive (`-g` / `--listed-incremental`,
+/// `--index-file`, `--volno-file`).
+const TAR: &str = "-A|--catenate|--concatenate -c|--create --delete -d|--diff|--compare \
+    -r|--append --test-label -t|--list -u|--update -x|--extract|--get --show-defaults \
+    --check-device -G|--incremental --hole-detection= --ignore-failed-read --level= \
+    --no-check-device --no-seek --seek --occurrence=? --sparse-version= -S|--sparse \
+    --add-file= -C|--directory= --exclude= --exclude-backups --exclude-caches \
+    --exclude-caches-all --exclude-caches-under --exclude-ignore= \
+    --exclude-ignore-recursive= --exclude-tag= --exclude-tag-all= --exclude-tag-under= \
+    --exclude-vcs --exclude-vcs-ignores --no-null --no-recursion --no-unquote \
+    --no-verbatim-files-from --null --recursion -T|--files-from= --unquote \
+    --verbatim-files-from -X|--exclude-from= --anchored --ignore-case --no-anchored \
+    --no-ignore-case --no-wildcards --no-wildcards-match-slash --wildcards \
+    --wildcards-match-slash --keep-directory-symlink --keep-newer-files \
+    -k|--keep-old-files --no-overwrite-dir --one-top-level=? --overwrite --overwrite-dir \
+    --recursive-unlink --remove-files --skip-old-files -U|--unlink-first \
+    --ignore-command-error --no-ignore-command-error -O|--to-stdout --atime-preserve=? \
+    --clamp-mtime --delay-directory-restore --group= --group-map= --mode= --mtime= \
+    -m|--touch --no-delay-directory-restore --no-same-owner --no-same-permissions \
+    --numeric-owner --owner= --owner-map= -p|--preserve-permissions|--same-permissions \
+    --same-owner --sort= --preserve-order|--same-order --acls --no-acls --no-selinux \
+    --no-xattrs --selinux --xattrs --xattrs-exclude= --xattrs-include= --force-local \
+    -f|--file= --tape-length= -M|--multi-volume -b|--blocking-factor= \
+    -B|--read-full-records -i|--ignore-zeros --record-size= --format= \
+    --old-archive|--portability --pax-option= --posix -V|--label= -a|--auto-compress \
+    -j|--bzip2 -J|--xz --lzip --lzma --lzop --no-auto-compress --zstd \
+    -z|--gzip|--gunzip|--ungzip -Z|--compress|--uncompress --backup=? --hard-dereference \
+    -h|--dereference -K|--starting-file= --newer-mtime= -N|--newer|--after-date= \
+    --one-file-system -P|--absolute-names --suffix= --strip-components= \
+    --transform|--xform= --checkpoint=? --full-time --no-quote-chars= --quote-chars= \
+    --quoting-style= -l|--check-links -R|--block-number --show-omitted-dirs \
+    --show-snapshot-field-ranges --show-transformed-names|--show-stored-names --totals=? \
+    --utc -v|--verbose --warning= -w|--interactive|--confirmation -o --verify --restrict \
+    -?|--help --usage --version";
+
+/// The words of a tar command with old-style options (`tar czf a.tgz dir`: the first word
+/// is a cluster of letters, the values follow in order) written as options. `None` for a
+/// letter tar doesn't know.
+fn tar_words(args: &[Word]) -> Option<Vec<Word>> {
+    let Some(first) = args.first() else {
+        return Some(Vec::new());
+    };
+    if first.text.starts_with('-') || first.dynamic {
+        return Some(args.to_vec());
     }
-    let a = super::Args::parse(
-        &words,
-        &[
-            "-f",
-            "-C",
-            "--file",
-            "--directory",
-            "-T",
-            "-X",
-            "--exclude",
-            "--files-from",
-            "--exclude-from",
-        ],
-    );
+    let mut words = Vec::new();
+    let mut rest = args[1..].iter();
+    for c in first.text.chars() {
+        let name = format!("-{c}");
+        let o = super::modern::lookup(TAR, &name)?;
+        words.push(sub_word(first, &name));
+        if o.takes == super::modern::Takes::Value {
+            words.push(rest.next()?.clone());
+        }
+    }
+    words.extend(rest.cloned());
+    Some(words)
+}
+
+fn tar(cx: &Cx) -> Option<Operation> {
+    // Options from the environment shlens can't see.
+    if super::modern::env_set(cx, &["TAR_OPTIONS"]) {
+        return None;
+    }
+    let words = tar_words(cx.args)?;
+    // `tar xzf *.tgz`: an archive the shell may make several words is read as one when
+    // tar only reads it (the other matches would name entries to unpack or list: it
+    // does less than the phrase says, never more).
+    let unglobbed: Vec<Word> = words
+        .iter()
+        .map(|w| Word {
+            glob: false,
+            ..w.clone()
+        })
+        .collect();
+    let (a, globbed) = match cx.strict_words(&words, TAR, GNU) {
+        Some(a) => (a, None),
+        None => {
+            let a = cx.strict_words(&unglobbed, TAR, GNU)?;
+            let glob_at = |w: &Word| words.iter().any(|o| o.span == w.span && o.glob);
+            // Only the archive may be such a word among the values.
+            let archive = a.value(&["--file"]).filter(|w| glob_at(w))?.clone();
+            let others = a
+                .flags
+                .iter()
+                .filter_map(|(f, v)| v.as_ref().map(|v| (f, v)))
+                .any(|(f, v)| f != "--file" && glob_at(v));
+            if others || !a.has(&["--extract", "--list", "--diff", "--test-label"]) {
+                return None;
+            }
+            (a, Some(archive))
+        }
+    };
+    if let Some(o) = a.special(cx.name) {
+        return Some(o);
+    }
+    if a.has(&["--usage", "--show-defaults"]) {
+        return Some(super::system::help_op(cx.name));
+    }
+    const MODES: &[&str] = &[
+        "--catenate",
+        "--create",
+        "--delete",
+        "--diff",
+        "--append",
+        "--test-label",
+        "--list",
+        "--update",
+        "--extract",
+    ];
+    let modes: Vec<&str> = MODES.iter().copied().filter(|m| a.has(&[m])).collect();
+    let [mode] = modes.as_slice() else {
+        return None;
+    };
+    // Several archives (`-M -f a -f b`) are not described.
+    let files = a.values(&["--file"]);
+    if files.windows(2).any(|w| w[0].text != w[1].text) {
+        return None;
+    }
     // Without `-f`, or with `-f -`, the archive is stdin or stdout (GNU tar 1.35
     // `--show-defaults`: `-f-`).
     let file = a
-        .value(&["-f", "--file"])
+        .value(&["--file"])
         .filter(|w| !(w.text == "-" && !w.dynamic));
     let archive = match file {
         Some(w) => w.text.clone(),
@@ -784,118 +1262,477 @@ fn tar(cx: &Cx) -> Operation {
             Stdin::Terminal => "stdin".into(),
         },
     };
-    let dir = a.value(&["-C", "--directory"]).map(|w| w.text.clone());
-    let files = list(a.operands.iter().map(|w| cx.show(w)).collect());
-    let archive_target = file.map(|w| cx.target(w));
-    // The archive read from stdin.
+    let archive_target = file.map(|w| match &globbed {
+        Some(g) if g.span == w.span => cx.target(&Word {
+            glob: true,
+            ..w.clone()
+        }),
+        _ => cx.target(w),
+    });
     let archive_input = || match &archive_target {
         Some(t) => vec![t.clone()],
         None => vec![cx.stdin_target()],
     };
-    let (phrase, short, inputs, outputs) = if a.has(&["-c", "--create"]) {
-        let ins = a.operands.iter().map(|w| cx.target(w)).collect();
-        match archive_target {
-            Some(t) => (
-                format!("pack {files} into {archive}"),
-                format!("pack {archive}"),
-                ins,
-                vec![t],
-            ),
-            None => (
-                format!("pack {files} to stdout"),
-                "pack to stdout".into(),
-                ins,
-                vec![Target::Stdout],
-            ),
+    // `-C DIR` applies to the names after it (and to those of `-T`), each one relative
+    // to the one before; the archive is opened where tar starts.
+    let dirs: Vec<&Word> = a.values(&["--directory"]);
+    let dir_before = |w: &Word| -> Option<Word> {
+        let mut d: Option<Word> = None;
+        for v in dirs.iter().filter(|v| v.span.start < w.span.start) {
+            d = Some(match d {
+                Some(prev) if !v.text.starts_with('/') => {
+                    let mut joined = sub_word(v, &format!("{}/{}", prev.text, v.text));
+                    joined.dynamic |= prev.dynamic;
+                    joined
+                }
+                _ => (*v).clone(),
+            });
         }
-    } else if a.has(&["-x", "--extract", "--get"]) {
-        let into = dir
-            .as_deref()
-            .map(|d| format!(" into {d}"))
-            .unwrap_or_default();
-        let only = if files.is_empty() {
-            String::new()
+        d
+    };
+    let on_disk = |w: &Word| -> Target {
+        match dir_before(w) {
+            Some(d) => {
+                let base = crate::path::join(cx.cwd(), &d.text);
+                Target::Path {
+                    path: w.text.clone(),
+                    resolved: crate::path::join(Some(&base), &w.text),
+                    glob: w.glob,
+                    dynamic: w.dynamic || d.dynamic,
+                }
+            }
+            None => cx.target(w),
+        }
+    };
+    let names = list(a.operands.iter().map(|w| cx.show(w)).collect());
+    let lists = a.values(&["--files-from"]);
+    let mut inputs_on_disk: Vec<Target> = a.operands.iter().map(|w| on_disk(w)).collect();
+    let mut packed = names.clone();
+    for l in &lists {
+        inputs_on_disk.push(listed(cx, l));
+        let listed_phrase = listed_phrase(cx, l);
+        packed = if packed.is_empty() {
+            listed_phrase
         } else {
-            format!(" (only {files})")
+            format!("{packed} and {listed_phrase}")
         };
-        (
-            format!("unpack {archive}{into}{only}"),
-            format!("unpack {archive}"),
-            archive_input(),
-            dir.map(|d| {
-                vec![cx.target(&Word {
-                    text: d,
-                    dynamic: false,
-                    glob: false,
-                    span: cx.cmd.span,
-                })]
-            })
-            .unwrap_or_default(),
-        )
-    } else if a.has(&["-t", "--list"]) {
-        (
+    }
+    for f in a.values(&["--exclude-from"]) {
+        inputs_on_disk.push(cx.target(f));
+    }
+    let (category, phrase, short, inputs, outputs) = match *mode {
+        "--create" => {
+            // bsdtar adds the entries of `@archive`; GNU tar a file of that name.
+            if a.operands.iter().any(|w| w.text.starts_with('@')) {
+                return None;
+            }
+            let remove = a.has(&["--remove-files"]);
+            let (verb, category) = if remove {
+                ("move", Category::Move)
+            } else {
+                ("pack", Category::Archive)
+            };
+            match archive_target {
+                Some(t) => (
+                    category,
+                    format!("{verb} {packed} into {archive}"),
+                    format!("pack {archive}"),
+                    inputs_on_disk,
+                    vec![t],
+                ),
+                None => (
+                    category,
+                    format!("{verb} {packed} to stdout"),
+                    "pack to stdout".into(),
+                    inputs_on_disk,
+                    vec![Target::Stdout],
+                ),
+            }
+        }
+        "--extract" => {
+            let only = if names.is_empty() {
+                String::new()
+            } else {
+                format!(" (only {names})")
+            };
+            let absolute = if a.has(&["--absolute-names"]) {
+                ", keeping absolute paths"
+            } else {
+                ""
+            };
+            if a.has(&["--to-stdout"]) {
+                (
+                    Category::Archive,
+                    format!("unpack {archive}{only} to stdout"),
+                    format!("unpack {archive}"),
+                    archive_input(),
+                    vec![Target::Stdout],
+                )
+            } else {
+                // The last `-C` before the end is where it unpacks.
+                let into = dirs.last().map(|d| {
+                    let mut end = (*d).clone();
+                    end.span.start = usize::MAX;
+                    dir_before(&end).unwrap_or_else(|| (*d).clone())
+                });
+                let into_phrase = into
+                    .as_ref()
+                    .map(|d| format!(" into {}", d.text))
+                    .unwrap_or_default();
+                (
+                    Category::Archive,
+                    format!("unpack {archive}{into_phrase}{only}{absolute}"),
+                    format!("unpack {archive}"),
+                    archive_input(),
+                    into.map(|d| vec![cx.target(&d)]).unwrap_or_default(),
+                )
+            }
+        }
+        "--list" | "--test-label" => (
+            Category::Archive,
             format!("list the contents of {archive}"),
             format!("list {archive}"),
             archive_input(),
             vec![Target::Stdout],
-        )
-    } else if a.has(&["-r", "--append", "-u", "--update"]) {
-        (
-            format!("add {files} to {archive}"),
-            format!("add to {archive}"),
+        ),
+        "--diff" => {
+            let mut ins = archive_input();
+            ins.extend(inputs_on_disk);
+            (
+                Category::Compare,
+                format!("compare {archive} with the files on disk"),
+                format!("compare {archive}"),
+                ins,
+                vec![Target::Stdout],
+            )
+        }
+        "--delete" => (
+            Category::Archive,
+            format!("delete {names} from {archive}"),
+            format!("delete from {archive}"),
             Vec::new(),
             archive_target.into_iter().collect(),
-        )
-    } else {
-        (
-            format!("work with the archive {archive}"),
-            "tar".into(),
-            Vec::new(),
-            Vec::new(),
-        )
+        ),
+        // `--append`, `--update`, `--catenate` (the operands are archives).
+        _ => (
+            Category::Archive,
+            format!("add {packed} to {archive}"),
+            format!("add to {archive}"),
+            inputs_on_disk,
+            archive_target.into_iter().collect(),
+        ),
     };
-    op(Category::Archive, &phrase, &short)
-        .inputs(inputs)
-        .outputs(outputs)
+    Some(
+        op(category, &phrase, &short)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
-fn compress(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-S", "--suffix", "-T", "--threads"]);
+/// gzip 1.14 (getopt_long; `gunzip` is `gzip -d`). Left out: `-b` / `--bits` and `-Z` /
+/// `--lzw` (refused by this build).
+const GZIP: &str = "-a|--ascii -c|--stdout|--to-stdout -d|--decompress|--uncompress \
+    -f|--force -h|--help -k|--keep -l|--list -L|--license -n|--no-name -N|--name \
+    -q|--quiet|--silent -r|--recursive --rsyncable -S|--suffix= --synchronous -t|--test \
+    -v|--verbose -V|--version -1|--fast -2 -3 -4 -5 -6 -7 -8 -9|--best";
+
+/// bzip2 1.0.8 (its own reader: exact long names, options anywhere).
+const BZIP2: &str = "-h|--help -d|--decompress -z|--compress -k|--keep -f|--force \
+    -t|--test -c|--stdout -q|--quiet -v|--verbose -L|--license -V|--version -s|--small \
+    -1|--fast -2 -3 -4 -5 -6 -7 -8 -9|--best --repetitive-fast --repetitive-best \
+    --exponential";
+
+/// xz 5.8.4 (`xz --long-help`, getopt_long). Left out: `--files` / `--files0` (the names
+/// to work on come from a file).
+const XZ: &str = "-z|--compress -d|--decompress|--uncompress -t|--test -l|--list \
+    -k|--keep -f|--force -c|--stdout|--to-stdout --no-sync --single-stream --no-sparse \
+    -S|--suffix= -F|--format= -C|--check= --ignore-check -0|--fast -1 -2 -3 -4 -5 -6 -7 -8 \
+    -9|--best -e|--extreme -T|--threads= --block-size= --block-list= --flush-timeout= \
+    --memlimit-compress= --memlimit-decompress= --memlimit-mt-decompress= \
+    -M|--memlimit|--memory= --no-adjust --filters= --filters1= --filters2= --filters3= \
+    --filters4= --filters5= --filters6= --filters7= --filters8= --filters9= \
+    --filters-help --lzma1=? --lzma2=? --x86=? --arm=? --armthumb=? --arm64=? --powerpc=? \
+    --ia64=? --sparc=? --riscv=? --delta=? -q|--quiet -v|--verbose -Q|--no-warn --robot \
+    --info-memory -h|--help -H|--long-help -V|--version";
+
+/// zstd 1.6.0 (`zstd -H`; its own reader: exact long names, values attached with `=`,
+/// levels and numbers attached to their letter: `-19`, `-T4`). Left out: the dictionary
+/// builder (`--train…`), the benchmark (`-b`, `-e`, `-i`, `-S`), `--trace` (writes a
+/// log), `--filelist`, `--output-dir-flat`, `--output-dir-mirror`, `--patch-from`.
+const ZSTD: &str = "-o= -c|--stdout -k|--keep --rm -0=? -1=? -2=? -3=? -4=? -5=? -6=? -7=? \
+    -8=? -9=? -d|--decompress|--uncompress -z|--compress -D= -f|--force -h -H|--help \
+    -V|--version -v|--verbose -q|--quiet --progress --no-progress -r --asyncio \
+    --no-asyncio --check --no-check --ultra --max --fast=? --adapt=? --long=? -T=? \
+    --single-thread --auto-threads= --jobsize= --rsyncable --exclude-compressed \
+    --stream-size= --size-hint= --target-compressed-block-size= --no-dictID \
+    --compress-literals --no-compress-literals --row-match-finder --no-row-match-finder \
+    --format= --mmap-dict --no-mmap-dict -l|--list -t|--test -M=? --memory= --sparse \
+    --no-sparse --pass-through --no-pass-through";
+
+fn compress(cx: &Cx) -> Option<Operation> {
+    let (table, syntax, env): (&'static str, Syntax, &[&str]) = match cx.name {
+        "gzip" | "gunzip" => (GZIP, GNU, &["GZIP"]),
+        "bzip2" | "bunzip2" => (BZIP2, EXACT, &["BZIP2", "BZIP"]),
+        "xz" | "unxz" => (XZ, GNU, &["XZ_OPT", "XZ_DEFAULTS"]),
+        _ => (ZSTD, EXACT, &[]),
+    };
+    // Options from the environment.
+    if super::modern::env_set(cx, env) {
+        return None;
+    }
+    let a = args!(cx, table, syntax);
+    if a.has(&[
+        "--license",
+        "--long-help",
+        "--filters-help",
+        "--info-memory",
+        "-h",
+    ]) {
+        return Some(super::system::help_op(cx.name));
+    }
     let decompress = cx.name.starts_with("gun")
         || cx.name.starts_with("bun")
         || cx.name.starts_with("un")
-        || a.has(&["-d", "--decompress", "--uncompress"]);
-    let list_only = a.has(&["-l", "--list"]);
-    let to_stdout = a.has(&["-c", "--stdout", "--to-stdout"]);
+        || a.has(&["--decompress"]);
+    let list_only = a.has(&["--list"]);
+    let test = a.has(&["--test"]);
+    let to_stdout = a.has(&["--stdout"]);
+    let out_file = a.value(&["-o"]);
     let what = cx
         .source_phrase(&a.operands)
         .unwrap_or_else(|| "the input".into());
-    let phrase = if list_only {
-        format!("show compression details of {what}")
-    } else if decompress {
-        format!("decompress {what}")
-    } else {
-        format!("compress {what}")
-    };
-    let phrase = if to_stdout && !cx.in_pipe() {
-        format!("{phrase} to stdout")
-    } else {
-        phrase
-    };
-    let keep = if a.has(&["-k", "--keep"]) {
-        " (keeping the original)"
+    let rec = if a.has(&["--recursive", "-r"]) {
+        " (recursively)"
     } else {
         ""
     };
-    op(
-        Category::Archive,
-        &format!("{phrase}{keep}"),
-        if decompress { "decompress" } else { "compress" },
+    if list_only || test {
+        let phrase = if list_only {
+            format!("show compression details of {what}{rec}")
+        } else {
+            format!("test the integrity of {what}{rec}")
+        };
+        return Some(
+            op(
+                Category::Archive,
+                &phrase,
+                if test { "test" } else { "list" },
+            )
+            .inputs(cx.inputs(&a.operands))
+            .outputs(if list_only {
+                vec![Target::Stdout]
+            } else {
+                Vec::new()
+            }),
+        );
+    }
+    let verb = if decompress { "decompress" } else { "compress" };
+    let mut phrase = format!("{verb} {what}{rec}");
+    let mut outputs = Vec::new();
+    if let Some(o) = out_file {
+        phrase = format!("{phrase} into {}", cx.show(o));
+        outputs.push(cx.target(o));
+    } else if to_stdout || a.operands.is_empty() {
+        if to_stdout && !cx.in_pipe() {
+            phrase.push_str(" to stdout");
+        }
+        outputs.push(Target::Stdout);
+    }
+    if a.has(&["--keep"]) {
+        phrase.push_str(" (keeping the original)");
+    } else if a.has(&["--rm"]) {
+        phrase.push_str(" (deleting the original)");
+    }
+    Some(
+        op(Category::Archive, &phrase, verb)
+            .inputs(cx.inputs(&a.operands))
+            .outputs(outputs),
     )
-    .inputs(cx.inputs(&a.operands))
-    .outputs(if to_stdout || a.operands.is_empty() {
-        vec![Target::Stdout]
+}
+
+/// The options of Info-ZIP's zip 3.0 that shlens reads (`zip -h2`; its own reader:
+/// options anywhere, single letters clustered, `-x` / `-i` take the names up to the next
+/// option). Others leave the command unknown: those that run a command (`-TT`), write a
+/// log or another archive (`-lf`, `-O`, `--out`), split archives, read a password or
+/// comments from the terminal, or are made of several letters.
+const ZIP_SWITCHES: &str = "rRjqvoyXDTgk0123456789mfud@";
+
+fn zip(cx: &Cx) -> Option<Operation> {
+    if super::modern::env_set(cx, &["ZIPOPT", "ZIP"]) {
+        return None;
+    }
+    let mut flags: Vec<char> = Vec::new();
+    let mut operands: Vec<&Word> = Vec::new();
+    let mut words = cx.args.iter().peekable();
+    let mut only_operands = false;
+    while let Some(w) = words.next() {
+        let t = w.text.as_str();
+        if only_operands || t == "-" || !t.starts_with('-') {
+            operands.push(w);
+            continue;
+        }
+        if t == "--" {
+            only_operands = true;
+            continue;
+        }
+        if t == "-x" || t == "-i" {
+            // Patterns of names inside the archive, up to the next option.
+            while words.next_if(|n| !n.text.starts_with('-')).is_some() {}
+            continue;
+        }
+        let cluster = &t[1..];
+        // `T` and `d` start options of two letters (`-TT CMD`, `-db`, …).
+        if cluster.is_empty()
+            || !cluster.chars().all(|c| ZIP_SWITCHES.contains(c))
+            || (cluster.len() > 1 && cluster.contains(['T', 'd']))
+        {
+            return None;
+        }
+        flags.extend(cluster.chars());
+    }
+    let has = |c: char| flags.contains(&c);
+    let (archive, files) = operands.split_first()?;
+    if archive.text == "-" && !archive.dynamic {
+        return None;
+    }
+    let names = list(files.iter().map(|w| cx.show(w)).collect());
+    let archive_target = cx.target(archive);
+    let from_stdin = has('@');
+    let mut inputs = cx.targets(files);
+    if from_stdin {
+        inputs.push(cx.stdin_target());
+    }
+    let listed_too = if from_stdin {
+        if names.is_empty() {
+            "the files listed in the input".to_string()
+        } else {
+            format!("{names} and the files listed in the input")
+        }
     } else {
-        Vec::new()
-    })
+        names.clone()
+    };
+    let rec = if has('r') || has('R') {
+        " (with everything inside)"
+    } else {
+        ""
+    };
+    let (category, phrase, inputs) = if has('d') {
+        (
+            Category::Archive,
+            format!("delete {names} from {}", cx.show(archive)),
+            Vec::new(),
+        )
+    } else if has('m') {
+        (
+            Category::Move,
+            format!("move {listed_too} into {}{rec}", cx.show(archive)),
+            inputs,
+        )
+    } else {
+        (
+            Category::Archive,
+            format!(
+                "pack {listed_too} into the zip archive {}{rec}",
+                cx.show(archive)
+            ),
+            inputs,
+        )
+    };
+    Some(
+        op(category, &phrase, "zip")
+            .inputs(inputs)
+            .outputs(vec![archive_target]),
+    )
+}
+
+/// The options of Info-ZIP's UnZip 6.0 that shlens reads (`unzip -h`, `unzip -hh`; its
+/// own reader: options before the archive, single letters clustered, then the names
+/// inside it, `-x NAMES…` and `-d DIR` also after them). Left out: `-Z` (zipinfo), `-P`
+/// (a password), the character sets (`-O`, `-I`).
+const UNZIP_SWITCHES: &str = "lvtzpcfuaAbBCDjKLMnNoqsSTUVWX$:^2";
+
+fn unzip(cx: &Cx) -> Option<Operation> {
+    if super::modern::env_set(cx, &["UNZIP", "UNZIPOPT"]) {
+        return None;
+    }
+    let mut flags: Vec<char> = Vec::new();
+    let mut dir: Option<Word> = None;
+    let mut archive: Option<&Word> = None;
+    let mut members: Vec<&Word> = Vec::new();
+    let mut i = 0;
+    let mut excluding = false;
+    while let Some(w) = cx.args.get(i) {
+        i += 1;
+        let t = w.text.as_str();
+        if let Some(d) = t.strip_prefix("-d") {
+            // `-d DIR` / `-dDIR`, before or after the names.
+            dir = Some(if d.is_empty() {
+                super::search::next_value(cx.args, &mut i)?.clone()
+            } else {
+                super::search::attached_value(w, d)?
+            });
+            excluding = false;
+            continue;
+        }
+        if archive.is_none() {
+            if t.starts_with('-') && t != "-" {
+                let cluster = &t[1..];
+                if cluster.is_empty() || !cluster.chars().all(|c| UNZIP_SWITCHES.contains(c)) {
+                    return None;
+                }
+                flags.extend(cluster.chars());
+                continue;
+            }
+            archive = Some(w);
+            continue;
+        }
+        if t == "-x" {
+            excluding = true;
+            continue;
+        }
+        if !excluding {
+            members.push(w);
+        }
+    }
+    let archive = archive?;
+    let has = |c: char| flags.contains(&c);
+    let files = cx.show(archive);
+    let only = if members.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (only {})",
+            list(members.iter().map(|w| cx.show(w)).collect())
+        )
+    };
+    let input = vec![cx.target(archive)];
+    let (phrase, outputs) = if has('l') || has('v') || has('z') {
+        (
+            format!("list the contents of {files}"),
+            vec![Target::Stdout],
+        )
+    } else if has('t') {
+        (
+            format!("test the integrity of {files}"),
+            vec![Target::Stdout],
+        )
+    } else if has('p') || has('c') {
+        (
+            format!("unpack {files}{only} to stdout"),
+            vec![Target::Stdout],
+        )
+    } else {
+        (
+            format!(
+                "unpack {files}{}{only}",
+                suffix("into", dir.as_ref().map(|d| cx.show(d)))
+            ),
+            dir.as_ref().map(|d| vec![cx.target(d)]).unwrap_or_default(),
+        )
+    };
+    Some(
+        op(Category::Archive, &phrase, "unzip")
+            .inputs(input)
+            .outputs(outputs),
+    )
 }

@@ -315,6 +315,47 @@ impl Cx<'_> {
         a
     }
 
+    /// The arguments read with the tool's complete option `table` ([`strict`]); `None`
+    /// when one is not in it. With `POSIXLY_CORRECT` set for the command GNU getopt stops
+    /// at the first operand, uutils' clap does not: where the two readings differ the
+    /// command stays unknown.
+    fn strict(&self, table: &'static str, syntax: Syntax) -> Option<Args<'_>> {
+        self.strict_words(self.args, table, syntax)
+    }
+
+    /// [`Cx::strict`] over other words than the command's arguments.
+    fn strict_words<'w>(
+        &self,
+        words: &'w [Word],
+        table: &'static str,
+        syntax: Syntax,
+    ) -> Option<Args<'w>> {
+        let mut a = strict(words, table, syntax)?;
+        let posix = self.cmd.env.iter().any(|v| v.name == "POSIXLY_CORRECT");
+        if posix && syntax.permute {
+            let p = strict(
+                words,
+                table,
+                Syntax {
+                    permute: false,
+                    ..syntax
+                },
+            )?;
+            let same = p.operands.len() == a.operands.len()
+                && p.operands
+                    .iter()
+                    .zip(&a.operands)
+                    .all(|(x, y)| std::ptr::eq(*x, *y));
+            if !same {
+                return None;
+            }
+        }
+        if DASH_IS_STDIN.contains(&self.name) {
+            dash_files(&mut a.operands, 0);
+        }
+        Some(a)
+    }
+
     /// Whether `w` among the files of this command stands for the standard input.
     fn dash_input(&self, w: &Word) -> bool {
         is_dash(w)
@@ -603,6 +644,160 @@ impl<'a> Args<'a> {
             .filter_map(|(_, v)| v.as_ref())
             .collect()
     }
+}
+
+impl Args<'_> {
+    /// The help or the version, when the first of them asks for it (the tools answer
+    /// the first one they read and stop).
+    pub fn special(&self, name: &str) -> Option<Operation> {
+        self.flags.iter().find_map(|(f, _)| match f.as_str() {
+            "--help" => Some(system::help_op(name)),
+            "--version" => Some(system::version_op(name)),
+            _ => None,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ strict options
+
+/// How a tool reads its options, for [`strict`].
+#[derive(Clone, Copy)]
+pub(crate) struct Syntax {
+    /// A long option may be shortened to a prefix of one option's names only
+    /// (getopt_long; clap's `infer_long_args`, which uutils turns on).
+    pub abbreviate: bool,
+    /// Options may follow operands (getopt_long and clap; not when `POSIXLY_CORRECT` is
+    /// set for GNU getopt, see [`Cx::strict`]).
+    pub permute: bool,
+}
+
+/// GNU getopt_long and uutils' clap: abbreviated long options, options after operands.
+pub(crate) const GNU: Syntax = Syntax {
+    abbreviate: true,
+    permute: true,
+};
+
+/// Exact long names only, options after operands.
+pub(crate) const EXACT: Syntax = Syntax {
+    abbreviate: false,
+    permute: true,
+};
+
+/// The arguments of a command whose complete option set is `table`, read as getopt_long
+/// does: `-abc` clusters, `-n5` / `-n 5`, `--long=v` / `--long v`, `--` ends the options,
+/// `-` is an operand. The table is written as the others of shlens (see
+/// [`modern::lookup`]): each word names one option, its names joined with `|`, the first
+/// long name is the one [`Args`] lists it by; `=` after it: it takes a value (the next
+/// word also when it starts with `-`, as getopt takes it), `=?` a value only when
+/// attached (`--backup=numbered`, `-i.bak`: getopt's optional argument), `=2` the next
+/// two words (`jq --arg NAME VALUE`).
+///
+/// `None` for an option not in the table (also an ambiguous abbreviation and an option
+/// word only known at runtime, `-$FLAGS`), a value given to a switch, a missing value,
+/// a value of its own word the shell may make several words, an attached value with a
+/// brace list (`-S{a,b}`: several options).
+pub(crate) fn strict<'a>(
+    words: &'a [Word],
+    table: &'static str,
+    syntax: Syntax,
+) -> Option<Args<'a>> {
+    use modern::Takes;
+    use search::{attached_value, next_value};
+    let mut flags: Vec<(String, Option<Word>)> = Vec::new();
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let t = w.text.as_str();
+        i += 1;
+        if t == "--" {
+            operands.extend(&words[i..]);
+            break;
+        }
+        if t == "-" || !t.starts_with('-') {
+            operands.push(w);
+            if !syntax.permute {
+                operands.extend(&words[i..]);
+                break;
+            }
+            continue;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let o = long_option(table, name, syntax.abbreviate)?;
+            let canonical = o.canonical.to_string();
+            match (o.takes, attached) {
+                (Takes::Nothing, Some(_)) => return None,
+                (Takes::Nothing | Takes::Attached, None) => flags.push((canonical, None)),
+                (Takes::Value | Takes::Attached, Some(v)) => {
+                    flags.push((canonical, Some(attached_value(w, v)?)));
+                }
+                (Takes::Value, None) => {
+                    flags.push((canonical, Some(next_value(words, &mut i)?.clone())));
+                }
+                (Takes::Count(n), None) => {
+                    for _ in 0..n {
+                        flags.push((canonical.clone(), Some(next_value(words, &mut i)?.clone())));
+                    }
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        let cluster = &t[1..];
+        for (pos, c) in cluster.char_indices() {
+            let o = modern::lookup(table, &format!("-{c}"))?;
+            let canonical = o.canonical.to_string();
+            let rest = &cluster[pos + c.len_utf8()..];
+            match o.takes {
+                Takes::Nothing => {
+                    flags.push((canonical, None));
+                    continue;
+                }
+                Takes::Attached if rest.is_empty() => flags.push((canonical, None)),
+                Takes::Value | Takes::Attached if !rest.is_empty() => {
+                    flags.push((canonical, Some(attached_value(w, rest)?)));
+                }
+                Takes::Value => {
+                    flags.push((canonical, Some(next_value(words, &mut i)?.clone())));
+                }
+                Takes::Count(n) if rest.is_empty() => {
+                    for _ in 0..n {
+                        flags.push((canonical.clone(), Some(next_value(words, &mut i)?.clone())));
+                    }
+                }
+                _ => return None,
+            }
+            break;
+        }
+    }
+    Some(Args { flags, operands })
+}
+
+/// The long option `--name` of `table`: its exact name, else (with `abbreviate`) the one
+/// option one of whose long names starts with it (several names of one option count
+/// once). `None` when there is none, or several.
+fn long_option(table: &'static str, name: &str, abbreviate: bool) -> Option<modern::Opt> {
+    let full = format!("--{name}");
+    if let Some(o) = modern::lookup(table, &full) {
+        return Some(o);
+    }
+    if !abbreviate || name.is_empty() {
+        return None;
+    }
+    let mut found = table.split_ascii_whitespace().filter_map(|word| {
+        let names = word.split_once('=').map_or(word, |(n, _)| n);
+        names
+            .split('|')
+            .find(|n| n.starts_with("--") && n.starts_with(&full))
+    });
+    let first = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    modern::lookup(table, first)
 }
 
 /// A word made from part of another (an option value attached to its flag).
