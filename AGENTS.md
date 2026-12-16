@@ -33,7 +33,10 @@ in a "known" section that turns unknown fails the test.
   - `heredoc.rs` — finds heredocs the way bash does before tree-sitter-bash parses
     (see below).
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
-    heredoc) and stdout (pipe, `> file`).
+    heredoc) and stdout (pipe, `> file`). The redirects of a block (`{ …; } > f > g`)
+    and of a command that runs nested code (`sh -c '…' > f`) are opened where the shell
+    is when the block starts, not where a `cd` inside takes it (`Opened`); every file
+    they open for writing is an output of the block's first command.
   - `ops/` — the operation registry: `text.rs` (read, sed/awk, sort & co,
     jq/yq/sqlite3), `search.rs` (grep, rg), `xan.rs` (xan), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
     sh, cd/export, test, …), `remote.rs` (ssh, scp; `ssh_args` is shared with
@@ -132,7 +135,9 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   (alone in its file: glibc reuses the larger stacks of finished test threads). A
   function that recurses per nesting level keeps its arms in functions of their own
   (`views::walk`, `mermaid::Builder::node`): unoptimised, a frame holds every arm's
-  temporaries.
+  temporaries. Output size has budgets too: nested code that copies the rest of the
+  line at each level (`ssh a ssh b …`, `fd -x fd -x …`, `find -exec find -exec …`)
+  counts against `REMOTE_BUDGET`, calls of the flow's functions against `CALL_BUDGET`.
 - Line breaks inside a double-quoted string lie between its `string_content` children:
   `word_parts` adds the text no child covers.
 - Words after a redirect's target are further `destination`s (`echo hi > f more`, `a &&
@@ -140,9 +145,20 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   (`statements_around`, `redirect_words`); after a block, loop or function (a syntax error
   in bash) the flow is incomplete.
 - `cat 0< f`, `0<<EOF`, `0<<<x`: the grammar reads the `0` as an argument (`3< f` as a
-  descriptor): a word of digits as written right before a redirect without one is its
-  descriptor (`descriptor_words`). `<&3` gets descriptor 0 (`>&3` none), and stdin is
+  descriptor): an argument of digits that ends where a redirect without one starts is
+  its descriptor. Found on the syntax tree (`FdWords`, one walk per parsed tree), whose
+  positions hold also in nested code that doesn't map onto the source (`sh -c "cat 0<
+  \"f\""`, the words `ssh` joins); `descriptor_words` reads the words as written for
+  the rest (`> f 0< g`). `<&3` gets descriptor 0 (`>&3` none), and stdin is
   `/dev/fd/3` for the handlers (ripgrep can't tell a pipe from the terminal there).
+- A word tree-sitter-bash can't parse: an ERROR or MISSING node among a command's words,
+  or an ERROR right after it on its line (`cp a ${x#{}{b,c}` is `cp a` and an error).
+  `Unread` finds them (one walk over the parts of the tree with errors, leaving out the
+  ones `heredoc_line` and `assignment_parts` deal with); such a command, declaration,
+  test or assignment gets `Call::Unread`: no description, and what it may change is
+  forgotten (`Lower::unknown_call`). Its redirects count; a target glued to the error
+  is dynamic, with the rest of the word. Not caught: an expansion tree-sitter closes
+  too late without an error (`{ cp a ${x#{}{b,c}; }` reads `; }` into the word).
 - Brace lists: tree-sitter-bash splits `{a,b}` into words and reads only `{1..3}` as a
   `brace_expression`. `brace_expands` decides from the source as written whether bash
   expands a word into several (`{a,b}`, `'q'{a,b}`, `--include=*.{md,js}`, `{1..3}`; not
@@ -158,7 +174,9 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   next commands after `;` (an error node) or on the next lines, a missing command name
   when alone. `assignment_parts` splits it at every `;` and line break. After `&&`,
   `||`, `|`, `!` (`splits_in_place`) and before `&&`, `|`, `&` it is not split: the
-  flow is incomplete and the values forgotten.
+  flow is incomplete and the values forgotten (`a && P=new > f; b`). Every tree (nested
+  code, the rest of a heredoc line too) is checked with `has_real_error`, which knows
+  these errors.
 - Known limits of `heredoc` (each fails safe: what it does not read, tree-sitter-bash
   reads as before, and a `<<` it is not sure about makes the flow incomplete,
   `Prepared::complete`): a `<<` in backticks with a backslash in them, in a word
@@ -171,6 +189,15 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Rust edition 2024, MSRV 1.95. Sync API (parsing takes microseconds).
 - `parse()` never fails or panics, also on every prefix of a command (streaming input);
   `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
+- `~`: bash expands it only unquoted at the start of a word, up to the first unquoted
+  `/` (`~"/x"` is the characters). `tilde_of` reads how from the word as written in its
+  own syntax tree (also in nested code); a variable's value with a `~` in front was
+  expanded when it was set (a quoted one is not kept). `cd '~'` goes to `./~`
+  (`path::normalize` keeps the `./` in front of a `~` that was not there to begin
+  with), a redirect target gets the `./` in its text, and `annotate` puts the targets
+  of the handlers right with the words the parser hands over
+  (`Counters::literal_tildes`; not for `git -C` and `fd --base-directory`). `z '~'` is
+  unknown.
 - Variables (`vars.rs`, used by `parse.rs`): `Lower` keeps a table of the variables
   with a known literal value (`Lower::vars`, saved and restored with the working
   directory around subshells, `$(…)`, background jobs; a pipeline, a branch, a loop and

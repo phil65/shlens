@@ -246,20 +246,13 @@ options don't turn commands unknown.
 ### 2. Smaller known gaps
 
 Parser and views:
-- A block with several redirects (`{ a; } > f > g`) lists only `g`
-- `P=new > f` inside `sh -c` and after `&&` / `|` stays incomplete
-- `sh -c 'cd /x && …' > out.txt` resolves the outer redirect against the inner `cd`
-- `cat 0< f` still reads `0` as an argument in nested code whose text doesn't map onto
-  the source (`sh -c "cat 0< \"f\""`, the words `ssh` joins)
-- A word tree-sitter can't parse is dropped from its command, and the rest is still
-  described: `cp a ${x#{}{b,c}` reads "copy a to the current folder" (the flow is marked
-  incomplete). Such a command should stay unknown.
-- Code given to an interpreter (`python -c`, `node -e`) is not checked for words the
-  shell may split
-- `cd '~'` (quoted) still goes home; `z '~'` leaves the directory unknown but its phrase
-  says "go to ~"
-- `find -exec` repeated thousands of times is bounded in depth, not in output size
-  (`fd -x` counts against the budget for nested code)
+- `a && P=new > f; b` (an assignment with a redirect and no command, after `&&` / `||`
+  and followed by more on its line) is still read as the grammar has it and marked
+  incomplete
+- An expansion tree-sitter-bash closes too late without an error (`{ cp a
+  ${x#{}{b,c}; }` reads `; }` into the word) is not caught as a word it can't parse
+- `git -C DIR … '~/f'` and `fd --base-directory DIR … '~/f'`: the quoted `~` is still
+  read as the home folder (annotate doesn't know their folder)
 - Heredocs: a `<<` in backticks with a backslash, `name[…<<` outside the start of a
   command, a delimiter with a substitution (all marked incomplete, not misread)
 
