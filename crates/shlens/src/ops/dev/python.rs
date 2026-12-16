@@ -26,6 +26,7 @@ pub(super) fn is_tool(name: &str) -> bool {
         || super::pyenv::is_tool(name)
         || super::pytasks::is_tool(name)
         || super::pyapps::is_tool(name)
+        || super::pycheck::is_tool(name)
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -42,6 +43,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "poetry" | "pdm" | "pixi" => super::pyenv::describe(cx),
         "tox" | "nox" | "coverage" | "twine" => super::pytasks::describe(cx),
         _ if super::pyapps::is_tool(cx.name) => super::pyapps::describe(cx),
+        _ if super::pycheck::is_tool(cx.name) => super::pycheck::describe(cx),
         _ => super::pytools::describe(cx),
     }
 }

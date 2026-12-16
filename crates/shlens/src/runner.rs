@@ -96,6 +96,33 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
         }
         "mise" => mise(args),
+        // `py-spy record [options] [--] PROGRAM`: without `--pid` it starts the program.
+        "py-spy" => {
+            if word(args, 0)? != "record" {
+                return None;
+            }
+            let opts = scan(args, 1, &PY_SPY_RECORD)?;
+            if opts.has(&["-p", "--pid"]) {
+                return None;
+            }
+            Some(finish(args, &opts, &[])?.note("py-spy", Vec::new(), Vec::new(), None))
+        }
+        // `memray run [options] FILE|-m MODULE ARGS` (`-c CODE` is code of its own).
+        "memray" => {
+            if word(args, 0)? != "run" {
+                return None;
+            }
+            let opts = scan(args, 1, &MEMRAY_RUN)?;
+            if opts.dashdash {
+                return None;
+            }
+            let prefix: &'static [&'static str] = if opts.has(&["-m"]) {
+                &["python", "-m"]
+            } else {
+                &["python"]
+            };
+            Some(finish(args, &opts, prefix)?.note("memray", Vec::new(), Vec::new(), None))
+        }
         // `coverage run [options] PROGRAM ARGS`: optparse stops at the program.
         "coverage" => {
             if word(args, 0)? != "run" {
@@ -168,6 +195,8 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "poetry"
             | "pixi"
             | "coverage"
+            | "py-spy"
+            | "memray"
             | "mise"
             | "bundle"
             | "bundler"
@@ -1148,6 +1177,63 @@ const COVERAGE_RUN: Options = Options {
         "-p",
         "--parallel-mode",
         "--timid",
+    ],
+    attached: &[],
+};
+
+/// `py-spy record --help` (py-spy 0.4.4).
+const PY_SPY_RECORD: Options = Options {
+    value: &[
+        "-p",
+        "--pid",
+        "-o",
+        "--output",
+        "-f",
+        "--format",
+        "-d",
+        "--duration",
+        "-r",
+        "--rate",
+    ],
+    switch: &[
+        "--full-filenames",
+        "-s",
+        "--subprocesses",
+        "-F",
+        "--function",
+        "--nolineno",
+        "-t",
+        "--threads",
+        "-g",
+        "--gil",
+        "-i",
+        "--idle",
+        "--type-check",
+        "-n",
+        "--native",
+        "--nonblocking",
+    ],
+    attached: &[],
+};
+
+/// `memray run --help` (memray 1.21); `-c` is left out (it runs code of its own).
+const MEMRAY_RUN: Options = Options {
+    value: &["-o", "--output", "-p", "--live-port"],
+    switch: &[
+        "--live",
+        "--live-remote",
+        "--aggregate",
+        "--native",
+        "--follow-fork",
+        "--trace-python-allocators",
+        "-q",
+        "--quiet",
+        "-f",
+        "--force",
+        "--buffered-file-io",
+        "--compress-on-exit",
+        "--no-compress",
+        "-m",
     ],
     attached: &[],
 };

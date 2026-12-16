@@ -7,6 +7,7 @@
 
 mod js;
 mod pyapps;
+mod pycheck;
 mod pyenv;
 mod pyopts;
 mod pytasks;

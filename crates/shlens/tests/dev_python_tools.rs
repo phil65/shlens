@@ -505,3 +505,150 @@ fn alembic() {
     );
     unknown("alembic upgrade --frobnicate head");
 }
+
+// ------------------------------------------------------------------ checkers, profilers, generators
+
+#[test]
+fn checkers() {
+    assert_eq!(phrase("pyrefly check src"), "type-check src with pyrefly");
+    assert_eq!(
+        phrase("pyrefly check --suppress-errors src"),
+        "type-check src with pyrefly, changing the ignore comments"
+    );
+    assert_eq!(written("pyrefly check --suppress-errors src"), ["src"]);
+    assert_eq!(
+        read("pyrefly check -c ci/pyrefly.toml"),
+        ["ci/pyrefly.toml"]
+    );
+    unknown("pyrefly check --frobnicate");
+    assert_eq!(
+        phrase("ptw tests -- -x"),
+        "run the tests in tests in watch mode with `-x`"
+    );
+    unknown("ptw --onfail 'notify-send x'");
+    assert_eq!(
+        phrase("pip-audit"),
+        "check the installed packages for known vulnerabilities"
+    );
+    assert_eq!(category("pip-audit"), Some(Category::Fetch));
+    assert_eq!(read("pip-audit -r requirements.txt"), ["requirements.txt"]);
+    assert_eq!(
+        phrase("pip-audit --fix"),
+        "check the installed packages for known vulnerabilities, upgrading the vulnerable ones"
+    );
+    assert_eq!(
+        phrase("bandit -r src"),
+        "scan src for security issues with bandit"
+    );
+    assert_eq!(
+        written("bandit -r src -f json -o build/bandit.json"),
+        ["build/bandit.json"]
+    );
+    assert_eq!(
+        phrase("vulture src"),
+        "find unused code in src with vulture"
+    );
+    assert_eq!(
+        phrase("codespell src"),
+        "check the spelling in src with codespell"
+    );
+    let cmd = "codespell -w src";
+    assert_eq!(phrase(cmd), "fix the spelling in src with codespell");
+    assert_eq!(category(cmd), Some(Category::Edit));
+    assert_eq!(written(cmd), ["src"]);
+    assert_eq!(
+        read("codespell -I ci/words.txt src"),
+        ["src", "ci/words.txt"]
+    );
+    let cmd = "pyupgrade --py314-plus src/a.py";
+    assert_eq!(
+        phrase(cmd),
+        "upgrade the Python syntax of src/a.py with pyupgrade"
+    );
+    assert_eq!(written(cmd), ["src/a.py"]);
+    let cmd = "nbstripout notes.ipynb";
+    assert_eq!(phrase(cmd), "strip the outputs of notes.ipynb");
+    assert_eq!(written(cmd), ["notes.ipynb"]);
+    assert_eq!(
+        phrase("nbstripout --install"),
+        "install nbstripout as a git filter"
+    );
+    unknown("bandit --frobnicate src");
+}
+
+#[test]
+fn profilers_wrap_commands() {
+    assert_eq!(
+        phrase("py-spy record -o build/profile.svg -- python tools/gen.py"),
+        "run the Python script tools/gen.py, via py-spy"
+    );
+    assert_eq!(
+        phrase("py-spy record --pid 4242 -o build/profile.svg"),
+        "profile the process `4242` with py-spy, writing the profile to build/profile.svg"
+    );
+    assert_eq!(
+        written("py-spy record --pid 4242 -o build/profile.svg"),
+        ["build/profile.svg"]
+    );
+    assert_eq!(
+        phrase("py-spy dump --pid 4242"),
+        "show the stacks of the process `4242` with py-spy"
+    );
+    assert_eq!(
+        phrase("memray run -o build/run.bin tools/gen.py --fast"),
+        "run the Python script tools/gen.py with `--fast`, via memray"
+    );
+    assert_eq!(
+        phrase("memray run -m pytest"),
+        "run the tests, via `python -m`, via memray"
+    );
+    unknown("memray run -c 'import x'");
+}
+
+#[test]
+fn builders_and_generators() {
+    assert_eq!(
+        phrase("cibuildwheel --output-dir build/wheels"),
+        "build the wheels with cibuildwheel into build/wheels"
+    );
+    assert_eq!(
+        written("cibuildwheel --output-dir build/wheels"),
+        ["build/wheels"]
+    );
+    assert_eq!(phrase("pyproject-build"), "build the package");
+    assert_eq!(
+        phrase("pyproject-build -o build/dist web1"),
+        "build the package in web1 into build/dist"
+    );
+    assert_eq!(
+        phrase("python -m build --wheel"),
+        "build the package, via `python -m`"
+    );
+    let cmd = "sphinx-build -b html docs build/html";
+    assert_eq!(
+        phrase(cmd),
+        "build the Sphinx docs in docs into build/html (`html`)"
+    );
+    assert_eq!(read(cmd), ["docs"]);
+    assert_eq!(written(cmd), ["build/html"]);
+    assert_eq!(
+        phrase("sphinx-build -M html docs build"),
+        "build the Sphinx docs in docs into build (`html`)"
+    );
+    let cmd =
+        "datamodel-codegen --input schema.json --input-file-type jsonschema --output models.py";
+    assert_eq!(
+        phrase(cmd),
+        "generate data models from schema.json into models.py"
+    );
+    assert_eq!(read(cmd), ["schema.json"]);
+    assert_eq!(written(cmd), ["models.py"]);
+    unknown("datamodel-codegen --inp schema.json");
+    unknown("datamodel-codegen --url https://example.org/schema.json");
+    let cmd = "cookiecutter gh:example/template --no-input -o build";
+    assert_eq!(
+        phrase(cmd),
+        "create a project from the cookiecutter template `gh:example/template` in build"
+    );
+    assert_eq!(category(cmd), Some(Category::RunCode));
+}
