@@ -244,21 +244,53 @@ const TABLES: &[Table] = &[
     },
     Table {
         title: "Rust",
-        intro: "`cargo` with its build, test, lint, dependency and publish commands, \
-                `rustfmt`.",
+        intro: "`cargo` with its build, test, lint, dependency and publish commands (every \
+                option read as cargo reads it), `mbx` in front of cargo, `rustup`, \
+                `rustc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, \
+                `llvm-cov`, `upgrade`, `miri` and others, `wasm-bindgen`, `wasm-opt` and \
+                `mdbook`.",
         known: true,
         commands: &[
             "cargo build --release",
             "cargo test -p parser -- --nocapture",
+            "cargo test -- --ignored",
             "cargo clippy --all-targets -- -D warnings",
-            "cargo clippy --fix",
+            "cargo clippy --fix --allow-dirty",
             "cargo fmt --all --check",
             "cargo run --example demo -- input.txt",
             "cargo add serde --features derive",
-            "cargo update -p serde",
+            "cargo update -p serde --precise 1.0.200",
             "cargo publish -p parser",
-            "cargo install ripgrep",
-            "cargo clean",
+            "cargo install --path . --root build/tools",
+            "cargo clean -p parser",
+            "mbx test -p parser",
+            "mbx gc --dry-run",
+            "rustup target add wasm32-unknown-unknown",
+            "rustup run nightly cargo build",
+            "rustc -o build/app src/main.rs",
+            "cargo binstall -y ripgrep",
+            "cargo llvm-cov --lcov --output-path lcov.info",
+            "cargo nextest run -p parser",
+            "cargo insta test --accept",
+            "wasm-bindgen --target web --out-dir pkg app.wasm",
+            "mdbook build guide",
+        ],
+    },
+    Table {
+        title: "Task runners",
+        intro: "`make`, `task`, `mise run` and `just` run what a makefile, Taskfile, mise \
+                config or justfile says; `cmake --build` and `ninja` build.",
+        known: true,
+        commands: &[
+            "make test",
+            "make -C sub install PREFIX=/opt/app",
+            "make -n deploy",
+            "task build",
+            "task -d web lint -- --fix",
+            "mise run test",
+            "just build",
+            "cmake --build build --target server",
+            "ninja -C build",
         ],
     },
     Table {
@@ -329,7 +361,6 @@ const TABLES: &[Table] = &[
             "delta old.txt new.txt",
             "hyperfine 'cargo build'",
             "watchexec -e rs cargo test",
-            "just build",
             "z projects",
             "trash build",
             "ouch decompress bundle.tar.zst",
@@ -340,7 +371,8 @@ const TABLES: &[Table] = &[
         intro: "A wrapper is taken off the front and the command behind it is described; \
                 one that changes how it runs adds a note. `sudo`, `env`, `timeout`, \
                 `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, \
-                `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`.",
+                `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`, `mbx`, \
+                `rustup run`.",
         known: true,
         commands: &[
             "sudo rm -rf /var/cache/app",

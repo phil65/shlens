@@ -258,6 +258,23 @@ unknown option is a switch). In the order to do them:
    dev / pages deploy / d1 execute / migrations apply / kv key put / secret put / tail /
    types / login; `npm team` / `org` / `profile` / `hook` / `access` / `token`; deno's
    `--unstable-*` feature flags; yarn plugin commands.
+1. `ops/dev/` (33; `python.rs`, `js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, uv,
+   pytest, ruff, the package managers, … The Rust part is done (2026-12-16): every
+   built-in cargo subcommand reads its options with clap's rules from the table of
+   `cargo SUB --help` (cargo 1.100.1), and the new handlers are strict from the start:
+   mbx (its cargo commands as a runner), rustup, rustc, the cargo plugins binstall,
+   outdated, upgrade, set-version, install-update, about, llvm-cov, miri, nextest,
+   insta, audit, deny, udeps, expand, machete (the last eight read from their source,
+   not run), bacon, wasm-bindgen, wasm-opt, mdbook, tspin, and the task runners make,
+   task, mise (from its documentation), `cmake --build`, ninja. Left for later: rustdoc
+   and rust-analyzer alone; the cargo plugins watch (clap 2, its own command forms),
+   hack (passes unknown options on to cargo), semver-checks, release, dist, generate,
+   make, fuzz, zigbuild, tauri, deb, msrv, bloat, flamegraph, criterion, mutants,
+   public-api, doc2readme, readme, sort, sqlx, leptos, shuttle, workspaces,
+   smart-release, cyclonedx, vet, geiger, careful, ndk, component, pgrx; wasm-pack,
+   wasm-tools, trunk, cross, sccache, rust-gdb / rust-lldb, evcxr, sqlx, diesel,
+   sea-orm-cli, meson, `cmake` outside `--build`, `mise watch` / `set` / `settings` and
+   the `mise TASK` shorthand.
 2. `ops/git.rs` (40)
 3. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
 

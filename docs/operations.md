@@ -84,6 +84,15 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `drizzle-kit generate` / `pull`, `changeset` / `add`, `wrangler types` | `write` | "generate SQL migrations from the schema into migrations", "write a changeset" |
 | `wrangler dev`, `d1 execute`, `kv key put`, `tail` | `run_code`; `send` with `--remote`; `fetch` | "run the SQL `select 1` on the remote D1 database `web1`" |
 | `corepack enable` / `use` / `prepare`; `corepack pnpm …`, `cross-env A=1 …`, `dotenv -e F -- …`, `deno x` / `dx` (runners) | `write`, `edit`, `fetch` | "install the dependencies, via corepack", "build the Vite app, via cross-env with `NODE_ENV=production`" |
+| cargo and the Rust toolchain | see [Rust](#rust) | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
+| `uv pip compile` | `fetch` | "pin the requirements in requirements.in to requirements.txt" (inputs, `-o` output; unknown under `--directory`) |
+| `uv export`, `uv pip tree`, `uv cache dir`, `uv help` | `print`; `write` with `-o` | "export the locked dependencies to requirements.txt", "show the dependency tree of `httpx` (inverted)" |
+| `uv pip check` | `other` | "check that the installed packages have compatible dependencies" |
+| `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
+| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
+| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
+| `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
+| duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
 | `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust` (also with `--pretend`: the template's extensions run while rendering); `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
 | `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
 | `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
@@ -93,6 +102,7 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
 | `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
+| `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`) | `edit` | "format src/lib.rs with rustfmt" |
 | `tsx SCRIPT`, `tsx watch SCRIPT`, `tsx -e CODE` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`", "run TypeScript: `console.log(1)`" |
 
 The JavaScript tools read their options with the parser each uses (`ops/dev/jsargs.rs`):
@@ -145,7 +155,7 @@ itself: no target) and the script tsx runs.
 Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
 note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is
 ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
-`cargo clean`"). The command runs in a runner's directory (`uv run --directory sub`,
+`uv pip install`"). The command runs in a runner's directory (`uv run --directory sub`,
 `env -C sub`), its redirects stay where the shell is.
 
 ## Python tools
@@ -200,6 +210,86 @@ and the files a tool names (`pytest --junitxml`, `--cov-report=xml:F`, `--basete
 when a configuration may move them (`.coverage`, `htmlcov/`, `.ruff_cache`), and a
 configuration that turns on fixing (`fix = true` in ruff's settings: `ruff check` is
 still "lint").
+## Rust
+
+cargo 1.100.1 reads its options with clap, and so does shlens: every built-in
+subcommand has the table of its `cargo SUB --help` (with the hidden options found by
+trying names on the binary). An option not in the table, a value given to a switch, a
+missing value, a second test name or a subcommand cargo doesn't have leaves the command
+unknown; so does `--config` (it can set aliases, runners and compiler wrappers). A
+`[<VALUE>]` option (`-p`, `--bin`, `--test`, `--target`) takes the next word only when it
+is no option. `+TOOLCHAIN` in front is rustup's.
+
+| Command | Category | Phrase |
+|---|---|---|
+| `cargo build` / `check` / `doc` (`--open`) / `rustc` / `rustdoc` | `other` | "build the crate `core` in release mode", "build the project with the profile `dist` for `x86_64-unknown-linux-gnu`" |
+| `cargo test` / `bench` (`--no-run`: `other`) | `run_code` | "run the tests of `parser` in `parse` matching `span`", "run the ignored tests" (the harness's own arguments after `--`: filters, `--ignored`, `--skip`; others are shown as they are) |
+| `cargo run` | `run_code` | "build and run `server` in release mode with `--port 8080`" (the first operand ends cargo's options: `cargo run x --release` passes `--release` on) |
+| `cargo clippy` (`--fix`: `edit`), `cargo fmt` (`--check`: `other`) | `other` / `edit` | "lint the workspace with clippy", "format the project and src/lib.rs with rustfmt" (rustfmt's options after `--`) |
+| `cargo add` / `remove` / `update` / `fix` / `generate-lockfile` | `edit`; with `--dry-run` `other` | "add `serde` to the dependencies", "update `serde` to `1.0.200` in Cargo.lock" |
+| `cargo install` / `fetch` / `search` / `info`, `cargo owner --list` | `fetch` | "install `ripgrep` version `14.1.0`", "build and install the crate in the current folder, into build/tools" |
+| `cargo publish`, `login` / `logout` / `owner` / `yank` | `send`; `publish --dry-run`: `other` | "publish the crate `parser`", "yank `parser@1.0.1` from the registry" |
+| `cargo clean` / `uninstall` | `delete`; with `--dry-run` `other` | "delete the release build output of `parser`", "uninstall `ripgrep`" |
+| `cargo new` / `init` / `vendor`; `package` (`--list`: `find`) | `write`; `archive` | "create the Cargo package demo (library)", "copy the sources of the dependencies into vendor" |
+| `cargo tree` / `metadata` / `locate-project` / `pkgid` / `config get` / `report future-incompatibilities` / `help` / `version`, `--explain`, `--list` | `print` | "show what depends on `serde`", "explain the compiler error `E0308`" |
+
+`cargo -C DIR` runs in DIR (", in DIR"; paths resolve there); `--manifest-path` names the
+project ("the project at sub/Cargo.toml", an input); `--target-dir` and `--artifact-dir`
+are written folders. Behind `mbx` (1.32.0, a build cache and cargo shim) a cargo command is
+described as cargo's with a note: `mbx [+TOOLCHAIN] test -p parser` is "run the tests of
+`parser`, via mbx"; `mbx exec CMD`, `mbx reserve [FLAGS] CMD` and `mbx explain CARGO_SUB`
+run their command too. mbx's own commands: `clean`, `gc`, `cache remove` (`delete`;
+`--dry-run`: `other`), `cache export` / `import` (`archive`), `settings set` / `unset`,
+`setup`, `edit` (`edit`), `adopt` (`move`), `prefetch` (`fetch`), `doctor`, `cache
+verify` (`other`), `stats`, `tui`, `analyze`, `explain --last`, `cache dir` / `stats` /
+`largest` / `projects` / `trace`, `settings get` / `ls`, `completion` (`print`). `mbx
+cargo …` runs cargo's (missing) `cargo` subcommand: unknown.
+
+| Command | Category | Phrase |
+|---|---|---|
+| `rustup update` / `install` / `toolchain install`, `target add`, `component add`, `check`, `self update` | `fetch` | "install the target `wasm32-unknown-unknown` for the toolchain `nightly`" |
+| `rustup uninstall`, `target remove`, `component remove`, `self uninstall` | `delete` | "uninstall the toolchain `1.80.0`" |
+| `rustup default TC`, `override set` / `unset`, `set`, `toolchain link` | `edit` | "make `nightly` the default toolchain", "use the toolchain `nightly` in web" |
+| `rustup show`, `toolchain` / `target` / `component list`, `which`, `man`, `completions`; `doc` (`other`) | `print` | "list the installed targets", "print the path of `cargo`" |
+| `rustup run TC CMD…` | (the command's) | a runner: "build the project in release mode, via rustup with the toolchain `nightly`" |
+| `rustc FILE` (rustc 1.100.1) | `other` | "compile src/main.rs into build/app" (`-o`, else the crate name in `--out-dir` or here; a library or `--emit` names no output); `--explain`, `--print INFO`: `print` |
+| `cargo binstall` (1.17.5) | `fetch` | "install `ripgrep` from a prebuilt binary" (`--root` / `--install-path` written) |
+| `cargo outdated` (0.17.0), `cargo install-update` (cargo-update 18.0.0) | `fetch` | "check the dependencies of the workspace for newer versions", "update the installed cargo binaries" |
+| `cargo upgrade` / `set-version` (cargo-edit 0.13.8) | `edit`; with `--dry-run` `other` | "upgrade `serde` in Cargo.toml, to incompatible versions too", "bump the version of the crate `parser` (minor)" |
+| `cargo about generate` (0.8.4) | `write` with `-o`, else `print` | "write the licenses of the dependencies to licenses.html" |
+| `cargo llvm-cov` (0.9.4, read from its source) | `run_code`; `report`: `write` / `print`; `clean`: `delete` | "run the tests of the workspace and measure their code coverage, writing the report to lcov.info" |
+| `cargo miri test` / `run` (cargo's options), `setup`, `clean` | `run_code`; `fetch`; `delete` | "run the tests of `parser` in the Miri interpreter" |
+| `cargo nextest run` / `list` / `archive` (0.9.154, read from its source) | `run_code`; `other`; `archive` | "run the ignored tests matching `tokens` with nextest", "run the tests matching the filter `test(lexer)` with nextest" |
+| `cargo insta test` / `review` / `accept` / `reject` / `pending-snapshots` / `show` (1.49.0, from its source) | `run_code`; `edit`; `delete`; `print` / `read` | "run the tests and accept the new snapshots", "reject the pending snapshots" |
+| `cargo audit` (`fix`: `edit`), `cargo deny check` / `fetch` (`init`: `write`), `cargo udeps`, `cargo expand`, `cargo machete` (`--fix`: `edit`), `bacon [JOB]` (from their source) | `fetch`, `other`, `run_code` | "check Cargo.lock for crates with security advisories", "show the macro-expanded code of `parser::span`", "run the bacon job `test` each time a file changes" |
+| `wasm-bindgen` (0.2.129) | `write` | "generate the JavaScript bindings of app.wasm into pkg" |
+| `wasm-opt IN -o OUT` (Binaryen 116; the passes stay unknown) | `write` | "optimize in.wasm into out.wasm" |
+| `mdbook build` / `watch` / `init`, `serve`, `test`, `clean` (0.5.4) | `write`, `other`, `run_code`, `delete` | "build the book in guide into ../site" (`-d` is relative to the book) |
+| `tspin FILE` (5.5.0; `--exec` and `--pager` run commands: unknown) | `read` | "follow app.log with log highlighting" |
+
+A cargo plugin without a table (`cargo watch`, `cargo hack`, `cargo release`, …) and an
+alias from the configuration (`cargo xtask`) are unknown.
+
+## Task runners
+
+Reading a makefile or a Taskfile already runs code (`$(shell …)`, `+` lines, Task's `sh:`
+variables), so their dry runs and up-to-date checks are `run_code` too.
+
+| Command | Category | Phrase |
+|---|---|---|
+| `make [TARGET…] [VAR=value…]` (GNU make 4.4.1) | `run_code`; `-t`: `write` | "run the make target `install`, in sub", "show what the make target `deploy` would run" (`-n`), "check whether the make target `build` is up to date" (`-q`) |
+| `task [TASK…] [VAR=value…] [-- ARGS]` (Task 3.55) | `run_code`; `--list`: `print`; `--init`: `write` | "run the task `build` of ci.yml", "run the task `build` each time a file changes" |
+| `mise run TASK [ARGS]`, `install`, `use`, `ls`, `tasks`, `trust`, `upgrade`, `prune` (from mise's documentation) | `run_code`, `fetch`, `edit`, `print`, `delete` | "run the mise task `lint`, in web", "use `node@24` in the mise config" |
+| `just RECIPE` | `run_code` | see [Modern tools](#modern-tools) |
+| `cmake --build DIR` (CMake 4.2.3), `ninja` (1.12, from its documentation) | `run_code`; `ninja -n`: `other` | "build the target `server` of the CMake project in build", "build the ninja target `test`, in build" |
+
+make reads its options as getopt_long does (abbreviated long names; `-j` and `-l` take
+the next word when it is a number); `MAKEFLAGS`, `GNUMAKEFLAGS`, `MFLAGS` or `MAKEFILES`
+set for the command leave it unknown, and so does a target the shell may split; `--eval`
+is named ("with the make code `X := 1`"). `-C DIR` (", in DIR") also moves the `-f` files.
+Task's switches take a value only after `=` (`--dry=false` turns one off). For mise,
+`run --on HOST` (SSH), `--at` / `--at-setup`, `upgrade --pr*` and the `mise TASK`
+shorthand stay unknown.
 
 ## Inputs and outputs
 

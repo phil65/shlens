@@ -577,21 +577,49 @@ The everyday commands with their options: what is staged, committed, pushed or t
 
 ## Rust
 
-`cargo` with its build, test, lint, dependency and publish commands, `rustfmt`.
+`cargo` with its build, test, lint, dependency and publish commands (every option read as cargo reads it), `mbx` in front of cargo, `rustup`, `rustc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, `llvm-cov`, `upgrade`, `miri` and others, `wasm-bindgen`, `wasm-opt` and `mdbook`.
 
 | Command | What shlens says | Category |
 |---|---|---|
 | `cargo build --release` | build the project in release mode | other |
 | `cargo test -p parser -- --nocapture` | run the tests of `parser` | run_code |
+| `cargo test -- --ignored` | run the ignored tests | run_code |
 | `cargo clippy --all-targets -- -D warnings` | lint the project with clippy | other |
-| `cargo clippy --fix` | lint and fix the project with clippy | edit |
+| `cargo clippy --fix --allow-dirty` | lint and fix the project with clippy | edit |
 | `cargo fmt --all --check` | check the formatting of the workspace with rustfmt | other |
 | `cargo run --example demo -- input.txt` | build and run the example `demo` with `input.txt` | run_code |
 | `cargo add serde --features derive` | add `serde` to the dependencies | edit |
-| `cargo update -p serde` | update `serde` in Cargo.lock | edit |
+| `cargo update -p serde --precise 1.0.200` | update `serde` to `1.0.200` in Cargo.lock | edit |
 | `cargo publish -p parser` | publish the crate `parser` | send |
-| `cargo install ripgrep` | install `ripgrep` | fetch |
-| `cargo clean` | delete the build output | delete |
+| `cargo install --path . --root build/tools` | build and install the crate in the current folder, into build/tools | fetch |
+| `cargo clean -p parser` | delete the build output of `parser` | delete |
+| `mbx test -p parser` | run the tests of `parser`, via mbx | run_code |
+| `mbx gc --dry-run` | check what deleting old build state and cache objects would do | other |
+| `rustup target add wasm32-unknown-unknown` | install the target `wasm32-unknown-unknown` | fetch |
+| `rustup run nightly cargo build` | build the project, via rustup with the toolchain `nightly` | other |
+| `rustc -o build/app src/main.rs` | compile src/main.rs into build/app | other |
+| `cargo binstall -y ripgrep` | install `ripgrep` from a prebuilt binary | fetch |
+| `cargo llvm-cov --lcov --output-path lcov.info` | run the tests and measure their code coverage, writing the report to lcov.info | run_code |
+| `cargo nextest run -p parser` | run the tests of `parser` with nextest | run_code |
+| `cargo insta test --accept` | run the tests and accept the new snapshots | run_code |
+| `wasm-bindgen --target web --out-dir pkg app.wasm` | generate the JavaScript bindings of app.wasm into pkg | write |
+| `mdbook build guide` | build the book in guide | write |
+
+## Task runners
+
+`make`, `task`, `mise run` and `just` run what a makefile, Taskfile, mise config or justfile says; `cmake --build` and `ninja` build.
+
+| Command | What shlens says | Category |
+|---|---|---|
+| `make test` | run the make target `test` | run_code |
+| `make -C sub install PREFIX=/opt/app` | run the make target `install` with `PREFIX=/opt/app`, in sub | run_code |
+| `make -n deploy` | show what the make target `deploy` would run | run_code |
+| `task build` | run the task `build` | run_code |
+| `task -d web lint -- --fix` | run the task `lint` with `--fix`, in web | run_code |
+| `mise run test` | run the mise task `test` | run_code |
+| `just build` | run the recipe `build` of the justfile | run_code |
+| `cmake --build build --target server` | build the target `server` of the CMake project in build | run_code |
+| `ninja -C build` | build the default ninja targets, in build | run_code |
 
 ## Network and other machines
 
@@ -655,14 +683,13 @@ The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `b
 | `delta old.txt new.txt` | compare old.txt and new.txt | compare |
 | `hyperfine 'cargo build'` | benchmark `cargo build`; build the project | run_code, other |
 | `watchexec -e rs cargo test` | run `cargo test` each time a `.rs` file under the current folder changes; run the tests | run_code |
-| `just build` | run the recipe `build` of the justfile | run_code |
 | `z projects` | go to the folder zoxide finds for `projects` | navigate |
 | `trash build` | move build to the trash | delete |
 | `ouch decompress bundle.tar.zst` | unpack bundle.tar.zst into the current folder | archive |
 
 ## Wrappers and runners
 
-A wrapper is taken off the front and the command behind it is described; one that changes how it runs adds a note. `sudo`, `env`, `timeout`, `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`.
+A wrapper is taken off the front and the command behind it is described; one that changes how it runs adds a note. `sudo`, `env`, `timeout`, `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`, `mbx`, `rustup run`.
 
 | Command | What shlens says | Category |
 |---|---|---|
