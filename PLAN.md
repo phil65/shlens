@@ -229,7 +229,8 @@ text").
 Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
 unknown option is a switch). In the order to do them:
 
-1. `ops/dev/` (`rust.rs`, shared parts in `mod.rs`): cargo, …
+1. `ops/dev/`: done for the three stacks (2026-12-16); what is left is the tail of
+   tools each list names.
    The Python part is done (2026-12-16): uv, pytest, ruff, ty, mypy,
    pyright, prek / pre-commit, duty, hatch, maturin and the rest of the stack (poetry,
    pdm, pixi, tox, nox, coverage, twine, app servers, marimo, nbconvert, IPython, alembic,
@@ -258,8 +259,7 @@ unknown option is a switch). In the order to do them:
    dev / pages deploy / d1 execute / migrations apply / kv key put / secret put / tail /
    types / login; `npm team` / `org` / `profile` / `hook` / `access` / `token`; deno's
    `--unstable-*` feature flags; yarn plugin commands.
-1. `ops/dev/` (33; `python.rs`, `js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, uv,
-   pytest, ruff, the package managers, … The Rust part is done (2026-12-16): every
+   The Rust part is done (2026-12-16): every
    built-in cargo subcommand reads its options with clap's rules from the table of
    `cargo SUB --help` (cargo 1.100.1), and the new handlers are strict from the start:
    mbx (its cargo commands as a runner), rustup, rustc, the cargo plugins binstall,

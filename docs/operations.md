@@ -68,11 +68,9 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | ruff, oxlint, eslint, `biome lint`, `cargo clippy`, `next lint` | `other`; `edit` with `--fix` | "lint src with ruff", "lint and fix src with oxlint" (the paths are inputs, and outputs when fixed) |
 | `ruff format`, oxfmt, `prettier --write`, `biome format --write`, `cargo fmt` | `edit`; `other` with `--check` | "format src with ruff", "check the formatting of src with oxfmt" |
 | `ty check`, mypy, pyright, `tsc` / `tsgo` | `other` | "type-check src with ty", "type-check the project with tsc" |
-| `cargo build` / `check` / `run` / `doc` / `add` / `update` / `install` / `publish` | `other`, `run_code`, `edit`, `fetch`, `send` | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
-| `cargo fetch` / `search` / `info`; `generate-lockfile` / `fix`; `metadata`; `new` / `init`; `package` (`--list`: `find`) | `fetch`; `edit`; `print`; `write`; `archive` | "search crates.io for `serde`", "create the Cargo package demo (library)" (only the options of `cargo SUB --help`) |
 | `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test`, `node --run`, `deno task`, `turbo run TASK…` | `run_code` | "run the package script `build` in the workspace `web`", "run the tasks `build` and `test` in the workspace packages matching `web`" (`bun run file.ts` runs the file) |
 | `npm install` / `ci`, `bun add`, `pnpm add`, `yarn add`, `deno add`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency globally", "install the dependencies from the lockfile in web", "check what installing `zod` would do" |
-| `npm` / `pnpm` / `yarn` / `bun` / `cargo publish`, `yarn npm publish`, `deno publish`, `changeset publish`, `wrangler deploy` / `secret put`, `drizzle-kit migrate` / `push` | `send`; with `--dry-run` `other` | "publish the package", "deploy the Worker to Cloudflare", "change the database to match the schema" |
+| `npm` / `pnpm` / `yarn` / `bun publish`, `yarn npm publish`, `deno publish`, `changeset publish`, `wrangler deploy` / `secret put`, `drizzle-kit migrate` / `push` | `send`; with `--dry-run` `other` | "publish the package", "deploy the Worker to Cloudflare", "change the database to match the schema" |
 | `npm version` (with a git commit and tag unless `--no-git-tag-version`), `npm pkg set`, `npm config set`, `changeset version` | `edit` | "bump the package version (patch), with a git commit and tag", "set `scripts.lint=eslint` in package.json" |
 | npm `ls` / `why` / `root` / `prefix` / `query` / `sbom` / `config get`, pnpm `list` / `why` / `licenses`, `bun pm ls` / `bin` / `untrusted`, `bun why` | `print` | "list the installed versions of `zod`", "explain why `zod` is installed" |
 | `npm init PKG` / `create`, `pnpm create`, `bun create`, `deno init --npm` | `run_code` | "run the project initializer `create-vite` with `web`" (`npm init` alone writes package.json) |
@@ -85,14 +83,6 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `wrangler dev`, `d1 execute`, `kv key put`, `tail` | `run_code`; `send` with `--remote`; `fetch` | "run the SQL `select 1` on the remote D1 database `web1`" |
 | `corepack enable` / `use` / `prepare`; `corepack pnpm …`, `cross-env A=1 …`, `dotenv -e F -- …`, `deno x` / `dx` (runners) | `write`, `edit`, `fetch` | "install the dependencies, via corepack", "build the Vite app, via cross-env with `NODE_ENV=production`" |
 | cargo and the Rust toolchain | see [Rust](#rust) | "build the crate `core` in release mode", "build and run `server` with `--port 8080`" |
-| `uv pip compile` | `fetch` | "pin the requirements in requirements.in to requirements.txt" (inputs, `-o` output; unknown under `--directory`) |
-| `uv export`, `uv pip tree`, `uv cache dir`, `uv help` | `print`; `write` with `-o` | "export the locked dependencies to requirements.txt", "show the dependency tree of `httpx` (inverted)" |
-| `uv pip check` | `other` | "check that the installed packages have compatible dependencies" |
-| `npm` / `pnpm` / `yarn` / `bun run SCRIPT`, `npm test` | `run_code` | "run the package script `build`" (`bun run file.ts` runs the file) |
-| `npm install`, `bun add`, `uv sync`, `uv pip install`, `npm view` | `fetch`; with `--dry-run` `other` | "install `zod` as a dev dependency", "look up `zod` in the npm registry", "check what installing `zod` would do" |
-| `npm` / `pnpm` / `yarn` / `bun` / `cargo` / `uv publish` | `send`; with `--dry-run` `other` | "publish the package", "check what publishing the package would do" |
-| `uv add` / `remove` / `lock` / `version --bump`, `npm version` | `edit` | "add `httpx` to the dependencies", "upgrade `httpx` in the lock file" |
-| duty, prek / pre-commit | `run_code` | "run the duty task `lint`", "run the pre-commit hooks on all files" |
 | `copier copy` / `update` / `recopy` | `write` / `edit`; `run_code` with `--trust` (also with `--pretend`: the template's extensions run while rendering); `other` with `--pretend` | "render the template ../tpl into demo", "update the current folder from its template, trusting its code" |
 | `mkdocs build`, `mknodes` / `mkdocs-mknodes` `build` / `generate`, `zensical build`, `mkdocs new`, `zensical new` | `write` | "build the MkDocs site into out (strict)", "generate the MkNodes pages into gen" |
 | `mkdocs serve`, `mknodes serve`, `zensical serve`, `esbuild --serve` | `run_code` | "start the MkDocs development server at 0.0.0.0:9000" |
@@ -101,7 +91,6 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | esbuild | `write` with `--outfile` / `--outdir`, `--metafile` or `--mangle-cache`; `transform` to stdout | "bundle src/app.ts into dist/app.js (minified)" |
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
-| `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
 | `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`) | `edit` | "format src/lib.rs with rustfmt" |
 | `tsx SCRIPT`, `tsx watch SCRIPT`, `tsx -e CODE` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`", "run TypeScript: `console.log(1)`" |
 
@@ -155,7 +144,7 @@ itself: no target) and the script tsx runs.
 Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
 note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is
 ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
-`uv pip install`"). The command runs in a runner's directory (`uv run --directory sub`,
+`npm install`"). The command runs in a runner's directory (`uv run --directory sub`,
 `env -C sub`), its redirects stay where the shell is.
 
 ## Python tools

@@ -239,13 +239,8 @@ builders and generators (cibuildwheel, `pyproject-build`, sphinx-build,
 datamodel-codegen, cookiecutter) and `python -m` of these tools and of `venv`,
 `http.server`, `json.tool`, `unittest` and `zipfile` ("add `httpx` to the dependency group
 `lint`", "serve the app `main:app` with uvicorn"; see
-[Operations](https://phil65.github.io/shlens/operations/#python-tools)), and
-(pytest, vitest, jest, `bun test`, Playwright, `cargo test`), linters and formatters (ruff,
-oxlint, oxfmt, eslint, prettier, biome, clippy, rustfmt), type checkers (ty, mypy, pyright,
-tsc), package managers (uv, npm, pnpm, yarn, bun), task runners (duty, prek /
-pre-commit), project templates (copier), docs builders (mkdocs, mknodes, zensical),
-tombi, deptry, knip, esbuild, dpkg-deb, maturin and tsx ("lint and fix src with ruff", "run
-`test_login` in tests/test_api.py"), the Rust toolchain: cargo with every built-in
+[Operations](https://phil65.github.io/shlens/operations/#python-tools)),
+the Rust toolchain: cargo with every built-in
 subcommand, mbx, rustup, rustc, cargo plugins (nextest, insta, binstall, llvm-cov,
 miri, upgrade, …), wasm-bindgen, wasm-opt and mdbook ("run the tests of `parser`, via mbx"; see
 [Operations](https://phil65.github.io/shlens/operations/#rust)), the task runners make,
@@ -275,12 +270,9 @@ options are read as the tools read them: one they don't know leaves the command 
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
 `dlx`, `yarn exec` / `dlx`, `deno x` / `dx`, `corepack pnpm`, `cross-env`, `dotenv`,
 `pipx run`, `poetry run`, `pixi exec`, `coverage run`,
-`py-spy record`, `memray run`, `mise exec --` and `bundle exec` ("search src for `foo`, via
-uv"; `hatch run`, `pdm run` and `pixi run` may run a script of the project and are described
+`py-spy record`, `memray run`, `mise exec --`, `bundle exec`, `rustup run TOOLCHAIN` and
+`mbx` (`mbx test` is `cargo test`) ("search src for `foo`, via uv"; `hatch run`, `pdm run` and `pixi run` may run a script of the project and are described
 instead). Their own options are read (one they
-`dlx`, `yarn exec` / `dlx`, `pipx run`, `poetry run`, `hatch run`, `mise exec --`,
-`bundle exec`, `rustup run TOOLCHAIN` and `mbx` (`mbx test` is `cargo test`) ("search src
-for `foo`, via uv"). Their own options are read (one they
 don't have leaves the command unknown),
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python
