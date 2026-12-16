@@ -12,6 +12,7 @@ edit_uri = "edit/main/docs/"
 extra_javascript = ["javascripts/table-pipes.js"]
 nav = [
   { "Overview" = "index.md" },
+  { "Examples" = "examples.md" },
   { "Use it from" = [
     { "Python" = "python.md" },
     { "Command line" = "cli.md" },

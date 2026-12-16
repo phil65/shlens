@@ -32,6 +32,8 @@ See what a shell command does before it runs.
 
 ## Where to go next
 
+- [Examples](examples.md): what shlens says about typical commands, by kind of tool (files, text,
+  git, Python, TypeScript, Rust, containers, …).
 - [Python](python.md), [command line](cli.md), [TypeScript](typescript.md), [Rust](rust.md): the same
   `parse()` and the same views in each.
 - [The views](views.md): steps, data flow, files, summary, text tree and Mermaid, and the fields of a step.

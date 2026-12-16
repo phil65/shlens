@@ -13,6 +13,13 @@ The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phi
 includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
 Preview with `uvx zensical serve`. Links between README sections use the site's URL.
 
+The page `docs/examples.md` (what shlens says about typical commands, by kind of tool) is
+**generated** by `crates/shlens/tests/docs_examples.rs` and compared by that test: add
+examples to the lists there (a new tool gets a row in its section; made-up, neutral names)
+and after any change to a phrase run
+`UPDATE_DOCS=1 cargo test -p shlens --test docs_examples`, then read the diff. An example
+in a "known" section that turns unknown fails the test.
+
 ## Layout
 
 - `crates/shlens/` — the library:
