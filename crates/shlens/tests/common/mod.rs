@@ -58,6 +58,12 @@ pub fn deep_shapes() -> Vec<String> {
         nest("{ a; ", "; }", n),
         nest("{ ", " & }", n),
         nest("{ ", "; } > f", n),
+        // Blocks whose redirects open several files, where the block starts.
+        nest("{ cd a; ", "; } > f > g", n),
+        nest("while cd a; do ", "; done < i > f 2> g", n),
+        format!("{{ {}; }} > f > g", chain(n, " && ")),
+        format!("{{ a; }}{}", " > f".repeat(n)),
+        requote(7, |code| format!("{{ cd a; sh -c {code} > f; }} > g")),
         // A `<(…)` on a block is a background job in front of it.
         nest("{ ", "; } < <(a)", n),
         nest("while read l; do ", "; done < <(a; b)", n),

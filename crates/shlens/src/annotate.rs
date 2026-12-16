@@ -7,16 +7,34 @@ use crate::parse::Call;
 use crate::path;
 
 pub(crate) fn annotate(node: &mut Node, io: &Io) {
+    walk(node, io, &Opened::default());
+}
+
+/// Where the files a command inherits from the redirects around it were opened: in the
+/// directory the shell was in then, not where a `cd` inside took it (`{ cd /x; ls; } >
+/// out.txt` and `sh -c 'cd /x && ls' > out.txt` write `./out.txt`). `None` is the
+/// directory the command starts in, as for [`Command::cwd`].
+#[derive(Debug, Clone, Default)]
+struct Opened {
+    stdin: Option<String>,
+    stdout: Option<String>,
+    stderr: Option<String>,
+    /// Files the redirects of the blocks around opened for writing, by the id of the
+    /// block's first command (`{ a; } > f > g` creates f too, before `a` runs).
+    created: Vec<(usize, Target)>,
+}
+
+fn walk(node: &mut Node, io: &Io, at: &Opened) {
     match node {
-        Node::Seq { items, .. } => items.iter_mut().for_each(|n| annotate(n, io)),
+        Node::Seq { items, .. } => items.iter_mut().for_each(|n| walk(n, io, at)),
         Node::And { .. } | Node::Or { .. } => {
             // A chain is a left-nested tree: walked in a loop, a long one costs no stack.
             let mut link = node;
             while let Node::And { left, right, .. } | Node::Or { left, right, .. } = link {
-                annotate(right, io);
+                walk(right, io, at);
                 link = &mut **left;
             }
-            annotate(link, io);
+            walk(link, io, at);
         }
         Node::Pipeline { stages, .. } => {
             let last = stages.len().saturating_sub(1);
@@ -34,21 +52,21 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
                     found: found.take(),
                     ..fresh(io)
                 };
-                annotate(stage, &stage_io);
+                walk(stage, &stage_io, at);
                 // `find … | xargs rm`: the next stage gets the paths `find` lists.
                 if let Node::Command(cmd) = stage {
                     found = ops::find_listed(cmd, &stage_io);
                 }
             }
         }
-        Node::Command(cmd) => command(cmd, io),
-        Node::Subshell { body, .. } | Node::Background { body, .. } => annotate(body, io),
-        Node::FunctionDef { body, .. } => annotate(body, &fresh(io)),
+        Node::Command(cmd) => command(cmd, io, at),
+        Node::Subshell { body, .. } | Node::Background { body, .. } => walk(body, io, at),
+        Node::FunctionDef { body, .. } => walk(body, &fresh(io), &Opened::default()),
         Node::Group {
             body, redirects, ..
         } => {
-            let inner = with_redirects(io, redirects);
-            annotate(body, &inner);
+            let (inner, at) = block_redirects(body, io, at, redirects);
+            walk(body, &inner, &at);
         }
         Node::Loop {
             condition,
@@ -56,11 +74,14 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
             redirects,
             ..
         } => {
-            let inner = with_redirects(io, redirects);
+            let (inner, at) = match condition {
+                Some(c) => block_redirects(c, io, at, redirects),
+                None => block_redirects(body, io, at, redirects),
+            };
             if let Some(c) = condition {
-                annotate(c, &inner);
+                walk(c, &inner, &at);
             }
-            annotate(body, &inner);
+            walk(body, &inner, &at);
         }
         Node::If {
             branches,
@@ -68,25 +89,86 @@ pub(crate) fn annotate(node: &mut Node, io: &Io) {
             ..
         } => {
             for b in branches {
-                annotate(&mut b.condition, io);
-                annotate(&mut b.body, io);
+                walk(&mut b.condition, io, at);
+                walk(&mut b.body, io, at);
             }
             if let Some(e) = else_body {
-                annotate(e, io);
+                walk(e, io, at);
             }
         }
         Node::Case { arms, .. } => {
             for arm in arms.iter_mut().filter_map(|a| a.body.as_mut()) {
-                annotate(arm, io);
+                walk(arm, io, at);
             }
         }
         Node::Opaque { .. } => {}
     }
 }
 
-/// The io of a block with its own redirects (`{ …; } > f`, `while …; done < f`).
-fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
+/// The io of a block or loop with redirects of its own. The shell opens them before the
+/// first command of the block runs, in the directory it is in then: the one of that
+/// command (`first` starts the block). Every file opened for writing is created, also
+/// the ones its output doesn't go to in the end: they go to that first command.
+fn block_redirects(
+    first: &Node,
+    io: &Io,
+    at: &Opened,
+    redirects: &[crate::ir::Redirect],
+) -> (Io, Opened) {
+    let Some(cmd) = first_command(first) else {
+        // No command in there: nothing runs that the redirects could be shown with.
+        return with_redirects(io, at, redirects, None);
+    };
+    let (inner, mut at) = with_redirects(io, at, redirects, cmd.cwd.as_deref());
+    for t in created_files(redirects, cmd.cwd.as_deref()) {
+        at.created.push((cmd.id, t));
+    }
+    (inner, at)
+}
+
+/// The first command `node` runs (not one in a function it defines).
+fn first_command(node: &Node) -> Option<&Command> {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n {
+            Node::Command(c) => return Some(c),
+            Node::FunctionDef { .. } => {}
+            n => stack.extend(n.children().into_iter().rev()),
+        }
+    }
+    None
+}
+
+/// The files `redirects` open for writing (not devices, not `>(…)`), opened in `cwd`.
+fn created_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> Vec<Target> {
+    redirects
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append
+            )
+        })
+        .filter_map(|r| r.target.as_ref())
+        .filter(|t| {
+            let process = t.text.starts_with("<(") || t.text.starts_with(">(");
+            !process && !is_null(t) && !ops::is_device(t)
+        })
+        .map(|t| file_target(cwd, t))
+        .collect()
+}
+
+/// The io under `redirects` (`{ …; } > f`, `while …; done < f`, a command's own), opened
+/// in `cwd`.
+fn with_redirects(
+    io: &Io,
+    at: &Opened,
+    redirects: &[crate::ir::Redirect],
+    cwd: Option<&str>,
+) -> (Io, Opened) {
     let mut inner = io.clone();
+    let mut at = at.clone();
+    let here = || cwd.map(str::to_string);
     for r in redirects {
         let Some(t) = &r.target else { continue };
         // `< <(cmd)` and `> >(cmd)` are pipes to that command, not files.
@@ -109,18 +191,24 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
                     inner.stderr_to = None;
                 }
             }
-            RedirectKind::Read => inner.stdin = Stdin::File(t.clone()),
+            RedirectKind::Read => {
+                inner.stdin = Stdin::File(t.clone());
+                at.stdin = here();
+            }
             RedirectKind::Heredoc | RedirectKind::Herestring => {
                 inner.stdin = Stdin::Text(t.clone())
             }
             RedirectKind::Write | RedirectKind::WriteAll if r.fd.is_none_or(|fd| fd == 1) => {
                 inner.stdout_to = Some((t.clone(), false));
+                at.stdout = here();
             }
             RedirectKind::Append if r.fd.is_none_or(|fd| fd == 1) => {
                 inner.stdout_to = Some((t.clone(), true));
+                at.stdout = here();
             }
             RedirectKind::Write | RedirectKind::Append if r.fd == Some(2) => {
                 inner.stderr_to = Some(t.clone());
+                at.stderr = here();
             }
             // `<&3`: stdin is descriptor 3, what it is not known (`/dev/fd/3` is no file
             // and no stream shlens can tell: ripgrep's rule can't be applied). `<&-` closes it.
@@ -133,17 +221,18 @@ fn with_redirects(io: &Io, redirects: &[crate::ir::Redirect]) -> Io {
                 let mut fd = t.clone();
                 fd.text = format!("/dev/fd/{}", t.text);
                 inner.stdin = Stdin::File(fd);
+                at.stdin = here();
             }
             _ => {}
         }
     }
-    inner
+    (inner, at)
 }
 
-fn command(cmd: &mut Command, io: &Io) {
-    let mut io = with_redirects(io, &cmd.redirects);
+fn command(cmd: &mut Command, io: &Io, at: &Opened) {
     // The command runs where its wrappers take it; its redirects stay with the shell.
-    io.shell_cwd = cmd.cwd.clone();
+    let shell_cwd = cmd.cwd.clone();
+    let (mut io, mut at) = with_redirects(io, at, &cmd.redirects, shell_cwd.as_deref());
     cmd.cwd = crate::parse::run_cwd(cmd);
     for (k, w) in cmd.wrappers.iter().enumerate() {
         if w.name != "xargs" {
@@ -160,8 +249,15 @@ fn command(cmd: &mut Command, io: &Io) {
                 f.text = path::join(Some(&d), &f.text);
             }
             io.stdin = Stdin::File(f);
+            at.stdin.clone_from(&shell_cwd);
         }
     }
+    // The handlers resolve the file of stdin where the shell opened it.
+    io.shell_cwd = if matches!(io.stdin, Stdin::File(_)) {
+        at.stdin.clone()
+    } else {
+        shell_cwd.clone()
+    };
     let call = io.calls.get(&cmd.id).copied();
     let ssh = call.is_none()
         && cmd
@@ -179,8 +275,15 @@ fn command(cmd: &mut Command, io: &Io) {
         None => ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io)),
     };
     // Files the wrappers open themselves (`time -o FILE`, `flock FILE`).
-    let (read, written) = wrapper_files(cmd, &io);
-    if op.is_none() && (!read.is_empty() || !written.is_empty()) {
+    let (read, written) = wrapper_files(cmd, shell_cwd.as_deref());
+    // Files the blocks around it create before it runs (`{ a; } > f > g`: f).
+    let created: Vec<Target> = at
+        .created
+        .iter()
+        .filter(|(id, _)| *id == cmd.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    if op.is_none() && (!read.is_empty() || !written.is_empty() || !created.is_empty()) {
         let argv: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
         op = Some(ops::op(
             Category::Other,
@@ -210,22 +313,25 @@ fn command(cmd: &mut Command, io: &Io) {
         if colon {
             op.phrase.pop();
         }
-        apply_output(cmd, &io, op);
-        // `echo hi > f > g` writes to g, and creates (or empties) f too.
-        for r in &cmd.redirects {
-            let Some(t) = &r.target else { continue };
-            let opened = matches!(
-                r.kind,
-                RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append
-            );
-            let process = t.text.starts_with("<(") || t.text.starts_with(">(");
-            let target = file_target(&io, t);
-            if opened
-                && !process
-                && !is_null(t)
-                && !ops::is_device(t)
-                && !op.outputs.contains(&target)
-            {
+        apply_output(cmd, &io, &at, op);
+        // `echo hi > f > g` writes to g, and creates (or empties) f too; so do the
+        // redirects of the blocks it starts.
+        // A set: a command can hold thousands of redirects.
+        let key = |t: &Target| match t {
+            Target::Path {
+                path,
+                resolved,
+                glob,
+                dynamic,
+            } => Some((path.clone(), resolved.clone(), *glob, *dynamic)),
+            _ => None,
+        };
+        let mut listed: std::collections::HashSet<_> = op.outputs.iter().filter_map(key).collect();
+        for target in created_files(&cmd.redirects, shell_cwd.as_deref())
+            .into_iter()
+            .chain(created)
+        {
+            if key(&target).is_none_or(|k| listed.insert(k)) {
                 op.outputs.push(target);
             }
         }
@@ -247,12 +353,13 @@ fn command(cmd: &mut Command, io: &Io) {
     cmd.op = op;
 
     for s in &mut cmd.substitutions {
-        annotate(
+        walk(
             s,
             &Io {
                 piped_out: true,
                 ..fresh(&io)
             },
+            &Opened::default(),
         );
     }
     let each_found = cmd
@@ -265,6 +372,7 @@ fn command(cmd: &mut Command, io: &Io) {
     let runs_each = crate::views::runs_each(cmd);
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
+        let mut shares_io = true;
         let inner_io = if call.is_some() {
             // The body runs in this shell, with the call's input and output.
             Io {
@@ -275,12 +383,14 @@ fn command(cmd: &mut Command, io: &Io) {
                 ..fresh(&io)
             }
         } else if name == "find" || runs_each {
+            shares_io = false;
             Io {
                 placeholder: Some(("{}".into(), "each found file")),
                 found: each_found,
                 ..fresh(&io)
             }
         } else if let Some(remote) = ssh_io {
+            shares_io = false;
             remote
         } else {
             Io {
@@ -299,7 +409,16 @@ fn command(cmd: &mut Command, io: &Io) {
                 ..fresh(&io)
             }
         };
-        annotate(inner, &inner_io);
+        // The code gets the files of this command where they were opened.
+        let inner_at = if shares_io {
+            Opened {
+                created: Vec::new(),
+                ..at.clone()
+            }
+        } else {
+            Opened::default()
+        };
+        walk(inner, &inner_io, &inner_at);
     }
     if ssh
         && cmd
@@ -444,10 +563,9 @@ fn is_null(w: &Word) -> bool {
     w.text == "/dev/null"
 }
 
-/// The file of a redirect, opened where the shell is.
 /// The files the wrappers of `cmd` open themselves, read and written, each resolved where
 /// that wrapper runs.
-fn wrapper_files(cmd: &Command, io: &Io) -> (Vec<Target>, Vec<Target>) {
+fn wrapper_files(cmd: &Command, shell_cwd: Option<&str>) -> (Vec<Target>, Vec<Target>) {
     let (mut read, mut written) = (Vec::new(), Vec::new());
     for (k, w) in cmd.wrappers.iter().enumerate() {
         let mut f = crate::wrappers::files(&w.name, &w.args);
@@ -457,7 +575,7 @@ fn wrapper_files(cmd: &Command, io: &Io) -> (Vec<Target>, Vec<Target>) {
         if f.read.is_empty() && f.written.is_empty() {
             continue;
         }
-        let cwd = crate::parse::wrapper_cwd(io.shell_cwd.clone(), &cmd.wrappers[..k]);
+        let cwd = crate::parse::wrapper_cwd(shell_cwd.map(str::to_string), &cmd.wrappers[..k]);
         let target = |w: &Word| Target::Path {
             path: w.text.clone(),
             resolved: path::join(cwd.as_deref(), &w.text),
@@ -471,23 +589,24 @@ fn wrapper_files(cmd: &Command, io: &Io) -> (Vec<Target>, Vec<Target>) {
     (read, written)
 }
 
-fn file_target(io: &Io, w: &Word) -> Target {
+/// The file of a redirect, opened in `cwd`.
+fn file_target(cwd: Option<&str>, w: &Word) -> Target {
     Target::Path {
         path: w.text.clone(),
-        resolved: path::join(io.shell_cwd.as_deref(), &w.text),
+        resolved: path::join(cwd, &w.text),
         glob: false,
         dynamic: w.dynamic,
     }
 }
 
 /// Folds the redirects of stdout and stderr into the operation.
-fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
-    apply_stdout(cmd, io, op);
+fn apply_output(cmd: &Command, io: &Io, at: &Opened, op: &mut Operation) {
+    apply_stdout(cmd, io, at, op);
     // `2> file`; `2>&1` and `&> file` go where stdout goes.
     if let Some(err) = &io.stderr_to
         && !ops::is_device(err)
     {
-        let target = file_target(io, err);
+        let target = file_target(at.stderr.as_deref(), err);
         if !op.outputs.contains(&target) {
             op.outputs.push(target);
             op.phrase
@@ -497,7 +616,7 @@ fn apply_output(cmd: &Command, io: &Io, op: &mut Operation) {
 }
 
 /// Folds `> file` / `>> file` into the operation.
-fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
+fn apply_stdout(cmd: &Command, io: &Io, at: &Opened, op: &mut Operation) {
     let Some((target, append)) = io.stdout_to.clone() else {
         return;
     };
@@ -512,7 +631,7 @@ fn apply_stdout(cmd: &Command, io: &Io, op: &mut Operation) {
     }
     let file = ops::file_name(&target);
     op.outputs.retain(|t| *t != Target::Stdout);
-    op.outputs.push(file_target(io, &target));
+    op.outputs.push(file_target(at.stdout.as_deref(), &target));
     if op.category == Category::Print {
         op.category = Category::Write;
         let verb = if append { "append" } else { "write" };
