@@ -36,9 +36,10 @@ pub(crate) struct Counters {
     pub calls: std::collections::HashMap<usize, Call>,
     /// The names `zoxide init --cmd NAME` gives `z` (and `NAMEi` to `zi`) in the flow.
     pub jump_names: Vec<String>,
-    /// The arguments of each command (by id) that start with a `~` bash does not expand
-    /// (`'~/notes.txt'`): a folder of that name, not the home folder.
-    pub literal_tildes: std::collections::HashMap<usize, Vec<String>>,
+    /// The arguments of each command (by id, as positions in its `argv`) that start
+    /// with a `~` bash does not expand (`'~/notes.txt'`): a folder of that name, not the
+    /// home folder.
+    pub literal_tildes: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 /// How bash reads a `~` in front of a word.
@@ -48,7 +49,7 @@ pub(crate) enum Tilde {
     Home,
     /// The character: quoted or escaped (`'~'`, `"~/x"`, `\~`, `~"/x"`).
     Literal,
-    /// Not known (`~$USER/x`).
+    /// Not known (`~$USER/x`, `"$X"~/x`, `~{'',/x}`).
     Unknown,
 }
 
@@ -57,8 +58,9 @@ pub(crate) enum Tilde {
 struct Pending {
     /// One of [`Unread`]'s.
     unread: bool,
-    /// The words that start with `~` and how bash reads that `~`.
-    tildes: Vec<(String, Tilde)>,
+    /// For each word of `argv` as built, how bash reads the `~` in front of it (`None`:
+    /// none in front). Empty when not known word by word.
+    tildes: Vec<Option<Tilde>>,
 }
 
 /// How bash reads the `~` in front of a word written as `raw` whose text starts with one
@@ -79,22 +81,44 @@ fn tilde_of(raw: &str) -> Tilde {
     }
     let value = raw.strip_prefix('"').unwrap_or(raw);
     if value.starts_with('$') && !value.starts_with("$'") && !value.starts_with("$\"") {
-        return Tilde::Home;
+        // `"$X"~/x` with `X` empty: the `~` is written after the expansion, where bash
+        // expands none; with a value of its own in front it would be that value's.
+        return if value.contains('~') {
+            Tilde::Unknown
+        } else {
+            Tilde::Home
+        };
     }
     Tilde::Literal
 }
 
-/// How bash reads the `~` in front of the word `text` of a command (see [`Pending`]);
-/// `Unknown` when the command has that word twice, read in two ways, or not at all.
-fn tilde_reading(tildes: &[(String, Tilde)], text: &str) -> Tilde {
-    let mut found = tildes
-        .iter()
-        .filter(|(t, _)| t == text)
-        .map(|(_, how)| *how);
-    match found.next() {
-        Some(first) if found.all(|how| how == first) => first,
-        _ => Tilde::Unknown,
+/// How bash reads the `~` in front of the word `text`, written as `raw`; `None` when
+/// none can stand in front of it. A brace list is expanded first: one in front puts
+/// words in front (`{~/a,b}`), one in the `~`'s prefix makes a prefix of each word
+/// (`~{a,/b}`). Unquoted, each such `~` is a home folder, which shlens writes as it is;
+/// with quotes there not every one is, which is not followed.
+fn word_tilde(text: &str, raw: &str) -> Option<Tilde> {
+    if brace_expands(raw) {
+        let quoted = |part: &str| part.contains(['\'', '"', '\\', '$', '`']);
+        if raw.starts_with('{') {
+            let in_front = text.starts_with('~') || text.contains("{~") || text.contains(",~");
+            if in_front && quoted(raw) {
+                return Some(Tilde::Unknown);
+            }
+            return text.starts_with('~').then_some(Tilde::Home);
+        }
+        if let Some(rest) = raw.strip_prefix('~') {
+            let prefix = rest.split('/').next().unwrap_or("");
+            if prefix.contains('{') {
+                return Some(if quoted(prefix) {
+                    Tilde::Unknown
+                } else {
+                    Tilde::Home
+                });
+            }
+        }
     }
+    text.starts_with('~').then(|| tilde_of(raw))
 }
 
 /// How a command calls a function the flow defines.
@@ -143,7 +167,7 @@ struct Frame {
 /// Bytes of the command text of `ssh`, `fd -x` and `find -exec` parsed as inner flows in
 /// one parse. Each hop of `ssh a ssh b …` (`find -exec find -exec …`) parses (copies) the
 /// rest of the line again; past the budget the text stays as written (the command is
-/// described, not its steps).
+/// described, not its steps) and the flow is incomplete: what runs there is not read.
 const REMOTE_BUDGET: usize = 64 << 10;
 
 pub(crate) struct Lower<'a, 'c> {
@@ -1642,6 +1666,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 k if k.ends_with("redirect") => {
                     let mut redirect = self.redirect(child);
                     let mut words = self.redirect_words(child);
+                    let word_tildes = self.redirect_word_tildes(child, &words);
                     if let Some((first, more)) = rest.split_first() {
                         // `>$a-$b.log Y=1 cmd`: the name is the end of the target.
                         name_in_value |= rest.iter().any(|k| k.kind() == "command_name");
@@ -1651,10 +1676,16 @@ impl<'a, 'c> Lower<'a, 'c> {
                                 rest.iter().for_each(|k| self.glue(w, *k));
                             }
                             (None, Some(t @ None)) => *t = Some(self.glued_word(*first, more)),
-                            (None, None) => argv.push(self.glued_word(*first, more)),
+                            (None, None) => {
+                                argv.push(self.glued_word(*first, more));
+                                // Glued onto a redirect: not read word by word.
+                                tildes.push(Some(Tilde::Unknown));
+                            }
                         }
                     }
                     redirects.extend(redirect);
+                    // The last word got more glued onto it: its `~` is still read so.
+                    tildes.extend(word_tildes);
                     argv.extend(words);
                 }
                 "comment" => continue,
@@ -1667,13 +1698,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     };
                     // How bash reads a `~` in front: from the word as written here.
                     let end = rest.last().unwrap_or(&child).end_byte();
-                    let how = tilde_of(self.between(child.start_byte(), end));
-                    tildes.extend(
-                        words
-                            .iter()
-                            .filter(|w| w.text.starts_with('~'))
-                            .map(|w| (w.text.clone(), how)),
-                    );
+                    let raw = self.between(child.start_byte(), end);
+                    tildes.extend(words.iter().map(|w| word_tilde(&w.text, raw)));
                     argv.extend(words);
                 }
                 _ => continue,
@@ -1695,9 +1721,11 @@ impl<'a, 'c> Lower<'a, 'c> {
                 && let Some(dash) = self.dropped_dash(n)
             {
                 argv.push(dash);
+                tildes.push(None);
             }
-            let (late, words, subst) = self.statements_around(n);
+            let (late, words, word_tildes, subst) = self.statements_around(n);
             argv.extend(words);
+            tildes.extend(word_tildes);
             redirects.extend(extra_redirects);
             redirects.extend(late);
             subst_nodes.extend(extra_subst);
@@ -1799,7 +1827,13 @@ impl<'a, 'c> Lower<'a, 'c> {
     ) -> Node {
         let declaration = std::mem::take(&mut self.in_declaration);
         let (mut argv, mut redirects) = (argv, redirects);
-        self.descriptor_words(&mut argv, &mut redirects);
+        let mut tildes = pending.tildes;
+        if tildes.len() != argv.len() {
+            // Not read word by word (a declaration, a test).
+            tildes.clear();
+        }
+        self.descriptor_words(&mut argv, &mut redirects, &mut tildes);
+        let built = argv.len();
         let mut cmd = Command {
             id,
             group,
@@ -1828,7 +1862,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             let span = first.span;
             let words = fields.into_iter().map(|f| self.word_from_text(&f, span));
             cmd.argv.splice(0..1, words);
+            tildes.clear();
         }
+        let known = !tildes.is_empty();
+        let marked: Vec<(usize, String, Tilde)> = tildes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.map(|t| (i, cmd.argv[i].text.clone(), t)))
+            .collect();
         // A function of the flow shadows a wrapper of that name (`sudo() { …; }`).
         let time_keyword = self.time_keyword(&cmd);
         unwrap_wrappers_until(
@@ -1836,6 +1877,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             |name| self.vars.function(name).is_some(),
             time_keyword,
         );
+        let tildes = self.place_tildes(&mut cmd, built, &marked, known);
         if pending.unread {
             // A word tree-sitter-bash can't read: what the command is, does and changes
             // is not known (a `cd`, an assignment, a function call alike).
@@ -1846,26 +1888,19 @@ impl<'a, 'c> Lower<'a, 'c> {
         match self.called(&cmd).filter(|_| !declaration) {
             None => {
                 self.specials(&mut cmd);
-                self.track_cwd(&cmd, &pending.tildes);
-                // `cat '~/notes.txt'`: a folder named `~` (see `annotate`). A word there
-                // twice, read in two ways, is neither.
-                let mut how: std::collections::HashMap<&str, Tilde> = Default::default();
-                for (text, h) in &pending.tildes {
-                    how.entry(text)
-                        .and_modify(|seen| {
-                            if seen != h {
-                                *seen = Tilde::Unknown;
-                            }
-                        })
-                        .or_insert(*h);
-                }
-                let literal: Vec<String> = how
-                    .into_iter()
-                    .filter(|(_, h)| *h == Tilde::Literal)
-                    .map(|(t, _)| t.to_string())
+                self.track_cwd(&cmd, &tildes);
+                // `cat '~/notes.txt'`: a folder named `~` (see `annotate`).
+                let literal: Vec<usize> = (0..cmd.argv.len())
+                    .filter(|&i| tildes.get(i) == Some(&Some(Tilde::Literal)))
                     .collect();
                 if !literal.is_empty() {
                     self.counters.literal_tildes.insert(cmd.id, literal);
+                }
+                // `rm "$X"~/x`, `rm ~{'',/x}`: where the file is is not known, nor what
+                // the command does there (`cd` knows: the directory is unknown).
+                let unknown = tildes.iter().skip(1).any(|t| *t == Some(Tilde::Unknown));
+                if unknown && !matches!(cmd.name(), Some("cd" | "pushd")) {
+                    self.counters.calls.insert(cmd.id, Call::Unread);
                 }
                 if !declaration {
                     self.effects(&cmd);
@@ -2639,7 +2674,12 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// operator as an argument (`3< f` as a descriptor). A word of digits as written that
     /// ends where a redirect without a descriptor starts is its descriptor. (In nested code
     /// that doesn't map onto the source the word stays.)
-    fn descriptor_words(&self, argv: &mut Vec<Word>, redirects: &mut [Redirect]) {
+    fn descriptor_words(
+        &self,
+        argv: &mut Vec<Word>,
+        redirects: &mut [Redirect],
+        tildes: &mut Vec<Option<Tilde>>,
+    ) {
         // `<&3` got descriptor 0 already: `0<&3` is the same.
         let open = |r: &Redirect| {
             r.fd.is_none()
@@ -2662,6 +2702,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             let Ok(fd) = raw.parse() else { continue };
             argv.remove(i);
+            if i < tildes.len() {
+                tildes.remove(i);
+            }
             r.fd = Some(fd);
         }
     }
@@ -3120,6 +3163,23 @@ impl<'a, 'c> Lower<'a, 'c> {
             .collect()
     }
 
+    /// How bash reads the `~` in front of each of `words`, the words after the target
+    /// of `n` ([`Lower::redirect_words`]).
+    fn redirect_word_tildes(&self, n: TsNode, words: &[Word]) -> Vec<Option<Tilde>> {
+        if n.kind() != "file_redirect" {
+            return Vec::new();
+        }
+        destinations(n)
+            .into_iter()
+            .skip(1)
+            .zip(words)
+            .map(|((d, rest), w)| {
+                let end = rest.last().unwrap_or(&d).end_byte();
+                word_tilde(&w.text, self.between(d.start_byte(), end))
+            })
+            .collect()
+    }
+
     /// What tree-sitter-bash put on the statements around command `n` and bash gives
     /// `n`, in source order: the words after redirect targets, when `n` is the body of
     /// a statement with redirects (`cat a 2>&1 b`) or the last command of a list or
@@ -3128,11 +3188,17 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn statements_around<'t>(
         &mut self,
         n: TsNode<'t>,
-    ) -> (Vec<Redirect>, Vec<Word>, Vec<TsNode<'t>>) {
+    ) -> (
+        Vec<Redirect>,
+        Vec<Word>,
+        Vec<Option<Tilde>>,
+        Vec<TsNode<'t>>,
+    ) {
         let (mut redirects, mut words, mut subst) = (Vec::new(), Vec::new(), Vec::new());
+        let mut tildes = Vec::new();
         // Walking up costs (tree-sitter finds a parent from the root): only where needed.
         let Some(pos) = self.trailing.iter().position(|id| *id == n.id()) else {
-            return (redirects, words, subst);
+            return (redirects, words, tildes, subst);
         };
         self.trailing.swap_remove(pos);
         let mut cur = n;
@@ -3150,7 +3216,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                         if !own {
                             redirects.extend(self.redirect_of_statement(r, &mut subst));
                         }
-                        words.extend(self.redirect_words(r));
+                        let more = self.redirect_words(r);
+                        tildes.extend(self.redirect_word_tildes(r, &more));
+                        words.extend(more);
                     }
                 }
                 "list" | "pipeline" | "negated_command"
@@ -3159,7 +3227,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             cur = p;
         }
-        (redirects, words, subst)
+        (redirects, words, tildes, subst)
     }
 
     /// One word from `head` and the siblings the grammar split off it (see [`glued`]).
@@ -4023,6 +4091,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 return;
             };
             if self.counters.remote + code.text.len() > REMOTE_BUDGET {
+                self.counters.error = true;
                 return;
             }
             self.counters.remote += code.text.len();
@@ -4236,6 +4305,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // … and each copies the rest of the line: counted as `fd -x` and `ssh` count it.
         let size: usize = rest.iter().map(|w| w.text.len() + 1).sum();
         if self.counters.remote + size > REMOTE_BUDGET {
+            self.counters.error = true;
             return;
         }
         self.counters.remote += size;
@@ -4417,6 +4487,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// passes on to a shell, which may hold the same tool again, as `ssh`'s).
     fn remote_budget(&mut self, code: &Word) -> bool {
         if self.counters.remote + code.text.len() > REMOTE_BUDGET {
+            self.counters.error = true;
             return false;
         }
         self.counters.remote += code.text.len();
@@ -4445,6 +4516,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // `fd -x fd -x …` copies the rest of the line at each level, as `ssh` parses it.
         let size: usize = words.iter().map(|w| w.text.len() + 1).sum();
         if self.counters.remote + size > REMOTE_BUDGET {
+            self.counters.error = true;
             return None;
         }
         self.counters.remote += size;
@@ -4484,7 +4556,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// `z` / `zi`, the functions of `zoxide init` (or the names of its `--cmd`): after
     /// them the directory is one zoxide's database knows, unless `z` goes home, back, or
     /// to a folder that exists wherever the shell is. Whether it handled `cmd`.
-    fn zoxide_jump(&mut self, cmd: &Command, name: &str, tildes: &[(String, Tilde)]) -> bool {
+    fn zoxide_jump(&mut self, cmd: &Command, name: &str, tildes: &[Option<Tilde>]) -> bool {
         if name == "zoxide" {
             if let Some(n) = crate::ops::modern::zoxide_cmd(&cmd.argv[1..])
                 && !self.counters.jump_names.contains(&n)
@@ -4528,7 +4600,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             // `z '~'`: quoted, no home folder for the function's `-d`, a keyword: where
             // it goes is not known, nor what it does.
             crate::ops::modern::Jump::To(w)
-                if w.text.starts_with('~') && self.tilde(tildes, w) != Tilde::Home =>
+                if w.text.starts_with('~')
+                    && self.tilde(tildes, word_index(cmd, w), w) != Tilde::Home =>
             {
                 self.counters.calls.insert(cmd.id, Call::Unread);
                 self.dirs_unknown();
@@ -4542,25 +4615,73 @@ impl<'a, 'c> Lower<'a, 'c> {
         true
     }
 
-    /// How bash reads the `~` in front of `w`, a word of `cmd` (see [`Pending`]).
-    fn tilde(&self, tildes: &[(String, Tilde)], w: &Word) -> Tilde {
-        match tilde_reading(tildes, &w.text) {
-            // A word of the command not read from its own node (a redirect's further
-            // words): from the source as written, where it maps onto it.
-            Tilde::Unknown if !tildes.iter().any(|(t, _)| *t == w.text) => {
-                self.raw(w.span).map_or(Tilde::Unknown, tilde_of)
+    /// The readings of the `~` in front of the words of `cmd` (`marked`: position in
+    /// the `argv` as built, `built` words long, text and reading), placed on its `argv`
+    /// after the wrappers took theirs from the front; a wrapper's word with a `~` that is
+    /// no home folder gets a `./` (`env -C '~'`: a folder of that name). Without the
+    /// readings word by word (`known`), from the source as written where it maps.
+    fn place_tildes(
+        &self,
+        cmd: &mut Command,
+        built: usize,
+        marked: &[(usize, String, Tilde)],
+        known: bool,
+    ) -> Vec<Option<Tilde>> {
+        let len = cmd.argv.len();
+        if !known || len > built {
+            return cmd
+                .argv
+                .iter()
+                .map(|w| {
+                    w.text
+                        .starts_with('~')
+                        .then(|| self.raw(w.span).map_or(Tilde::Unknown, tilde_of))
+                })
+                .collect();
+        }
+        let taken = built - len;
+        let mut out = vec![None; len];
+        let mut wrapper_words = cmd.wrappers.iter_mut().flat_map(|w| w.args.iter_mut());
+        for (j, text, how) in marked {
+            if let Some(i) = j.checked_sub(taken) {
+                // The wrappers take words from the front only: the rest stays in place.
+                out[i] = Some(if cmd.argv[i].text == *text {
+                    *how
+                } else {
+                    Tilde::Unknown
+                });
+                continue;
             }
-            how => how,
+            // A wrapper's word: the next of theirs with this text.
+            for w in wrapper_words.by_ref() {
+                if w.text == *text {
+                    if *how == Tilde::Literal {
+                        w.text.insert_str(0, "./");
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// How bash reads the `~` in front of word `i` of a command, `w` (see
+    /// [`Lower::place_tildes`]).
+    fn tilde(&self, tildes: &[Option<Tilde>], i: usize, w: &Word) -> Tilde {
+        match tildes.get(i) {
+            Some(Some(how)) => *how,
+            _ => self.raw(w.span).map_or(Tilde::Unknown, tilde_of),
         }
     }
 
-    /// The directory `cd W` goes to: `~` is the home folder only where bash expands it
-    /// (`cd '~'` goes to a folder of that name); `$PWD` when that is not known.
-    fn directory(&self, w: &Word, tildes: &[(String, Tilde)]) -> Option<String> {
+    /// The directory `cd W` goes to (`W` is word `i`): `~` is the home folder only where
+    /// bash expands it (`cd '~'` goes to a folder of that name); `$PWD` when that is not
+    /// known.
+    fn directory(&self, w: &Word, i: usize, tildes: &[Option<Tilde>]) -> Option<String> {
         if !w.text.starts_with('~') {
             return Some(path::join(self.cwd.as_deref(), &w.text));
         }
-        match self.tilde(tildes, w) {
+        match self.tilde(tildes, i, w) {
             Tilde::Home => Some(path::join(self.cwd.as_deref(), &w.text)),
             Tilde::Literal => Some(path::join(self.cwd.as_deref(), &format!("./{}", w.text))),
             Tilde::Unknown => Some("$PWD".into()),
@@ -4569,7 +4690,7 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// `cd`, `pushd`, `popd` change the directory of the following commands;
     /// `git -C`, `make -C`, `uv --directory` only their own.
-    fn track_cwd(&mut self, cmd: &Command, tildes: &[(String, Tilde)]) {
+    fn track_cwd(&mut self, cmd: &Command, tildes: &[Option<Tilde>]) {
         let Some(name) = cmd.name() else { return };
         // Behind `sudo`, `env`, `nohup`, … a program of that name runs, not the shell's.
         let mut wrappers = cmd.wrappers.iter().peekable();
@@ -4594,7 +4715,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     Some(w) if w.text == "-" => {
                         self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()))
                     }
-                    Some(w) => self.directory(w, tildes),
+                    Some(w) => self.directory(w, word_index(cmd, w), tildes),
                     None => Some("~".into()),
                 };
                 self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
@@ -4603,7 +4724,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if let Some(w) = operand {
                     self.dir_stack.push(self.cwd.clone());
                     self.oldpwd = Some(self.cwd.clone());
-                    self.cwd = self.directory(w, tildes);
+                    self.cwd = self.directory(w, word_index(cmd, w), tildes);
                 }
             }
             "popd" => {
@@ -4620,6 +4741,14 @@ impl<'a, 'c> Lower<'a, 'c> {
 
 /// Whether an `xargs` around the command adds words to it at runtime (at the end, or
 /// in place of a placeholder a tool may read too: `fd -x` takes `{}`).
+/// The position of `w`, a word of `cmd`, in its `argv` (past the end when it is none).
+fn word_index(cmd: &Command, w: &Word) -> usize {
+    cmd.argv
+        .iter()
+        .position(|x| std::ptr::eq(x, w))
+        .unwrap_or(usize::MAX)
+}
+
 fn xargs_adds(cmd: &Command) -> bool {
     cmd.wrappers.iter().any(|w| w.name == "xargs")
 }
@@ -5136,6 +5265,14 @@ impl FdWords {
     /// is long).
     fn find(root: TsNode, src: &str) -> Self {
         let mut out = Self::default();
+        // Without a digit in front of a `<` or `>` there is nothing to find.
+        let candidate = src
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_digit() && matches!(w[1], b'<' | b'>'));
+        if !candidate {
+            return out;
+        }
         let mut cursor = root.walk();
         // The end of the node before the current one at its level.
         let mut prev_end: Option<usize> = None;
@@ -5233,7 +5370,12 @@ impl Unread {
             };
             // An error right after a statement on its line: more words of its last
             // command; right after a redirect's target, the rest of that word.
-            for pair in kids.windows(2) {
+            let pairs = if kids.iter().any(|k| k.is_error()) {
+                kids.windows(2)
+            } else {
+                [].windows(2)
+            };
+            for pair in pairs {
                 let [prev, next] = [pair[0], pair[1]];
                 if !next.is_error() {
                     continue;
@@ -5241,10 +5383,10 @@ impl Unread {
                 let Some(gap) = src.get(prev.end_byte()..next.start_byte()) else {
                     continue;
                 };
+                // Blanks only, and line breaks escaped with a `\`.
                 if !gap
-                    .replace("\\\n", "")
-                    .bytes()
-                    .all(|b| b == b' ' || b == b'\t')
+                    .split("\\\n")
+                    .all(|part| part.bytes().all(|b| b == b' ' || b == b'\t'))
                 {
                     continue;
                 }
@@ -5261,7 +5403,8 @@ impl Unread {
                 }
             }
             let body = n.child_by_field_name("body").map(|b| b.id());
-            for k in kids {
+            // The parts without errors have nothing to find.
+            for k in kids.into_iter().filter(|k| k.has_error()) {
                 let (o, r) = match n.kind() {
                     // Code of its own: its commands own their words.
                     "command_substitution" | "process_substitution" => (None, None),
@@ -5273,6 +5416,10 @@ impl Unread {
                     kind if is_statement(kind) || kind == "program" => (None, None),
                     _ => (owner, redirect),
                 };
+                // Tokens only and no command to mark: nothing to find in there.
+                if o.is_none() && r.is_none() && k.named_child_count() == 0 {
+                    continue;
+                }
                 stack.push((k, o, r));
             }
         }

@@ -12,8 +12,9 @@ pub(crate) fn annotate(node: &mut Node, io: &Io, literal: &Literal) {
     walk(node, io, &Opened::default(), literal);
 }
 
-/// The arguments of each command (by id) that start with a `~` that is no home folder.
-pub(crate) type Literal = std::collections::HashMap<usize, Vec<String>>;
+/// The arguments of each command (by id, as positions in its `argv`) that start with a
+/// `~` that is no home folder.
+pub(crate) type Literal = std::collections::HashMap<usize, Vec<usize>>;
 
 /// Where the files a command inherits from the redirects around it were opened: in the
 /// directory the shell was in then, not where a `cd` inside took it (`{ cd /x; ls; } >
@@ -25,8 +26,9 @@ struct Opened {
     stdout: Option<String>,
     stderr: Option<String>,
     /// Files the redirects of the blocks around opened for writing, by the id of the
-    /// block's first command (`{ a; } > f > g` creates f too, before `a` runs).
-    created: Vec<(usize, Target)>,
+    /// block's first command (`{ a; } > f > g` creates f too, before `a` runs). One
+    /// entry per block around (shared: every command of a block gets a copy).
+    created: Vec<(usize, std::rc::Rc<Vec<Target>>)>,
 }
 
 fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
@@ -70,7 +72,7 @@ fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
         Node::Group {
             body, redirects, ..
         } => {
-            let (inner, at) = block_redirects(body, io, at, redirects);
+            let (inner, at) = block_redirects(&[&**body], io, at, redirects);
             walk(body, &inner, &at, lit);
         }
         Node::Loop {
@@ -79,10 +81,10 @@ fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
             redirects,
             ..
         } => {
-            let (inner, at) = match condition {
-                Some(c) => block_redirects(c, io, at, redirects),
-                None => block_redirects(body, io, at, redirects),
-            };
+            // A condition without a command (`while f() { :; }; do …`): the body's
+            // first one runs first.
+            let first: Vec<&Node> = condition.iter().map(|c| &**c).chain([&**body]).collect();
+            let (inner, at) = block_redirects(&first, io, at, redirects);
             if let Some(c) = condition {
                 walk(c, &inner, &at, lit);
             }
@@ -115,7 +117,7 @@ fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
 /// command (`first` starts the block). Every file opened for writing is created, also
 /// the ones its output doesn't go to in the end: they go to that first command.
 fn block_redirects(
-    first: &Node,
+    first: &[&Node],
     io: &Io,
     at: &Opened,
     redirects: &[crate::ir::Redirect],
@@ -125,15 +127,16 @@ fn block_redirects(
         return with_redirects(io, at, redirects, None);
     };
     let (inner, mut at) = with_redirects(io, at, redirects, cmd.cwd.as_deref());
-    for t in created_files(redirects, cmd.cwd.as_deref()) {
-        at.created.push((cmd.id, t));
+    let created = created_files(redirects, cmd.cwd.as_deref());
+    if !created.is_empty() {
+        at.created.push((cmd.id, std::rc::Rc::new(created)));
     }
     (inner, at)
 }
 
-/// The first command `node` runs (not one in a function it defines).
-fn first_command(node: &Node) -> Option<&Command> {
-    let mut stack = vec![node];
+/// The first command `nodes` run, in this order (not one in a function they define).
+fn first_command<'n>(nodes: &[&'n Node]) -> Option<&'n Command> {
+    let mut stack: Vec<&Node> = nodes.iter().rev().copied().collect();
     while let Some(n) = stack.pop() {
         match n {
             Node::Command(c) => return Some(c),
@@ -281,7 +284,13 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         // Maybe a function, maybe the command of that name.
         Some(Call::Uncertain | Call::Unread) => ops::unknown(cmd, &io),
         None if unread => ops::unknown(cmd, &io),
-        None => ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io)),
+        None => {
+            let mut described = ops::describe(cmd, &io);
+            if let (Some(o), Some(at)) = (described.as_mut(), lit.get(&cmd.id)) {
+                literal_tildes(cmd, &io, at, o);
+            }
+            described.or_else(|| ops::unknown(cmd, &io))
+        }
     };
     // Files the wrappers open themselves (`time -o FILE`, `flock FILE`).
     let (read, written) = wrapper_files(cmd, shell_cwd.as_deref());
@@ -290,7 +299,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         .created
         .iter()
         .filter(|(id, _)| *id == cmd.id)
-        .map(|(_, t)| t.clone())
+        .flat_map(|(_, ts)| ts.iter().cloned())
         .collect();
     if op.is_none() && (!read.is_empty() || !written.is_empty() || !created.is_empty()) {
         let argv: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
@@ -322,9 +331,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         if colon {
             op.phrase.pop();
         }
-        if let Some(names) = lit.get(&cmd.id) {
-            literal_tildes(cmd, names, op);
-        }
+        brace_targets(cmd, op);
         apply_output(cmd, &io, &at, op);
         // `echo hi > f > g` writes to g, and creates (or empties) f too; so do the
         // redirects of the blocks it starts.
@@ -563,44 +570,104 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
     true
 }
 
-/// `cat '~/notes.txt'`: bash expands no quoted `~`, the file is in a folder of that name
-/// where the command runs. The handlers resolve every `~` in front as the home folder:
-/// the targets of the arguments `names` are put right. Not for the commands that resolve
-/// their arguments in a folder of their own (`git -C DIR`, `fd --base-directory DIR`):
-/// that folder is not known here.
-fn literal_tildes(cmd: &Command, names: &[String], op: &mut Operation) {
-    let own_dir = |name: &str, option: &str| {
-        cmd.name() == Some(name)
-            && cmd.argv[1..]
-                .iter()
-                .any(|w| w.text == option || w.text.starts_with(&format!("{option}=")))
-    };
-    if own_dir("git", "-C") || own_dir("fd", "--base-directory") {
-        return;
+/// `cat '~/notes.txt'`: bash expands no quoted `~`, the file is in a folder of that name.
+/// The handlers resolve every `~` in front as the home folder: they describe the command
+/// again with `./` in front of the arguments at `positions`, and its files are taken from
+/// there (each resolved where that handler resolves it: `git -C DIR`, `fd
+/// --base-directory DIR`). The phrase keeps the words as written.
+fn literal_tildes(cmd: &Command, io: &Io, positions: &[usize], op: &mut Operation) {
+    let mut moved = cmd.clone();
+    for &i in positions {
+        if let Some(w) = moved.argv.get_mut(i) {
+            w.text.insert_str(0, "./");
+        }
     }
-    let cwd = cmd.cwd.as_deref();
-    // A set: a command can have thousands of arguments.
-    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    if let Some(again) = ops::describe(&moved, io) {
+        op.inputs = again.inputs;
+        op.outputs = again.outputs;
+    }
+}
+
+/// `rm -rf {~/a,~/b}`, `rm {/etc/x,y}`: bash expands the braces before the `~` and
+/// before the word is a path; a list in front whose words are not all relative is no
+/// folder under the one the command runs in. Its targets get the folder in front of each
+/// word of the list that is relative (`{~/a,/w/b}`), as a brace list again.
+fn brace_targets(cmd: &Command, op: &mut Operation) {
+    let expands = |path: &str| {
+        cmd.argv
+            .iter()
+            .any(|w| w.glob && w.text.starts_with(path) && w.text.contains('{'))
+    };
     for t in op.inputs.iter_mut().chain(op.outputs.iter_mut()) {
-        match t {
-            Target::Path { path, resolved, .. }
-                if resolved.starts_with('~') && names.contains(path.as_str()) =>
-            {
-                *resolved = path::join(cwd, &format!("./{path}"));
+        let (path, resolved) = match t {
+            Target::Path {
+                path,
+                resolved,
+                glob: true,
+                ..
+            } => (path.as_str(), resolved),
+            Target::Matching(m) if expands(&m.path) => (m.path.as_str(), &mut m.resolved),
+            _ => continue,
+        };
+        if let Some(list) = spread_braces(path, resolved, cmd.cwd.as_deref()) {
+            *resolved = list;
+        }
+    }
+}
+
+/// `{A,B}REST` resolved as `resolved`: the folder put in front of each relative `AREST`
+/// alone (`None` when every one is relative, or the path starts with no list).
+fn spread_braces(path: &str, resolved: &str, cwd: Option<&str>) -> Option<String> {
+    let (words, rest) = leading_brace_list(path)?;
+    let full: Vec<String> = words.iter().map(|w| format!("{w}{rest}")).collect();
+    let rooted = |w: &str| w.starts_with(['/', '~', '$']);
+    if !full.iter().any(|w| rooted(w)) {
+        return None;
+    }
+    // The folder the handler put in front: what is left of `resolved` before `path`.
+    let folder = match resolved.strip_suffix(path) {
+        Some("") => None,
+        Some(f) => Some(f.trim_end_matches('/'))
+            .filter(|f| !f.is_empty())
+            .or(Some("/")),
+        None => cwd,
+    };
+    let joined: Vec<String> = full
+        .iter()
+        .map(|w| {
+            if rooted(w) {
+                w.clone()
+            } else {
+                path::join(folder, w)
             }
-            // `find '~/logs' -name …`, `rm '~/logs'/*.log`: the folder of the entries.
-            Target::Matching(m)
-                if m.resolved.starts_with('~')
-                    && (names.contains(m.path.as_str())
-                        || m.patterns
-                            .iter()
-                            .any(|p| names.contains(format!("{}/{p}", m.path).as_str()))) =>
-            {
-                m.resolved = path::join(cwd, &format!("./{}", m.path));
+        })
+        .collect();
+    Some(format!("{{{}}}", joined.join(",")))
+}
+
+/// The words of the brace list `path` starts with (split at its own commas) and what
+/// follows it; `None` without one (`{a}`, `{1..3}` make no list of words with a `,`).
+fn leading_brace_list(path: &str) -> Option<(Vec<&str>, &str)> {
+    let body = path.strip_prefix('{')?;
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut words = Vec::new();
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => {
+                words.push(&body[start..i]);
+                return (words.len() > 1).then(|| (words, &body[i + 1..]));
+            }
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                words.push(&body[start..i]);
+                start = i + 1;
             }
             _ => {}
         }
     }
+    None
 }
 
 /// A default io that keeps what holds for the whole flow.

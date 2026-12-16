@@ -63,6 +63,12 @@ pub fn deep_shapes() -> Vec<String> {
         nest("while cd a; do ", "; done < i > f 2> g", n),
         format!("{{ {}; }} > f > g", chain(n, " && ")),
         format!("{{ a; }}{}", " > f".repeat(n)),
+        format!(
+            "{{ {}}}{}",
+            "true; ".repeat(n),
+            (0..n).map(|i| format!(" > f{i}")).collect::<String>()
+        ),
+        format!("while f() {{ :; }}; do a; done{}", " > f".repeat(n)),
         requote(7, |code| format!("{{ cd a; sh -c {code} > f; }} > g")),
         // A `<(…)` on a block is a background job in front of it.
         nest("{ ", "; } < <(a)", n),

@@ -251,8 +251,6 @@ Parser and views:
   incomplete
 - An expansion tree-sitter-bash closes too late without an error (`{ cp a
   ${x#{}{b,c}; }` reads `; }` into the word) is not caught as a word it can't parse
-- `git -C DIR … '~/f'` and `fd --base-directory DIR … '~/f'`: the quoted `~` is still
-  read as the home folder (annotate doesn't know their folder)
 - Heredocs: a `<<` in backticks with a backslash, `name[…<<` outside the start of a
   command, a delimiter with a substitution (all marked incomplete, not misread)
 

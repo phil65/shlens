@@ -446,7 +446,7 @@ fn a_tilde_in_nested_code_is_read_from_its_own_text() {
 fn nested_find_exec_is_bounded_in_size() {
     // Each level copies the rest of the line: without a budget 5,000 of them made
     // 180 MB of JSON. They count against the budget of `fd -x` and `ssh`; past it a
-    // command is described, not its steps.
+    // command is described, not its steps, and the flow is incomplete.
     for cmd in [
         format!("{}x", "find . -exec ".repeat(5000)),
         format!("{}x", "find . -execdir ".repeat(5000)),
@@ -462,10 +462,195 @@ fn nested_find_exec_is_bounded_in_size() {
             json.len()
         );
         assert!(start.elapsed().as_secs() < 20, "{}", &cmd[..20]);
+        assert!(!shlens::parse(&cmd).complete, "{}", &cmd[..20]);
     }
     // A few levels are read in full.
     let flow = shlens::parse(r"find . -exec sh -c 'find . -exec rm {} +' \;");
     assert!(flow.complete);
     let phrases: Vec<String> = flow.steps().iter().map(|s| s.phrase.clone()).collect();
     assert_eq!(phrases.len(), 4, "{phrases:?}");
+}
+
+// ------------------------------------------------ review findings
+
+#[test]
+fn a_brace_list_with_rooted_words_is_no_folder_under_the_current_one() {
+    // bash expands the braces, then the `~` of each word.
+    for (cmd, deleted) in [
+        ("rm -rf {~/a,~/b}", "{~/a,~/b}"),
+        ("rm {foo,~/secret}", "{/w/foo,~/secret}"),
+        ("rm {/etc/a,b}", "{/etc/a,/w/b}"),
+        ("rm {,b}/f", "{/f,/w/b/f}"),
+        ("cd sub && rm {~/a,b}", "{~/a,/w/sub/b}"),
+        // No brace list: as before.
+        ("rm x/{~/a,b}", "/w/x/{~/a,b}"),
+        ("rm '{~/a,b}'", "/w/{~/a,b}"),
+        ("rm ~{a,/b}/f", "~{a,/b}/f"),
+    ] {
+        assert_eq!(files_in(cmd, "/w").deleted, [deleted], "{cmd}");
+    }
+    // The `~` of a variable's value is in front of the braces.
+    assert_eq!(
+        files_in("D=~/d; cat $D/{a,b}.py", "/w").read,
+        ["~/d/{a,b}.py"]
+    );
+    let f = files_in("rm -rf {~/a,~/b}/*.log", "/w");
+    assert_eq!(f.deleted, ["{~/a/*.log,~/b/*.log}"]);
+    let f = files_in("find {~/a,b} -name '*.log' -delete", "/w");
+    assert_eq!(f.deleted_matching[0].resolved, "{~/a,/w/b}", "{f:?}");
+}
+
+#[test]
+fn a_brace_list_with_a_quoted_tilde_is_not_followed() {
+    // `~{'',/sub}/file` is `./~/file` and `$HOME/sub/file`; `{'~/a',b}` is `./~/a`, `b`.
+    for cmd in ["rm ~{'',/sub}/file", "rm {'~/a',b}", "rm {\"~\"/a,~/b}"] {
+        let flow = shlens::parse_with(cmd, Some("/w"));
+        assert!(flow.steps()[0].op.is_none(), "{cmd}");
+        assert!(flow.files().deleted.is_empty(), "{cmd}");
+    }
+}
+
+#[test]
+fn a_loop_whose_condition_runs_no_command_opens_its_redirects_where_it_starts() {
+    for cmd in [
+        "cd /tmp; while f() { :; }; do echo hi; done > f > g",
+        "cd /tmp; while (( i++ < 3 )); do echo \"$i\"; done > f > g",
+        "cd /tmp; until f() { :; }; do echo hi; done > f > g",
+    ] {
+        assert_eq!(sorted(files(cmd).written), ["/tmp/f", "/tmp/g"], "{cmd}");
+    }
+}
+
+#[test]
+fn deletes_inside_redirected_blocks_keep_their_redirects_written() {
+    for (cmd, written) in [
+        ("cd /a; { cd /b; rm x; } > out.txt", vec!["/a/out.txt"]),
+        ("{ rm x; } > f > g", vec!["f", "g"]),
+        ("{ rm x | cat; } > out.txt", vec!["out.txt"]),
+    ] {
+        let f = files(cmd);
+        assert_eq!(sorted(f.written.clone()), written, "{cmd}");
+        assert_eq!(f.deleted.len(), 1, "{cmd}: {f:?}");
+        assert!(f.deleted[0].ends_with('x'), "{cmd}: {f:?}");
+    }
+}
+
+#[test]
+fn nested_code_past_the_budget_leaves_the_flow_incomplete() {
+    // More than 64 KiB of nested text before: what the last one runs is not read.
+    let long = "x".repeat(70 << 10);
+    for cmd in [
+        format!(r"ssh web1 'echo {long}'; find / -exec rm -rf {{}} \;"),
+        format!("ssh web1 'echo {long}'"),
+        format!("fd -x echo {long}"),
+        format!(r"find . -exec echo {long} \;"),
+    ] {
+        let flow = shlens::parse(&cmd);
+        assert!(!flow.complete, "{}", &cmd[..30]);
+    }
+    let flow = shlens::parse(&format!(
+        r"ssh web1 'echo {long}'; find / -exec rm -rf {{}} \;"
+    ));
+    let find = flow
+        .steps()
+        .into_iter()
+        .find(|s| s.argv[0] == "find")
+        .unwrap();
+    assert!(!find.phrase.contains("rm"), "{}", find.phrase);
+}
+
+#[test]
+fn a_quoted_and_an_unquoted_tilde_of_the_same_text() {
+    let f = files_in("mv '~/a' ~/a", "/w");
+    assert_eq!(f.deleted, ["/w/~/a"]);
+    assert_eq!(f.written, ["~/a"]);
+    let f = files_in("cp ~/secret '~/secret'", "/w");
+    assert_eq!(f.read, ["~/secret"]);
+    assert_eq!(f.written, ["/w/~/secret"]);
+    // A word after a redirect's target is an argument too.
+    let f = files_in("rm > log '~/notes.txt'", "/w");
+    assert_eq!(f.deleted, ["/w/~/notes.txt"]);
+    // Handlers that resolve their words in a folder of their own.
+    assert_eq!(
+        files_in("git -C /repo add '~/notes.txt'", "/w").read,
+        ["/repo/~/notes.txt"]
+    );
+    assert_eq!(
+        files_in("fd --base-directory /b x '~/d'", "/w").read,
+        ["/b/~/d"]
+    );
+}
+
+#[test]
+fn a_tilde_after_an_expansion_is_not_the_home_folder() {
+    // bash expands a `~` only at the start of the word as written.
+    let flow = shlens::parse_with("X=\"\"; rm \"$X\"~/file", Some("/w"));
+    let f = flow.files();
+    assert!(f.deleted.is_empty(), "{f:?}");
+    assert_eq!(
+        cwds("X=\"\"; cd \"$X\"~ && ls", "/w")
+            .last()
+            .unwrap()
+            .as_deref(),
+        Some("$PWD")
+    );
+    // The value of a variable set to the home folder is that.
+    assert_eq!(files_in("D=~/x; rm \"$D\"/f", "/w").deleted, ["~/x/f"]);
+    assert_eq!(
+        files_in("rm \"\"$HOME/important", "/w").deleted,
+        ["$HOME/important"]
+    );
+    assert_eq!(files_in("rm ''~/x", "/w").deleted, ["/w/~/x"]);
+}
+
+#[test]
+fn the_file_xargs_reads_its_words_from() {
+    // Without a starting folder too: one `sub`, not two.
+    assert_eq!(
+        files("cd sub; xargs -a list.txt cat").read,
+        ["sub/list.txt"]
+    );
+    assert_eq!(
+        files("cd sub; xargs -a list.txt -I{} cat").read,
+        ["sub/list.txt"]
+    );
+    assert_eq!(
+        files("cd sub; env -C sub2 xargs -a list.txt -I{} cat").read,
+        ["sub/sub2/list.txt"]
+    );
+}
+
+#[test]
+fn a_tilde_in_the_folder_of_a_wrapper() {
+    assert_eq!(files("env -C '~' cat notes.txt").read, ["./~/notes.txt"]);
+    assert_eq!(
+        files_in("env -C '~' cat notes.txt", "/w").read,
+        ["/w/~/notes.txt"]
+    );
+    assert_eq!(
+        files_in("env -C ~ cat notes.txt", "/w").read,
+        ["~/notes.txt"]
+    );
+    assert_eq!(
+        files_in("sudo -D '~' cat notes.txt", "/w").read,
+        ["/w/~/notes.txt"]
+    );
+    assert_eq!(
+        files_in("uv run --directory '~' python x.py", "/w").read,
+        ["/w/~/x.py"]
+    );
+    // The wrapper opens its file before the next one changes the folder.
+    assert_eq!(
+        files_in("/usr/bin/time -o '~/out' env -C /sub ls", "/w").written,
+        ["/w/~/out"]
+    );
+}
+
+#[test]
+fn a_descriptor_in_front_of_a_command_or_alone() {
+    // bash: `0> out.txt` creates out.txt; `0< f cat` reads f.
+    let flow = shlens::parse("sh -c '0> out.txt'");
+    assert_eq!(flow.files().written, ["out.txt"]);
+    assert_eq!(files("sh -c '0< f cat'").read, ["f"]);
+    assert_eq!(phrases("sh -c '0< f cat'")[1], "show f");
 }

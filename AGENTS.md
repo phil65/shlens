@@ -137,7 +137,8 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   (`views::walk`, `mermaid::Builder::node`): unoptimised, a frame holds every arm's
   temporaries. Output size has budgets too: nested code that copies the rest of the
   line at each level (`ssh a ssh b …`, `fd -x fd -x …`, `find -exec find -exec …`)
-  counts against `REMOTE_BUDGET`, calls of the flow's functions against `CALL_BUDGET`.
+  counts against `REMOTE_BUDGET` (past it the command is described, not its steps,
+  and the flow is incomplete), calls of the flow's functions against `CALL_BUDGET`.
 - Line breaks inside a double-quoted string lie between its `string_content` children:
   `word_parts` adds the text no child covers.
 - Words after a redirect's target are further `destination`s (`echo hi > f more`, `a &&
@@ -189,15 +190,21 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Rust edition 2024, MSRV 1.95. Sync API (parsing takes microseconds).
 - `parse()` never fails or panics, also on every prefix of a command (streaming input);
   `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
-- `~`: bash expands it only unquoted at the start of a word, up to the first unquoted
-  `/` (`~"/x"` is the characters). `tilde_of` reads how from the word as written in its
-  own syntax tree (also in nested code); a variable's value with a `~` in front was
+- `~`: bash expands it only unquoted at the start of a word as written, up to the
+  first unquoted `/` (`~"/x"`, `''~/x`, `"$X"~/x` are the character), after brace
+  expansion (`{~/a,b}`: a home folder). `word_tilde` / `tilde_of` read how for each
+  word from its own syntax tree (also in nested code), kept by position in `argv`
+  (`Pending::tildes`, `Lower::place_tildes`); a variable's value with a `~` in front was
   expanded when it was set (a quoted one is not kept). `cd '~'` goes to `./~`
-  (`path::normalize` keeps the `./` in front of a `~` that was not there to begin
-  with), a redirect target gets the `./` in its text, and `annotate` puts the targets
-  of the handlers right with the words the parser hands over
-  (`Counters::literal_tildes`; not for `git -C` and `fd --base-directory`). `z '~'` is
-  unknown.
+  (`path::normalize` keeps the `./` in front of a `~` that was not there to begin with),
+  a redirect target and a wrapper's word (`env -C '~'`, `time -o '~/f'`) get the `./`
+  in their text, and `annotate` describes a command again with `./` in front of the
+  arguments at the positions in `Counters::literal_tildes` and takes its files from
+  there (each handler resolves them in its own folder: `git -C`). A `~` whose reading is
+  not known (`~$USER`, `"$X"~`, a brace list with quotes and a `~`) leaves the command
+  unknown (`Call::Unread`; `cd` goes to `$PWD`). `z '~'` is unknown. A brace list in
+  front of a path with words that are not relative (`{~/a,b}`, `{/etc/x,y}`) gets the
+  folder in front of its relative words only (`annotate::brace_targets`).
 - Variables (`vars.rs`, used by `parse.rs`): `Lower` keeps a table of the variables
   with a known literal value (`Lower::vars`, saved and restored with the working
   directory around subshells, `$(…)`, background jobs; a pipeline, a branch, a loop and
