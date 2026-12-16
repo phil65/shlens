@@ -44,7 +44,9 @@ pub(crate) enum Call {
     Followed,
     /// Maybe that function, maybe something else, or beyond a limit: not followed.
     Uncertain,
-    /// No call: a command with a word tree-sitter-bash can't parse (see [`Unread`]).
+    /// No call: a command whose words are not known (a word tree-sitter-bash can't
+    /// parse, see [`Unread`]; code the shell may make several words of): no
+    /// description.
     Unread,
 }
 
@@ -3775,6 +3777,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                     (None, None) => heredoc.clone(),
                     (None, Some(_)) => None,
                 };
+                // `sh -c *.sh`: the code is the first word the glob makes, the others are
+                // its parameters (as for `flock lk -c *.sh`, `wrappers::shell_code`).
+                if args.code.is_some_and(|c| c.glob) {
+                    self.counters.calls.insert(cmd.id, Call::Unread);
+                    return;
+                }
                 if let Some(code) = code
                     && !code.dynamic
                     && !code.glob
@@ -3794,6 +3802,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                 // A heredoc is the program when the arguments name none (`python <<EOF`,
                 // `python - <<EOF`); with a script or module it is their input.
                 let args = interpreter_args(&name, &cmd.argv[1..]);
+                // `python -c *.py`: the code is the first word the glob makes, the others
+                // are the program's arguments.
+                if args.code.as_ref().is_some_and(|c| c.glob) {
+                    self.counters.calls.insert(cmd.id, Call::Unread);
+                    return;
+                }
                 let code = match args {
                     InterpreterArgs { code: Some(c), .. } => Some(c),
                     InterpreterArgs {
@@ -5953,6 +5967,7 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
             code.text.push('\n');
             code.text.push_str(&w.text);
             code.dynamic |= w.dynamic;
+            code.glob |= w.glob;
         }
         None => out.code = Some(w),
     };

@@ -318,3 +318,42 @@ fn errors_elsewhere_leave_a_command_alone() {
     let steps = phrases("echo $(cat notes.txt; ls ${x#{}{b,c})");
     assert!(steps.iter().any(|s| s.starts_with("show ")), "{steps:?}");
 }
+
+// ------------------------------------------------ code the shell makes several words of
+
+#[test]
+fn interpreter_code_the_shell_may_split_is_not_known() {
+    // `python -c *.py`: the code is the first file the glob matches, the rest are the
+    // program's arguments; `{a,b}` is two words. As for `flock lk -c *.py`.
+    for cmd in [
+        "python -c *.py",
+        "python3 -c {a,b}",
+        "node -e *.js more",
+        "perl -e x{a,b}",
+        "ruby -e *.rb",
+        "perl -e 'print 1' -e *.pl",
+        "sh -c *.sh",
+        "bash -c {a,b}",
+    ] {
+        let flow = shlens::parse(cmd);
+        let steps = flow.steps();
+        assert_eq!(steps.len(), 1, "{cmd}");
+        assert!(steps[0].op.is_none(), "{cmd}: {:?}", steps[0].op);
+        assert!(steps[0].embedded.is_none(), "{cmd}");
+    }
+}
+
+#[test]
+fn interpreter_code_in_one_word_is_still_known() {
+    for (cmd, phrase) in [
+        ("python -c 'print(1)'", "run Python: `print(1)`"),
+        ("python -c \"$CODE\" more", "run Python: `$CODE`"),
+        // A variable is one word, as everywhere in shlens (and for `sh -c $CODE`).
+        ("node -e $CODE", "run JavaScript: `$CODE`"),
+        ("python -c '*.py'", "run Python: `*.py`"),
+        // After the code, python's arguments (a second `-c` too).
+        ("python -c 'import x' -c *.py", "run Python: `import x`"),
+    ] {
+        assert_eq!(phrases(cmd), [phrase], "{cmd}");
+    }
+}
