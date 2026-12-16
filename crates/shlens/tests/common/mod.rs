@@ -94,6 +94,15 @@ pub fn deep_shapes() -> Vec<String> {
         format!("{}x", "cat 0< f && ".repeat(n)),
         format!("sh -c \"{}\"", "cat 0< \\\"f\\\"; ".repeat(n)),
         nest("( cat 0", "< f )", n),
+        // Words with a `~` in front, quoted and not, as arguments and redirect targets.
+        format!(
+            "cat {}",
+            (0..n * 4)
+                .map(|i| format!("'~/a{i}' ~/b{i} "))
+                .collect::<String>()
+        ),
+        format!("cd '~' && rm {}", "\\~/x/*.log ".repeat(n * 4)),
+        "echo > '~/f' ".repeat(n),
         // Words tree-sitter-bash can't parse, after and among the words of commands.
         format!("{} ${{x#{{}}{{b,c}}", chain(n, " && ")),
         "cp a ${x#{}{b,c}; ".repeat(n),

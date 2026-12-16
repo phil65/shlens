@@ -702,9 +702,18 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
     let mut f = Files::default();
     let mut redirected = HashMap::new();
     redirected_files(&flow.root, &mut Vec::new(), &mut redirected);
-    let push = |v: &mut Vec<String>, p: &str| {
-        if !v.iter().any(|x| x == p) {
-            v.push(p.to_string());
+    // What each list holds already, as a set: a command can name thousands of files.
+    let mut seen: [std::collections::HashSet<String>; 3] = Default::default();
+    const READ: usize = 0;
+    const WRITTEN: usize = 1;
+    const DELETED: usize = 2;
+    let mut push = |f: &mut Files, list: usize, p: &str| {
+        if seen[list].insert(p.to_string()) {
+            match list {
+                READ => f.read.push(p.to_string()),
+                WRITTEN => f.written.push(p.to_string()),
+                _ => f.deleted.push(p.to_string()),
+            }
         }
     };
     // Steps on another machine touch no files of this one.
@@ -729,7 +738,7 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
         match op.category {
             Category::Delete => {
                 // What it reads besides (`rsync --delete SRC DST` reads SRC).
-                ins.iter().for_each(|p| push(&mut f.read, p));
+                ins.iter().for_each(|p| push(&mut f, READ, p));
                 // Its outputs name what it deletes; the files its redirects write
                 // (`rm x > log`) come last among them.
                 let mut open = redirected.get(&s.id).cloned().unwrap_or_default();
@@ -743,8 +752,8 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 }
                 let (outs, written) =
                     (paths(&op.outputs[..deleted]), paths(&op.outputs[deleted..]));
-                outs.iter().for_each(|p| push(&mut f.deleted, p));
-                written.iter().for_each(|p| push(&mut f.written, p));
+                outs.iter().for_each(|p| push(&mut f, DELETED, p));
+                written.iter().for_each(|p| push(&mut f, WRITTEN, p));
                 for t in &op.outputs {
                     if let Target::Matching(m) = t
                         && !f.deleted_matching.contains(m)
@@ -766,17 +775,18 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 }
                 paths(&op.inputs[..moved])
                     .iter()
-                    .for_each(|p| push(&mut f.deleted, p));
+                    .for_each(|p| push(&mut f, DELETED, p));
                 paths(&op.inputs[moved..])
                     .iter()
-                    .for_each(|p| push(&mut f.read, p));
+                    .for_each(|p| push(&mut f, READ, p));
+                let moved_in: std::collections::HashSet<&String> = ins.iter().collect();
                 outs.iter()
-                    .filter(|p| !ins.contains(p))
-                    .for_each(|p| push(&mut f.written, p));
+                    .filter(|p| !moved_in.contains(p))
+                    .for_each(|p| push(&mut f, WRITTEN, p));
             }
             _ => {
-                ins.iter().for_each(|p| push(&mut f.read, p));
-                outs.iter().for_each(|p| push(&mut f.written, p));
+                ins.iter().for_each(|p| push(&mut f, READ, p));
+                outs.iter().for_each(|p| push(&mut f, WRITTEN, p));
             }
         }
     }
