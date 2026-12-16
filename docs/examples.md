@@ -7,7 +7,7 @@ What shlens says about typical commands, by kind of tool. Every line on this pag
 
 ## Whole commands
 
-A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the flow, as the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain -f mermaid`), and the files view.
+A command is read as a flow: what runs after what, what is piped into what, in which folder, and which files it touches. Below each command is the flow, as the text tree (`shlens explain`) and as a Mermaid flowchart (`shlens explain -f mermaid`; drawn left to right here, the library's own first line is `flowchart TD`), and the files view.
 
 ```bash
 cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt
@@ -27,7 +27,7 @@ cat access.log | grep " 500 " | sort | uniq -c | sort -rn | head -5 > top.txt
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["read access.log"]
         s2["keep lines matching #96;500#96;"]
         s3["sort lines"]
@@ -61,7 +61,7 @@ cd build && rm -rf dist && tar -czf ../release.tgz .
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["go to build"]
         s2["delete dist (with everything inside)"]
         s3["pack build into ../release.tgz"]
@@ -89,7 +89,7 @@ for f in *.md; do sed -i "s/foo/bar/g" "$f"; done
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         subgraph g1 ["for each f in *.md"]
             s1["replace #96;foo#96; with #96;bar#96; in $f"]
         end
@@ -116,7 +116,7 @@ OUT=build/report; mkdir -p "$OUT" && pytest -q > "$OUT/tests.log" 2>&1 || echo f
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["set OUT"]
         s2["create folder build/report"]
         s3["run the tests, save to build/report/tests.log"]
@@ -149,7 +149,7 @@ if [ -f uv.lock ]; then uv sync; else npm ci; fi
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["check: uv.lock is a file"]
         s2["install the project's dependencies"]
         s3["install the dependencies"]
@@ -174,7 +174,7 @@ deploy() { rsync -a dist/ web1:/srv/app/; }; npm run build && deploy
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         subgraph g1 ["define the function deploy"]
             s1["upload dist/ to #96;web1:/srv/app/#96; (with everything inside)"]
         end
@@ -206,7 +206,7 @@ git commit -m "fix: $(git diff --cached --name-only | wc -l) files"
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["commit staged changes: #96;fix: $(git diff --cached --name-only #124; wc -l) f…#96;"]
         s2["list the files with staged changes"]
         s3["count lines"]
@@ -230,7 +230,7 @@ EOF
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["write 2 lines of text to notes.txt"]
     ```
 
@@ -258,7 +258,7 @@ sh -c 'cd /srv/app && rm -rf cache && mkdir cache'
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["run in a new shell:"]
         s2["go to /srv/app"]
         s3["delete cache (with everything inside)"]
@@ -289,7 +289,7 @@ ssh web1 "cd /srv/app && git pull && systemctl restart app"
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["run on #96;web1#96;:"]
         s2["go to /srv/app, on #96;web1#96;"]
         s3["pull changes into the current branch, on #96;web1#96;"]
@@ -314,7 +314,7 @@ find . -name "*.pyc" -exec rm {} +
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["find #96;*.pyc#96; files under the current folder"]
         s2["delete each found file"]
         s1 -->|"for each found file"| s2
@@ -339,7 +339,7 @@ git ls-files '*.py' | xargs ruff format
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["list tracked files matching #96;*.py#96;"]
         s2["format each listed file with ruff"]
         s1 ==> s2
@@ -360,7 +360,7 @@ fd -e log -x gzip -k {}
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["find #96;.log#96; files under the current folder"]
         s2["compress each found file (keeping the original)"]
         s1 -->|"for each found file"| s2
@@ -390,7 +390,7 @@ EOF
 === "Diagram"
 
     ```mermaid
-    flowchart TD
+    flowchart LR
         s1["run in a new shell:"]
         s2["set shell options #96;-e#96;"]
         s3["build the project in release mode"]
