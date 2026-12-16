@@ -449,8 +449,12 @@ fn rust_tools() {
     assert_eq!(phrase(cmd), "build a source distribution into dist");
     assert_eq!(files(cmd).written, ["/w/dist"]);
     assert_eq!(phrase("maturin --version"), "print the maturin version");
-    unknown("maturin build -i 3.13 3.14");
-    unknown("maturin publish");
+    // `-i` takes several interpreters.
+    assert_eq!(
+        phrase("maturin build -i 3.13 3.14"),
+        "build the wheels (Python `3.13` and `3.14`)"
+    );
+    assert_eq!(category("maturin publish"), Some(Category::Send));
 }
 
 // ------------------------------------------------------------------ review findings

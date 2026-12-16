@@ -1,7 +1,7 @@
 //! Project tools: copier (project templates), docs builders (mkdocs, mknodes /
 //! mkdocs-mknodes, zensical), tombi (TOML), deptry and knip (unused dependencies and
-//! code), esbuild, dpkg-deb, tsx, poppler (pdfinfo, pdftotext, pdftoppm), rustfmt, rustc
-//! (version only) and maturin. Option tables follow each tool's `--help`; an
+//! code), esbuild, dpkg-deb, tsx, poppler (pdfinfo, pdftotext, pdftoppm), rustfmt and rustc
+//! (version only). maturin is with the Python tools (`dev/pycheck.rs`). Option tables follow each tool's `--help`; an
 //! option not in the table, or a wrong number of operands, leaves the command unknown.
 
 use super::dev::{format, lint};
@@ -47,7 +47,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         Tool::Pdfinfo | Tool::Pdftotext | Tool::Pdftoppm => poppler(cx, tool, help),
         Tool::Rustfmt => rustfmt(cx, help),
         Tool::Rustc => None,
-        Tool::Maturin => maturin(cx, help),
     }
 }
 
@@ -68,7 +67,6 @@ enum Tool {
     Pdftoppm,
     Rustfmt,
     Rustc,
-    Maturin,
 }
 
 impl Tool {
@@ -89,7 +87,6 @@ impl Tool {
             "pdftoppm" => Self::Pdftoppm,
             "rustfmt" => Self::Rustfmt,
             "rustc" => Self::Rustc,
-            "maturin" => Self::Maturin,
             _ => return None,
         })
     }
@@ -101,7 +98,7 @@ impl Tool {
             }
             Self::DpkgDeb => &["--help", "-?"],
             Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-h", "-help", "--help", "-?"],
-            Self::Rustfmt | Self::Rustc | Self::Maturin => &["--help", "-h"],
+            Self::Rustfmt | Self::Rustc => &["--help", "-h"],
             // `-h` is the script's after its name; before it, tsx's.
             Self::Tsx => &[],
             Self::Mknodes | Self::Zensical | Self::Deptry => &["--help"],
@@ -115,7 +112,7 @@ impl Tool {
             Self::Zensical | Self::Deptry | Self::Esbuild | Self::DpkgDeb => &["--version"],
             Self::Mknodes => &[],
             Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-v"],
-            Self::Rustfmt | Self::Rustc | Self::Maturin => &["--version", "-V"],
+            Self::Rustfmt | Self::Rustc => &["--version", "-V"],
         }
     }
 
@@ -126,7 +123,6 @@ impl Tool {
             Self::Mknodes => &["build", "serve", "generate", "render", "render-folder"],
             Self::Zensical => &["build", "serve", "new"],
             Self::Tombi => &["format", "lint", "lsp", "cache", "completion"],
-            Self::Maturin => &["build", "develop", "sdist", "publish", "new", "init"],
             _ => &[],
         }
     }
@@ -1826,151 +1822,4 @@ fn rustfmt(cx: &Cx, h: Help) -> Option<Operation> {
     };
     result.inputs = inputs;
     Some(result)
-}
-
-/// `maturin develop|build|sdist` (`maturin SUB --help`, maturin 1.16).
-fn maturin(cx: &Cx, h: Help) -> Option<Operation> {
-    let sub = cx.args.first()?.text.as_str();
-    const CARGO_VALUE: &[&str] = &[
-        "--color",
-        "--config",
-        "-Z",
-        "--compression-method",
-        "--compression-level",
-        "-j",
-        "--jobs",
-        "--profile",
-        "--target",
-        "--target-dir",
-        "-F",
-        "--features",
-        "-m",
-        "--manifest-path",
-        "-b",
-        "--bindings",
-    ];
-    const CARGO_SWITCHES: &[&str] = &[
-        "--pgo",
-        "-q",
-        "--quiet",
-        "--ignore-rust-version",
-        "-v",
-        "--verbose",
-        "--future-incompat-report",
-        "--compression-enable-large-file-support",
-        "--generate-stubs",
-        "-r",
-        "--release",
-        "--timings",
-        "--all-features",
-        "--no-default-features",
-        "--frozen",
-        "--locked",
-        "--offline",
-    ];
-    let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
-        "develop" => (
-            CARGO_VALUE
-                .iter()
-                .copied()
-                .chain(["-E", "--extras", "-G", "--group", "--pip-path"])
-                .collect(),
-            CARGO_SWITCHES
-                .iter()
-                .copied()
-                .chain(["--strip", "--skip-install", "--uv"])
-                .collect(),
-        ),
-        // `--interpreter`, `--compatibility`, `--sbom-include` and `--strip VALUE` take
-        // several or optional values: left out.
-        "build" => (
-            CARGO_VALUE
-                .iter()
-                .copied()
-                .chain(["--auditwheel", "-o", "--out"])
-                .collect(),
-            CARGO_SWITCHES
-                .iter()
-                .copied()
-                .chain([
-                    "--sdist",
-                    "-f",
-                    "--find-interpreter",
-                    "--zig",
-                    "--include-debuginfo",
-                ])
-                .collect(),
-        ),
-        "sdist" => (
-            vec!["-m", "--manifest-path", "-o", "--out"],
-            vec!["-v", "--verbose"],
-        ),
-        _ => return None,
-    };
-    let o = Opts::parse(h, &cx.args[1..], &values, &switches)?;
-    if o.help {
-        return Some(help_of(cx));
-    }
-    if !o.operands.is_empty() {
-        return None;
-    }
-    let release = if o.has(&["-r", "--release"]) {
-        " in release mode"
-    } else {
-        ""
-    };
-    let short = format!("maturin {sub}");
-    let out = o.value(&["-o", "--out"]);
-    let into = |o: Option<&Word>| o.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
-    let outputs: Vec<Target> = out.map(|d| cx.target(d)).into_iter().collect();
-    Some(match sub {
-        "develop" => {
-            if o.has(&["--skip-install"]) {
-                op(
-                    Category::Other,
-                    &format!("build the Python extension{release}"),
-                    &short,
-                )
-            } else {
-                op(
-                    Category::Fetch,
-                    &format!(
-                        "build the Python extension{release} and install it into the virtual environment"
-                    ),
-                    &short,
-                )
-            }
-        }
-        "build" => {
-            let what = if o.has(&["--sdist"]) {
-                "the wheels and a source distribution"
-            } else {
-                "the wheels"
-            };
-            let category = if out.is_some() {
-                Category::Write
-            } else {
-                Category::Other
-            };
-            op(
-                category,
-                &format!("build {what}{release}{}", into(out)),
-                &short,
-            )
-            .outputs(outputs)
-        }
-        _ => {
-            let category = if out.is_some() {
-                Category::Write
-            } else {
-                Category::Other
-            };
-            op(
-                category,
-                &format!("build a source distribution{}", into(out)),
-                &short,
-            )
-            .outputs(outputs)
-        }
-    })
 }

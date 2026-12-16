@@ -2,7 +2,7 @@
 //! pip-audit, bandit, vulture, codespell, pyupgrade, nbstripout (they read or change the
 //! files named), py-spy attached to a process (`py-spy record -- CMD` and `memray run`
 //! are runners, `runner.rs`), cibuildwheel, `pyproject-build`, sphinx-build,
-//! datamodel-codegen and cookiecutter.
+//! datamodel-codegen, cookiecutter and maturin.
 
 use super::pyopts::{self, ARGPARSE, ARGPARSE_EXACT, CLAP, CLICK};
 use super::python::{asked, file_targets, opts, writing};
@@ -26,6 +26,7 @@ pub(super) fn is_tool(name: &str) -> bool {
             | "sphinx-build"
             | "datamodel-codegen"
             | "cookiecutter"
+            | "maturin"
     )
 }
 
@@ -43,6 +44,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "sphinx-build" => sphinx_build(cx),
         "datamodel-codegen" => datamodel_codegen(cx),
         "cookiecutter" => cookiecutter(cx),
+        "maturin" => maturin(cx),
         _ => None,
     }
 }
@@ -529,7 +531,201 @@ fn cookiecutter(cx: &Cx) -> Option<Operation> {
     )
 }
 
+// ------------------------------------------------------------------ maturin
+
+fn maturin(cx: &Cx) -> Option<Operation> {
+    let (global, at) =
+        pyopts::before_operand(cx.args, "--verbose|-v --help|-h --version|-V", CLAP)?;
+    if let Some(o) = asked(&global, "maturin", "maturin") {
+        return Some(o);
+    }
+    let sub = cx.args.get(at)?.text.as_str();
+    let table = match sub {
+        "build" => MATURIN_BUILD,
+        "develop" => MATURIN_DEVELOP,
+        "sdist" => MATURIN_SDIST,
+        "publish" => MATURIN_PUBLISH,
+        "upload" => MATURIN_UPLOAD,
+        "init" => MATURIN_INIT,
+        "new" => MATURIN_NEW,
+        "generate-ci" => MATURIN_GENERATE_CI,
+        "list-python" => MATURIN_LIST_PYTHON,
+        _ => return None,
+    };
+    let a = opts!(
+        &cx.args[at + 1..],
+        table,
+        CLAP,
+        "maturin",
+        &format!("maturin {sub}")
+    );
+    let short = format!("maturin {sub}");
+    let release = if a.has(&["--release"]) {
+        " in release mode"
+    } else {
+        ""
+    };
+    let out = a.value(&["--out"]);
+    let into = out.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+    let outputs: Vec<Target> = out.map(|d| vec![cx.target(d)]).unwrap_or_default();
+    let mut inputs = file_targets(cx, &a.values(&["--manifest-path"]));
+    let pythons = a.values(&["--interpreter"]);
+    let pythons = if pythons.is_empty() {
+        String::new()
+    } else {
+        format!(" (Python {})", list(quoted(&pythons)))
+    };
+    let none = a.operands.is_empty();
+    Some(match sub {
+        // The operands of `build`, `develop` and `publish` are rustc's flags.
+        "develop" if none => {
+            if a.has(&["--skip-install"]) {
+                op(Category::Other, &format!("build the Python extension{release}"), &short)
+            } else {
+                op(
+                    Category::Fetch,
+                    &format!(
+                        "build the Python extension{release} and install it into the virtual environment"
+                    ),
+                    &short,
+                )
+            }
+        }
+        "build" if none => {
+            let what = if a.has(&["--sdist"]) {
+                "the wheels and a source distribution"
+            } else {
+                "the wheels"
+            };
+            let category = if out.is_some() { Category::Write } else { Category::Other };
+            op(category, &format!("build {what}{release}{pythons}{into}"), &short)
+                .outputs(outputs)
+        }
+        "sdist" if none => {
+            let category = if out.is_some() { Category::Write } else { Category::Other };
+            op(category, &format!("build a source distribution{into}"), &short).outputs(outputs)
+        }
+        "publish" if none => {
+            let what = if a.has(&["--no-sdist"]) {
+                "the wheels"
+            } else {
+                "the wheels and a source distribution"
+            };
+            let to = a
+                .value(&["--repository"])
+                .map_or(String::new(), |r| format!(" to {}", q(&r.text)));
+            op(Category::Send, &format!("build and publish {what}{pythons}{to}"), &short)
+                .outputs(outputs)
+        }
+        "upload" if !none => {
+            let to = a
+                .value(&["--repository"])
+                .map_or("the package index".to_string(), |r| q(&r.text));
+            inputs.extend(cx.targets(&a.operands));
+            op(
+                Category::Send,
+                &format!(
+                    "upload {} to {to}",
+                    list(a.operands.iter().map(|w| cx.show(w)).collect())
+                ),
+                &short,
+            )
+        }
+        "new" | "init" => {
+            let dir = match (sub, a.operands.as_slice()) {
+                ("new", [d]) | ("init", [d]) => Some(*d),
+                ("init", []) => None,
+                _ => return None,
+            };
+            let (verb, place) = match dir {
+                Some(d) if sub == "new" => ("create", cx.show(d)),
+                Some(d) => ("set up", cx.show(d)),
+                None => ("set up", cx.here()),
+            };
+            op(
+                Category::Write,
+                &format!("{verb} a Rust and Python project in {place}"),
+                &short,
+            )
+            .outputs(dir.map(|d| vec![cx.target(d)]).unwrap_or_default())
+        }
+        "generate-ci" => {
+            let [ci] = a.operands.as_slice() else {
+                return None;
+            };
+            match a.value(&["--output"]).filter(|o| o.text != "-") {
+                Some(o) => op(
+                    Category::Write,
+                    &format!("generate a {} CI configuration to {}", q(&ci.text), cx.show(o)),
+                    &short,
+                )
+                .outputs(vec![cx.target(o)]),
+                None => op(
+                    Category::Print,
+                    &format!("print a {} CI configuration", q(&ci.text)),
+                    &short,
+                )
+                .outputs(vec![Target::Stdout]),
+            }
+        }
+        "list-python" if none => op(
+            Category::Print,
+            "list the Python interpreters maturin finds",
+            &short,
+        )
+        .outputs(vec![Target::Stdout]),
+        _ => return None,
+    }
+    .inputs(inputs))
+}
+
 // ------------------------------------------------------------------ option tables
+/// `maturin build --help` (maturin 1.16).
+const MATURIN_BUILD: &str = "--strip=* --sdist --pgo --interpreter|-i=% --find-interpreter|-f --bindings|-b= \
+    --compatibility=% --auditwheel= --zig --out|-o= --include-debuginfo --sbom-include=+ \
+    --quiet|-q --ignore-rust-version --verbose|-v --color= --config= -Z= \
+    --future-incompat-report --compression-method= --compression-level= \
+    --compression-enable-large-file-support --generate-stubs --help|-h --release|-r \
+    --jobs|-j= --profile= --target= --target-dir= --timings --features|-F= --all-features \
+    --no-default-features --manifest-path|-m= --frozen --locked --offline";
+
+/// `maturin develop --help` (maturin 1.16).
+const MATURIN_DEVELOP: &str = "--bindings|-b= --pgo --strip --extras|-E= --group|-G= --skip-install --pip-path= \
+    --quiet|-q --ignore-rust-version --verbose|-v --color= --config= -Z= \
+    --future-incompat-report --uv --compression-method= --compression-level= \
+    --compression-enable-large-file-support --generate-stubs --help|-h --release|-r \
+    --jobs|-j= --profile= --target= --target-dir= --timings --features|-F= --all-features \
+    --no-default-features --manifest-path|-m= --frozen --locked --offline";
+
+/// `maturin sdist --help` (maturin 1.16).
+const MATURIN_SDIST: &str = "--manifest-path|-m= --verbose|-v --out|-o= --help|-h";
+
+/// `maturin publish --help` (maturin 1.16).
+const MATURIN_PUBLISH: &str = "--debug --no-strip --no-sdist --pgo --repository|-r= --repository-url= --username|-u= \
+    --password|-p= --skip-existing --non-interactive --interpreter|-i=% \
+    --find-interpreter|-f --bindings|-b= --compatibility=% --auditwheel= --zig --out|-o= \
+    --include-debuginfo --sbom-include=+ --quiet|-q --ignore-rust-version --verbose|-v \
+    --color= --config= -Z= --future-incompat-report --compression-method= \
+    --compression-level= --compression-enable-large-file-support --generate-stubs --help|-h \
+    --jobs|-j= --profile= --target= --target-dir= --timings --features|-F= --all-features \
+    --no-default-features --manifest-path|-m= --frozen --locked --offline";
+
+/// `maturin upload --help` (maturin 1.16).
+const MATURIN_UPLOAD: &str = "--repository|-r= --verbose|-v --repository-url= --username|-u= --password|-p= \
+    --skip-existing --non-interactive --help|-h";
+
+/// `maturin init --help` (maturin 1.16).
+const MATURIN_INIT: &str = "--name= --verbose|-v --mixed --src --bindings|-b= --help|-h";
+
+/// `maturin new --help` (maturin 1.16).
+const MATURIN_NEW: &str = "--name= --verbose|-v --mixed --src --bindings|-b= --help|-h";
+
+/// `maturin generate-ci --help` (maturin 1.16).
+const MATURIN_GENERATE_CI: &str = "--manifest-path|-m= --verbose|-v --output|-o= --platform=+ --pytest --zig \
+    --skip-attestation --help|-h";
+
+/// `maturin list-python --help` (maturin 1.16).
+const MATURIN_LIST_PYTHON: &str = "--target= --verbose|-v --help|-h";
 
 /// `py-spy record --help` (py-spy 0.4.4; clap).
 const PY_SPY_RECORD: &str = "--pid|-p= --full-filenames --output|-o= --format|-f= --duration|-d= --rate|-r= \

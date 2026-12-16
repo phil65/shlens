@@ -652,3 +652,59 @@ fn builders_and_generators() {
     );
     assert_eq!(category(cmd), Some(Category::RunCode));
 }
+
+// ------------------------------------------------------------------ maturin
+
+#[test]
+fn maturin() {
+    assert_eq!(
+        phrase("maturin build -i 3.13 3.14 --release"),
+        "build the wheels in release mode (Python `3.13` and `3.14`)"
+    );
+    assert_eq!(
+        phrase("maturin build --strip --out dist"),
+        "build the wheels into dist"
+    );
+    assert_eq!(
+        phrase("maturin publish"),
+        "build and publish the wheels and a source distribution"
+    );
+    assert_eq!(category("maturin publish"), Some(Category::Send));
+    assert_eq!(
+        phrase("maturin publish --no-sdist -r testpypi"),
+        "build and publish the wheels to `testpypi`"
+    );
+    let cmd = "maturin upload dist/web1-1.0.tar.gz";
+    assert_eq!(
+        phrase(cmd),
+        "upload dist/web1-1.0.tar.gz to the package index"
+    );
+    assert_eq!(read(cmd), ["dist/web1-1.0.tar.gz"]);
+    let cmd = "maturin new --mixed web1";
+    assert_eq!(phrase(cmd), "create a Rust and Python project in web1");
+    assert_eq!(written(cmd), ["web1"]);
+    assert_eq!(
+        phrase("maturin init"),
+        "set up a Rust and Python project in the current folder"
+    );
+    let cmd = "maturin generate-ci github -o .github/workflows/ci.yml";
+    assert_eq!(
+        phrase(cmd),
+        "generate a `github` CI configuration to .github/workflows/ci.yml"
+    );
+    assert_eq!(written(cmd), [".github/workflows/ci.yml"]);
+    assert_eq!(
+        phrase("maturin list-python"),
+        "list the Python interpreters maturin finds"
+    );
+    assert_eq!(
+        phrase("maturin develop --uv -E test"),
+        "build the Python extension and install it into the virtual environment"
+    );
+    assert_eq!(
+        phrase("maturin build --help"),
+        "show the help of `maturin build`"
+    );
+    unknown("maturin build --frobnicate");
+    unknown("maturin build -- -C opt-level=3");
+}
