@@ -6,6 +6,7 @@
 //! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
 mod js;
+mod pyapps;
 mod pyenv;
 mod pyopts;
 mod pytasks;

@@ -353,3 +353,155 @@ fn coverage_and_twine() {
     unknown("twine upload --frobnicate dist/*");
     unknown("twine upload");
 }
+
+// ------------------------------------------------------------------ servers, notebooks, migrations
+
+#[test]
+fn app_servers_run_code() {
+    let cmd = "uvicorn web1.main:app --reload --port 8001";
+    assert_eq!(
+        phrase(cmd),
+        "serve the app `web1.main:app` with uvicorn, reloading on changes"
+    );
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    assert_eq!(read("uvicorn main:app --env-file .env.test"), [".env.test"]);
+    assert_eq!(
+        phrase("uvicorn --app-dir src main:app"),
+        "serve the app `main:app` with uvicorn, from src"
+    );
+    unknown("uvicorn --frobnicate main:app");
+    unknown("uvicorn");
+    assert_eq!(
+        phrase("gunicorn -w 4 -b 0.0.0.0:8000 web1.wsgi:app"),
+        "serve the app `web1.wsgi:app` with gunicorn"
+    );
+    assert_eq!(
+        read("gunicorn -c ci/gunicorn.py web1.wsgi:app"),
+        ["ci/gunicorn.py"]
+    );
+    assert_eq!(
+        phrase("granian --interface asgi main:app"),
+        "serve the app `main:app` with granian"
+    );
+    assert_eq!(
+        phrase("hypercorn main:app --bind 0.0.0.0:8000"),
+        "serve the app `main:app` with hypercorn"
+    );
+    assert_eq!(
+        phrase("fastapi dev"),
+        "serve the FastAPI app with fastapi, reloading on changes"
+    );
+    let cmd = "fastapi run src/main.py --port 80";
+    assert_eq!(
+        phrase(cmd),
+        "serve the FastAPI app in src/main.py with fastapi"
+    );
+    assert_eq!(read(cmd), ["src/main.py"]);
+    let cmd = "streamlit run app.py --server.port 8502";
+    assert_eq!(phrase(cmd), "run the Streamlit app app.py");
+    assert_eq!(read(cmd), ["app.py"]);
+    assert_eq!(
+        phrase("streamlit run app.py -- --limit 3"),
+        "run the Streamlit app app.py with `--limit 3`"
+    );
+    unknown("streamlit run --frobnicate app.py");
+}
+
+#[test]
+fn notebooks() {
+    assert_eq!(
+        phrase("marimo edit notes.py"),
+        "edit the marimo notebook notes.py"
+    );
+    assert_eq!(category("marimo edit notes.py"), Some(Category::RunCode));
+    assert_eq!(
+        phrase("marimo run notes.py --port 2719"),
+        "run the marimo notebook notes.py as an app"
+    );
+    let cmd = "marimo export html notes.py -o build/notes.html";
+    assert_eq!(
+        phrase(cmd),
+        "export the marimo notebook notes.py as HTML to build/notes.html"
+    );
+    assert_eq!(written(cmd), ["build/notes.html"]);
+    assert_eq!(read(cmd), ["notes.py"]);
+    let cmd = "marimo convert notes.ipynb -o notes.py";
+    assert_eq!(
+        phrase(cmd),
+        "convert notes.ipynb to a marimo notebook in notes.py"
+    );
+    assert_eq!(written(cmd), ["notes.py"]);
+    assert_eq!(
+        phrase("marimo check notes.py"),
+        "check the marimo notebook notes.py"
+    );
+    assert_eq!(
+        phrase("marimo check --fix notes.py"),
+        "check and fix the marimo notebook notes.py"
+    );
+    assert_eq!(phrase("marimo --version"), "print the marimo version");
+    let cmd = "jupyter nbconvert --to html notes.ipynb";
+    assert_eq!(phrase(cmd), "convert notes.ipynb to `html`");
+    assert_eq!(read(cmd), ["notes.ipynb"]);
+    assert_eq!(category(cmd), Some(Category::Write));
+    let cmd = "jupyter nbconvert --to notebook --execute --inplace notes.ipynb";
+    assert_eq!(phrase(cmd), "run notes.ipynb and save the results in place");
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    assert_eq!(written(cmd), ["notes.ipynb"]);
+    assert_eq!(
+        phrase("jupyter nbconvert --clear-output notes.ipynb"),
+        "clear the outputs of notes.ipynb"
+    );
+    assert_eq!(
+        written("jupyter nbconvert --to html --output-dir build notes.ipynb"),
+        ["build"]
+    );
+    unknown("jupyter nbconvert --HTMLExporter.theme=dark notes.ipynb");
+    assert_eq!(phrase("jupyter lab"), "start JupyterLab");
+    assert_eq!(phrase("ipython"), "start IPython");
+    assert_eq!(
+        phrase("ipython tools/gen.py -x"),
+        "run the Python script tools/gen.py with `-x`, with IPython"
+    );
+    assert_eq!(read("ipython tools/gen.py"), ["tools/gen.py"]);
+}
+
+#[test]
+fn alembic() {
+    let cmd = "alembic upgrade head";
+    assert_eq!(phrase(cmd), "migrate the database to `head` with alembic");
+    assert_eq!(category(cmd), Some(Category::RunCode));
+    assert_eq!(
+        phrase("alembic downgrade -1"),
+        "migrate the database back to `-1` with alembic"
+    );
+    assert_eq!(
+        phrase("alembic upgrade head --sql"),
+        "print the SQL to migrate the database to `head` with alembic"
+    );
+    assert_eq!(
+        phrase("alembic revision -m 'add users'"),
+        "create the migration `add users` with alembic"
+    );
+    assert_eq!(
+        category("alembic revision -m 'add users'"),
+        Some(Category::Write)
+    );
+    assert_eq!(
+        category("alembic revision --autogenerate -m 'add users'"),
+        Some(Category::RunCode)
+    );
+    assert_eq!(
+        phrase("alembic current"),
+        "show the current database revision with alembic"
+    );
+    assert_eq!(
+        phrase("alembic history"),
+        "show the migration history with alembic"
+    );
+    assert_eq!(
+        read("alembic -c ci/alembic.ini upgrade head"),
+        ["ci/alembic.ini"]
+    );
+    unknown("alembic upgrade --frobnicate head");
+}
