@@ -397,7 +397,10 @@ fn package_scripts() {
 #[test]
 fn package_installs() {
     assert_eq!(phrase("npm install"), "install the dependencies");
-    assert_eq!(phrase("npm ci"), "install the dependencies");
+    assert_eq!(
+        phrase("npm ci"),
+        "install the dependencies from the lockfile"
+    );
     assert_eq!(
         phrase("npm i -D vitest"),
         "install `vitest` as a dev dependency"
@@ -440,7 +443,7 @@ fn package_installs() {
     assert_eq!(phrase("npm pack"), "pack the package");
     assert_eq!(
         phrase("npm version patch"),
-        "bump the package version (patch)"
+        "bump the package version (patch), with a git commit and tag"
     );
     assert_eq!(phrase("npm init -y"), "create package.json");
     assert_eq!(written("npm init -y"), ["package.json"]);
@@ -693,36 +696,55 @@ fn ruff_fix_only_edits() {
 #[test]
 fn install_options_of_each_package_manager() {
     // pnpm `-w` is `--workspace-root` (no value); npm `-w` names a workspace.
-    assert_eq!(phrase("pnpm add -w eslint"), "install `eslint`");
+    assert_eq!(
+        phrase("pnpm add -w eslint"),
+        "install `eslint` in the workspace root"
+    );
     assert_eq!(
         phrase("pnpm add -w -D eslint"),
-        "install `eslint` as a dev dependency"
+        "install `eslint` as a dev dependency in the workspace root"
     );
     assert_eq!(
         phrase("pnpm remove -w eslint prettier"),
-        "remove `eslint` and `prettier` from the dependencies"
+        "remove `eslint` and `prettier` from the dependencies in the workspace root"
     );
-    assert_eq!(phrase("pnpm install -C sub"), "install the dependencies");
-    assert_eq!(phrase("pnpm install --dir sub"), "install the dependencies");
-    assert_eq!(phrase("npm install -w web zod"), "install `zod`");
-    assert_eq!(phrase("bun add --cwd web zod"), "install `zod`");
-    assert_eq!(phrase("yarn add --cwd web zod"), "install `zod`");
+    assert_eq!(
+        phrase("pnpm install -C sub"),
+        "install the dependencies in sub"
+    );
+    assert_eq!(
+        phrase("pnpm install --dir sub"),
+        "install the dependencies in sub"
+    );
+    assert_eq!(
+        phrase("npm install -w web zod"),
+        "install `zod` in the workspace `web`"
+    );
+    assert_eq!(phrase("bun add --cwd web zod"), "install `zod` in web");
+    assert_eq!(phrase("yarn add --cwd web zod"), "install `zod` in web");
 }
 
 #[test]
 fn run_options_of_each_package_manager() {
-    for cmd in [
-        "bun run --cwd packages/api build",
-        "bun run --env-file .env build",
-        "yarn run --cwd web build",
-        "yarn --cwd web run build",
-        "pnpm run -C web build",
-        "pnpm --dir web run build",
-        "pnpm run --filter web build",
-        "npm run -w web build",
-        "npm run --prefix web build",
+    for (cmd, place) in [
+        ("bun run --cwd packages/api build", " in packages/api"),
+        ("bun run --env-file .env build", ""),
+        ("yarn run --cwd web build", " in web"),
+        ("yarn --cwd web run build", " in web"),
+        ("pnpm run -C web build", " in web"),
+        ("pnpm --dir web run build", " in web"),
+        (
+            "pnpm run --filter web build",
+            " in the workspace packages matching `web`",
+        ),
+        ("npm run -w web build", " in the workspace `web`"),
+        ("npm run --prefix web build", " in web"),
     ] {
-        assert_eq!(phrase(cmd), "run the package script `build`", "{cmd}");
+        assert_eq!(
+            phrase(cmd),
+            format!("run the package script `build`{place}"),
+            "{cmd}"
+        );
     }
 }
 
@@ -742,7 +764,7 @@ fn options_with_an_optional_value() {
     // bun's `--sourcemap` takes its value only attached.
     assert_eq!(
         phrase("bun build --sourcemap src/index.ts --outdir dist"),
-        "bundle src/index.ts with bun"
+        "bundle src/index.ts with bun into dist"
     );
     assert_eq!(
         read("bun build --sourcemap --outdir dist src/index.ts"),
@@ -772,15 +794,15 @@ fn bun_upgrade_and_package_versions() {
     );
     assert_eq!(
         phrase("npm version -m 'release %s' patch"),
-        "bump the package version (patch)"
+        "bump the package version (patch), with a git commit and tag"
     );
     assert_eq!(
         phrase("yarn version --new-version 1.2.3"),
-        "bump the package version (1.2.3)"
+        "bump the package version (1.2.3), with a git commit and tag"
     );
     assert_eq!(
         phrase("yarn version --major"),
-        "bump the package version (major)"
+        "bump the package version (major), with a git commit and tag"
     );
 }
 

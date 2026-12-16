@@ -143,7 +143,7 @@ if [ -f uv.lock ]; then uv sync; else npm ci; fi
     then:
        ② install the project's dependencies
     else:
-       ③ install the dependencies
+       ③ install the dependencies from the lockfile
     ```
 
 === "Diagram"
@@ -152,7 +152,7 @@ if [ -f uv.lock ]; then uv sync; else npm ci; fi
     flowchart LR
         s1["check: uv.lock is a file"]
         s2["install the project's dependencies"]
-        s3["install the dependencies"]
+        s3["install the dependencies from the lockfile"]
         s1 -->|"then"| s2
         s1 -->|"else"| s3
     ```
@@ -553,7 +553,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `bun run build` | run the package script `build` | run_code |
 | `bun test src/parser.test.ts` | run the tests in src/parser.test.ts | run_code |
 | `bunx tsc --noEmit` | type-check the project with tsc, via bunx | other |
-| `npm ci` | install the dependencies | fetch |
+| `npm ci` | install the dependencies from the lockfile | fetch |
 | `npm run lint -- --fix` | run the package script `lint` with `--fix` | run_code |
 | `npm publish --access public` | publish the package | send |
 | `pnpm add zod` | install `zod` | fetch |

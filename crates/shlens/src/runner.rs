@@ -61,6 +61,23 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             }
         }
         "pnpm" => pnpm(args),
+        // `corepack pnpm@9 install`: the package manager it names (corepack 0.34).
+        "corepack" => {
+            let first = args.first()?;
+            let name = first.text.split('@').next().unwrap_or_default();
+            if first.dynamic
+                || first.glob
+                || !matches!(name, "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "yarnpkg")
+            {
+                return None;
+            }
+            Some(finish(args, &Scan::default(), &[])?.note(
+                "corepack",
+                Vec::new(),
+                Vec::new(),
+                None,
+            ))
+        }
         "yarn" => {
             let global = scan(args, 0, &YARN)?;
             match word(args, global.end)? {
@@ -229,6 +246,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "bun"
             | "pnpm"
             | "yarn"
+            | "corepack"
             | "pipx"
             | "poetry"
             | "pixi"

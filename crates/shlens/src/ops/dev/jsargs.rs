@@ -24,6 +24,10 @@ pub(super) struct Style {
     pub short_attached: bool,
     /// Options may follow operands.
     pub permute: bool,
+    /// A switch may be followed by `true` or `false` (nopt, yargs).
+    pub bool_word: bool,
+    /// Names of several letters after one dash (npm's `-ws`, `-dd`): the table lists them.
+    pub long_short: bool,
 }
 
 /// The `--no-NAME` forms a parser accepts.
@@ -43,6 +47,8 @@ pub(super) const CAC: Style = Style {
     negate: Negate::Any,
     short_attached: false,
     permute: true,
+    bool_word: false,
+    long_short: false,
 };
 
 /// yargs (jest, c8, nyc, wrangler, drizzle-kit, concurrently).
@@ -51,6 +57,8 @@ pub(super) const YARGS: Style = Style {
     negate: Negate::Switches,
     short_attached: false,
     permute: true,
+    bool_word: true,
+    long_short: false,
 };
 
 /// commander (playwright, next, eslint's optionator is close enough) and the Rust
@@ -60,6 +68,20 @@ pub(super) const COMMANDER: Style = Style {
     negate: Negate::Listed,
     short_attached: true,
     permute: true,
+    bool_word: false,
+    long_short: false,
+};
+
+/// nopt (npm, pnpm): `--no-NAME` for switches, a switch may be followed by `true` or
+/// `false`, several letters after one dash may be one name (`-ws`). Abbreviated names
+/// (`--save-d`), which nopt also takes, are not: the command stays unknown.
+pub(super) const NOPT: Style = Style {
+    camel: false,
+    negate: Negate::Switches,
+    short_attached: false,
+    permute: true,
+    bool_word: true,
+    long_short: true,
 };
 
 /// The options of a command read with `table` the way `style` says; `None` when one is
@@ -107,9 +129,26 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
                     _ => return None,
                 },
                 (Takes::Nothing, Some(_)) => return None,
-                (Takes::Nothing | Takes::Attached, None) => flags.push((canonical, None)),
+                (Takes::Nothing, None) => {
+                    let on = bool_word(words, &mut i, style);
+                    flags.push(switch(canonical, on));
+                }
+                (Takes::Attached, None) => flags.push((canonical, None)),
                 (_, Some(v)) => flags.push((canonical, Some(attached_value(w, v)?))),
                 (takes, None) => take(words, &mut i, canonical, takes, &mut flags)?,
+            }
+            continue;
+        }
+        if style.long_short
+            && t.chars().count() > 2
+            && let Some(o) = lookup(table, t)
+        {
+            match o.takes {
+                Takes::Nothing => {
+                    let on = bool_word(words, &mut i, style);
+                    flags.push(switch(o.canonical.to_string(), on));
+                }
+                takes => take(words, &mut i, o.canonical.to_string(), takes, &mut flags)?,
             }
             continue;
         }
@@ -140,6 +179,36 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
         }
     }
     Some(Args { flags, operands })
+}
+
+/// A switch's following `true` / `false` (with [`Style::bool_word`]): whether it is on.
+fn bool_word(words: &[Word], i: &mut usize, style: Style) -> bool {
+    if !style.bool_word {
+        return true;
+    }
+    match words
+        .get(*i)
+        .filter(|w| !w.dynamic)
+        .map(|w| w.text.as_str())
+    {
+        Some("true") => {
+            *i += 1;
+            true
+        }
+        Some("false") => {
+            *i += 1;
+            false
+        }
+        _ => true,
+    }
+}
+
+/// A switch as listed: its name, or `--no-` and its name when turned off.
+fn switch(canonical: String, on: bool) -> (String, Option<Word>) {
+    if on || !canonical.starts_with("--") {
+        return (canonical, None);
+    }
+    (format!("--no-{}", &canonical[2..]), None)
 }
 
 /// The values of an option from the words after it.

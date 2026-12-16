@@ -329,3 +329,282 @@ fn next_reads_each_command_s_table() {
         "lint and fix src and lib with next"
     );
 }
+
+// ------------------------------------------------------------------ package managers
+
+#[test]
+fn npm_reads_its_options_as_nopt_does() {
+    // Every configuration key, anywhere; shorthands cluster (`-gD`).
+    assert_eq!(
+        phrase("npm i -gD zod"),
+        "install `zod` as a dev dependency globally"
+    );
+    assert_eq!(
+        phrase("npm install zod --save-dev"),
+        "install `zod` as a dev dependency"
+    );
+    assert_eq!(
+        phrase("npm install --registry https://r.example zod"),
+        "install `zod`"
+    );
+    // A switch takes a following `true` / `false`.
+    assert_eq!(phrase("npm install --dry-run false zod"), "install `zod`");
+    assert_eq!(
+        phrase("npm install --dry-run zod"),
+        "check what installing `zod` would do"
+    );
+    // A value option takes the next word even when it looks like an option: unknown.
+    unknown("npm --prefix --dry-run install zod");
+    // Abbreviations (which nopt resolves) and keys npm doesn't have.
+    unknown("npm install --save-d zod");
+    unknown("npm install --frobnicate zod");
+    // Where it works.
+    assert_eq!(
+        phrase("npm run build -ws"),
+        "run the package script `build` in every workspace package"
+    );
+    assert_eq!(
+        phrase("npm install -w web -w api zod"),
+        "install `zod` in the workspaces `web` and `api`"
+    );
+    assert_eq!(
+        phrase("npm ci --prefix web"),
+        "install the dependencies from the lockfile in web"
+    );
+}
+
+#[test]
+fn npm_commands() {
+    assert_eq!(
+        phrase("npm version minor --no-git-tag-version"),
+        "bump the package version (minor)"
+    );
+    assert_eq!(
+        phrase("npm version minor"),
+        "bump the package version (minor), with a git commit and tag"
+    );
+    assert_eq!(
+        phrase("npm init vite web"),
+        "run the project initializer `create-vite` with `web`"
+    );
+    assert_eq!(category("npm init vite web"), Some(Category::RunCode));
+    assert_eq!(
+        phrase("npm create @acme/app"),
+        "run the project initializer `@acme/create-app`"
+    );
+    assert_eq!(
+        phrase("npm pkg set scripts.lint=eslint"),
+        "set `scripts.lint=eslint` in package.json"
+    );
+    assert_eq!(written("npm pkg set scripts.lint=eslint"), ["package.json"]);
+    assert_eq!(
+        phrase("npm config set fund false"),
+        "set `fund=false` in the npm configuration"
+    );
+    assert_eq!(category("npm config set fund false"), Some(Category::Edit));
+    assert_eq!(
+        phrase("npm config get registry"),
+        "print `registry` from the npm configuration"
+    );
+    assert_eq!(phrase("npm cache clean --force"), "delete the npm cache");
+    assert_eq!(phrase("npm ls zod"), "list the installed versions of `zod`");
+    assert_eq!(phrase("npm ls -g"), "list the global packages");
+    assert_eq!(phrase("npm why zod"), "explain why `zod` is installed");
+    assert_eq!(
+        phrase("npm link"),
+        "link the package into the global packages"
+    );
+    assert_eq!(
+        phrase("npm search zod"),
+        "search the npm registry for `zod`"
+    );
+    assert_eq!(category("npm whoami"), Some(Category::Fetch));
+    assert_eq!(category("npm login"), Some(Category::Send));
+    assert_eq!(
+        category("npm dist-tag add zod@1.2.3 next"),
+        Some(Category::Send)
+    );
+    assert_eq!(
+        category("npm deprecate zod@1 'use 2'"),
+        Some(Category::Send)
+    );
+    assert_eq!(category("npm unpublish zod@1.0.0"), Some(Category::Send));
+    assert_eq!(
+        phrase("npm audit fix"),
+        "update the dependencies with known vulnerabilities"
+    );
+    assert_eq!(
+        phrase("npm prune"),
+        "remove the packages that are no dependencies from node_modules"
+    );
+    assert_eq!(phrase("npm rebuild"), "rebuild the installed packages");
+    assert_eq!(written("npm shrinkwrap"), ["npm-shrinkwrap.json"]);
+    assert_eq!(
+        phrase("npm pack --pack-destination dist"),
+        "pack the package into dist"
+    );
+    assert_eq!(
+        phrase("npm install-test"),
+        "install the dependencies and run the package script `test`"
+    );
+    // A shell string, an editor, a shell.
+    unknown("npm exec -c 'eslint .'");
+    unknown("npm edit zod");
+    unknown("npm explore zod");
+}
+
+#[test]
+fn pnpm_commands_and_options() {
+    assert_eq!(
+        phrase("pnpm --filter web build"),
+        "run the package script `build` in the workspace packages matching `web`"
+    );
+    assert_eq!(
+        phrase("pnpm -r test"),
+        "run the package script `test` in every workspace package"
+    );
+    // After a script's name the options are the script's.
+    assert_eq!(
+        phrase("pnpm run build --watch"),
+        "run the package script `build` with `--watch`"
+    );
+    assert_eq!(
+        phrase("pnpm add -D --save-exact vitest"),
+        "install `vitest` as a dev dependency"
+    );
+    assert_eq!(phrase("pnpm why zod"), "explain why `zod` is installed");
+    assert_eq!(phrase("pnpm ls"), "list the installed packages");
+    assert_eq!(
+        phrase("pnpm store prune"),
+        "remove unreferenced packages from the pnpm store"
+    );
+    assert_eq!(category("pnpm store prune"), Some(Category::Delete));
+    assert_eq!(phrase("pnpm update zod"), "update `zod`");
+    assert_eq!(
+        phrase("pnpm remove zod"),
+        "remove `zod` from the dependencies"
+    );
+    assert_eq!(written("pnpm import"), ["pnpm-lock.yaml"]);
+    assert_eq!(phrase("pnpm rebuild"), "rebuild the installed packages");
+    assert_eq!(
+        phrase("pnpm patch-commit build/patched"),
+        "save the changes in build/patched as a patch of the package"
+    );
+    assert_eq!(written("pnpm deploy --filter api build/api"), ["build/api"]);
+    assert_eq!(
+        phrase("pnpm create vite"),
+        "run the project initializer `create-vite`"
+    );
+    assert_eq!(phrase("pnpm self-update"), "update pnpm");
+    unknown("pnpm add --frobnicate zod");
+}
+
+#[test]
+fn yarn_commands_of_both_lines() {
+    assert_eq!(
+        phrase("yarn workspace web add zod"),
+        "install `zod` in the workspace `web`"
+    );
+    assert_eq!(
+        phrase("yarn workspaces foreach -A run build"),
+        "run the package script `build` in every workspace"
+    );
+    assert_eq!(
+        phrase("yarn set version stable"),
+        "switch the project to yarn stable"
+    );
+    assert_eq!(category("yarn npm publish"), Some(Category::Send));
+    assert_eq!(
+        phrase("yarn npm publish --dry-run"),
+        "check what publishing the package would do"
+    );
+    assert_eq!(phrase("yarn up zod"), "update `zod`");
+    assert_eq!(phrase("yarn cache clean"), "delete the yarn cache");
+    // yarn 2+: no commit.
+    assert_eq!(
+        phrase("yarn version patch"),
+        "bump the package version (patch)"
+    );
+    unknown("yarn add --frobnicate zod");
+}
+
+#[test]
+fn bun_package_manager_commands() {
+    assert_eq!(
+        phrase("bun install --frozen-lockfile --production"),
+        "install the dependencies"
+    );
+    assert_eq!(phrase("bun add --cwd web zod"), "install `zod` in web");
+    assert_eq!(
+        phrase("bun remove -g zod"),
+        "remove `zod` from the global packages"
+    );
+    assert_eq!(
+        phrase("bun --filter web run build"),
+        "run the package script `build` in the workspace packages matching `web`"
+    );
+    assert_eq!(phrase("bun pm ls"), "list the installed packages");
+    assert_eq!(phrase("bun pm cache rm"), "delete the bun cache");
+    assert_eq!(
+        phrase("bun pm untrusted"),
+        "list the dependencies whose scripts were not run"
+    );
+    assert_eq!(
+        phrase("bun pm trust esbuild"),
+        "run the scripts of `esbuild` and trust them"
+    );
+    assert_eq!(category("bun pm trust esbuild"), Some(Category::RunCode));
+    assert_eq!(phrase("bun why zod"), "explain why `zod` is installed");
+    assert_eq!(phrase("bun info zod"), "look up `zod` in the npm registry");
+    assert_eq!(phrase("bun patch zod"), "prepare `zod` for patching");
+    assert_eq!(
+        phrase("bun create vite web"),
+        "run the project initializer `create-vite` with `web`"
+    );
+    assert_eq!(
+        phrase("bun audit fix"),
+        "update the dependencies with known vulnerabilities"
+    );
+    assert_eq!(
+        phrase("bun publish --dry-run"),
+        "check what publishing the package would do"
+    );
+    // `bun check` / `bun fmt` run the project's script of that name if there is one.
+    assert_eq!(
+        phrase("bun check --no-script src"),
+        "type-check src with bun"
+    );
+    assert_eq!(
+        phrase("bun fmt"),
+        "run the package script `fmt` if there is one, else format the current folder with bun"
+    );
+    assert_eq!(category("bun fmt"), Some(Category::RunCode));
+    // bun refuses options it doesn't know: no script `install`.
+    unknown("bun install -q");
+    unknown("bun --frobnicate x.ts");
+    // A file named like a command is not what bun runs.
+    assert_eq!(phrase("bun pm.ts"), "run the JavaScript script pm.ts");
+    assert_eq!(
+        phrase("bun build ./a.ts --outfile out.js --define process.env.MODE=prod"),
+        "bundle ./a.ts with bun into out.js"
+    );
+    assert_eq!(written("bun build ./a.ts --outfile out.js"), ["out.js"]);
+    assert_eq!(
+        phrase("bun build --compile ./cli.ts --outfile mycli"),
+        "compile ./cli.ts into an executable with bun into mycli"
+    );
+}
+
+#[test]
+fn corepack_commands_and_its_runner() {
+    assert_eq!(
+        phrase("corepack pnpm install"),
+        "install the dependencies, via corepack"
+    );
+    assert_eq!(
+        phrase("corepack use pnpm@9"),
+        "download `pnpm@9` and set it as the project's package manager"
+    );
+    assert_eq!(category("corepack enable"), Some(Category::Write));
+    unknown("corepack frobnicate");
+}

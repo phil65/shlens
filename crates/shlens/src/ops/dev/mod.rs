@@ -7,6 +7,7 @@
 
 mod js;
 mod jsargs;
+mod pm;
 mod pyapps;
 mod pycheck;
 mod pyenv;
@@ -22,9 +23,15 @@ use crate::ir::{Category, Operation, Target, Word};
 use crate::runner::BUN_VALUE;
 
 use js::*;
+use pm::*;
 use rust::*;
 
 pub(super) use python::python_module;
+
+/// Whether `bun ARGS` runs one of bun's commands rather than a file.
+pub(super) fn bun_runs_command(args: &[Word]) -> bool {
+    bun_command(args)
+}
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     if python::is_tool(cx.name) {
@@ -60,21 +67,11 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             let subs = ["add", "update", "install", "remove"];
             cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, CARGO_VALUE, &subs, o))
         }
-        "npm" | "bun" => {
-            let subs: &[&str] = if cx.name == "npm" {
-                &["install", "i", "add", "ci", "update", "upgrade"]
-            } else {
-                &["install", "i", "add", "remove", "rm", "update"]
-            };
-            let global = package_manager_value(cx.name);
-            let own = if cx.name == "bun" {
-                BUN_INSTALL_OPTIONS
-            } else {
-                global
-            };
-            package_manager(cx).map(|o| dry_run(cx, global, own, subs, o))
-        }
-        "pnpm" | "yarn" => package_manager(cx),
+        "npm" => npm(cx),
+        "pnpm" => pnpm(cx),
+        "yarn" => yarn(cx),
+        "bun" => bun(cx),
+        "corepack" => corepack(cx),
         "next" => next(cx),
         _ => None,
     }
@@ -100,6 +97,7 @@ fn is_tool(name: &str) -> bool {
             | "pnpm"
             | "yarn"
             | "bun"
+            | "corepack"
             | "next"
     )
 }
@@ -334,64 +332,6 @@ fn is_dry_run(a: &Args, names: &[&str]) -> bool {
 
 /// `--dry-run` on one of the subcommands `subs` (they install or change dependencies):
 /// nothing happens, "check what installing `zod` would do".
-/// Switches of the JavaScript package managers that stand alone.
-const STANDS_ALONE: &[&str] = &[
-    "-D",
-    "--save-dev",
-    "--dev",
-    "-d",
-    "-g",
-    "--global",
-    "-E",
-    "--save-exact",
-    "--exact",
-    "-f",
-    "--force",
-    "-S",
-    "--save",
-    "--no-save",
-    "-O",
-    "--save-optional",
-    "--optional",
-    "--peer",
-    "--production",
-    "--ignore-scripts",
-    "--frozen-lockfile",
-    "--legacy-peer-deps",
-    "--no-audit",
-    "--no-fund",
-    "--no-package-lock",
-    "--package-lock-only",
-    "--prefer-offline",
-    "--offline",
-    "--no-cache",
-    "--verbose",
-    "--silent",
-    "--quiet",
-    "-q",
-    "--json",
-    "--latest",
-    "--trust",
-];
-
-/// Whether a dry-run flag in `words` may be the value of the option before it: npm and
-/// bun let an option take the next word whatever it looks like
-/// (`npm install --prefix --dry-run x` installs, into a folder of that name). Only
-/// after a switch known to stand alone is it surely the flag.
-fn dry_run_taken(words: &[Word], names: &[&str]) -> bool {
-    words.windows(2).any(|w| {
-        let flag = w[1].text.split('=').next().unwrap_or_default();
-        let before = w[0].text.as_str();
-        names.contains(&flag)
-            && (w[0].dynamic
-                || (before.starts_with('-')
-                    && !before.contains('=')
-                    && !STANDS_ALONE.contains(&before)
-                    && !names.contains(&before)
-                    && before != "--no-dry-run"))
-    })
-}
-
 fn dry_run(cx: &Cx, global: &[&str], value: &[&str], subs: &[&str], o: Operation) -> Operation {
     let Some(i) = subcommand(cx.args, global) else {
         return o;
@@ -404,9 +344,7 @@ fn dry_run(cx: &Cx, global: &[&str], value: &[&str], subs: &[&str], o: Operation
         return o;
     }
     let (own, _) = after_dashdash(cx.args.get(i + 1..).unwrap_or_default());
-    if !is_dry_run(&Args::parse(own, value), &["--dry-run"])
-        || (matches!(cx.name, "npm" | "bun") && dry_run_taken(own, &["--dry-run"]))
-    {
+    if !is_dry_run(&Args::parse(own, value), &["--dry-run"]) {
         return o;
     }
     let (verb, rest) = o.phrase.split_once(' ').unwrap_or((&o.phrase, ""));

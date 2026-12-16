@@ -7,6 +7,8 @@ use crate::parse::interpreter_args;
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     Some(match cx.name {
         "curl" | "wget" => fetch(cx)?,
+        // One of bun's commands that its handler (`dev`) could not describe.
+        "bun" if super::dev::bun_runs_command(cx.args) => return None,
         "python" | "python3" | "node" | "js-exec" | "deno" | "bun" | "ruby" | "perl" => {
             run_code(cx)
         }
