@@ -35,6 +35,65 @@ pub(crate) struct Counters {
     pub calls: std::collections::HashMap<usize, Call>,
     /// The names `zoxide init --cmd NAME` gives `z` (and `NAMEi` to `zi`) in the flow.
     pub jump_names: Vec<String>,
+    /// The arguments of each command (by id) that start with a `~` bash does not expand
+    /// (`'~/notes.txt'`): a folder of that name, not the home folder.
+    pub literal_tildes: std::collections::HashMap<usize, Vec<String>>,
+}
+
+/// How bash reads a `~` in front of a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tilde {
+    /// The home folder: unquoted (`~/x`, `~/"x"`), or the value of a variable set so.
+    Home,
+    /// The character: quoted or escaped (`'~'`, `"~/x"`, `\~`, `~"/x"`).
+    Literal,
+    /// Not known (`~$USER/x`).
+    Unknown,
+}
+
+/// What is known about the words of the command being built (see [`Lower::pending`]).
+#[derive(Debug, Default)]
+struct Pending {
+    /// One of [`Unread`]'s.
+    unread: bool,
+    /// The words that start with `~` and how bash reads that `~`.
+    tildes: Vec<(String, Tilde)>,
+}
+
+/// How bash reads the `~` in front of a word written as `raw` whose text starts with one
+/// (shlens writes the home folder `~`): expanded when the word starts with an unquoted
+/// `~` and nothing up to the first `/` is quoted (`~"/x"` is not); a variable's value that
+/// starts with `~` was expanded when it was set (a quoted one is not kept, see
+/// `literal_value`).
+fn tilde_of(raw: &str) -> Tilde {
+    if let Some(rest) = raw.strip_prefix('~') {
+        let prefix = rest.split('/').next().unwrap_or("");
+        return if prefix.contains(['$', '`']) {
+            Tilde::Unknown
+        } else if prefix.contains(['\'', '"', '\\']) {
+            Tilde::Literal
+        } else {
+            Tilde::Home
+        };
+    }
+    let value = raw.strip_prefix('"').unwrap_or(raw);
+    if value.starts_with('$') && !value.starts_with("$'") && !value.starts_with("$\"") {
+        return Tilde::Home;
+    }
+    Tilde::Literal
+}
+
+/// How bash reads the `~` in front of the word `text` of a command (see [`Pending`]);
+/// `Unknown` when the command has that word twice, read in two ways, or not at all.
+fn tilde_reading(tildes: &[(String, Tilde)], text: &str) -> Tilde {
+    let mut found = tildes
+        .iter()
+        .filter(|(t, _)| t == text)
+        .map(|(_, how)| *how);
+    match found.next() {
+        Some(first) if found.all(|how| how == first) => first,
+        _ => Tilde::Unknown,
+    }
 }
 
 /// How a command calls a function the flow defines.
@@ -129,8 +188,9 @@ pub(crate) struct Lower<'a, 'c> {
     fd_words: FdWords,
     /// Commands and redirects with a word tree-sitter-bash can't parse (see [`Unread`]).
     unread: Unread,
-    /// The command being built is one of `unread`'s (set right before `make_command`).
-    unread_now: bool,
+    /// What is known about the words of the command being built (set right before
+    /// `make_command`).
+    pending: Pending,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -193,7 +253,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             trailing: Vec::new(),
             fd_words: FdWords::default(),
             unread: Unread::default(),
-            unread_now: false,
+            pending: Pending::default(),
         }
     }
 
@@ -1149,7 +1209,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             trailing: Vec::new(),
             fd_words: FdWords::default(),
             unread: Unread::default(),
-            unread_now: false,
+            pending: Pending::default(),
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
@@ -1539,6 +1599,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut argv = Vec::new();
         let mut redirects = Vec::new();
         let mut subst_nodes = Vec::new();
+        let mut tildes = Vec::new();
         // tree-sitter-bash reads `P=y > f && echo $P` as one command with an error in it:
         // what is in there is not certain.
         if children.iter().any(|k| k.is_error()) {
@@ -1597,10 +1658,22 @@ impl<'a, 'c> Lower<'a, 'c> {
                 "comment" => continue,
                 // `cat 0< f`: the descriptor of the redirect after it.
                 _ if rest.is_empty() && self.fd_words.words.contains(&child.id()) => continue,
-                _ if child.is_named() => match self.all_args(child).filter(|_| rest.is_empty()) {
-                    Some(words) => argv.extend(words),
-                    None => argv.push(self.glued_word(child, rest)),
-                },
+                _ if child.is_named() => {
+                    let words = match self.all_args(child).filter(|_| rest.is_empty()) {
+                        Some(words) => words,
+                        None => vec![self.glued_word(child, rest)],
+                    };
+                    // How bash reads a `~` in front: from the word as written here.
+                    let end = rest.last().unwrap_or(&child).end_byte();
+                    let how = tilde_of(self.between(child.start_byte(), end));
+                    tildes.extend(
+                        words
+                            .iter()
+                            .filter(|w| w.text.starts_with('~'))
+                            .map(|w| (w.text.clone(), how)),
+                    );
+                    argv.extend(words);
+                }
                 _ => continue,
             }
             self.collect_subst(child, &mut subst_nodes);
@@ -1632,7 +1705,10 @@ impl<'a, 'c> Lower<'a, 'c> {
             subst_nodes.extend(extra_subst);
         }
         let group = group.unwrap_or_else(|| self.next_group());
-        self.unread_now = tail.is_some_and(|t| self.unread.commands.contains(&t.id()));
+        self.pending = Pending {
+            unread: tail.is_some_and(|t| self.unread.commands.contains(&t.id())),
+            tildes,
+        };
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
     }
 
@@ -1690,11 +1766,20 @@ impl<'a, 'c> Lower<'a, 'c> {
         span: Span,
     ) -> Node {
         // Taken before the substitutions are lowered: their commands are others.
-        let unread = std::mem::take(&mut self.unread_now);
+        let pending = std::mem::take(&mut self.pending);
         let id = self.next_id();
         let group = group.unwrap_or_else(|| self.next_group());
         let substitutions = self.lower_substitutions(subst_nodes);
-        self.finish_command(id, group, argv, env, redirects, substitutions, span, unread)
+        self.finish_command(
+            id,
+            group,
+            argv,
+            env,
+            redirects,
+            substitutions,
+            span,
+            pending,
+        )
     }
 
     /// A command whose `$(…)` are lowered already.
@@ -1708,7 +1793,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         redirects: Vec<Redirect>,
         substitutions: Vec<Node>,
         span: Span,
-        unread: bool,
+        pending: Pending,
     ) -> Node {
         let declaration = std::mem::take(&mut self.in_declaration);
         let (mut argv, mut redirects) = (argv, redirects);
@@ -1749,7 +1834,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             |name| self.vars.function(name).is_some(),
             time_keyword,
         );
-        if unread {
+        if pending.unread {
             // A word tree-sitter-bash can't read: what the command is, does and changes
             // is not known (a `cd`, an assignment, a function call alike).
             self.unknown_call();
@@ -1759,7 +1844,27 @@ impl<'a, 'c> Lower<'a, 'c> {
         match self.called(&cmd).filter(|_| !declaration) {
             None => {
                 self.specials(&mut cmd);
-                self.track_cwd(&cmd);
+                self.track_cwd(&cmd, &pending.tildes);
+                // `cat '~/notes.txt'`: a folder named `~` (see `annotate`). A word there
+                // twice, read in two ways, is neither.
+                let mut how: std::collections::HashMap<&str, Tilde> = Default::default();
+                for (text, h) in &pending.tildes {
+                    how.entry(text)
+                        .and_modify(|seen| {
+                            if seen != h {
+                                *seen = Tilde::Unknown;
+                            }
+                        })
+                        .or_insert(*h);
+                }
+                let literal: Vec<String> = how
+                    .into_iter()
+                    .filter(|(_, h)| *h == Tilde::Literal)
+                    .map(|(t, _)| t.to_string())
+                    .collect();
+                if !literal.is_empty() {
+                    self.counters.literal_tildes.insert(cmd.id, literal);
+                }
                 if !declaration {
                     self.effects(&cmd);
                 }
@@ -1966,7 +2071,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             trailing: Vec::new(),
             fd_words: FdWords::default(),
             unread: Unread::default(),
-            unread_now: false,
+            pending: Pending::default(),
         };
         lower.fd_words = FdWords::find(root, &prepared.text);
         lower.unread = Unread::find(root, &prepared.text);
@@ -2267,7 +2372,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             trailing: Vec::new(),
             fd_words: FdWords::default(),
             unread: Unread::default(),
-            unread_now: false,
+            pending: Pending::default(),
         };
         let node = lower.program(root);
         self.vars = lower.vars;
@@ -2317,7 +2422,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             Vec::new(),
             substitutions,
             span,
-            false,
+            Pending::default(),
         );
         if self.unread.commands.contains(&n.id()) {
             // `X=notes${x#{}…`: the value is not what was read.
@@ -2422,7 +2527,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         self.in_declaration = true;
         let unread = self.unread.commands.contains(&n.id());
-        self.unread_now = unread;
+        self.pending.unread = unread;
         let node = self.make_command(argv, env, Vec::new(), subst, None, self.span(n));
         self.in_declaration = false;
         let mut decl = Declaration::new(builtin);
@@ -2482,7 +2587,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             rest.iter().for_each(|k| self.glue(&mut word, *k));
             argv.push(word);
         }
-        self.unread_now = self.unread.commands.contains(&n.id());
+        self.pending.unread = self.unread.commands.contains(&n.id());
         self.make_command(argv, Vec::new(), Vec::new(), subst, None, self.span(n))
     }
 
@@ -2511,7 +2616,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
         }
-        self.unread_now = self.unread.commands.contains(&n.id());
+        self.pending.unread = self.unread.commands.contains(&n.id());
         self.make_command(argv, Vec::new(), Vec::new(), subst, group, span)
     }
 
@@ -2892,6 +2997,14 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // written so that nothing takes it for one.
                     if (d.kind() != "process_substitution" || !rest.is_empty())
                         && (w.text.starts_with("<(") || w.text.starts_with(">("))
+                    {
+                        w.text.insert_str(0, "./");
+                    }
+                    // `> '~/out.txt'`: a folder named `~` (bash expands only an unquoted
+                    // one), written so that nothing takes it for the home folder.
+                    let end = rest.last().unwrap_or(&d).end_byte();
+                    if w.text.starts_with('~')
+                        && tilde_of(self.between(d.start_byte(), end)) == Tilde::Literal
                     {
                         w.text.insert_str(0, "./");
                     }
@@ -4084,7 +4197,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             trailing: Vec::new(),
             fd_words: FdWords::default(),
             unread: Unread::default(),
-            unread_now: false,
+            pending: Pending::default(),
         };
         lower.program(tree.root_node())
     }
@@ -4363,7 +4476,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// `z` / `zi`, the functions of `zoxide init` (or the names of its `--cmd`): after
     /// them the directory is one zoxide's database knows, unless `z` goes home, back, or
     /// to a folder that exists wherever the shell is. Whether it handled `cmd`.
-    fn zoxide_jump(&mut self, cmd: &Command, name: &str) -> bool {
+    fn zoxide_jump(&mut self, cmd: &Command, name: &str, tildes: &[(String, Tilde)]) -> bool {
         if name == "zoxide" {
             if let Some(n) = crate::ops::modern::zoxide_cmd(&cmd.argv[1..])
                 && !self.counters.jump_names.contains(&n)
@@ -4404,8 +4517,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let prev = self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()));
                 self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
             }
-            // `z '~'`: quoted, no home folder for the function's `-d`, a keyword.
-            crate::ops::modern::Jump::To(w) if w.text.starts_with('~') && !self.unquoted(w) => {
+            // `z '~'`: quoted, no home folder for the function's `-d`, a keyword: where
+            // it goes is not known, nor what it does.
+            crate::ops::modern::Jump::To(w)
+                if w.text.starts_with('~') && self.tilde(tildes, w) != Tilde::Home =>
+            {
+                self.counters.calls.insert(cmd.id, Call::Unread);
                 self.dirs_unknown();
             }
             crate::ops::modern::Jump::To(w) => {
@@ -4417,19 +4534,34 @@ impl<'a, 'c> Lower<'a, 'c> {
         true
     }
 
-    /// Whether `w` stands in the source as its text, unquoted and unescaped.
-    fn unquoted(&self, w: &Word) -> bool {
-        if self.fixed_span.is_some() {
-            return false;
+    /// How bash reads the `~` in front of `w`, a word of `cmd` (see [`Pending`]).
+    fn tilde(&self, tildes: &[(String, Tilde)], w: &Word) -> Tilde {
+        match tilde_reading(tildes, &w.text) {
+            // A word of the command not read from its own node (a redirect's further
+            // words): from the source as written, where it maps onto it.
+            Tilde::Unknown if !tildes.iter().any(|(t, _)| *t == w.text) => {
+                self.raw(w.span).map_or(Tilde::Unknown, tilde_of)
+            }
+            how => how,
         }
-        self.orig
-            .get(w.span.start.saturating_sub(self.offset)..w.span.end.saturating_sub(self.offset))
-            == Some(w.text.as_str())
+    }
+
+    /// The directory `cd W` goes to: `~` is the home folder only where bash expands it
+    /// (`cd '~'` goes to a folder of that name); `$PWD` when that is not known.
+    fn directory(&self, w: &Word, tildes: &[(String, Tilde)]) -> Option<String> {
+        if !w.text.starts_with('~') {
+            return Some(path::join(self.cwd.as_deref(), &w.text));
+        }
+        match self.tilde(tildes, w) {
+            Tilde::Home => Some(path::join(self.cwd.as_deref(), &w.text)),
+            Tilde::Literal => Some(path::join(self.cwd.as_deref(), &format!("./{}", w.text))),
+            Tilde::Unknown => Some("$PWD".into()),
+        }
     }
 
     /// `cd`, `pushd`, `popd` change the directory of the following commands;
     /// `git -C`, `make -C`, `uv --directory` only their own.
-    fn track_cwd(&mut self, cmd: &Command) {
+    fn track_cwd(&mut self, cmd: &Command, tildes: &[(String, Tilde)]) {
         let Some(name) = cmd.name() else { return };
         // Behind `sudo`, `env`, `nohup`, … a program of that name runs, not the shell's.
         let mut wrappers = cmd.wrappers.iter().peekable();
@@ -4440,7 +4572,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if !wrappers.all(|w| matches!(w.name.as_str(), "builtin" | "command")) {
             return;
         }
-        if self.zoxide_jump(cmd, name) {
+        if self.zoxide_jump(cmd, name, tildes) {
             return;
         }
         let operand = cmd.argv[1..]
@@ -4454,7 +4586,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     Some(w) if w.text == "-" => {
                         self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()))
                     }
-                    Some(w) => Some(path::join(self.cwd.as_deref(), &w.text)),
+                    Some(w) => self.directory(w, tildes),
                     None => Some("~".into()),
                 };
                 self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
@@ -4463,7 +4595,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if let Some(w) = operand {
                     self.dir_stack.push(self.cwd.clone());
                     self.oldpwd = Some(self.cwd.clone());
-                    self.cwd = Some(path::join(self.cwd.as_deref(), &w.text));
+                    self.cwd = self.directory(w, tildes);
                 }
             }
             "popd" => {

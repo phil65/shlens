@@ -12,9 +12,12 @@ pub fn join(cwd: Option<&str>, path: &str) -> String {
     }
 }
 
-/// Removes `.` segments and resolves `..` against preceding segments.
+/// Removes `.` segments and resolves `..` against preceding segments. A `~` that ends up
+/// in front without having been there is a folder of that name (bash expands one only at
+/// the start of a word): it keeps a `./` (`./~/x`).
 pub fn normalize(path: &str) -> String {
     let absolute = path.starts_with('/');
+    let home = path.starts_with('~');
     let trailing = path.len() > 1 && path.ends_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {
@@ -40,6 +43,9 @@ pub fn normalize(path: &str) -> String {
     if trailing && !out.ends_with('/') {
         out.push('/');
     }
+    if !absolute && !home && out.starts_with('~') {
+        out.insert_str(0, "./");
+    }
     out
 }
 
@@ -58,5 +64,11 @@ mod tests {
         assert_eq!(join(Some("src"), "."), "src");
         assert_eq!(join(None, "./a/./b/"), "a/b/");
         assert_eq!(join(Some("~/dev"), "x"), "~/dev/x");
+        // A folder named `~`, not the home folder.
+        assert_eq!(join(None, "./~/x"), "./~/x");
+        assert_eq!(join(Some("./~"), "x"), "./~/x");
+        assert_eq!(join(Some("a"), "../~"), "./~");
+        assert_eq!(join(Some("/w"), "./~"), "/w/~");
+        assert_eq!(join(Some("~"), "./~"), "~/~");
     }
 }

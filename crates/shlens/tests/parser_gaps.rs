@@ -357,3 +357,85 @@ fn interpreter_code_in_one_word_is_still_known() {
         assert_eq!(phrases(cmd), [phrase], "{cmd}");
     }
 }
+
+// ------------------------------------------------ a quoted `~`
+
+fn cwds(cmd: &str, base: &str) -> Vec<Option<String>> {
+    shlens::parse_with(cmd, Some(base))
+        .steps()
+        .iter()
+        .map(|s| s.cwd.clone())
+        .collect()
+}
+
+#[test]
+fn a_quoted_tilde_is_a_folder_named_so() {
+    // bash expands `~` only unquoted at the start of a word (and of its tilde prefix).
+    for (cmd, dir) in [
+        ("cd '~' && ls", "/w/~"),
+        ("cd \"~/x\" && ls", "/w/~/x"),
+        ("cd \\~ && ls", "/w/~"),
+        ("cd ~\"/x\" && ls", "/w/~/x"),
+        ("pushd '~' && ls", "/w/~"),
+        ("cd ~ && ls", "~"),
+        ("cd ~/x && ls", "~/x"),
+        ("cd ~/\"x\" && ls", "~/x"),
+        ("D=~/x; cd $D && ls", "~/x"),
+    ] {
+        assert_eq!(
+            cwds(cmd, "/w").last().unwrap().as_deref(),
+            Some(dir),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn a_quoted_tilde_relative_to_the_start() {
+    let flow = shlens::parse("cd '~' && cat notes.txt");
+    assert_eq!(flow.files().read, ["./~/notes.txt"]);
+    assert_eq!(flow.steps()[1].cwd.as_deref(), Some("./~"));
+    let flow = shlens::parse("cd '~' && cd x && cat notes.txt");
+    assert_eq!(flow.files().read, ["./~/x/notes.txt"]);
+}
+
+#[test]
+fn a_quoted_tilde_in_a_file_operand_or_redirect() {
+    let f = files("cat '~/notes.txt'");
+    assert_eq!(f.read, ["./~/notes.txt"]);
+    let f = files("cat ~/notes.txt");
+    assert_eq!(f.read, ["~/notes.txt"]);
+    let f = files("echo hi > '~/out.txt'");
+    assert_eq!(f.written, ["./~/out.txt"]);
+    let f = files("echo hi > ~/out.txt");
+    assert_eq!(f.written, ["~/out.txt"]);
+    let f = files("sort < \"~/notes.txt\"");
+    assert_eq!(f.read, ["./~/notes.txt"]);
+    let f = files_in("cp \\~/a.txt ~/b.txt", "/w");
+    assert_eq!(f.read, ["/w/~/a.txt"]);
+    assert_eq!(f.written, ["~/b.txt"]);
+    // The text of an argument stays the text.
+    assert_eq!(phrases("echo '~'"), ["print `~`"]);
+}
+
+#[test]
+fn a_quoted_tilde_for_z_is_no_home() {
+    let steps = shlens::parse("z '~' && ls").steps();
+    assert!(!steps[0].phrase.contains("go to ~"), "{}", steps[0].phrase);
+    assert_eq!(steps[1].cwd.as_deref(), Some("$PWD"));
+}
+
+#[test]
+fn a_tilde_in_nested_code_is_read_from_its_own_text() {
+    // The code has escapes: its words don't map onto the source.
+    for (cmd, dir) in [
+        (r#"sh -c "cd \"~\" && ls""#, "/w/~"),
+        (r#"sh -c "cd ~ && ls \"x\"""#, "~"),
+    ] {
+        assert_eq!(
+            cwds(cmd, "/w").last().unwrap().as_deref(),
+            Some(dir),
+            "{cmd}"
+        );
+    }
+}

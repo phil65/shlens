@@ -65,6 +65,7 @@ pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
             calls: std::rc::Rc::new(std::mem::take(&mut counters.calls)),
             ..ops::Io::default()
         },
+        &counters.literal_tildes,
     );
     Flow {
         source: source.to_string(),

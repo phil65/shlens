@@ -6,9 +6,14 @@ use crate::ops::{self, Io, Stdin};
 use crate::parse::Call;
 use crate::path;
 
-pub(crate) fn annotate(node: &mut Node, io: &Io) {
-    walk(node, io, &Opened::default());
+/// `literal`: the arguments of each command (by id) that start with a `~` bash does not
+/// expand (see `parse::Counters::literal_tildes`).
+pub(crate) fn annotate(node: &mut Node, io: &Io, literal: &Literal) {
+    walk(node, io, &Opened::default(), literal);
 }
+
+/// The arguments of each command (by id) that start with a `~` that is no home folder.
+pub(crate) type Literal = std::collections::HashMap<usize, Vec<String>>;
 
 /// Where the files a command inherits from the redirects around it were opened: in the
 /// directory the shell was in then, not where a `cd` inside took it (`{ cd /x; ls; } >
@@ -24,17 +29,17 @@ struct Opened {
     created: Vec<(usize, Target)>,
 }
 
-fn walk(node: &mut Node, io: &Io, at: &Opened) {
+fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
     match node {
-        Node::Seq { items, .. } => items.iter_mut().for_each(|n| walk(n, io, at)),
+        Node::Seq { items, .. } => items.iter_mut().for_each(|n| walk(n, io, at, lit)),
         Node::And { .. } | Node::Or { .. } => {
             // A chain is a left-nested tree: walked in a loop, a long one costs no stack.
             let mut link = node;
             while let Node::And { left, right, .. } | Node::Or { left, right, .. } = link {
-                walk(right, io, at);
+                walk(right, io, at, lit);
                 link = &mut **left;
             }
-            walk(link, io, at);
+            walk(link, io, at, lit);
         }
         Node::Pipeline { stages, .. } => {
             let last = stages.len().saturating_sub(1);
@@ -52,21 +57,21 @@ fn walk(node: &mut Node, io: &Io, at: &Opened) {
                     found: found.take(),
                     ..fresh(io)
                 };
-                walk(stage, &stage_io, at);
+                walk(stage, &stage_io, at, lit);
                 // `find … | xargs rm`: the next stage gets the paths `find` lists.
                 if let Node::Command(cmd) = stage {
                     found = ops::find_listed(cmd, &stage_io);
                 }
             }
         }
-        Node::Command(cmd) => command(cmd, io, at),
-        Node::Subshell { body, .. } | Node::Background { body, .. } => walk(body, io, at),
-        Node::FunctionDef { body, .. } => walk(body, &fresh(io), &Opened::default()),
+        Node::Command(cmd) => command(cmd, io, at, lit),
+        Node::Subshell { body, .. } | Node::Background { body, .. } => walk(body, io, at, lit),
+        Node::FunctionDef { body, .. } => walk(body, &fresh(io), &Opened::default(), lit),
         Node::Group {
             body, redirects, ..
         } => {
             let (inner, at) = block_redirects(body, io, at, redirects);
-            walk(body, &inner, &at);
+            walk(body, &inner, &at, lit);
         }
         Node::Loop {
             condition,
@@ -79,9 +84,9 @@ fn walk(node: &mut Node, io: &Io, at: &Opened) {
                 None => block_redirects(body, io, at, redirects),
             };
             if let Some(c) = condition {
-                walk(c, &inner, &at);
+                walk(c, &inner, &at, lit);
             }
-            walk(body, &inner, &at);
+            walk(body, &inner, &at, lit);
         }
         Node::If {
             branches,
@@ -89,16 +94,16 @@ fn walk(node: &mut Node, io: &Io, at: &Opened) {
             ..
         } => {
             for b in branches {
-                walk(&mut b.condition, io, at);
-                walk(&mut b.body, io, at);
+                walk(&mut b.condition, io, at, lit);
+                walk(&mut b.body, io, at, lit);
             }
             if let Some(e) = else_body {
-                walk(e, io, at);
+                walk(e, io, at, lit);
             }
         }
         Node::Case { arms, .. } => {
             for arm in arms.iter_mut().filter_map(|a| a.body.as_mut()) {
-                walk(arm, io, at);
+                walk(arm, io, at, lit);
             }
         }
         Node::Opaque { .. } => {}
@@ -229,7 +234,7 @@ fn with_redirects(
     (inner, at)
 }
 
-fn command(cmd: &mut Command, io: &Io, at: &Opened) {
+fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     // The command runs where its wrappers take it; its redirects stay with the shell.
     let shell_cwd = cmd.cwd.clone();
     let (mut io, mut at) = with_redirects(io, at, &cmd.redirects, shell_cwd.as_deref());
@@ -317,6 +322,9 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened) {
         if colon {
             op.phrase.pop();
         }
+        if let Some(names) = lit.get(&cmd.id) {
+            literal_tildes(cmd, names, op);
+        }
         apply_output(cmd, &io, &at, op);
         // `echo hi > f > g` writes to g, and creates (or empties) f too; so do the
         // redirects of the blocks it starts.
@@ -364,6 +372,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened) {
                 ..fresh(&io)
             },
             &Opened::default(),
+            lit,
         );
     }
     let each_found = cmd
@@ -422,7 +431,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened) {
         } else {
             Opened::default()
         };
-        walk(inner, &inner_io, &inner_at);
+        walk(inner, &inner_io, &inner_at, lit);
     }
     if ssh
         && cmd
@@ -552,6 +561,46 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
         }
     }
     true
+}
+
+/// `cat '~/notes.txt'`: bash expands no quoted `~`, the file is in a folder of that name
+/// where the command runs. The handlers resolve every `~` in front as the home folder:
+/// the targets of the arguments `names` are put right. Not for the commands that resolve
+/// their arguments in a folder of their own (`git -C DIR`, `fd --base-directory DIR`):
+/// that folder is not known here.
+fn literal_tildes(cmd: &Command, names: &[String], op: &mut Operation) {
+    let own_dir = |name: &str, option: &str| {
+        cmd.name() == Some(name)
+            && cmd.argv[1..]
+                .iter()
+                .any(|w| w.text == option || w.text.starts_with(&format!("{option}=")))
+    };
+    if own_dir("git", "-C") || own_dir("fd", "--base-directory") {
+        return;
+    }
+    let cwd = cmd.cwd.as_deref();
+    // A set: a command can have thousands of arguments.
+    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    for t in op.inputs.iter_mut().chain(op.outputs.iter_mut()) {
+        match t {
+            Target::Path { path, resolved, .. }
+                if resolved.starts_with('~') && names.contains(path.as_str()) =>
+            {
+                *resolved = path::join(cwd, &format!("./{path}"));
+            }
+            // `find '~/logs' -name …`, `rm '~/logs'/*.log`: the folder of the entries.
+            Target::Matching(m)
+                if m.resolved.starts_with('~')
+                    && (names.contains(m.path.as_str())
+                        || m.patterns
+                            .iter()
+                            .any(|p| names.contains(format!("{}/{p}", m.path).as_str()))) =>
+            {
+                m.resolved = path::join(cwd, &format!("./{}", m.path));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A default io that keeps what holds for the whole flow.
