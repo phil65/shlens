@@ -517,7 +517,7 @@ fn uv() {
     assert_eq!(phrase("uv publish"), "publish the package");
     assert_eq!(
         phrase("uv tree --invert --package x"),
-        "show the dependency tree"
+        "show the dependency tree of the package `x` (inverted)"
     );
     assert_eq!(phrase("uv venv"), "create a virtual environment");
     assert_eq!(
@@ -531,7 +531,7 @@ fn uv() {
     assert_eq!(phrase("uv tool install ruff"), "install the tool `ruff`");
     assert_eq!(
         phrase("uv --directory sub sync"),
-        "install the project's dependencies"
+        "install the project's dependencies, in sub"
     );
     assert_eq!(phrase("uv -q lock"), "update the lock file");
     assert_eq!(phrase("uv --version"), "print the uv version");
@@ -571,7 +571,7 @@ fn duty_and_hooks() {
 fn unknown_subcommands_and_odd_argv_stay_safe() {
     for cmd in [
         "ruff",
-        "ruff rule E501",
+        "ruff rule",
         "ty",
         "ty server",
         "cargo",
@@ -614,7 +614,7 @@ fn unknown_subcommands_and_odd_argv_stay_safe() {
             flow.summary(),
         );
     }
-    assert_eq!(phrase("ruff rule E501"), "run `ruff rule E501`");
+    assert_eq!(phrase("ruff rule"), "run `ruff rule`");
     assert_eq!(phrase("cargo frobnicate"), "run `cargo frobnicate`");
     assert_eq!(phrase("uv pip"), "run `uv pip`");
 }
@@ -826,8 +826,9 @@ fn task_runner_options() {
     assert_eq!(phrase("duty --format tap lint"), "run the duty task `lint`");
     assert_eq!(phrase("prek -c custom.yaml list"), "list the hooks");
     assert_eq!(phrase("prek --cd sub install"), "install the git hooks");
+    // pre-commit's `-c` belongs to the subcommand.
     assert_eq!(
-        phrase("pre-commit -c x.yaml install"),
+        phrase("pre-commit install -c x.yaml"),
         "install the git hooks"
     );
     assert_eq!(
@@ -893,7 +894,7 @@ fn option_tables_follow_the_help() {
     );
     assert_eq!(
         phrase("uv venv -c out"),
-        "create a virtual environment in out"
+        "create a virtual environment in out, replacing an existing one"
     );
     assert_eq!(phrase("uv python install -f 3.14"), "install Python 3.14");
 }
@@ -1005,7 +1006,11 @@ fn more_uv_subcommands() {
     // uv has no `pip index` or `pip download`.
     unknown_dev("uv pip index versions httpx");
     unknown_dev("uv pip download httpx");
-    unknown_dev("uv --directory sub pip compile req.in -o req.txt");
+    // `--directory`: the paths are relative to that folder.
+    assert_eq!(
+        files_at("uv --directory sub pip compile req.in -o req.txt").written,
+        ["/w/sub/req.txt"]
+    );
 
     let cmd = "uv export --all-extras --no-hashes -o requirements.txt";
     assert_eq!(
@@ -1027,7 +1032,10 @@ fn more_uv_subcommands() {
 #[test]
 fn uv_pip_compile_reads_only_documented_options() {
     // Hidden options (`--python-preference`) take a value: not a requirements file.
-    unknown_dev("uv pip compile --python-preference only-managed requirements.in");
+    assert_eq!(
+        files_at("uv pip compile --python-preference only-managed requirements.in").read,
+        ["/w/requirements.in"]
+    );
     unknown_dev("uv pip compile --frob requirements.in");
     assert_eq!(
         phrase("uv pip compile -q --universal --generate-hashes requirements.in"),

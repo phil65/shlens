@@ -35,8 +35,8 @@ $ python3 script.py --verbose
   summary: run script.py
 
 $ python3 -m http.server 8000
-① run the Python module `http.server 8000`
-  summary: run http.server
+① serve the current folder over HTTP on port 8000
+  summary: serve files
 
 $ python3 - <<'EOF'
 import json

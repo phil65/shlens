@@ -95,7 +95,6 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             let dir = opts.value(&["-C", "--directory"]);
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
         }
-        "hatch" => hatch(args),
         "mise" => mise(args),
         "bundle" | "bundler" => {
             let global = scan(args, 0, &NONE)?;
@@ -140,7 +139,6 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "yarn"
             | "pipx"
             | "poetry"
-            | "hatch"
             | "mise"
             | "bundle"
             | "bundler"
@@ -248,36 +246,6 @@ fn pnpm(args: &[Word]) -> Option<Runner> {
     }
     let dir = opts.value(&["-C", "--dir"]);
     Some(finish(args, &opts, &[])?.note("pnpm", opts.values(&["--package"]), Vec::new(), dir))
-}
-
-/// `hatch [options] run [+/-selectors] CMD`; `env:script` names a script, not a command.
-fn hatch(args: &[Word]) -> Option<Runner> {
-    let global = scan(args, 0, &HATCH)?;
-    if global.dashdash || word(args, global.end)? != "run" {
-        return None;
-    }
-    // `-p NAME` works on another project (`-e` only picks the environment: the command
-    // runs here, tried with hatch 1.18).
-    if global.has(&["-p", "--project"]) {
-        return None;
-    }
-    // Matrix selectors (`+py=3.14`, `-version=9000`) come before the command.
-    let mut end = global.end + 1;
-    while let Some(t) = word(args, end) {
-        if t == "--" {
-            end += 1;
-            break;
-        }
-        if !(t.starts_with('+') || t.starts_with('-')) {
-            break;
-        }
-        end += 1;
-    }
-    if word(args, end)?.contains(':') {
-        return None;
-    }
-    let opts = Scan { end, ..global };
-    Some(finish(args, &opts, &[])?.note("hatch", Vec::new(), Vec::new(), None))
 }
 
 /// `mise [options] exec|x [options] [TOOL@VERSION]… -- CMD`: the command follows `--`.
@@ -1079,30 +1047,6 @@ const POETRY: Options = Options {
         "--no-ansi",
         "--no-plugins",
         "--no-cache",
-    ],
-    attached: &[],
-};
-
-/// `hatch --help` (hatch 1.18).
-const HATCH: Options = Options {
-    value: &[
-        "-e",
-        "--env",
-        "-p",
-        "--project",
-        "--data-dir",
-        "--cache-dir",
-        "--config",
-    ],
-    switch: &[
-        "-v",
-        "--verbose",
-        "-q",
-        "--quiet",
-        "--color",
-        "--no-color",
-        "--interactive",
-        "--no-interactive",
     ],
     attached: &[],
 };

@@ -914,6 +914,12 @@ pub(super) fn run_code(cx: &Cx) -> Operation {
     let program = interpreter_args(cx.name, args);
     let words = |ws: &[Word]| -> Vec<String> { ws.iter().map(|w| w.text.clone()).collect() };
     if let Some(module) = program.module {
+        // A tool or a module with an operation of its own (`python -m pytest`, `-m venv`).
+        if let Some(o) = super::dev::python_module(cx, &module, program.rest)
+            && lang == "Python"
+        {
+            return o;
+        }
         let rest = words(program.rest);
         let what = if rest.is_empty() {
             q(&module.text)

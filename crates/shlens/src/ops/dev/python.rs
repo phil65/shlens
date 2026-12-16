@@ -1,47 +1,198 @@
-//! Python tools: pytest, ruff, mypy, uv.
+//! Python tools: pytest, ruff, ty, mypy, pyright / basedpyright, prek / pre-commit and
+//! duty; uv in `uv.rs`, the others of the stack in `pytools.rs`. Each reads its options
+//! with the tool's complete table (`pyopts.rs`), from its `--help` (versions at the
+//! tables): an option a table doesn't have leaves the command unknown.
 
+use super::pyopts::{self, ARGPARSE, ARGPARSE_EXACT, CLAP, Style};
 use super::*;
+use crate::ops::system::{help_op, version_op};
 
-pub(super) fn pytest(cx: &Cx) -> Operation {
-    let a = Args::parse_optional(cx.args, PYTEST_VALUE, PYTEST_OPTIONAL);
-    let listing = a.has(&["--collect-only", "--co"]);
-    let what = if listing {
-        "the tests"
-    } else if a.has(&["--lf", "--last-failed"]) {
-        "the tests that failed last time"
-    } else {
-        "the tests"
-    };
-    // `file::Class::test` ids: the file is read.
-    let files: Vec<Word> = a
-        .operands
+/// The Python tools this module and `uv.rs` / `pytools.rs` describe.
+pub(super) fn is_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "pytest"
+            | "py.test"
+            | "ruff"
+            | "ty"
+            | "mypy"
+            | "pyright"
+            | "basedpyright"
+            | "uv"
+            | "duty"
+            | "prek"
+            | "pre-commit"
+    ) || super::pytools::is_tool(name)
+}
+
+pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    match cx.name {
+        "pytest" | "py.test" => pytest(cx),
+        "ruff" => ruff(cx),
+        "ty" => ty(cx),
+        "mypy" => mypy(cx),
+        "pyright" | "basedpyright" => pyright(cx),
+        "uv" => super::uv::uv(cx),
+        "duty" => duty(cx),
+        "prek" => prek(cx),
+        "pre-commit" => pre_commit(cx),
+        _ => super::pytools::describe(cx),
+    }
+}
+
+/// The options of `words` read with `table`; the help (of `what`, "uv pip install") or the
+/// version (of `tool`) when the first of those flags asks for it.
+pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> Option<Args<'a>> {
+    pyopts::read(words, table, style)
+}
+
+/// The help or version operation when one of the options read asks for it: the tools
+/// answer the first one they read.
+pub(super) fn asked(a: &Args, tool: &str, what: &str) -> Option<Operation> {
+    a.flags.iter().find_map(|(f, _)| match f.as_str() {
+        "--help" => Some(help_op(what)),
+        "--version" => Some(version_op(tool)),
+        _ => None,
+    })
+}
+
+/// Reads options and returns the help or version operation from the handler when asked.
+macro_rules! opts {
+    ($words:expr, $table:expr, $style:expr, $tool:expr, $what:expr) => {{
+        let a = $crate::ops::dev::python::read($words, $table, $style)?;
+        if let Some(o) = $crate::ops::dev::python::asked(&a, $tool, $what) {
+            return Some(o);
+        }
+        a
+    }};
+}
+pub(super) use opts;
+
+/// A path option's value as an input target, unless it names a device.
+pub(super) fn file_targets(cx: &Cx, words: &[&Word]) -> Vec<Target> {
+    words
         .iter()
-        .filter_map(|w| {
-            let file = w.text.split("::").next().unwrap_or("");
-            (!file.is_empty()).then(|| Word {
-                text: file.to_string(),
-                ..(*w).clone()
-            })
-        })
+        .filter(|w| !crate::ops::is_device(w))
+        .map(|w| cx.target(w))
+        .collect()
+}
+
+/// ", writing a and b" for the files an option writes, or nothing.
+pub(super) fn writing(cx: &Cx, what: &str, words: &[&Word]) -> String {
+    let shown: Vec<String> = words
+        .iter()
+        .filter(|w| !crate::ops::is_device(w))
+        .map(|w| cx.show(w))
         .collect();
-    let inputs = files.iter().map(|w| cx.target(w)).collect();
-    let tail = |phrase: String| -> String {
-        let mut phrase = phrase;
-        if let Some(k) = a.value(&["-k"]) {
-            phrase.push_str(&format!(" matching {}", q(&k.text)));
-        }
-        if let Some(m) = a.value(&["-m"]) {
-            phrase.push_str(&format!(" marked {}", q(&m.text)));
-        }
-        if a.has(&["-x", "--exitfirst"]) {
-            phrase.push_str(", stop at the first failure");
-        }
-        phrase
+    if shown.is_empty() {
+        String::new()
+    } else {
+        format!(", writing {what} to {}", list(shown))
+    }
+}
+
+// ------------------------------------------------------------------ pytest
+
+/// `pytest --help` (pytest 9.2) with the options of pytest-cov, pytest-xdist,
+/// pytest-timeout, pytest-asyncio, pytest-rerunfailures, pytest-benchmark,
+/// pytest-randomly, pytest-repeat, syrupy and inline-snapshot (their latest releases,
+/// 2026-12). An option of another plugin leaves the command unknown.
+const PYTEST: &str = "--count= --repeat-scope= \
+    -k= -m= --markers --exitfirst|-x --maxfail= --strict-config --strict-markers \
+    --strict --fixtures|--funcargs --fixtures-per-test --pdb --pdbcls= --trace \
+    --capture= -s --runxfail --lf|--last-failed --ff|--failed-first --nf|--new-first \
+    --cache-show=* --cache-clear --lfnf|--last-failed-no-failures= --sw|--stepwise \
+    --sw-skip|--stepwise-skip --sw-reset|--stepwise-reset --durations= --durations-min= \
+    --verbose|-v --no-header --no-summary --no-fold-skipped --force-short-summary \
+    --quiet|-q --verbosity= --report-chars|-r= \
+    --disable-warnings|--disable-pytest-warnings --showlocals|-l --no-showlocals --tb= \
+    --xfail-tb --show-capture= --full-trace --color= --code-highlight= --pastebin= \
+    --junitxml|--junit-xml= --junitprefix|--junit-prefix= --pythonwarnings|-W= \
+    --max-warnings= --collect-only|--co --pyargs --ignore= --ignore-glob= --deselect= \
+    --confcutdir= --noconftest --keep-duplicates --collect-in-virtualenv \
+    --continue-on-collection-errors --import-mode= --doctest-modules --doctest-report= \
+    --doctest-glob= --doctest-ignore-import-errors --doctest-continue-on-failure \
+    --config-file|-c= --rootdir= --basetemp= --version|-V --help|-h -p= \
+    --disable-plugin-autoload --trace-config --debug=* --override-ini|-o= --assert= \
+    --setup-only --setup-show --setup-plan --log-level= --log-format= --log-date-format= \
+    --log-cli-level= --log-cli-format= --log-cli-date-format= --log-file= \
+    --log-file-mode= --log-file-level= --log-file-format= --log-file-date-format= \
+    --log-auto-indent= --log-disable= --cov=* --cov-reset --cov-report= --cov-config= \
+    --no-cov-on-fail --no-cov --cov-fail-under= --cov-append --cov-branch \
+    --cov-precision= --cov-context= --timeout= --timeout_method= --timeout-method= \
+    --timeout-disable-debugger-detection --session-timeout= --force-reruns= \
+    --only-rerun= --reruns= --reruns-delay= --reruns-delay-backoff-factor= \
+    --rerun-except= --rerun-exclude-path= --reruns-mode= --fail-on-flaky \
+    --rerun-show-tracebacks --max-suite-reruns= --numprocesses|-n= --maxprocesses= \
+    --max-worker-restart= --ramp= --dist= --loadscope-reorder --no-loadscope-reorder \
+    --tx= --px= -d --rsyncdir= --rsyncignore= --testrunuid= --maxschedchunk= \
+    --looponfail|-f --benchmark-min-time= --benchmark-max-time= --benchmark-min-rounds= \
+    --benchmark-precision= --benchmark-confidence= --benchmark-timer= \
+    --benchmark-calibration-precision= --benchmark-warmup=* \
+    --benchmark-warmup-iterations= --benchmark-disable-gc --benchmark-skip \
+    --benchmark-disable --benchmark-enable --benchmark-only --benchmark-save= \
+    --benchmark-autosave --benchmark-save-data --benchmark-json= --benchmark-compare=* \
+    --benchmark-compare-fail=+ --benchmark-cprofile= --benchmark-cprofile-loops= \
+    --benchmark-cprofile-top= --benchmark-cprofile-dump=* --benchmark-storage= \
+    --benchmark-netrc=* --benchmark-verbose --benchmark-quiet --benchmark-sort= \
+    --benchmark-group-by= --benchmark-columns= --benchmark-name= --benchmark-time-unit= \
+    --benchmark-histogram=* --snapshot-update --snapshot-update-new-only \
+    --snapshot-warn-unused --snapshot-disable-unused --snapshot-no-cleanup \
+    --snapshot-details --snapshot-default-extension= --snapshot-no-colors \
+    --snapshot-patch-pycharm-diff --snapshot-diff-mode= \
+    --snapshot-ignore-file-extensions= --snapshot-dirname= --snapshot-declaration-order \
+    --snapshot-file-lock-timeout= --randomly-seed= --randomly-dont-reset-seed \
+    --randomly-dont-reorganize --inline-snapshot= --asyncio-mode= --asyncio-debug";
+
+/// The `--inline-snapshot` modes that change the source of the tests.
+const INLINE_SNAPSHOT_EDITS: &[&str] = &["create", "fix", "update", "trim", "review"];
+
+fn pytest(cx: &Cx) -> Option<Operation> {
+    let a = opts!(cx.args, PYTEST, ARGPARSE_EXACT, "pytest", "pytest");
+    let pyargs = a.has(&["--pyargs"]);
+    // `file::Class::test` ids: the file is read. With `--pyargs` the operands may be
+    // packages.
+    let files: Vec<Word> = if pyargs {
+        Vec::new()
+    } else {
+        a.operands
+            .iter()
+            .filter_map(|w| {
+                let file = w.text.split("::").next().unwrap_or("");
+                (!file.is_empty()).then(|| Word {
+                    text: file.to_string(),
+                    ..(*w).clone()
+                })
+            })
+            .collect()
     };
-    let verb = if listing { "list" } else { "run" };
-    let head = match a.operands.as_slice() {
+    let mut inputs: Vec<Target> = files.iter().map(|w| cx.target(w)).collect();
+    inputs.extend(file_targets(cx, &a.values(&["--config-file"])));
+    let show = |w: &Word| if pyargs { q(&w.text) } else { cx.show(w) };
+    if a.has(&["--cache-show"]) {
+        return Some(
+            op(Category::Print, "show the pytest cache", "show cache")
+                .outputs(vec![Target::Stdout]),
+        );
+    }
+    let (verb, what, short) = if a.has(&["--collect-only"]) {
+        ("list", "the tests", "list tests")
+    } else if a.has(&["--fixtures"]) {
+        ("list", "the fixtures of the tests", "list fixtures")
+    } else if a.has(&["--fixtures-per-test"]) {
+        ("list", "the fixtures of each test", "list fixtures")
+    } else if a.has(&["--markers"]) {
+        ("list", "the markers of the tests", "list markers")
+    } else if a.has(&["--setup-plan"]) {
+        ("show", "the setup plan of the tests", "show setup plan")
+    } else if a.has(&["--lf"]) {
+        ("run", "the tests that failed last time", "run tests")
+    } else {
+        ("run", "the tests", "run tests")
+    };
+    let mut phrase = match a.operands.as_slice() {
         // `pytest tests/test_api.py::test_login`
-        [one] if !listing && one.text.contains("::") => {
+        [one] if verb == "run" && !pyargs && one.text.contains("::") => {
             match (one.text.split_once("::"), files.first()) {
                 (Some((_, test)), Some(file)) if !test.is_empty() => {
                     format!("run {} in {}", q(test), cx.show(file))
@@ -52,606 +203,479 @@ pub(super) fn pytest(cx: &Cx) -> Operation {
         [] => format!("{verb} {what}"),
         ops => format!(
             "{verb} {what} in {}",
-            list(ops.iter().map(|w| cx.show(w)).collect())
+            list(ops.iter().map(|w| show(w)).collect())
         ),
     };
-    let short = if listing { "list tests" } else { "run tests" };
-    let category = if listing {
-        Category::Other
-    } else {
-        Category::RunCode
-    };
-    op(category, &tail(head), short).inputs(inputs)
+    if let Some(k) = a.value(&["-k"]) {
+        phrase.push_str(&format!(" matching {}", q(&k.text)));
+    }
+    if let Some(m) = a.value(&["-m"]) {
+        phrase.push_str(&format!(" marked {}", q(&m.text)));
+    }
+    if a.has(&["--looponfail"]) {
+        phrase.push_str(" in watch mode");
+    }
+    if a.has(&["--exitfirst"]) {
+        phrase.push_str(", stop at the first failure");
+    } else if let Some(n) = a.value(&["--maxfail"]) {
+        phrase.push_str(&format!(", stop after {} failures", n.text));
+    }
+    if a.has(&["--cache-clear"]) {
+        phrase.push_str(", clearing the cache first");
+    }
+    if a.has(&["--snapshot-update"]) {
+        phrase.push_str(", updating the snapshots");
+    }
+    if let Some(mode) = a.value(&["--inline-snapshot"])
+        && (mode.dynamic
+            || mode
+                .text
+                .split(',')
+                .any(|m| INLINE_SNAPSHOT_EDITS.contains(&m.trim())))
+    {
+        phrase.push_str(&format!(
+            ", changing the inline snapshots in the code ({})",
+            q(&mode.text)
+        ));
+    }
+    // Files the run writes.
+    let mut outputs = Vec::new();
+    if let Some(dir) = a.value(&["--basetemp"]) {
+        phrase.push_str(&format!(
+            ", in the temporary folder {} (emptied first)",
+            cx.show(dir)
+        ));
+        outputs.push(cx.target(dir));
+    }
+    let junit = a.values(&["--junitxml"]);
+    let reports: Vec<Word> = a
+        .values(&["--cov-report"])
+        .iter()
+        .filter_map(|w| {
+            let (_, path) = w.text.split_once(':')?;
+            // `term-missing:skip-covered` names no file.
+            (!w.text.starts_with("term") && !path.is_empty()).then(|| Word {
+                text: path.to_string(),
+                ..(*w).clone()
+            })
+        })
+        .collect();
+    let mut logs = a.values(&["--log-file", "--benchmark-json"]);
+    let debug_log;
+    if a.has(&["--debug"]) {
+        match a.value(&["--debug"]) {
+            Some(f) => logs.push(f),
+            None => {
+                debug_log = Word {
+                    text: "pytestdebug.log".into(),
+                    ..cx.cmd.argv[0].clone()
+                };
+                logs.push(&debug_log);
+            }
+        }
+    }
+    phrase.push_str(&writing(cx, "a JUnit report", &junit));
+    let report_refs: Vec<&Word> = reports.iter().collect();
+    phrase.push_str(&writing(cx, "coverage reports", &report_refs));
+    outputs.extend(file_targets(cx, &junit));
+    outputs.extend(file_targets(cx, &report_refs));
+    outputs.extend(file_targets(cx, &logs));
+    Some(
+        op(Category::RunCode, &phrase, short)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
-pub(super) fn ruff(cx: &Cx) -> Option<Operation> {
-    let sub = cx.args.first()?.text.as_str();
-    let rest = cx.args.get(1..).unwrap_or_default();
-    let value = if sub == "format" {
-        RUFF_FORMAT_VALUE
-    } else {
-        RUFF_CHECK_VALUE
+// ------------------------------------------------------------------ ruff
+
+/// `ruff --help` (ruff 0.17): the options every subcommand takes.
+const RUFF_GLOBAL: &str = "--help|-h --version|-V --verbose|-v --quiet|-q --silent|-s --config= \
+    --isolated --color=";
+
+/// `ruff check --help` (ruff 0.17), with the hidden options (`--no-*` switches,
+/// `--line-length`, `--extend-ignore`, `--add-noqa`'s reason only after `=`), each tried.
+const RUFF_CHECK: &str = "--line-length= --extend-ignore= \
+    --fix --unsafe-fixes --show-fixes --diff --watch|-w --fix-only --ignore-noqa \
+    --output-format= --output-file|-o= --target-version= --preview --extension= \
+    --statistics --show-files --show-settings --help|-h --select= --ignore= \
+    --extend-select= --per-file-ignores= --extend-per-file-ignores= --fixable= \
+    --unfixable= --extend-fixable= --exclude= --extend-exclude= --respect-gitignore \
+    --force-exclude --no-cache|-n --cache-dir= --stdin-filename= --exit-zero|-e \
+    --exit-non-zero-on-fix --verbose|-v --quiet|-q --silent|-s --config= --isolated \
+    --color= --add-noqa=? --dummy-variable-rgx= --no-fix --no-fix-only \
+    --no-force-exclude --no-preview --no-respect-gitignore --no-show-fixes \
+    --no-unsafe-fixes";
+
+/// `ruff format --help` (ruff 0.17), with the hidden `--no-*` switches.
+const RUFF_FORMAT: &str = "--check --diff --extension= --target-version= --preview --output-format= --help|-h \
+    --no-cache|-n --cache-dir= --stdin-filename= --exit-non-zero-on-format \
+    --respect-gitignore --exclude= --extend-exclude= --force-exclude --line-length= \
+    --range= --verbose|-v --quiet|-q --silent|-s --config= --isolated --color= \
+    --no-force-exclude --no-preview --no-respect-gitignore";
+
+const RUFF_OUTPUT: &str = "--output-format= --help|-h --verbose|-v --quiet|-q --silent|-s \
+    --config= --isolated --color=";
+
+const RUFF_RULE: &str = "--all --output-format= --help|-h --verbose|-v --quiet|-q --silent|-s \
+    --config= --isolated --color=";
+
+const RUFF_SERVER: &str = "--untrusted-workspace --preview --no-preview --help|-h \
+    --verbose|-v --quiet|-q --silent|-s --config= --isolated --color=";
+
+const RUFF_GRAPH: &str = "--direction= --detect-string-imports --min-dots= --preview \
+    --no-preview --target-version= --python= --type-checking-imports \
+    --no-type-checking-imports --help|-h --verbose|-v --quiet|-q --silent|-s --config= \
+    --isolated --color=";
+
+/// `--config`: a TOML file, or a `KEY = VALUE` setting.
+fn config_files(cx: &Cx, values: &[&Word]) -> Vec<Target> {
+    let files: Vec<&Word> = values
+        .iter()
+        .copied()
+        .filter(|w| !w.text.contains('='))
+        .collect();
+    file_targets(cx, &files)
+}
+
+fn ruff(cx: &Cx) -> Option<Operation> {
+    let (global, at) = pyopts::before_operand(cx.args, RUFF_GLOBAL, CLAP)?;
+    if let Some(o) = asked(&global, "ruff", "ruff") {
+        return Some(o);
+    }
+    let sub = cx.args.get(at)?.text.as_str();
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
+    let what = format!("ruff {sub}");
+    let table = match sub {
+        "check" => RUFF_CHECK,
+        "format" => RUFF_FORMAT,
+        "rule" => RUFF_RULE,
+        "config" | "linter" | "version" => RUFF_OUTPUT,
+        "clean" => RUFF_GLOBAL,
+        "server" => RUFF_SERVER,
+        "analyze" => {
+            let (a, at) = pyopts::before_operand(rest, RUFF_GLOBAL, CLAP)?;
+            if let Some(o) = asked(&a, "ruff", "ruff analyze") {
+                return Some(o);
+            }
+            if rest.get(at)?.text != "graph" {
+                return None;
+            }
+            let a = opts!(
+                &rest[at + 1..],
+                RUFF_GRAPH,
+                CLAP,
+                "ruff",
+                "ruff analyze graph"
+            );
+            let mut inputs = cx.targets(&a.operands);
+            inputs.extend(config_files(cx, &global.values(&["--config"])));
+            inputs.extend(config_files(cx, &a.values(&["--config"])));
+            return Some(
+                op(
+                    Category::Print,
+                    &format!("show the import graph of {}", place(cx, &a.operands)),
+                    "import graph",
+                )
+                .inputs(inputs)
+                .outputs(vec![Target::Stdout]),
+            );
+        }
+        "help" => {
+            let topic = rest.first().filter(|w| !w.text.starts_with('-'));
+            let what = topic.map_or("ruff".to_string(), |t| format!("ruff {}", t.text));
+            return (rest.len() <= 1).then(|| help_op(&what));
+        }
+        _ => return None,
     };
-    let a = Args::parse(rest, value);
+    let a = opts!(rest, table, CLAP, "ruff", &what);
+    let mut configs = config_files(cx, &global.values(&["--config"]));
+    configs.extend(config_files(cx, &a.values(&["--config"])));
+    let shown = |phrase: &str, short: &str| {
+        op(Category::Print, phrase, short).outputs(vec![Target::Stdout])
+    };
+    Some(match sub {
+        "check" => ruff_check(cx, &a, configs),
+        "format" => ruff_format(cx, &a, configs),
+        "rule" => match (a.operands.as_slice(), a.has(&["--all"])) {
+            ([], true) => shown("explain all ruff rules", "explain rules"),
+            ([rule], false) => shown(
+                &format!("explain the ruff rule {}", q(&rule.text)),
+                "explain rule",
+            ),
+            _ => return None,
+        },
+        "config" => match a.operands.as_slice() {
+            [] => shown("list the ruff settings", "list settings"),
+            [key] => shown(
+                &format!("explain the ruff setting {}", q(&key.text)),
+                "explain setting",
+            ),
+            _ => return None,
+        },
+        "linter" if a.operands.is_empty() => {
+            shown("list the linters ruff implements", "list linters")
+        }
+        "version" if a.operands.is_empty() => version_op("ruff"),
+        "clean" if a.operands.is_empty() => op(
+            Category::Delete,
+            &format!("clear the ruff caches in {} and below", cx.here()),
+            "clear cache",
+        ),
+        "server" if a.operands.is_empty() => op(
+            Category::Other,
+            "start the ruff language server",
+            "language server",
+        )
+        .inputs(configs),
+        _ => return None,
+    })
+}
+
+/// The files ruff works on: the operands, or the input with `--stdin-filename` or `-`.
+fn stdin_form(a: &Args) -> bool {
+    a.has(&["--stdin-filename"]) || a.operands.iter().any(|w| w.text == "-")
+}
+
+fn ruff_check(cx: &Cx, a: &Args, configs: Vec<Target>) -> Operation {
+    let fix = (a.on(&["--fix"], "--no-fix") || a.on(&["--fix-only"], "--no-fix-only"))
+        && !a.has(&["--diff"]);
+    let outputs = a.values(&["--output-file"]);
+    let mut o = if a.has(&["--show-settings"]) {
+        op(
+            Category::Print,
+            &format!("show the ruff settings for {}", place(cx, &a.operands)),
+            "show settings",
+        )
+        .outputs(vec![Target::Stdout])
+    } else if a.has(&["--show-files"]) {
+        op(
+            Category::Print,
+            &format!(
+                "list the files ruff would lint in {}",
+                place(cx, &a.operands)
+            ),
+            "list files",
+        )
+        .outputs(vec![Target::Stdout])
+    } else if stdin_form(a) {
+        if fix {
+            op(
+                Category::Transform,
+                "lint and fix the input with ruff",
+                "lint and fix",
+            )
+            .inputs(vec![cx.stdin_target()])
+            .outputs(vec![Target::Stdout])
+        } else {
+            op(Category::Other, "lint the input with ruff", "lint").inputs(vec![cx.stdin_target()])
+        }
+    } else if a.has(&["--add-noqa"]) {
+        let targets = paths(cx, &a.operands);
+        op(
+            Category::Edit,
+            &format!(
+                "add `noqa` comments for the ruff findings in {}",
+                place(cx, &a.operands)
+            ),
+            "add noqa",
+        )
+        .inputs(targets.clone())
+        .outputs(targets)
+    } else {
+        let mut o = lint(cx, "ruff", &a.operands, fix);
+        if fix && a.on(&["--unsafe-fixes"], "--no-unsafe-fixes") {
+            o.phrase.push_str(" (unsafe fixes too)");
+        }
+        if a.has(&["--watch"]) {
+            o.phrase.push_str(" in watch mode");
+        }
+        o
+    };
+    o.phrase.push_str(&writing(cx, "the report", &outputs));
+    o.inputs.extend(configs);
+    o.outputs.extend(file_targets(cx, &outputs));
+    o
+}
+
+fn ruff_format(cx: &Cx, a: &Args, configs: Vec<Target>) -> Operation {
+    let check = a.has(&["--check", "--diff"]);
+    let mut o = if stdin_form(a) {
+        if check {
+            op(
+                Category::Other,
+                "check the formatting of the input with ruff",
+                "check formatting",
+            )
+            .inputs(vec![cx.stdin_target()])
+        } else {
+            op(Category::Transform, "format the input with ruff", "format")
+                .inputs(vec![cx.stdin_target()])
+                .outputs(vec![Target::Stdout])
+        }
+    } else {
+        format(cx, "ruff", &a.operands, check)
+    };
+    o.inputs.extend(configs);
+    o
+}
+
+// ------------------------------------------------------------------ ty
+
+/// `ty --help` (ty 1.4).
+const TY_GLOBAL: &str = "--help|-h --version|-V";
+
+/// `ty check --help` (ty 1.4), with the hidden `--no-*` switches.
+const TY_CHECK: &str = "--fix --add-ignore --baseline= --update-baseline --project= --python= --typeshed= \
+    --extra-search-path= --python-version= --python-platform= --verbose|-v --quiet|-q \
+    --config|-c= --config-file= --output-format= --error-on-warning --exit-zero \
+    --exit-zero-on-warning --watch|-W --help|-h --error= --warn= --ignore= \
+    --respect-ignore-files --force-exclude --exclude-scripts --exclude= --no-progress \
+    --color= --no-force-exclude --no-respect-ignore-files";
+
+const TY_VERSION: &str = "--output-format= --help|-h";
+
+fn ty(cx: &Cx) -> Option<Operation> {
+    let (global, at) = pyopts::before_operand(cx.args, TY_GLOBAL, CLAP)?;
+    if let Some(o) = asked(&global, "ty", "ty") {
+        return Some(o);
+    }
+    let sub = cx.args.get(at)?.text.as_str();
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
+    let what = format!("ty {sub}");
     match sub {
         "check" => {
-            let fix = a.has(&["--fix", "--fix-only"]) && !a.has(&["--no-fix", "--diff"]);
-            Some(lint(cx, "ruff", &a.operands, fix))
+            let a = opts!(rest, TY_CHECK, CLAP, "ty", &what);
+            let project = a.value(&["--project"]);
+            let mut o = if a.has(&["--add-ignore"]) {
+                let targets = paths(cx, &a.operands);
+                let what = match (a.operands.is_empty(), project) {
+                    (true, Some(p)) => cx.show(p),
+                    _ => place(cx, &a.operands),
+                };
+                op(
+                    Category::Edit,
+                    &format!("add `ty: ignore` comments for the ty findings in {what}"),
+                    "add ignores",
+                )
+                .inputs(targets.clone())
+                .outputs(targets)
+            } else {
+                let mut o = type_check(cx, "ty", &a.operands, project.map(|p| cx.show(p)));
+                if a.has(&["--fix"]) {
+                    o.category = Category::Edit;
+                    o.phrase = o.phrase.replacen("type-check", "type-check and fix", 1);
+                    o.short = "type-check and fix".into();
+                    o.outputs = o.inputs.clone();
+                }
+                o
+            };
+            if a.has(&["--watch"]) {
+                o.phrase.push_str(" in watch mode");
+            }
+            if a.has(&["--update-baseline"]) {
+                o.phrase.push_str(", updating the baseline");
+                o.outputs
+                    .extend(file_targets(cx, &a.values(&["--baseline"])));
+            }
+            if let Some(p) = project
+                && a.operands.is_empty()
+            {
+                o.inputs.push(cx.target(p));
+            }
+            o.inputs
+                .extend(file_targets(cx, &a.values(&["--baseline"])));
+            o.inputs
+                .extend(file_targets(cx, &a.values(&["--config-file"])));
+            Some(o)
         }
-        "format" => {
-            let check = a.has(&["--check", "--diff"]);
-            Some(format(cx, "ruff", &a.operands, check))
+        "server" => opts!(rest, TY_GLOBAL, CLAP, "ty", &what)
+            .operands
+            .is_empty()
+            .then(|| {
+                op(
+                    Category::Other,
+                    "start the ty language server",
+                    "language server",
+                )
+            }),
+        "version" => {
+            let a = opts!(rest, TY_VERSION, CLAP, "ty", &what);
+            a.operands.is_empty().then(|| version_op("ty"))
+        }
+        "explain" => {
+            let (a, at) = pyopts::before_operand(rest, TY_GLOBAL, CLAP)?;
+            if let Some(o) = asked(&a, "ty", "ty explain") {
+                return Some(o);
+            }
+            if rest.get(at)?.text != "rule" {
+                return None;
+            }
+            let a = opts!(&rest[at + 1..], TY_VERSION, CLAP, "ty", "ty explain rule");
+            let phrase = match a.operands.as_slice() {
+                [] => "explain all ty rules".to_string(),
+                [rule] => format!("explain the ty rule {}", q(&rule.text)),
+                _ => return None,
+            };
+            Some(op(Category::Print, &phrase, "explain rule").outputs(vec![Target::Stdout]))
+        }
+        "help" => {
+            let topic = rest.first().filter(|w| !w.text.starts_with('-'));
+            let what = topic.map_or("ty".to_string(), |t| format!("ty {}", t.text));
+            (rest.len() <= 1).then(|| help_op(&what))
         }
         _ => None,
     }
 }
 
-pub(super) fn mypy(cx: &Cx) -> Operation {
-    let a = cx.parse(MYPY_VALUE);
-    let modules = a.values(&["-p", "--package", "-m", "--module"]);
-    let project = if a.has(&["-c", "--command"]) {
-        "the given code".to_string()
-    } else if !modules.is_empty() {
-        list(modules.iter().map(|w| q(&w.text)).collect())
-    } else {
-        "the project".to_string()
-    };
-    type_check(cx, "mypy", &a.operands, Some(project))
-}
+// ------------------------------------------------------------------ mypy
 
-pub(super) fn uv(cx: &Cx) -> Option<Operation> {
-    let i = subcommand(cx.args, UV_GLOBAL_VALUE)?;
-    let sub = cx.args.get(i)?.text.as_str();
-    let rest = cx.args.get(i + 1..).unwrap_or_default();
-    let parse = |value: &[&str]| Args::parse(rest, value);
-    Some(match sub {
-        "sync" => op(
-            Category::Fetch,
-            "install the project's dependencies",
-            "install dependencies",
-        ),
-        "add" | "remove" => {
-            let a = parse(if sub == "add" {
-                UV_ADD_VALUE
-            } else {
-                UV_REMOVE_VALUE
-            });
-            if a.operands.is_empty() {
-                return None;
-            }
-            let group = if a.has(&["--dev"]) {
-                "the dev dependencies".to_string()
-            } else if let Some(g) = a.value(&["--group"]) {
-                format!("the dependency group {}", q(&g.text))
-            } else if let Some(e) = a.value(&["--optional"]) {
-                format!("the optional dependencies {}", q(&e.text))
-            } else {
-                "the dependencies".to_string()
-            };
-            let names = list(quoted(&a.operands));
-            if sub == "add" {
-                op(
-                    Category::Edit,
-                    &format!("add {names} to {group}"),
-                    "add dependency",
-                )
-            } else {
-                op(
-                    Category::Edit,
-                    &format!("remove {names} from {group}"),
-                    "remove dependency",
-                )
-            }
-        }
-        "lock" => {
-            let a = parse(UV_LOCK_VALUE);
-            let upgraded = a.values(&["-P", "--upgrade-package"]);
-            if a.has(&["--check", "--locked"]) {
-                op(
-                    Category::Other,
-                    "check that the lock file is up to date",
-                    "check lock file",
-                )
-            } else if a.has(&["-U", "--upgrade"]) {
-                op(
-                    Category::Edit,
-                    "upgrade all packages in the lock file",
-                    "upgrade",
-                )
-            } else if !upgraded.is_empty() {
-                op(
-                    Category::Edit,
-                    &format!("upgrade {} in the lock file", list(quoted(&upgraded))),
-                    "upgrade",
-                )
-            } else {
-                op(Category::Edit, "update the lock file", "lock")
-            }
-        }
-        "pip" => uv_pip(cx, rest)?,
-        "help" => {
-            let topic: Vec<&str> = rest
-                .iter()
-                .map(|w| w.text.as_str())
-                .take_while(|t| !t.starts_with('-'))
-                .take(2)
-                .collect();
-            let what = std::iter::once("uv")
-                .chain(topic)
-                .collect::<Vec<_>>()
-                .join(" ");
-            op(
-                Category::Print,
-                &format!("show the help of {}", q(&what)),
-                "help",
-            )
-            .outputs(vec![Target::Stdout])
-        }
-        "export" => {
-            // Paths are relative to the folder `--directory` moves to.
-            if has_directory(cx.args) {
-                return None;
-            }
-            let a = parse(UV_EXPORT_VALUE);
-            if !a.operands.is_empty() {
-                return None;
-            }
-            match a.value(&["-o", "--output-file"]) {
-                Some(out) => op(
-                    Category::Write,
-                    &format!("export the locked dependencies to {}", cx.show(out)),
-                    "export",
-                )
-                .outputs(vec![cx.target(out)]),
-                None => op(
-                    Category::Print,
-                    "print the locked dependencies as requirements",
-                    "export",
-                )
-                .outputs(vec![Target::Stdout]),
-            }
-        }
-        "build" => {
-            let a = parse(UV_BUILD_VALUE);
-            let phrase = match a.value(&["--package"]) {
-                Some(p) => format!("build the package {}", q(&p.text)),
-                None => "build the package".to_string(),
-            };
-            op(Category::Other, &phrase, "build")
-        }
-        "version" => {
-            let a = parse(UV_VERSION_VALUE);
-            let bumps = a.values(&["--bump"]);
-            if !bumps.is_empty() {
-                op(
-                    Category::Edit,
-                    &format!("bump the project version ({})", texts(&bumps).join(", ")),
-                    "bump version",
-                )
-            } else if let Some(v) = a.operands.first() {
-                op(
-                    Category::Edit,
-                    &format!("set the project version to {}", v.text),
-                    "set version",
-                )
-            } else {
-                op(Category::Print, "print the project version", "version")
-                    .outputs(vec![Target::Stdout])
-            }
-        }
-        "publish" => publish(&parse(UV_PUBLISH_VALUE), &["--dry-run"], "the package"),
-        "tree" => op(
-            Category::Print,
-            "show the dependency tree",
-            "dependency tree",
-        )
-        .outputs(vec![Target::Stdout]),
-        "venv" => {
-            let a = parse(UV_VENV_VALUE);
-            match a.operands.first() {
-                Some(dir) => op(
-                    Category::Write,
-                    &format!("create a virtual environment in {}", cx.show(dir)),
-                    "create venv",
-                )
-                .outputs(vec![cx.target(dir)]),
-                None => op(
-                    Category::Write,
-                    "create a virtual environment",
-                    "create venv",
-                ),
-            }
-        }
-        "python" => {
-            let sub = rest.first()?.text.as_str();
-            let value = match sub {
-                "install" => UV_PYTHON_INSTALL_VALUE,
-                "find" => UV_PYTHON_FIND_VALUE,
-                _ => UV_PYTHON_PIN_VALUE,
-            };
-            let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
-            let versions = texts(&a.operands).join(", ");
-            match sub {
-                "list" => op(Category::Print, "list the Python versions", "list Pythons"),
-                "install" if versions.is_empty() => {
-                    op(Category::Fetch, "install Python", "install Python")
-                }
-                "install" => op(
-                    Category::Fetch,
-                    &format!("install Python {versions}"),
-                    "install Python",
-                ),
-                "find" => op(
-                    Category::Find,
-                    &format!("find a Python interpreter{}", suffix_space(&versions)),
-                    "find Python",
-                ),
-                "pin" if !versions.is_empty() => op(
-                    Category::Write,
-                    &format!("pin the Python version to {versions}"),
-                    "pin Python",
-                ),
-                _ => return None,
-            }
-        }
-        "cache" => match rest.first()?.text.as_str() {
-            "dir" => op(Category::Print, "print the uv cache folder", "cache dir")
-                .outputs(vec![Target::Stdout]),
-            "clean" => op(Category::Delete, "clear the uv cache", "clear cache"),
-            "prune" => op(Category::Delete, "prune the uv cache", "prune cache"),
-            _ => return None,
-        },
-        "tool" => {
-            let sub = rest.first()?.text.as_str();
-            let value = match sub {
-                "install" => UV_TOOL_INSTALL_VALUE,
-                "upgrade" => UV_TOOL_UPGRADE_VALUE,
-                _ => UV_TOOL_UNINSTALL_VALUE,
-            };
-            let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
-            let names = list(quoted(&a.operands));
-            match sub {
-                "install" if !a.operands.is_empty() => op(
-                    Category::Fetch,
-                    &format!("install the tool {names}"),
-                    "install tool",
-                ),
-                "upgrade" if a.has(&["--all"]) => {
-                    op(Category::Fetch, "upgrade all tools", "upgrade tools")
-                }
-                "upgrade" if !a.operands.is_empty() => op(
-                    Category::Fetch,
-                    &format!("upgrade the tool {names}"),
-                    "upgrade tool",
-                ),
-                "uninstall" if !a.operands.is_empty() => op(
-                    Category::Other,
-                    &format!("uninstall the tool {names}"),
-                    "uninstall tool",
-                ),
-                "list" => op(Category::Print, "list the installed tools", "list tools"),
-                _ => return None,
-            }
-        }
-        "self" if rest.first().is_some_and(|w| w.text == "update") => {
-            op(Category::Fetch, "update uv", "update uv")
-        }
-        "init" => {
-            let a = parse(UV_INIT_VALUE);
-            match a.operands.first() {
-                Some(dir) => op(
-                    Category::Write,
-                    &format!("create a Python project in {}", cx.show(dir)),
-                    "create project",
-                )
-                .outputs(vec![cx.target(dir)]),
-                None => op(Category::Write, "create a Python project", "create project"),
-            }
-        }
-        _ => return None,
-    })
-}
+/// `mypy --help` (mypy 2.4), with the hidden switches and inverse flags it takes (each
+/// tried with `mypy OPT -c 'x = 1'`). argparse: long options may be abbreviated.
+const MYPY: &str = "--enable-incomplete-feature= --no-native-parser --help|-h --verbose|-v --version|-V \
+    --output|-O= --config-file= --warn-unused-configs --no-namespace-packages \
+    --ignore-missing-imports --follow-untyped-imports --follow-imports= \
+    --python-executable= --no-site-packages --no-silence-site-packages --python-version= \
+    --platform= --always-true= --always-false= --disallow-any-expr \
+    --disallow-any-decorated --disallow-any-explicit --disallow-any-generics \
+    --disallow-any-unimported --disallow-subclassing-any --disallow-untyped-calls \
+    --untyped-calls-exclude= --disallow-untyped-defs --disallow-incomplete-defs \
+    --check-untyped-defs --disallow-untyped-decorators --implicit-optional \
+    --no-strict-optional --warn-redundant-casts --warn-unused-ignores \
+    --no-warn-no-return --warn-return-any --warn-unreachable --report-deprecated-as-note \
+    --deprecated-calls-exclude= --allow-untyped-globals --allow-redefinition \
+    --allow-redefinition-old --allow-redefinition-new --no-implicit-reexport \
+    --strict-equality --strict-equality-for-none --no-strict-bytes --extra-checks \
+    --strict --disable-error-code= --enable-error-code= --show-error-context \
+    --show-column-numbers --show-error-end --hide-error-codes --show-error-code-links \
+    --pretty --no-color-output --no-error-summary --show-absolute-path --no-incremental \
+    --cache-dir= --sqlite-cache --cache-fine-grained --no-fixed-format-cache \
+    --skip-version-check --skip-cache-mtime-checks --pdb --show-traceback|--tb \
+    --raise-exceptions --custom-typing-module= --custom-typeshed-dir= \
+    --warn-incomplete-stub --shadow-file=2 --num-workers|-n= --any-exprs-report= \
+    --cobertura-xml-report= --html-report= --linecount-report= --linecoverage-report= \
+    --lineprecision-report= --txt-report= --xml-report= --xslt-html-report= \
+    --xslt-txt-report= --junit-xml= --junit-format= --find-occurrences= \
+    --scripts-are-modules --install-types --non-interactive --explicit-package-bases \
+    --exclude= --exclude-gitignore --module|-m= --package|-p= --command|-c= \
+    --allow-empty-bodies --bazel --color-output --debug-cache \
+    --disable-bytearray-promotion --disable-expression-cache \
+    --disable-memoryview-promotion --disallow-redefinition --dump-deps --dump-graph \
+    --error-summary --fast-exit --fixed-format-cache --hide-absolute-path \
+    --hide-column-numbers --hide-error-code-links --hide-error-context --hide-error-end \
+    --implicit-reexport --incremental --inferstats --line-checking-stats= \
+    --local-partial-types --namespace-packages --native-parser --no-check-untyped-defs \
+    --no-exclude-gitignore --no-explicit-package-bases --no-extra-checks --no-fast-exit \
+    --no-implicit-optional --no-install-types --no-local-partial-types --no-pretty \
+    --no-report-deprecated-as-note --no-sqlite-cache --no-strict-equality \
+    --no-strict-equality-for-none --no-warn-incomplete-stub --no-warn-redundant-casts \
+    --no-warn-return-any --no-warn-unreachable --no-warn-unused-configs \
+    --no-warn-unused-ignores --package-root= --semantic-analysis-only --show-error-codes \
+    --strict-bytes --strict-concatenate --strict-optional --timing-stats= \
+    --warn-no-return --cache-map=+";
 
-/// `--directory` anywhere: uv runs in that folder, so paths are relative to it.
-pub(super) fn has_directory(args: &[Word]) -> bool {
-    args.iter()
-        .any(|w| w.text == "--directory" || w.text.starts_with("--directory="))
-}
-
-pub(super) fn suffix_space(s: &str) -> String {
-    if s.is_empty() {
-        String::new()
-    } else {
-        format!(" {s}")
-    }
-}
-
-/// `uv pip …`: `rest` are the words after `pip`.
-pub(super) fn uv_pip(cx: &Cx, rest: &[Word]) -> Option<Operation> {
-    let sub = rest.first()?.text.as_str();
-    let value = match sub {
-        "install" => UV_PIP_INSTALL_VALUE,
-        "sync" => UV_PIP_SYNC_VALUE,
-        "uninstall" => UV_PIP_UNINSTALL_VALUE,
-        "compile" => UV_PIP_COMPILE_VALUE,
-        "tree" => UV_PIP_TREE_VALUE,
-        "check" => UV_PIP_CHECK_VALUE,
-        _ => UV_PIP_SHOW_VALUE,
-    };
-    let a = Args::parse(rest.get(1..).unwrap_or_default(), value);
-    Some(match sub {
-        "install" | "sync" => {
-            let mut what = quoted(&a.operands);
-            what.extend(
-                a.values(&["-e", "--editable"])
-                    .iter()
-                    .map(|w| format!("{} (editable)", q(&w.text))),
-            );
-            let requirements = a.values(&["-r", "--requirements", "--requirement"]);
-            if !requirements.is_empty() {
-                what.push(format!(
-                    "the packages in {}",
-                    list(requirements.iter().map(|w| cx.show(w)).collect())
-                ));
-            }
-            let inputs = requirements.iter().map(|w| cx.target(w)).collect();
-            if what.is_empty() {
-                return None;
-            }
-            op(
-                Category::Fetch,
-                &format!("install {}", list(what)),
-                "install",
-            )
-            .inputs(inputs)
-        }
-        "check" if a.operands.is_empty() => op(
-            Category::Other,
-            "check that the installed packages have compatible dependencies",
-            "check packages",
-        ),
-        "tree" if a.operands.is_empty() => {
-            let of = match a.values(&["--package"]).as_slice() {
-                [] => "the installed packages".to_string(),
-                many => list(quoted(many)),
-            };
-            let notes = if a.has(&["--invert", "--reverse"]) {
-                " (inverted)"
-            } else {
-                ""
-            };
-            op(
-                Category::Print,
-                &format!("show the dependency tree of {of}{notes}"),
-                "dependency tree",
-            )
-            .outputs(vec![Target::Stdout])
-        }
-        "compile" => {
-            // Only the options of `uv pip compile --help`: a hidden or unknown one may
-            // take a value that would read as a requirements file.
-            let known = a.flags.iter().all(|(f, v)| {
-                let f = f.as_str();
-                UV_PIP_COMPILE_VALUE.contains(&f) && v.is_some()
-                    || UV_PIP_COMPILE_SWITCHES.contains(&f) && v.is_none()
-            });
-            if !known || has_directory(cx.args) || a.operands.is_empty() {
-                return None;
-            }
-            let sources = list(
-                a.operands
-                    .iter()
-                    .map(|w| {
-                        if w.text == "-" {
-                            "the input".to_string()
-                        } else {
-                            cx.show(w)
-                        }
-                    })
-                    .collect(),
-            );
-            let inputs = a
-                .operands
-                .iter()
-                .map(|w| {
-                    if w.text == "-" {
-                        cx.stdin_target()
-                    } else {
-                        cx.target(w)
-                    }
-                })
-                .collect();
-            let (to, outputs) = match a.value(&["-o", "--output-file"]) {
-                Some(out) => (format!(" to {}", cx.show(out)), vec![cx.target(out)]),
-                None => (String::new(), vec![Target::Stdout]),
-            };
-            op(
-                Category::Fetch,
-                &format!("pin the requirements in {sources}{to}"),
-                "compile requirements",
-            )
-            .inputs(inputs)
-            .outputs(outputs)
-        }
-        "uninstall" if !a.operands.is_empty() => op(
-            Category::Other,
-            &format!("uninstall {}", list(quoted(&a.operands))),
-            "uninstall",
-        ),
-        "list" | "freeze" => op(
-            Category::Print,
-            "list the installed packages",
-            "list packages",
-        )
-        .outputs(vec![Target::Stdout]),
-        "show" if !a.operands.is_empty() => op(
-            Category::Print,
-            &format!(
-                "show the installed {} {}",
-                if a.operands.len() == 1 {
-                    "package"
-                } else {
-                    "packages"
-                },
-                list(quoted(&a.operands))
-            ),
-            "show package",
-        )
-        .outputs(vec![Target::Stdout]),
-        _ => return None,
-    })
-}
-
-/// pytest 9 (`pytest --help`) and the common plugins (xdist, cov, timeout, rerunfailures).
-pub(super) const PYTEST_VALUE: &[&str] = &[
-    "-k",
-    "-m",
-    "-c",
-    "--config-file",
-    "-p",
-    "-o",
-    "--override-ini",
-    "-r",
-    "--report-chars",
-    "-W",
-    "--pythonwarnings",
-    "--maxfail",
-    "--pdbcls",
-    "--capture",
-    "--lfnf",
-    "--last-failed-no-failures",
-    "--durations",
-    "--durations-min",
-    "--verbosity",
-    "--tb",
-    "--show-capture",
-    "--color",
-    "--code-highlight",
-    "--pastebin",
-    "--junitxml",
-    "--junit-xml",
-    "--junitprefix",
-    "--junit-prefix",
-    "--max-warnings",
-    "--ignore",
-    "--ignore-glob",
-    "--deselect",
-    "--confcutdir",
-    "--import-mode",
-    "--doctest-report",
-    "--doctest-glob",
-    "--rootdir",
-    "--basetemp",
-    "--assert",
-    "--log-level",
-    "--log-format",
-    "--log-date-format",
-    "--log-cli-level",
-    "--log-cli-format",
-    "--log-cli-date-format",
-    "--log-file",
-    "--log-file-mode",
-    "--log-file-level",
-    "--log-file-format",
-    "--log-file-date-format",
-    "--log-auto-indent",
-    "--log-disable",
-    "-n",
-    "--numprocesses",
-    "--maxprocesses",
-    "--dist",
-    "--cov-report",
-    "--cov-config",
-    "--cov-fail-under",
-    "--timeout",
-    "--reruns",
-    "--reruns-delay",
-    "--asyncio-mode",
-];
-
-/// argparse `nargs='?'`: a value only when the next word is no option (`--cov`, `--cov src`).
-pub(super) const PYTEST_OPTIONAL: &[&str] = &["--cov", "--debug", "--cache-show"];
-
-/// `ruff check --help` (ruff 0.14).
-pub(super) const RUFF_CHECK_VALUE: &[&str] = &[
-    "--output-format",
-    "-o",
-    "--output-file",
-    "--target-version",
-    "--extension",
-    "--select",
-    "--ignore",
-    "--extend-select",
-    "--per-file-ignores",
-    "--extend-per-file-ignores",
-    "--fixable",
-    "--unfixable",
-    "--extend-fixable",
-    "--exclude",
-    "--extend-exclude",
-    "--cache-dir",
-    "--stdin-filename",
-    "--config",
-    "--color",
-];
-
-/// `ruff format --help`.
-pub(super) const RUFF_FORMAT_VALUE: &[&str] = &[
-    "--extension",
-    "--target-version",
-    "--output-format",
-    "--cache-dir",
-    "--stdin-filename",
-    "--exclude",
-    "--extend-exclude",
-    "--line-length",
-    "--range",
-    "--config",
-    "--color",
-];
-
-/// `ty check --help`.
-pub(super) const TY_VALUE: &[&str] = &[
-    "--baseline",
-    "--project",
-    "--python",
-    "--typeshed",
-    "--extra-search-path",
-    "--python-version",
-    "--python-platform",
-    "-c",
-    "--config",
-    "--config-file",
-    "--output-format",
-    "--error",
-    "--warn",
-    "--ignore",
-    "--exclude",
-    "--color",
-];
-
-/// `mypy --help` (mypy 1.19).
-pub(super) const MYPY_VALUE: &[&str] = &[
-    "--enable-incomplete-feature",
-    "-O",
-    "--output",
-    "--config-file",
-    "--python-version",
-    "--follow-imports",
-    "--python-executable",
-    "--platform",
-    "--always-true",
-    "--always-false",
-    "--untyped-calls-exclude",
-    "--deprecated-calls-exclude",
-    "--disable-error-code",
-    "--enable-error-code",
-    "--cache-dir",
-    "--custom-typing-module",
-    "--custom-typeshed-dir",
-    "--shadow-file",
-    "-n",
-    "--num-workers",
+/// The reports mypy writes (each a folder, `--junit-xml` a file).
+const MYPY_REPORTS: &[&str] = &[
     "--any-exprs-report",
     "--cobertura-xml-report",
     "--html-report",
@@ -663,795 +687,621 @@ pub(super) const MYPY_VALUE: &[&str] = &[
     "--xslt-html-report",
     "--xslt-txt-report",
     "--junit-xml",
-    "--junit-format",
-    "--find-occurrences",
-    "--exclude",
-    "-m",
-    "--module",
-    "-p",
-    "--package",
-    "-c",
-    "--command",
 ];
 
-/// `pyright --help`, `basedpyright --help` (`--threads` takes an optional value).
-pub(super) const PYRIGHT_VALUE: &[&str] = &[
-    "-p",
-    "--project",
-    "-t",
-    "--typeshedpath",
-    "-v",
-    "--venvpath",
-    "--createstub",
-    "--level",
-    "--pythonplatform",
-    "--pythonpath",
-    "--pythonversion",
-    "--verifytypes",
-    "--gitlabcodequality",
-    "--baselinefile",
+fn mypy(cx: &Cx) -> Option<Operation> {
+    let a = opts!(cx.args, MYPY, ARGPARSE, "mypy", "mypy");
+    let modules = a.values(&["--package", "--module"]);
+    let project = if a.has(&["--command"]) {
+        "the given code".to_string()
+    } else if !modules.is_empty() {
+        list(modules.iter().map(|w| q(&w.text)).collect())
+    } else {
+        "the project".to_string()
+    };
+    let mut o = type_check(cx, "mypy", &a.operands, Some(project));
+    if a.has(&["--install-types"]) {
+        o.category = Category::Fetch;
+        o.phrase.push_str(", installing the missing stub packages");
+    }
+    let reports = a.values(MYPY_REPORTS);
+    o.phrase.push_str(&writing(cx, "reports", &reports));
+    o.outputs.extend(file_targets(cx, &reports));
+    o.outputs
+        .extend(file_targets(cx, &a.values(&["--cache-dir"])));
+    o.inputs
+        .extend(file_targets(cx, &a.values(&["--config-file"])));
+    // `--shadow-file SOURCE SHADOW`: the shadow file is read instead.
+    let shadow = a.values(&["--shadow-file"]);
+    o.inputs.extend(file_targets(
+        cx,
+        &shadow
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect::<Vec<_>>(),
+    ));
+    Some(o)
+}
+
+// ------------------------------------------------------------------ pyright
+
+/// `pyright --help` (pyright 1.1.414) and `basedpyright --help` (1.39): exact names,
+/// clusters, `--threads` with an optional count.
+const PYRIGHT: &str = "--createstub= --dependencies --help|-h --ignoreexternal --level= \
+    --outputjson --project|-p= --pythonplatform= --pythonpath= --pythonversion= \
+    --skipunannotated --stats --typeshedpath|-t= --threads=* --venvpath|-v= --verbose \
+    --verifytypes= --version --warnings --watch|-w";
+
+/// basedpyright's options on top of pyright's.
+const BASEDPYRIGHT: &str = "--createstub= --dependencies --help|-h --ignoreexternal --level= \
+    --outputjson --project|-p= --pythonplatform= --pythonpath= --pythonversion= \
+    --skipunannotated --stats --typeshedpath|-t= --threads=* --venvpath|-v= --verbose \
+    --verifytypes= --version --warnings --watch|-w --gitlabcodequality= --writebaseline \
+    --baselinefile=";
+
+fn pyright(cx: &Cx) -> Option<Operation> {
+    let table = if cx.name == "basedpyright" {
+        BASEDPYRIGHT
+    } else {
+        PYRIGHT
+    };
+    let a = opts!(cx.args, table, CLAP, cx.name, cx.name);
+    // `-` reads the files to check from the input.
+    if a.operands.iter().any(|w| w.text == "-") {
+        return None;
+    }
+    let configs = file_targets(cx, &a.values(&["--project"]));
+    if let Some(import) = a.value(&["--createstub"]) {
+        return Some(
+            op(
+                Category::Write,
+                &format!("create type stubs for {} with {}", q(&import.text), cx.name),
+                "create stubs",
+            )
+            .inputs(configs),
+        );
+    }
+    if let Some(package) = a.value(&["--verifytypes"]) {
+        return Some(
+            op(
+                Category::Other,
+                &format!(
+                    "check the type completeness of {} with {}",
+                    q(&package.text),
+                    cx.name
+                ),
+                "verify types",
+            )
+            .inputs(configs),
+        );
+    }
+    let mut o = type_check(cx, cx.name, &a.operands, None);
+    if a.has(&["--watch"]) {
+        o.phrase.push_str(" in watch mode");
+    }
+    let quality = a.values(&["--gitlabcodequality"]);
+    o.phrase
+        .push_str(&writing(cx, "a code quality report", &quality));
+    o.outputs.extend(file_targets(cx, &quality));
+    if a.has(&["--writebaseline"]) {
+        o.phrase.push_str(", updating the baseline");
+        o.outputs
+            .extend(file_targets(cx, &a.values(&["--baselinefile"])));
+    }
+    o.inputs.extend(configs);
+    o.inputs
+        .extend(file_targets(cx, &a.values(&["--baselinefile"])));
+    Some(o)
+}
+
+// ------------------------------------------------------------------ duty
+
+/// `duty --help` (duty 1.10): its global options, read by argparse before the first
+/// task (everything from there on is the tasks' own).
+const DUTY: &str = "--duties-file|-d= --list|-l --help|-h=% --completion=* \
+    --install-completion=* --version|-V --debug-info --capture|-c= --fmt|--format|-f= \
+    --pty|-y --no-pty|-Y --progress|-p --no-progress|-P --quiet|-q --no-quiet|-Q \
+    --silent|-s --no-silent|-S --zero|--nofail|-z --no-zero|--strict|-Z";
+
+fn duty(cx: &Cx) -> Option<Operation> {
+    let (global, at) = pyopts::before_operand(cx.args, DUTY, ARGPARSE)?;
+    // `--help [DUTY…]`, `--version`, `--list`, `--completion`: the first one asks.
+    for (f, v) in &global.flags {
+        match f.as_str() {
+            "--help" => {
+                let what = match v {
+                    Some(task) => format!("the duty task {}", q(&task.text)),
+                    None => "duty".to_string(),
+                };
+                return Some(
+                    op(Category::Print, &format!("show the help of {what}"), "help")
+                        .outputs(vec![Target::Stdout]),
+                );
+            }
+            "--version" => return Some(version_op("duty")),
+            "--list" => {
+                return Some(
+                    op(Category::Print, "list the duty tasks", "list tasks")
+                        .outputs(vec![Target::Stdout]),
+                );
+            }
+            "--completion" => {
+                return Some(
+                    op(
+                        Category::Print,
+                        "print the shell completion script of duty",
+                        "completion",
+                    )
+                    .outputs(vec![Target::Stdout]),
+                );
+            }
+            // Writes into the shell's configuration.
+            "--install-completion" | "--debug-info" => return None,
+            _ => {}
+        }
+    }
+    let task = cx.args.get(at)?;
+    let args = cx.args.get(at + 1..).unwrap_or_default();
+    let inputs = file_targets(cx, &global.values(&["--duties-file"]));
+    Some(
+        op(
+            Category::RunCode,
+            &format!("run the duty task {}{}", q(&task.text), with_args(args)),
+            &format!("run {}", q(&task.text)),
+        )
+        .inputs(inputs),
+    )
+}
+
+// ------------------------------------------------------------------ prek, pre-commit
+
+/// `prek --help` (prek 0.6): the options of `prek [HOOK]…` (it runs the hooks), and those
+/// every subcommand takes; with the hidden ones of pre-commit's `run` it takes, each
+/// tried.
+const PREK_RUN: &str = "--skip= --stage|--hook-stage= --group= --require-group= --no-group= \
+    --all-files|-a --files=% --files0-from= --glob= --directory|-d= --from-ref|--source|-s= \
+    --to-ref|--origin|-o= --last-commit --no-fail-fast --remote-branch= --local-branch= \
+    --pre-rebase-upstream= --pre-rebase-branch= --commit-msg-filename= \
+    --prepare-commit-message-source= --commit-object-name= --remote-name= --remote-url= \
+    --checkout-type= --is-squash-merge= --rewrite-command= \
+    --show-diff-on-failure --fail-fast --dry-run --hide-status= --no-hide-status \
+    --config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+    --verbose|-v --log-file= --version|-V";
+
+const PREK_GLOBAL: &str = "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress \
+    --quiet|-q --verbose|-v --log-file= --version|-V";
+
+/// The options of prek's subcommands besides [`PREK_GLOBAL`] (`prek SUB --help`).
+fn prek_table(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "run" => PREK_RUN,
+        "install" => concat!(
+            "--skip= --force|-f --prepare-hooks --install-hooks --hook-type|-t= \
+             --hook-command= --allow-missing-config --scope= --git-dir= ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "uninstall" => concat!(
+            "--all --hook-type|-t= --scope= --git-dir= ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "update" | "autoupdate" => concat!(
+            "--bleeding-edge --freeze --include-tag= --exclude-tag= --repo-include-tag= \
+             --repo-exclude-tag= --cooldown-days= --repo= --exclude-repo= --dry-run \
+             --exit-code --check --jobs|-j= ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "list" => concat!(
+            "--skip= --group= --require-group= --no-group= --hook-stage= --language= \
+             --output-format= ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "gc" => concat!(
+            "--dry-run ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "init" => concat!(
+            "--format= --no-install ",
+            "--config|-c= --cd|-C= --color= --refresh --help|-h --no-progress --quiet|-q \
+             --verbose|-v --log-file= --version|-V"
+        ),
+        "prepare-hooks" | "install-hooks" | "validate-config" | "validate-manifest" | "clean"
+        | "cache" | "self" => PREK_GLOBAL,
+        _ => return None,
+    })
+}
+
+/// "run the pre-commit hooks `a` and `b` on all files": `hooks` named (all without),
+/// on the files the options pick.
+fn hooks_phrase(cx: &Cx, hooks: &[&Word], a: &Args) -> String {
+    let mut phrase = match hooks {
+        [] => "run the pre-commit hooks".to_string(),
+        [one] => format!("run the pre-commit hook {}", q(&one.text)),
+        many => format!("run the pre-commit hooks {}", list(quoted(many))),
+    };
+    let files = a.values(&["--files"]);
+    if a.has(&["--all-files"]) {
+        phrase.push_str(" on all files");
+    } else if !files.is_empty() {
+        phrase.push_str(&format!(
+            " on {}",
+            list(files.iter().map(|w| cx.show(w)).collect())
+        ));
+    } else if let Some(d) = a.value(&["--directory"]) {
+        phrase.push_str(&format!(" on the files in {}", cx.show(d)));
+    } else if a.has(&["--last-commit"]) {
+        phrase.push_str(" on the files of the last commit");
+    } else if let Some(from) = a.value(&["--from-ref"]) {
+        phrase.push_str(&format!(" on the files changed since {}", q(&from.text)));
+    }
+    phrase
+}
+
+fn prek(cx: &Cx) -> Option<Operation> {
+    let (top, at) = pyopts::before_operand(cx.args, PREK_RUN, CLAP)?;
+    if let Some(o) = asked(&top, "prek", "prek") {
+        return Some(o);
+    }
+    let sub = cx.args.get(at).map(|w| w.text.as_str());
+    let Some(table) = sub.and_then(prek_table) else {
+        // `prek [HOOK]…`: the words are hooks (one named like a subcommand would be it).
+        let a = read(cx.args, PREK_RUN, CLAP)?;
+        if a.operands
+            .iter()
+            .any(|w| prek_table(&w.text).is_some() || PREK_OTHER.contains(&w.text.as_str()))
+        {
+            return None;
+        }
+        return Some(prek_run(cx, &a, &a.operands));
+    };
+    let sub = sub?;
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
+    let what = format!("prek {sub}");
+    // The options before the subcommand are the global ones.
+    if top
+        .flags
+        .iter()
+        .any(|(f, _)| crate::ops::modern::lookup(PREK_GLOBAL, f).is_none())
+    {
+        return None;
+    }
+    let a = opts!(rest, table, CLAP, "prek", &what);
+    let mut inputs = file_targets(cx, &top.values(&["--config"]));
+    inputs.extend(file_targets(cx, &a.values(&["--config"])));
+    let o = match sub {
+        "run" => return Some(prek_run(cx, &a, &a.operands)),
+        "install" if a.has(&["--prepare-hooks", "--install-hooks"]) => op(
+            Category::Fetch,
+            "install the git hooks and prepare the hook environments",
+            "install hooks",
+        ),
+        "install" => op(Category::Other, "install the git hooks", "install hooks"),
+        "uninstall" => op(Category::Other, "remove the git hooks", "remove hooks"),
+        "update" | "autoupdate" if a.has(&["--dry-run", "--check"]) => op(
+            Category::Fetch,
+            "check for newer hook versions",
+            "check hook updates",
+        ),
+        "update" | "autoupdate" => op(Category::Edit, "update the hook versions", "update hooks"),
+        "list" => op(Category::Print, "list the hooks", "list hooks").outputs(vec![Target::Stdout]),
+        "prepare-hooks" | "install-hooks" => op(
+            Category::Fetch,
+            "prepare the environments of the hooks",
+            "prepare hooks",
+        ),
+        "validate-config" | "validate-manifest" => {
+            let kind = if sub == "validate-config" {
+                "configuration"
+            } else {
+                "hook manifest"
+            };
+            let what = match a.operands.as_slice() {
+                [] => format!("the pre-commit {kind}"),
+                files => list(files.iter().map(|w| cx.show(w)).collect()),
+            };
+            inputs.extend(cx.targets(&a.operands));
+            op(
+                Category::Other,
+                &format!("validate {what}"),
+                "validate config",
+            )
+        }
+        "gc" if a.has(&["--dry-run"]) => op(
+            Category::Other,
+            "check what cleaning up the prek cache would remove",
+            "gc (dry run)",
+        ),
+        "gc" => op(
+            Category::Delete,
+            "remove unused data from the prek cache",
+            "gc",
+        ),
+        "clean" => op(Category::Delete, "clear the prek cache", "clear cache"),
+        "init" => {
+            let (into, outputs) = match a.operands.as_slice() {
+                [] => (String::new(), Vec::new()),
+                [p] => (format!(" in {}", cx.show(p)), vec![cx.target(p)]),
+                _ => return None,
+            };
+            let hooks = if a.has(&["--no-install"]) {
+                ""
+            } else {
+                " and install the git hooks"
+            };
+            return Some(
+                op(
+                    Category::Write,
+                    &format!("create a prek configuration{into}{hooks}"),
+                    "init",
+                )
+                .outputs(outputs),
+            );
+        }
+        "cache" => match (a.operands.first().map(|w| w.text.as_str()), &rest[1..]) {
+            (Some("dir"), []) => op(Category::Print, "print the prek cache folder", "cache dir")
+                .outputs(vec![Target::Stdout]),
+            (Some("size"), []) => op(
+                Category::Print,
+                "show the size of the prek cache",
+                "cache size",
+            )
+            .outputs(vec![Target::Stdout]),
+            (Some("clean"), []) => op(Category::Delete, "clear the prek cache", "clear cache"),
+            (Some("gc"), []) => op(
+                Category::Delete,
+                "remove unused data from the prek cache",
+                "gc",
+            ),
+            _ => return None,
+        },
+        "self" => match (a.operands.first().map(|w| w.text.as_str()), &rest[1..]) {
+            (Some("update"), []) => op(Category::Fetch, "update prek", "update prek"),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // Subcommands that take no operands.
+    let operands_ok = matches!(
+        sub,
+        "validate-config"
+            | "validate-manifest"
+            | "cache"
+            | "self"
+            | "prepare-hooks"
+            | "install-hooks"
+            | "install"
+            | "list"
+    ) || a.operands.is_empty();
+    // `install`/`prepare-hooks`/`list` take hook or project names.
+    operands_ok.then(|| o.inputs(inputs))
+}
+
+/// prek's subcommands not described (the words of `prek [HOOK]…` that are none).
+const PREK_OTHER: &[&str] = &[
+    "exec",
+    "try-repo",
+    "util",
+    "sample-config",
+    "hook-impl",
+    "init-templatedir",
+    "init-template-dir",
+    "migrate-config",
+    "help",
 ];
 
-/// `cargo build|test|run|add|install --help`: `<value>`.
-/// `uv export --help`: `<value>` (uv 0.13).
-pub(super) const UV_EXPORT_VALUE: &[&str] = &[
-    "--format",
-    "--package",
-    "--prune",
-    "--extra",
-    "--no-extra",
-    "--group",
-    "--no-group",
-    "--only-group",
-    "--no-editable-package",
-    "-o",
-    "--output-file",
-    "--no-emit-package",
-    "--script",
-    "--index",
-    "--default-index",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--index-strategy",
-    "--keyring-provider",
-    "-P",
-    "--upgrade-package",
-    "--upgrade-group",
-    "--resolution",
-    "--prerelease",
-    "--prerelease-package",
-    "--fork-strategy",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--no-sources-package",
-    "-C",
-    "--config-setting",
-    "--config-settings-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-binary-package",
-    "--link-mode",
-    "--cache-dir",
-    "--refresh-package",
-    "-p",
-    "--python",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
-    "--config-file",
+fn prek_run(cx: &Cx, a: &Args, hooks: &[&Word]) -> Operation {
+    let mut o = if a.has(&["--dry-run"]) {
+        let phrase = hooks_phrase(cx, hooks, a).replacen("run ", "list ", 1);
+        op(
+            Category::Print,
+            &format!("{phrase} without running them"),
+            "list hooks",
+        )
+        .outputs(vec![Target::Stdout])
+    } else {
+        op(Category::RunCode, &hooks_phrase(cx, hooks, a), "run hooks")
+    };
+    o.inputs = file_targets(cx, &a.values(&["--config"]));
+    o
+}
+
+/// `pre-commit --help` and `pre-commit SUB --help` (pre-commit 4.7; argparse).
+const PRE_COMMIT_GLOBAL: &str = "--help|-h --version|-V";
+
+const PRE_COMMIT_RUN: &str = "--help|-h --color= --config|-c= --verbose|-v --all-files|-a --files=% \
+    --show-diff-on-failure --fail-fast --hook-stage= --remote-branch= --local-branch= \
+    --from-ref|--source|-s= --to-ref|--origin|-o= --pre-rebase-upstream= \
+    --pre-rebase-branch= --commit-msg-filename= --prepare-commit-message-source= \
+    --commit-object-name= --remote-name= --remote-url= --checkout-type= \
+    --is-squash-merge= --rewrite-command=";
+
+fn pre_commit_table(sub: &str) -> Option<&'static str> {
+    Some(match sub {
+        "run" => PRE_COMMIT_RUN,
+        "autoupdate" => {
+            "--help|-h --color= --config|-c= --bleeding-edge --freeze --repo= --jobs|-j="
+        }
+        "install" => {
+            "--help|-h --color= --config|-c= --overwrite|-f --install-hooks --hook-type|-t= \
+            --allow-missing-config"
+        }
+        "uninstall" => "--help|-h --color= --config|-c= --hook-type|-t=",
+        "install-hooks" | "migrate-config" => "--help|-h --color= --config|-c=",
+        "clean" | "gc" | "validate-config" | "validate-manifest" | "sample-config" => {
+            "--help|-h --color="
+        }
+        _ => return None,
+    })
+}
+
+fn pre_commit(cx: &Cx) -> Option<Operation> {
+    let (global, at) = pyopts::before_operand(cx.args, PRE_COMMIT_GLOBAL, ARGPARSE)?;
+    if let Some(o) = asked(&global, "pre-commit", "pre-commit") {
+        return Some(o);
+    }
+    // `pre-commit` alone runs `pre-commit run`.
+    if cx.args.is_empty() {
+        return Some(op(
+            Category::RunCode,
+            "run the pre-commit hooks",
+            "run hooks",
+        ));
+    }
+    let sub = cx.args.get(at)?.text.as_str();
+    let table = pre_commit_table(sub)?;
+    let rest = cx.args.get(at + 1..).unwrap_or_default();
+    let a = opts!(
+        rest,
+        table,
+        ARGPARSE,
+        "pre-commit",
+        &format!("pre-commit {sub}")
+    );
+    let inputs = file_targets(cx, &a.values(&["--config"]));
+    let o = match sub {
+        "run" => {
+            if a.operands.len() > 1 {
+                return None;
+            }
+            op(
+                Category::RunCode,
+                &hooks_phrase(cx, &a.operands, &a),
+                "run hooks",
+            )
+        }
+        "autoupdate" => op(Category::Edit, "update the hook versions", "update hooks"),
+        "install" if a.has(&["--install-hooks"]) => op(
+            Category::Fetch,
+            "install the git hooks and prepare the hook environments",
+            "install hooks",
+        ),
+        "install" => op(Category::Other, "install the git hooks", "install hooks"),
+        "uninstall" => op(Category::Other, "remove the git hooks", "remove hooks"),
+        "install-hooks" => op(
+            Category::Fetch,
+            "prepare the environments of the hooks",
+            "prepare hooks",
+        ),
+        "migrate-config" => op(
+            Category::Edit,
+            "migrate the pre-commit configuration",
+            "migrate config",
+        ),
+        "clean" => op(
+            Category::Delete,
+            "clear the pre-commit cache",
+            "clear cache",
+        ),
+        "gc" => op(
+            Category::Delete,
+            "remove unused repositories from the pre-commit cache",
+            "gc",
+        ),
+        "sample-config" => op(
+            Category::Print,
+            "print a sample pre-commit configuration",
+            "sample config",
+        )
+        .outputs(vec![Target::Stdout]),
+        "validate-config" | "validate-manifest" => {
+            let kind = if sub == "validate-config" {
+                "configuration"
+            } else {
+                "hook manifest"
+            };
+            let what = match a.operands.as_slice() {
+                [] => format!("the pre-commit {kind}"),
+                files => list(files.iter().map(|w| cx.show(w)).collect()),
+            };
+            return Some(
+                op(
+                    Category::Other,
+                    &format!("validate {what}"),
+                    "validate config",
+                )
+                .inputs(cx.targets(&a.operands)),
+            );
+        }
+        _ => return None,
+    };
+    (sub == "run" || a.operands.is_empty()).then(|| o.inputs(inputs))
+}
+
+// ------------------------------------------------------------------ python -m
+
+/// The tools a module runs as (`python -m pytest` is pytest): their command-line
+/// interface is the same.
+const MODULE_TOOLS: &[(&str, &str)] = &[
+    ("pytest", "pytest"),
+    ("pip", "pip"),
+    ("uv", "uv"),
+    ("ruff", "ruff"),
+    ("mypy", "mypy"),
+    ("ty", "ty"),
+    ("pyright", "pyright"),
+    ("basedpyright", "basedpyright"),
+    ("coverage", "coverage"),
+    ("twine", "twine"),
+    ("maturin", "maturin"),
+    ("pre_commit", "pre-commit"),
+    ("pip_audit", "pip-audit"),
+    ("build", "pyproject-build"),
+    ("black", "black"),
+    ("isort", "isort"),
+    ("flake8", "flake8"),
+    ("pylint", "pylint"),
+    ("tox", "tox"),
+    ("nox", "nox"),
+    ("pdm", "pdm"),
+    ("poetry", "poetry"),
+    ("pipx", "pipx"),
+    ("hatch", "hatch"),
+    ("uvicorn", "uvicorn"),
+    ("alembic", "alembic"),
+    ("IPython", "ipython"),
+    ("sphinx", "sphinx-build"),
+    ("mkdocs", "mkdocs"),
+    ("duty", "duty"),
+    ("bandit", "bandit"),
+    ("vulture", "vulture"),
+    ("nbstripout", "nbstripout"),
+    ("cibuildwheel", "cibuildwheel"),
+    ("griffe", "griffe"),
+    ("datamodel_code_generator", "datamodel-codegen"),
+    ("cookiecutter", "cookiecutter"),
+    ("memray", "memray"),
+    ("scalene", "scalene"),
+    ("marimo", "marimo"),
+    ("streamlit", "streamlit"),
 ];
 
-/// `uv pip compile --help`: `<value>` (uv 0.13).
-pub(super) const UV_PIP_COMPILE_VALUE: &[&str] = &[
-    "-c",
-    "--constraints",
-    "--overrides",
-    "--excludes",
-    "-b",
-    "--build-constraints",
-    "--extra",
-    "--group",
-    "--cert",
-    "-o",
-    "--output-file",
-    "--format",
-    "--annotation-style",
-    "--custom-compile-command",
-    "--no-binary",
-    "--only-binary",
-    "--python-platform",
-    "--no-emit-package",
-    "--torch-backend",
-    "--index",
-    "--default-index",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--index-strategy",
-    "--keyring-provider",
-    "-P",
-    "--upgrade-package",
-    "--upgrade-group",
-    "--resolution",
-    "--prerelease",
-    "--prerelease-package",
-    "--fork-strategy",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--no-sources-package",
-    "-C",
-    "--config-setting",
-    "--config-settings-package",
-    "--no-build-isolation-package",
-    "--link-mode",
-    "--cache-dir",
-    "--refresh-package",
-    "-p",
-    "--python",
-    "--python-version",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
-    "--config-file",
-];
-
-/// `uv pip compile --help`: the switches (uv 0.13).
-pub(super) const UV_PIP_COMPILE_SWITCHES: &[&str] = &[
-    "--require-build-hashes",
-    "--all-extras",
-    "--no-deps",
-    "--no-strip-extras",
-    "--no-strip-markers",
-    "--no-annotate",
-    "--no-header",
-    "--system",
-    "--generate-hashes",
-    "--no-build",
-    "--universal",
-    "--emit-index-url",
-    "--emit-find-links",
-    "--emit-build-options",
-    "--emit-index-annotation",
-    "--no-index",
-    "-U",
-    "--upgrade",
-    "--no-sources",
-    "--no-build-isolation",
-    "-n",
-    "--no-cache",
-    "--refresh",
-    "--managed-python",
-    "--no-managed-python",
-    "--no-python-downloads",
-    "-q",
-    "--quiet",
-    "-v",
-    "--verbose",
-    "--system-certs",
-    "--offline",
-    "--no-progress",
-    "--no-config",
-];
-
-/// `uv pip tree --help`: `<value>` (uv 0.13).
-pub(super) const UV_PIP_TREE_VALUE: &[&str] = &[
-    "-d",
-    "--depth",
-    "--prune",
-    "--package",
-    "--cert",
-    "--index",
-    "--default-index",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--index-strategy",
-    "--keyring-provider",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "-p",
-    "--python",
-    "--cache-dir",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
-    "--config-file",
-];
-
-/// `uv pip check --help`: `<value>` (uv 0.13).
-pub(super) const UV_PIP_CHECK_VALUE: &[&str] = &[
-    "--python-version",
-    "--python-platform",
-    "--cert",
-    "-p",
-    "--python",
-    "--cache-dir",
-    "--color",
-    "--allow-insecure-host",
-    "--directory",
-    "--project",
-    "--config-file",
-];
-
-/// `uv add --help` (uv 0.13).
-pub(super) const UV_ADD_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--bounds",
-    "--branch",
-    "-c",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--constraints",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "--group",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "-m",
-    "--marker",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-install-package",
-    "--no-sources-package",
-    "--optional",
-    "-p",
-    "-P",
-    "--package",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "-r",
-    "--refresh-package",
-    "--reinstall-package",
-    "--requirements",
-    "--resolution",
-    "--rev",
-    "--script",
-    "--tag",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv remove --help` (uv 0.13).
-/// `uv publish --help`: the options that take a value.
-pub(super) const UV_PUBLISH_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--check-url",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--index",
-    "--keyring-provider",
-    "-p",
-    "--password",
-    "--project",
-    "--publish-url",
-    "-t",
-    "--token",
-    "--trusted-publishing",
-    "-u",
-    "--username",
-];
-
-pub(super) const UV_REMOVE_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "--group",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "--optional",
-    "-p",
-    "-P",
-    "--package",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--refresh-package",
-    "--reinstall-package",
-    "--resolution",
-    "--script",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv lock --help` (uv 0.13).
-pub(super) const UV_LOCK_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "-p",
-    "-P",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--refresh-package",
-    "--resolution",
-    "--script",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv pip install --help` (uv 0.13).
-pub(super) const UV_PIP_INSTALL_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-b",
-    "--build-constraints",
-    "-c",
-    "-C",
-    "--cache-dir",
-    "--cert",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--constraints",
-    "--default-index",
-    "--directory",
-    "-e",
-    "--editable",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--excludes",
-    "--extra",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "--group",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary",
-    "--no-build-isolation-package",
-    "--no-editable-package",
-    "--no-sources-package",
-    "--only-binary",
-    "--output-format",
-    "--overrides",
-    "-p",
-    "-P",
-    "--prefix",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--python-platform",
-    "--python-version",
-    "-r",
-    "--refresh-package",
-    "--reinstall-package",
-    "--requirements",
-    "--resolution",
-    "-t",
-    "--target",
-    "--torch-backend",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv pip sync --help` (uv 0.13).
-pub(super) const UV_PIP_SYNC_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-b",
-    "--build-constraints",
-    "-c",
-    "-C",
-    "--cache-dir",
-    "--cert",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--constraints",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--group",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary",
-    "--no-sources-package",
-    "--only-binary",
-    "--output-format",
-    "-p",
-    "--prefix",
-    "--project",
-    "--python",
-    "--python-platform",
-    "--python-version",
-    "--refresh-package",
-    "--reinstall-package",
-    "-t",
-    "--target",
-    "--torch-backend",
-];
-
-/// `uv pip uninstall --help` (uv 0.13).
-pub(super) const UV_PIP_UNINSTALL_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--cert",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--keyring-provider",
-    "-p",
-    "--prefix",
-    "--project",
-    "--python",
-    "-r",
-    "--requirements",
-    "-t",
-    "--target",
-];
-
-/// `uv pip show --help` (uv 0.13).
-pub(super) const UV_PIP_SHOW_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--cert",
-    "--color",
-    "--config-file",
-    "--directory",
-    "-p",
-    "--prefix",
-    "--project",
-    "--python",
-    "-t",
-    "--target",
-];
-
-/// `uv build --help` (uv 0.13).
-pub(super) const UV_BUILD_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-b",
-    "--build-constraints",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "-o",
-    "--out-dir",
-    "-p",
-    "-P",
-    "--package",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--refresh-package",
-    "--resolution",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv version --help` (uv 0.13).
-pub(super) const UV_VERSION_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--bump",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "--output-format",
-    "-p",
-    "-P",
-    "--package",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--refresh-package",
-    "--reinstall-package",
-    "--resolution",
-    "--upgrade-group",
-    "--upgrade-package",
-];
-
-/// `uv venv --help` (uv 0.13).
-pub(super) const UV_VENV_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "-p",
-    "--project",
-    "--prompt",
-    "--python",
-    "--refresh-package",
-];
-
-/// `uv python install --help` (uv 0.13).
-pub(super) const UV_PYTHON_INSTALL_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--graalpy-mirror",
-    "-i",
-    "--install-dir",
-    "--mirror",
-    "--project",
-    "--pyodide-mirror",
-    "--pypy-mirror",
-    "--python-downloads-json-url",
-];
-
-/// `uv python find --help` (uv 0.13).
-pub(super) const UV_PYTHON_FIND_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--project",
-    "--python-downloads-json-url",
-    "--script",
-];
-
-/// `uv python pin --help` (uv 0.13).
-pub(super) const UV_PYTHON_PIN_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--project",
-    "--python-downloads-json-url",
-];
-
-/// `uv tool install --help` (uv 0.13).
-pub(super) const UV_TOOL_INSTALL_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-b",
-    "--build-constraints",
-    "-c",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-settings-package",
-    "--constraints",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--excludes",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "--overrides",
-    "-p",
-    "-P",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--python-platform",
-    "--refresh-package",
-    "--reinstall-package",
-    "--resolution",
-    "--torch-backend",
-    "--upgrade-group",
-    "--upgrade-package",
-    "-w",
-    "--with",
-    "--with-editable",
-    "--with-executables-from",
-    "--with-requirements",
-];
-
-/// `uv tool upgrade --help` (uv 0.13).
-pub(super) const UV_TOOL_UPGRADE_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "-C",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--config-setting",
-    "--config-setting-package",
-    "--default-index",
-    "--directory",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--extra-index-url",
-    "-f",
-    "--find-links",
-    "--fork-strategy",
-    "-i",
-    "--index",
-    "--index-strategy",
-    "--index-url",
-    "--keyring-provider",
-    "--link-mode",
-    "--no-binary-package",
-    "--no-build-isolation-package",
-    "--no-build-package",
-    "--no-sources-package",
-    "-p",
-    "--prerelease",
-    "--prerelease-package",
-    "--project",
-    "--python",
-    "--python-platform",
-    "--reinstall-package",
-    "--resolution",
-];
-
-/// `uv tool uninstall --help` (uv 0.13).
-pub(super) const UV_TOOL_UNINSTALL_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--directory",
-    "--project",
-];
-
-/// `uv init --help` (uv 0.13).
-pub(super) const UV_INIT_VALUE: &[&str] = &[
-    "--allow-insecure-host",
-    "--author-from",
-    "--build-backend",
-    "--cache-dir",
-    "--color",
-    "--config-file",
-    "--description",
-    "--directory",
-    "--name",
-    "-p",
-    "--project",
-    "--python",
-    "--vcs",
-];
+/// `python -m MODULE ARGS`: a module that is a known tool is described as the tool,
+/// with a note ("via `python -m`"); some modules of the standard library have an
+/// operation of their own (`venv`, `http.server`, `json.tool`, …). `None` for others.
+pub(crate) fn python_module(cx: &Cx, module: &Word, rest: &[Word]) -> Option<Operation> {
+    if module.dynamic {
+        return None;
+    }
+    if let Some(o) = super::pytools::stdlib_module(cx, &module.text, rest) {
+        return Some(o);
+    }
+    let (_, tool) = MODULE_TOOLS.iter().find(|(m, _)| *m == module.text)?;
+    let mut cmd = cx.cmd.clone();
+    cmd.argv = std::iter::once(Word {
+        text: (*tool).to_string(),
+        dynamic: false,
+        glob: false,
+        span: module.span,
+    })
+    .chain(rest.iter().cloned())
+    .collect();
+    let mut o = crate::ops::describe(&cmd, cx.io)?;
+    o.phrase.push_str(&format!(", via `{} -m`", cx.name));
+    Some(o)
+}

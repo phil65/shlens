@@ -80,7 +80,7 @@ fn options_of_the_script_are_not_code() {
     assert_eq!(embedded("python -m pytest -c pytest.ini tests"), None);
     assert_eq!(
         phrase("python -m pytest -c pytest.ini tests"),
-        "run the Python module `pytest -c pytest.ini tests`"
+        "run the tests in tests, via `python -m`"
     );
     assert_eq!(embedded("node server.js -e prod"), None);
     assert_eq!(embedded("python -- -c"), None);
@@ -122,11 +122,11 @@ fn node_print_with_eval() {
 fn python_module_attached_to_its_option() {
     assert_eq!(
         phrase("python3 -mpytest tests -q"),
-        "run the Python module `pytest tests -q`"
+        "run the tests in tests, via `python3 -m`"
     );
     assert_eq!(
         phrase("python3 -um http.server"),
-        "run the Python module `http.server`"
+        "serve the current folder over HTTP on port 8000"
     );
     assert_eq!(
         embedded("python3 -mjson.tool <<'EOF'\n{\"a\": 1}\nEOF"),

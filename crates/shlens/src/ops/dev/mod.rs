@@ -2,21 +2,29 @@
 //! oxlint, eslint, prettier, biome, rustfmt), type checkers (ty, mypy, pyright, tsc), build
 //! tools (cargo) and package managers (uv, npm, pnpm, yarn, bun), and task runners (duty,
 //! prek). Usually behind a runner (`uv run pytest`, `bunx oxlint`), which the parser
-//! unwraps.
+//! unwraps. The Python tools (`python.rs`, `uv.rs`, `pytools.rs`) read their options
+//! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
 mod js;
+mod pyopts;
 mod python;
+mod pytools;
 mod rust;
+mod uv;
 
 use super::{Args, Cx, OpExt, list, misc, op, q};
 use crate::ir::{Category, Operation, Target, Word};
-use crate::runner::{BUN_VALUE, UV_GLOBAL_VALUE};
+use crate::runner::BUN_VALUE;
 
 use js::*;
-use python::*;
 use rust::*;
 
+pub(super) use python::python_module;
+
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
+    if python::is_tool(cx.name) {
+        return python::describe(cx);
+    }
     if !is_tool(cx.name) {
         return None;
     }
@@ -34,11 +42,9 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         );
     }
     match cx.name {
-        "pytest" | "py.test" => Some(pytest(cx)),
         "vitest" => Some(vitest(cx)),
         "jest" => Some(jest(cx)),
         "playwright" => playwright(cx),
-        "ruff" => ruff(cx),
         "oxlint" => {
             let a = cx.parse(OXLINT_VALUE);
             let fix = a.has(&["--fix", "--fix-suggestions", "--fix-dangerously"]);
@@ -55,18 +61,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "prettier" => Some(prettier(cx)),
         "biome" => biome(cx),
-        "ty" => {
-            if cx.args.first()?.text != "check" {
-                return None;
-            }
-            let a = Args::parse(cx.args.get(1..)?, TY_VALUE);
-            Some(type_check(cx, "ty", &a.operands, None))
-        }
-        "mypy" => Some(mypy(cx)),
-        "pyright" | "basedpyright" => {
-            let a = Args::parse_optional(cx.args, PYRIGHT_VALUE, &["--threads"]);
-            Some(type_check(cx, cx.name, &a.operands, None))
-        }
         "tsc" | "tsgo" | "vue-tsc" => Some(tsc(cx)),
         "cargo" => {
             let subs = ["add", "update", "install", "remove"];
@@ -87,9 +81,6 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             package_manager(cx).map(|o| dry_run(cx, global, own, subs, o))
         }
         "pnpm" | "yarn" => package_manager(cx),
-        "uv" => uv(cx).map(|o| dry_run(cx, UV_GLOBAL_VALUE, &[], &["sync", "lock", "pip"], o)),
-        "duty" => duty(cx),
-        "prek" | "pre-commit" => prek(cx),
         "next" => next(cx),
         _ => None,
     }
@@ -99,21 +90,14 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
 fn is_tool(name: &str) -> bool {
     matches!(
         name,
-        "pytest"
-            | "py.test"
-            | "vitest"
+        "vitest"
             | "jest"
             | "playwright"
-            | "ruff"
             | "oxlint"
             | "eslint"
             | "oxfmt"
             | "prettier"
             | "biome"
-            | "ty"
-            | "mypy"
-            | "pyright"
-            | "basedpyright"
             | "tsc"
             | "tsgo"
             | "vue-tsc"
@@ -122,22 +106,17 @@ fn is_tool(name: &str) -> bool {
             | "pnpm"
             | "yarn"
             | "bun"
-            | "uv"
-            | "duty"
-            | "prek"
-            | "pre-commit"
             | "next"
     )
 }
 
 /// `tool --help`, `tool sub -h`: a help request before `--` (after it, the words are
 /// the program's). For the package managers only before the script name (`bun run dev
-/// --help` passes it to the script), for duty before the first task.
+/// --help` passes it to the script).
 fn help(cx: &Cx) -> Option<Operation> {
     let (words, _) = after_dashdash(cx.args);
     let limit = match cx.name {
         "npm" | "pnpm" | "yarn" | "bun" => 2,
-        "duty" => 1,
         _ => usize::MAX,
     };
     let mut operands = 0;
@@ -158,11 +137,9 @@ fn help(cx: &Cx) -> Option<Operation> {
     if !asked {
         return None;
     }
-    // The subcommands it is about: `cargo clean`, `uv pip install`.
+    // The subcommands it is about: `cargo clean`, `npm install`.
     let depth = match cx.name {
-        "uv" => 2,
-        "ruff" | "ty" | "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "prek" | "pre-commit"
-        | "playwright" | "biome" | "next" | "vitest" => 1,
+        "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "playwright" | "biome" | "next" | "vitest" => 1,
         _ => 0,
     };
     let mut what = vec![cx.name.to_string()];
@@ -461,165 +438,3 @@ fn publish(a: &Args, dry_run: &[&str], what: &str) -> Operation {
         op(Category::Send, &format!("publish {what}"), "publish")
     }
 }
-
-fn duty(cx: &Cx) -> Option<Operation> {
-    let i = subcommand(cx.args, DUTY_VALUE);
-    // Global options stand before the first task; after it they are the task's.
-    let global = cx
-        .args
-        .get(..i.unwrap_or(cx.args.len()))
-        .unwrap_or_default();
-    if global.iter().any(|w| w.text == "-l" || w.text == "--list") {
-        return Some(
-            op(Category::Print, "list the duty tasks", "list tasks").outputs(vec![Target::Stdout]),
-        );
-    }
-    let i = i?;
-    let task = cx.args.get(i)?;
-    let args = cx.args.get(i + 1..).unwrap_or_default();
-    Some(op(
-        Category::RunCode,
-        &format!("run the duty task {}{}", q(&task.text), with_args(args)),
-        &format!("run {}", q(&task.text)),
-    ))
-}
-
-fn prek(cx: &Cx) -> Option<Operation> {
-    // Options before the subcommand (prek: `-c`, `--cd`, `--color`); without a known
-    // subcommand prek runs the hooks named (`prek ruff`), pre-commit runs them all.
-    let i = subcommand(cx.args, PREK_VALUE);
-    let sub = i
-        .and_then(|i| cx.args.get(i))
-        .map(|w| w.text.as_str())
-        .filter(|s| PREK_COMMANDS.contains(s));
-    let (sub, rest) = match (sub, i) {
-        (Some(s), Some(i)) => (s, cx.args.get(i + 1..).unwrap_or_default()),
-        _ => ("run", cx.args),
-    };
-    Some(match sub {
-        "run" => {
-            let mut hooks = Vec::new();
-            let mut files = Vec::new();
-            let mut in_files = false;
-            let mut i = 0;
-            while let Some(w) = rest.get(i) {
-                let t = w.text.as_str();
-                i += 1;
-                if t == "--files" {
-                    in_files = true;
-                } else if PREK_VALUE.contains(&t) {
-                    in_files = false;
-                    i += 1;
-                } else if t.starts_with('-') {
-                    in_files = false;
-                } else if in_files {
-                    files.push(w);
-                } else {
-                    hooks.push(w);
-                }
-            }
-            let mut phrase = match hooks.as_slice() {
-                [] => "run the pre-commit hooks".to_string(),
-                [one] => format!("run the pre-commit hook {}", q(&one.text)),
-                many => format!("run the pre-commit hooks {}", list(quoted(many))),
-            };
-            if rest
-                .iter()
-                .any(|w| w.text == "-a" || w.text == "--all-files")
-            {
-                phrase.push_str(" on all files");
-            } else if !files.is_empty() {
-                phrase.push_str(&format!(
-                    " on {}",
-                    list(files.iter().map(|w| cx.show(w)).collect())
-                ));
-            }
-            op(Category::RunCode, &phrase, "run hooks")
-        }
-        "install" => op(Category::Other, "install the git hooks", "install hooks"),
-        "uninstall" => op(Category::Other, "remove the git hooks", "remove hooks"),
-        "autoupdate" | "auto-update" | "update" => {
-            op(Category::Edit, "update the hook versions", "update hooks")
-        }
-        "list" => op(Category::Print, "list the hooks", "list hooks").outputs(vec![Target::Stdout]),
-        _ => return None,
-    })
-}
-
-/// duty's global options with a value (`duty --help`).
-const DUTY_VALUE: &[&str] = &[
-    "-d",
-    "--duties-file",
-    "-c",
-    "--capture",
-    "-f",
-    "--fmt",
-    "--format",
-];
-
-/// `prek --help`, `prek run --help`, `pre-commit run --help` (`--files` takes several).
-const PREK_VALUE: &[&str] = &[
-    "--skip",
-    "--stage",
-    "--group",
-    "--require-group",
-    "--no-group",
-    "--files0-from",
-    "--glob",
-    "-d",
-    "--directory",
-    "-s",
-    "--from-ref",
-    "--source",
-    "-o",
-    "--to-ref",
-    "--origin",
-    "--hide-status",
-    "-c",
-    "--config",
-    "-C",
-    "--cd",
-    "--color",
-    "--log-file",
-    "--hook-stage",
-    "--remote-branch",
-    "--local-branch",
-    "--pre-rebase-upstream",
-    "--pre-rebase-branch",
-    "--commit-msg-filename",
-    "--prepare-commit-message-source",
-    "--commit-object-name",
-    "--remote-name",
-    "--remote-url",
-    "--checkout-type",
-    "--is-squash-merge",
-    "--rewrite-command",
-];
-
-/// The subcommands of prek and pre-commit.
-const PREK_COMMANDS: &[&str] = &[
-    "run",
-    "install",
-    "uninstall",
-    "autoupdate",
-    "auto-update",
-    "update",
-    "list",
-    "init",
-    "prepare-hooks",
-    "install-hooks",
-    "exec",
-    "validate-config",
-    "validate-manifest",
-    "cache",
-    "clean",
-    "gc",
-    "try-repo",
-    "util",
-    "self",
-    "migrate-config",
-    "sample-config",
-    "hook-impl",
-    "init-templatedir",
-    "help",
-];

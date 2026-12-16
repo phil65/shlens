@@ -185,7 +185,11 @@ fn runners_run_the_command_as_if_it_stood_alone() {
     assert_eq!(phrase("yarn dlx mytool"), "run `mytool`, via yarn");
     assert_eq!(phrase("pipx run mytool"), "run `mytool`, via pipx");
     assert_eq!(phrase("poetry run mytool"), "run `mytool`, via poetry");
-    assert_eq!(phrase("hatch run mytool"), "run `mytool`, via hatch");
+    // `hatch run NAME` may run a script of the project's hatch configuration: no runner.
+    assert_eq!(
+        phrase("hatch run mytool"),
+        "run `mytool` in a hatch environment"
+    );
     assert_eq!(phrase("mise exec -- mytool"), "run `mytool`, via mise");
     assert_eq!(phrase("bundle exec rake"), "run `rake`, via bundler");
     assert_eq!(argv("uv run mytool -x a"), ["mytool", "-x", "a"]);
@@ -311,8 +315,6 @@ fn options_of_other_runners_are_skipped() {
         ),
         ("poetry run -- mytool a", "via poetry"),
         ("poetry -P sub run mytool a", "via poetry"),
-        ("hatch -e test run mytool a", "via hatch"),
-        ("hatch run +py=3.14 mytool a", "via hatch"),
         ("mise x -- mytool a", "via mise"),
         ("bundle exec --gemfile Gemfile mytool a", "via bundler"),
     ] {
@@ -607,13 +609,6 @@ fn attached_options_of_mise() {
             .wrappers
             .is_empty()
     );
-}
-
-#[test]
-fn hatch_run_selectors_are_words_with_a_sign() {
-    // `hatch run` has no options of its own: every leading `+x` / `-x` selects matrix
-    // variables (hatch's `run` command), so `-i` is a selector and `py=3.14` the command.
-    assert_eq!(argv("hatch run -i py=3.14 pytest"), ["py=3.14", "pytest"]);
 }
 
 /// `xargs kill`: the processes come from the input.
@@ -1235,13 +1230,8 @@ fn runner_options_that_move_the_command_leave_it_unknown() {
         let step = &shlens::parse(cmd).steps()[0];
         assert!(step.wrappers.is_empty(), "{cmd}: {:?}", step.wrappers);
     }
-    // Those that only pick the environment keep the directory (tried with uv 0.13 and
-    // hatch 1.18).
-    for cmd in [
-        "uv run --package b rm x",
-        "uv run --project sub rm x",
-        "hatch -e other run rm x",
-    ] {
+    // Those that only pick the environment keep the directory (tried with uv 0.13).
+    for cmd in ["uv run --package b rm x", "uv run --project sub rm x"] {
         assert_eq!(files(cmd).deleted, ["/work/x"], "{cmd}");
     }
 }
