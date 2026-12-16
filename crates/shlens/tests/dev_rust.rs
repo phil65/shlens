@@ -1112,3 +1112,68 @@ fn cmake_and_ninja() {
     unknown("cmake --build build --frob");
     unknown("ninja --frob");
 }
+
+#[test]
+fn mise_commands() {
+    says(
+        "mise run test",
+        "run the mise task `test`",
+        Category::RunCode,
+    );
+    says(
+        "mise r build --release",
+        "run the mise task `build` with `--release`",
+        Category::RunCode,
+    );
+    says("mise run", "run the default mise task", Category::RunCode);
+    says(
+        "mise run -C web lint",
+        "run the mise task `lint`, in web",
+        Category::RunCode,
+    );
+    says(
+        "mise run -n deploy",
+        "show what the mise task `deploy` would run",
+        Category::RunCode,
+    );
+    says(
+        "mise install",
+        "install the tools of the mise config",
+        Category::Fetch,
+    );
+    says("mise install node@24", "install `node@24`", Category::Fetch);
+    says(
+        "mise use node@24",
+        "use `node@24` in the mise config",
+        Category::Edit,
+    );
+    says(
+        "mise use -g python@3.14",
+        "use `python@3.14` in the global mise config",
+        Category::Edit,
+    );
+    says(
+        "mise use --dry-run node@24",
+        "check what using `node@24` in the mise config would do",
+        Category::Other,
+    );
+    says("mise ls", "list the installed tools", Category::Print);
+    says("mise tasks", "list the mise tasks", Category::Print);
+    says(
+        "mise trust",
+        "trust the mise config in the current folder",
+        Category::Edit,
+    );
+    says("mise up", "upgrade the installed tools", Category::Fetch);
+    says(
+        "mise prune",
+        "delete the tool versions no config uses",
+        Category::Delete,
+    );
+    // `--on HOST` runs the tasks over SSH, `--at-setup` a shell command.
+    unknown("mise run --on devbox test");
+    unknown("mise run --at-setup 'make deps' --at main test");
+    unknown("mise run --frob test");
+    unknown("mise up --pr");
+    unknown("mise build");
+}

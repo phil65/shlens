@@ -1,5 +1,6 @@
 //! Task runners and build tools used across the stack: GNU make (4.4.1), Task (go-task
-//! 3.55), `cmake --build` (CMake 4.2.3) and ninja (1.12, from its documentation). They
+//! 3.55), mise (its tasks and tools; from its documentation), `cmake --build` (CMake
+//! 4.2.3) and ninja (1.12, from its documentation). They
 //! run the recipes of a makefile / Taskfile, which shlens can't see: a target or a task
 //! is described by its name. Reading the file already runs code (`$(shell …)`, Task's
 //! `sh:` variables), so dry runs and status checks are `run_code` too.
@@ -14,6 +15,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
     Some(match cx.name {
         "make" | "gmake" => make(cx),
         "task" | "go-task" => task(cx),
+        "mise" => mise(cx),
         "cmake" => cmake(cx),
         "ninja" => ninja(cx),
         _ => return None,
@@ -493,4 +495,197 @@ fn ninja(cx: &Cx) -> Option<Operation> {
         })
         .collect();
     Some(o.inputs(inputs))
+}
+
+/// mise's global options (<https://mise.jdx.dev/cli/>, read from the documentation only:
+/// mise is not installed here). They are global: also after the subcommand.
+macro_rules! mise_global {
+    () => {
+        "-C|--cd= -E|--env= -j|--jobs= -q|--quiet -v|--verbose -y|--yes --raw --locked \
+        --silent --no-config --no-env --no-hooks -h|--help"
+    };
+}
+
+const MISE_GLOBAL: &str = mise_global!();
+
+/// `mise run`: its options before the task name (everything after it is the task's).
+/// Left out: `--at` / `--at-setup` (another checkout, a shell command), `--on` (runs
+/// over SSH), the sandbox options and the `--affected*` / `--matrix*` / `--task-cache*`
+/// selections.
+const MISE_RUN: &str = concat!(
+    mise_global!(),
+    " --all --global --no-global -c|--continue-on-error -f|--force -n|--dry-run \
+    -o|--output= -r|--raw --report-file= -s|--shell= -S|--silent -t|--tool= --no-cache \
+    --no-deps --no-timings --skip-deps --skip-tools --tag= --timeout= --retry="
+);
+const MISE_INSTALL: &str = concat!(
+    mise_global!(),
+    " -f|--force -n|--dry-run --include-task-tools --include-lazy --system"
+);
+const MISE_USE: &str = concat!(
+    mise_global!(),
+    " -e|--env= -f|--force -g|--global -n|--dry-run -p|--path= --fuzzy --pin --remove="
+);
+const MISE_LS: &str = concat!(
+    mise_global!(),
+    " -b|--backend= -c|--current -g|--global -i|--installed -J|--json -l|--local \
+    -m|--missing --no-header --outdated --prefix="
+);
+const MISE_TASKS: &str = concat!(
+    mise_global!(),
+    " -g|--global -J|--json -l|--local --no-global -x|--extended -a|--all --hidden \
+    --name-only --no-header"
+);
+const MISE_TRUST: &str = concat!(mise_global!(), " -a|--all --ignore --show --untrust");
+/// `mise upgrade`; left out: the `--pr*` options (open a pull request).
+const MISE_UPGRADE: &str = concat!(
+    mise_global!(),
+    " -b|--bump -i|--interactive -n|--dry-run -x|--exclude= --inactive"
+);
+const MISE_PRUNE: &str = concat!(mise_global!(), " -n|--dry-run --configs --tools");
+
+fn mise(cx: &Cx) -> Option<Operation> {
+    let i = crate::ops::modern::first_operand(cx.args, MISE_GLOBAL)?;
+    let global = clap(cx.args.get(..i)?, MISE_GLOBAL)?;
+    if global.has(&["--help"]) {
+        return Some(help_op("mise"));
+    }
+    if let [w] = cx.args
+        && matches!(w.text.as_str(), "--version" | "-V" | "version")
+    {
+        return Some(version_op("mise"));
+    }
+    let sub = cx.args.get(i)?;
+    if sub.dynamic || may_split(sub) {
+        return None;
+    }
+    let words = cx.args.get(i + 1..).unwrap_or_default();
+    let (name, table) = match sub.text.as_str() {
+        "run" | "r" => ("run", MISE_RUN),
+        "install" | "i" => ("install", MISE_INSTALL),
+        "use" | "u" => ("use", MISE_USE),
+        "ls" | "list" => ("ls", MISE_LS),
+        "tasks" | "t" | "task" => ("tasks", MISE_TASKS),
+        "trust" => ("trust", MISE_TRUST),
+        "upgrade" | "up" => ("upgrade", MISE_UPGRADE),
+        "prune" => ("prune", MISE_PRUNE),
+        _ => return None,
+    };
+    let a = if name == "run" {
+        crate::ops::modern::clap_with(words, table, true)?
+    } else {
+        clap(words, table)?
+    };
+    if a.has(&["--help"]) {
+        return Some(help_op(&format!("mise {name}")));
+    }
+    let ops = &a.operands;
+    if ops.iter().any(|w| may_split(w)) {
+        return None;
+    }
+    let dir = a.value("--cd").or(global.value("--cd"));
+    let dry = a.has(&["--dry-run"]);
+    let printed = |phrase: &str| op(Category::Print, phrase, "print").outputs(vec![Target::Stdout]);
+    let mut o = match name {
+        "run" => {
+            let what = match ops.first() {
+                None => "the default mise task".to_string(),
+                Some(t) => format!("the mise task {}", q(&t.text)),
+            };
+            let args: Vec<Word> = ops.iter().skip(1).map(|w| (*w).clone()).collect();
+            if args.iter().any(|w| w.text == ":::") {
+                return None;
+            }
+            let outputs: Vec<Target> = a
+                .values("--report-file")
+                .iter()
+                .map(|f| cx.target(f))
+                .collect();
+            if dry {
+                op(
+                    Category::RunCode,
+                    &format!("show what {what} would run"),
+                    "dry run",
+                )
+            } else {
+                op(
+                    Category::RunCode,
+                    &format!("run {what}{}", with_args(&args)),
+                    "run task",
+                )
+                .outputs(outputs)
+            }
+        }
+        "install" => {
+            let what = match ops.as_slice() {
+                [] => "the tools of the mise config".to_string(),
+                many => list(quoted(many)),
+            };
+            let o = op(Category::Fetch, &format!("install {what}"), "install");
+            if dry { super::rust::dry(o) } else { o }
+        }
+        "use" => {
+            if ops.is_empty() {
+                return None;
+            }
+            let config = match a.value("--path") {
+                Some(p) => cx.show(p),
+                None if a.has(&["--global"]) => "the global mise config".to_string(),
+                None => "the mise config".to_string(),
+            };
+            let o = op(
+                Category::Edit,
+                &format!("use {} in {config}", list(quoted(ops))),
+                "use tool",
+            )
+            .outputs(a.values("--path").iter().map(|p| cx.target(p)).collect());
+            if dry { super::rust::dry(o) } else { o }
+        }
+        "ls" => printed("list the installed tools"),
+        "tasks" if ops.is_empty() => printed("list the mise tasks"),
+        "trust" if ops.len() <= 1 => {
+            let what = match ops.first() {
+                Some(f) => format!("the mise config {}", cx.show(f)),
+                None => format!("the mise config in {}", cx.here()),
+            };
+            if a.has(&["--show"]) {
+                printed("show which mise configs are trusted")
+            } else if a.has(&["--untrust"]) {
+                op(Category::Edit, &format!("stop trusting {what}"), "untrust")
+            } else if a.has(&["--ignore"]) {
+                op(Category::Edit, &format!("ignore {what}"), "ignore config")
+            } else {
+                op(Category::Edit, &format!("trust {what}"), "trust")
+            }
+        }
+        "upgrade" => {
+            let what = match ops.as_slice() {
+                [] => "the installed tools".to_string(),
+                many => list(quoted(many)),
+            };
+            let o = if a.has(&["--bump"]) {
+                op(
+                    Category::Edit,
+                    &format!("upgrade {what} and bump their versions in the mise config"),
+                    "upgrade",
+                )
+            } else {
+                op(Category::Fetch, &format!("upgrade {what}"), "upgrade")
+            };
+            if dry { super::rust::dry(o) } else { o }
+        }
+        "prune" => {
+            let o = op(
+                Category::Delete,
+                "delete the tool versions no config uses",
+                "prune",
+            );
+            if dry { super::rust::dry(o) } else { o }
+        }
+        _ => return None,
+    };
+    if let Some(d) = dir {
+        o.phrase = format!("{}, in {}", o.phrase, cx.show(d));
+    }
+    Some(o)
 }
