@@ -30,7 +30,7 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
   - `ops/` — the operation registry: `text.rs` (read, sed/awk, sort & co,
     jq/yq/sqlite3), `search.rs` (grep, rg), `xan.rs` (xan), `files.rs` (find, ls, cp/mv/rm, tar, …), `misc.rs` (curl, python,
     sh, cd/export, test, …), `remote.rs` (ssh, scp; `ssh_args` is shared with
-    `parse.rs` and `annotate.rs`), `rsync.rs`. `Args::parse` is the shared GNU-style option parser.
+    `parse.rs` and `annotate.rs`), `rsync.rs`, `dev/` (test runners, linters, type checkers, build tools and package managers, one file per language: `python.rs`, `js.rs`, `rust.rs`; what they share and the dispatch in `mod.rs`). `Args::parse` is the shared GNU-style option parser.
   - `views.rs` — steps, graph, files, summary; `render.rs` — the text tree; `mermaid.rs` —
     the Mermaid flowchart (`tests/mermaid.rs` parses and lays out every snapshot with the
     `merman` dev-dependency).
