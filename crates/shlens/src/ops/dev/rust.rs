@@ -79,12 +79,12 @@ fn cargo(cx: &Cx) -> Option<Operation> {
 
 /// A subcommand's words read with its `table`; `None` also for `--config` (it can set
 /// runners, compiler wrappers and aliases).
-fn parse<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
+pub(super) fn parse<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
     clap(words, table).filter(|a| !a.has(&["--config"]))
 }
 
 /// [`parse`] for a subcommand whose first operand ends the options (`cargo run`).
-fn parse_trailing<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
+pub(super) fn parse_trailing<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
     clap_with(words, table, true).filter(|a| !a.has(&["--config"]))
 }
 
@@ -121,30 +121,30 @@ fn command(cx: &Cx, sub: &str) -> Option<Operation> {
 }
 
 /// `cargo SUB --help`, `-h`: the first help flag among the options.
-fn asks_help(a: &Parsed) -> bool {
+pub(super) fn asks_help(a: &Parsed) -> bool {
     a.has(&["--help"])
 }
 
-fn printed(phrase: String) -> Operation {
+pub(super) fn printed(phrase: String) -> Operation {
     op(Category::Print, &phrase, "print").outputs(vec![Target::Stdout])
 }
 
 /// The words before the first `--` and after it; `None` when something follows `--` for
 /// a subcommand that takes nothing there.
-fn split_dashdash(words: &[Word], takes_rest: bool) -> Option<(&[Word], &[Word])> {
+pub(super) fn split_dashdash(words: &[Word], takes_rest: bool) -> Option<(&[Word], &[Word])> {
     let (own, rest) = after_dashdash(words);
     (takes_rest || rest.is_empty()).then_some((own, rest))
 }
 
 /// What the options select: crates (`-p`), the workspace, the project of a manifest.
-struct Scope<'a> {
-    crates: Vec<&'a Word>,
-    workspace: bool,
-    manifest: Option<&'a Word>,
+pub(super) struct Scope<'a> {
+    pub crates: Vec<&'a Word>,
+    pub workspace: bool,
+    pub manifest: Option<&'a Word>,
 }
 
 impl<'a> Scope<'a> {
-    fn of(a: &'a Parsed) -> Self {
+    pub(super) fn of(a: &'a Parsed) -> Self {
         Scope {
             crates: a.values("--package"),
             workspace: a.has(&["--workspace", "--all"]),
@@ -153,7 +153,7 @@ impl<'a> Scope<'a> {
     }
 
     /// "the crate `core`", "the workspace", "the project at sub/Cargo.toml".
-    fn what(&self, cx: &Cx) -> String {
+    pub(super) fn what(&self, cx: &Cx) -> String {
         match self.crates.as_slice() {
             [] if self.workspace => "the workspace".to_string(),
             [] => match self.manifest {
@@ -166,7 +166,7 @@ impl<'a> Scope<'a> {
     }
 
     /// " of `core`", " of the workspace", "".
-    fn of_what(&self, cx: &Cx) -> String {
+    pub(super) fn of_what(&self, cx: &Cx) -> String {
         match self.crates.as_slice() {
             [] if self.workspace => " of the workspace".to_string(),
             [] => match self.manifest {
@@ -177,13 +177,13 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn inputs(&self, cx: &Cx) -> Vec<Target> {
+    pub(super) fn inputs(&self, cx: &Cx) -> Vec<Target> {
         self.manifest.iter().map(|m| cx.target(m)).collect()
     }
 }
 
 /// " in release mode", " with the profile `dist`", " for `wasm32-unknown-unknown`".
-fn mode(a: &Parsed) -> String {
+pub(super) fn mode(a: &Parsed) -> String {
     let mut s = String::new();
     if let Some(p) = a.value("--profile") {
         s.push_str(&format!(" with the profile {}", q(&p.text)));
@@ -197,7 +197,7 @@ fn mode(a: &Parsed) -> String {
 }
 
 /// The folders a build writes besides the project's own target folder.
-fn build_outputs(cx: &Cx, a: &Parsed) -> Vec<Target> {
+pub(super) fn build_outputs(cx: &Cx, a: &Parsed) -> Vec<Target> {
     a.values("--target-dir")
         .into_iter()
         .chain(a.values("--artifact-dir"))
@@ -207,7 +207,7 @@ fn build_outputs(cx: &Cx, a: &Parsed) -> Vec<Target> {
 
 /// Operands (crate names, specs) the shell may make several words of, or whose text
 /// is known only at runtime where it decides what happens.
-fn uncertain(words: &[&Word]) -> bool {
+pub(super) fn uncertain(words: &[&Word]) -> bool {
     words.iter().any(|w| may_split(w))
 }
 
@@ -312,7 +312,7 @@ const LIBTEST: &str = "--include-ignored --ignored --force-run-in-process \
     --format= --show-output -Z= --report-time --ensure-time --shuffle --shuffle-seed=";
 
 /// `cargo test|bench [TESTNAME] [-- ARGS]`.
-fn test(cx: &Cx, sub: &str) -> Option<Operation> {
+pub(super) fn test(cx: &Cx, sub: &str) -> Option<Operation> {
     let table = if sub == "bench" {
         CARGO_BENCH
     } else {
@@ -408,7 +408,7 @@ fn test(cx: &Cx, sub: &str) -> Option<Operation> {
 
 /// `cargo run [OPTIONS] [ARGS]…`: the first operand ends cargo's options; it and every
 /// word after it (a later `--` too) are the program's.
-fn run(cx: &Cx) -> Option<Operation> {
+pub(super) fn run(cx: &Cx) -> Option<Operation> {
     let a = parse_trailing(cx.args, CARGO_RUN)?;
     if asks_help(&a) {
         return Some(help_op("cargo run"));

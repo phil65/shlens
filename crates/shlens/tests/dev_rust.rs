@@ -859,3 +859,148 @@ fn rustc_compiles() {
     unknown("rustc --frob main.rs");
     unknown("rustc a.rs b.rs");
 }
+
+// ------------------------------------------------------------------ cargo plugins
+
+#[test]
+fn cargo_plugins_installed_here() {
+    says(
+        "cargo binstall -y ripgrep",
+        "install `ripgrep` from a prebuilt binary",
+        Category::Fetch,
+    );
+    says(
+        "cargo binstall --dry-run --version 14.1.0 ripgrep",
+        "check what installing `ripgrep` version `14.1.0` from a prebuilt binary would do",
+        Category::Other,
+    );
+    assert_eq!(
+        files("cargo binstall --root tools ripgrep").written,
+        ["/w/tools"]
+    );
+    says(
+        "cargo outdated -R",
+        "check the dependencies for newer versions",
+        Category::Fetch,
+    );
+    says(
+        "cargo outdated --workspace --exit-code 1",
+        "check the dependencies of the workspace for newer versions",
+        Category::Fetch,
+    );
+    says(
+        "cargo upgrade",
+        "upgrade the dependency requirements in Cargo.toml",
+        Category::Edit,
+    );
+    says(
+        "cargo upgrade -p serde --incompatible",
+        "upgrade `serde` in Cargo.toml, to incompatible versions too",
+        Category::Edit,
+    );
+    says(
+        "cargo upgrade --dry-run",
+        "check what upgrading the dependency requirements in Cargo.toml would do",
+        Category::Other,
+    );
+    says(
+        "cargo set-version 1.2.0",
+        "set the version of the project to `1.2.0`",
+        Category::Edit,
+    );
+    says(
+        "cargo set-version --bump minor -p parser",
+        "bump the version of the crate `parser` (minor)",
+        Category::Edit,
+    );
+    says(
+        "cargo install-update -a",
+        "update the installed cargo binaries",
+        Category::Fetch,
+    );
+    says(
+        "cargo install-update ripgrep fd-find",
+        "update the installed cargo binaries `ripgrep` and `fd-find`",
+        Category::Fetch,
+    );
+    says(
+        "cargo install-update -l",
+        "list the installed cargo binaries and their updates",
+        Category::Fetch,
+    );
+    says(
+        "cargo about generate about.hbs -o licenses.html",
+        "write the licenses of the dependencies to licenses.html",
+        Category::Write,
+    );
+    assert_eq!(
+        files("cargo about generate about.hbs -o licenses.html").read,
+        ["/w/about.hbs"]
+    );
+    says(
+        "cargo miri test -p parser",
+        "run the tests of `parser` in the Miri interpreter",
+        Category::RunCode,
+    );
+    says(
+        "cargo miri run --bin demo",
+        "build and run `demo` in the Miri interpreter",
+        Category::RunCode,
+    );
+    says(
+        "cargo miri setup",
+        "prepare the Miri sysroot",
+        Category::Fetch,
+    );
+    says(
+        "cargo binstall --help",
+        "show the help of `cargo binstall`",
+        Category::Print,
+    );
+    unknown("cargo binstall --frob ripgrep");
+    unknown("cargo outdated --frob");
+    unknown("cargo upgrade --frob");
+    unknown("cargo miri frob");
+    // A plugin without a table.
+    unknown("cargo frob-plugin run");
+}
+
+#[test]
+fn cargo_llvm_cov() {
+    says(
+        "cargo llvm-cov",
+        "run the tests and measure their code coverage",
+        Category::RunCode,
+    );
+    says(
+        "cargo llvm-cov --workspace --lcov --output-path lcov.info",
+        "run the tests of the workspace and measure their code coverage, writing the report to lcov.info",
+        Category::RunCode,
+    );
+    assert_eq!(
+        files("cargo llvm-cov --lcov --output-path lcov.info").written,
+        ["/w/lcov.info"]
+    );
+    says(
+        "cargo llvm-cov --html --open",
+        "run the tests and measure their code coverage, then open the report",
+        Category::RunCode,
+    );
+    says(
+        "cargo llvm-cov report --html --output-dir cov",
+        "write the code coverage report to cov",
+        Category::Write,
+    );
+    says(
+        "cargo llvm-cov clean --workspace",
+        "delete the code coverage data",
+        Category::Delete,
+    );
+    says(
+        "cargo llvm-cov run --bin demo",
+        "build and run `demo` and measure its code coverage",
+        Category::RunCode,
+    );
+    unknown("cargo llvm-cov --frob");
+    unknown("cargo llvm-cov --target-dir x");
+}
