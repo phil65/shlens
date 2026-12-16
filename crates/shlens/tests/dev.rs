@@ -873,7 +873,7 @@ fn option_tables_follow_the_help() {
     );
     assert_eq!(
         phrase("playwright test -u --workers 2 e2e"),
-        "run the Playwright tests in e2e"
+        "run the Playwright tests in e2e, updating the snapshots"
     );
     assert_eq!(
         phrase("jest --coverageDirectory cov src"),

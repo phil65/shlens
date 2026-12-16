@@ -6,6 +6,7 @@
 //! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
 mod js;
+mod jsargs;
 mod pyapps;
 mod pycheck;
 mod pyenv;
@@ -46,26 +47,15 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         );
     }
     match cx.name {
-        "vitest" => Some(vitest(cx)),
-        "jest" => Some(jest(cx)),
+        "vitest" => vitest(cx),
+        "jest" => jest(cx),
         "playwright" => playwright(cx),
-        "oxlint" => {
-            let a = cx.parse(OXLINT_VALUE);
-            let fix = a.has(&["--fix", "--fix-suggestions", "--fix-dangerously"]);
-            Some(lint(cx, "oxlint", &a.operands, fix))
-        }
-        "eslint" => {
-            let a = cx.parse(ESLINT_VALUE);
-            Some(lint(cx, "eslint", &a.operands, a.has(&["--fix"])))
-        }
-        "oxfmt" => {
-            let a = cx.parse(OXFMT_VALUE);
-            let check = a.has(&["--check", "--list-different"]);
-            Some(format(cx, "oxfmt", &a.operands, check))
-        }
-        "prettier" => Some(prettier(cx)),
+        "oxlint" => oxlint(cx),
+        "eslint" => eslint(cx),
+        "oxfmt" => oxfmt(cx),
+        "prettier" => prettier(cx),
         "biome" => biome(cx),
-        "tsc" | "tsgo" | "vue-tsc" => Some(tsc(cx)),
+        "tsc" | "tsgo" | "vue-tsc" => tsc(cx),
         "cargo" => {
             let subs = ["add", "update", "install", "remove"];
             cargo(cx).map(|o| dry_run(cx, CARGO_GLOBAL_VALUE, CARGO_VALUE, &subs, o))

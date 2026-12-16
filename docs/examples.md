@@ -557,7 +557,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `npm run lint -- --fix` | run the package script `lint` with `--fix` | run_code |
 | `npm publish --access public` | publish the package | send |
 | `pnpm add zod` | install `zod` | fetch |
-| `npx vitest run --coverage` | run the tests, via npx | run_code |
+| `npx vitest run --coverage` | run the tests, with coverage, via npx | run_code |
 | `tsc -p tsconfig.build.json` | compile the project tsconfig.build.json with tsc | other |
 | `oxlint --fix src` | lint and fix src with oxlint | edit |
 | `prettier --write 'src/**/*.ts'` | format src/**/*.ts with prettier | edit |
