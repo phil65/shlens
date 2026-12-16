@@ -383,6 +383,15 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether the word holds the placeholder of `xargs -I` / `find -exec`: it stands
+    /// for another file on every run.
+    fn holds_placeholder(&self, w: &Word) -> bool {
+        self.io
+            .placeholder
+            .as_ref()
+            .is_some_and(|(token, _)| w.text.contains(token.as_str()))
+    }
+
     /// A word as shown in a phrase (the placeholder becomes "each input").
     fn show(&self, w: &Word) -> String {
         if let Some((token, label)) = &self.io.placeholder

@@ -773,3 +773,28 @@ fn compressor_files() {
     assert_eq!(deleted("zstd --rm notes.txt"), ["notes.txt"]);
     assert_eq!(written("unzstd notes.txt.zst"), ["notes.txt"]);
 }
+
+/// A compressor run once per found file: the name it writes is one per file, not a name
+/// to spell out.
+#[test]
+fn compressors_per_found_file() {
+    let phrases = |cmd: &str| -> Vec<String> {
+        shlens::parse(cmd)
+            .steps()
+            .into_iter()
+            .map(|s| s.phrase)
+            .collect()
+    };
+    assert_eq!(
+        phrases(r"find . -name '*.log' -exec gzip {} \;")[1],
+        "compress each found file (replacing it)"
+    );
+    assert_eq!(
+        phrases("fd -e log -x gzip -k {}")[1],
+        "compress each found file (keeping the original)"
+    );
+    assert_eq!(
+        phrases("ls | xargs -I{} gunzip logs/{}")[1],
+        "decompress logs/<each input> (replacing it)"
+    );
+}

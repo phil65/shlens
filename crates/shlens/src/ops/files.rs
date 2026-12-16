@@ -1586,7 +1586,7 @@ fn compress(cx: &Cx) -> Option<Operation> {
         .operands
         .iter()
         .map(|w| {
-            if uncertain || w.glob || (w.text == "-" && !w.dynamic) {
+            if uncertain || w.glob || (w.text == "-" && !w.dynamic) || cx.holds_placeholder(w) {
                 return None;
             }
             let name = compressed_name(tool, decompress, &w.text, suffix.map(|s| s.text.as_str()))?;
