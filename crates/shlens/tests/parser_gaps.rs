@@ -147,10 +147,71 @@ fn an_assignment_with_a_redirect_in_nested_code_is_complete() {
         let flow = shlens::parse(cmd);
         let steps = flow.steps();
         assert!(
-            steps.iter().any(|s| s.phrase.starts_with("set P, save to f")),
+            steps
+                .iter()
+                .any(|s| s.phrase.starts_with("set P, save to f")),
             "{cmd}: {:?}",
             steps.iter().map(|s| &s.phrase).collect::<Vec<_>>()
         );
     }
     assert_eq!(files("sh -c 'P=new > f'").written, ["f"]);
+}
+
+// ------------------------------------------------ `0<` in nested code
+
+fn phrases(cmd: &str) -> Vec<String> {
+    shlens::parse(cmd)
+        .steps()
+        .iter()
+        .map(|s| s.phrase.clone())
+        .collect()
+}
+
+#[test]
+fn a_descriptor_before_a_redirect_in_nested_code() {
+    // Each nested code reads as the same code at the top level.
+    for (nested, plain) in [
+        (r#"sh -c "cat 0< \"notes.txt\"""#, "cat 0< notes.txt"),
+        (r#"sh -c "cat 0<<<\"x\"""#, "cat 0<<<x"),
+        (r#"sh -c "cat 0<&3 \"-\"""#, "cat 0<&3 -"),
+        (
+            r#"sh -c "wc -l 0< \"notes.txt\" | sort""#,
+            "wc -l 0< notes.txt | sort",
+        ),
+        (
+            r#"sh -c "a && cat 0< \"notes.txt\"""#,
+            "a && cat 0< notes.txt",
+        ),
+        ("sh -c \"cat 0<<\\\"E\\\"\nx\nE\"", "cat 0<<\"E\"\nx\nE"),
+    ] {
+        let inner = phrases(nested);
+        assert_eq!(inner[1..], phrases(plain), "{nested}");
+    }
+    assert_eq!(files(r#"sh -c "cat 0< \"notes.txt\"""#).read, ["notes.txt"]);
+}
+
+#[test]
+fn a_descriptor_before_a_redirect_in_the_words_ssh_joins() {
+    // The remote shell reads `cat 0< notes.txt`: notes.txt there is the input.
+    assert_eq!(
+        phrases(r"ssh web1 cat 0\< notes.txt"),
+        ["run on `web1`:", "show notes.txt, on `web1`"]
+    );
+}
+
+#[test]
+fn digits_apart_from_a_redirect_stay_arguments_in_nested_code() {
+    for (nested, plain) in [
+        (r#"sh -c "echo 0 < \"notes.txt\"""#, "echo 0 < notes.txt"),
+        (r#"sh -c "head -n 5 \"notes.txt\"""#, "head -n 5 notes.txt"),
+        (r#"sh -c "echo a0< \"notes.txt\"""#, "echo a0< notes.txt"),
+        (
+            r#"sh -c "echo \"a\"0< \"notes.txt\"""#,
+            r#"echo "a"0< notes.txt"#,
+        ),
+        (r#"sh -c "X=0< \"notes.txt\" cat""#, "X=0< notes.txt cat"),
+    ] {
+        let inner = phrases(nested);
+        assert_eq!(inner[1..], phrases(plain), "{nested}");
+    }
 }

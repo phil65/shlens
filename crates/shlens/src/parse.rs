@@ -120,6 +120,9 @@ pub(crate) struct Lower<'a, 'c> {
     /// Commands that get the words after a redirect's target (see
     /// [`Lower::statements_around`]), by syntax node id.
     trailing: Vec<usize>,
+    /// `cat 0< f`: the words of digits that are the descriptor of the redirect after
+    /// them (see [`FdWords`]).
+    fd_words: FdWords,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -180,11 +183,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             masking: false,
             in_declaration: false,
             trailing: Vec::new(),
+            fd_words: FdWords::default(),
         }
     }
 
     /// Lowers a whole program (the root of a tree).
     pub(crate) fn program(&mut self, root: TsNode) -> Node {
+        self.fd_words = FdWords::find(root, self.src);
         self.statements(root, &[])
     }
 
@@ -1131,6 +1136,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masking: false,
             in_declaration: false,
             trailing: Vec::new(),
+            fd_words: FdWords::default(),
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
@@ -1576,6 +1582,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     argv.extend(words);
                 }
                 "comment" => continue,
+                // `cat 0< f`: the descriptor of the redirect after it.
+                _ if rest.is_empty() && self.fd_words.words.contains(&child.id()) => continue,
                 _ if child.is_named() => match self.all_args(child).filter(|_| rest.is_empty()) {
                     Some(words) => argv.extend(words),
                     None => argv.push(self.glued_word(child, rest)),
@@ -1932,7 +1940,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             masking: false,
             in_declaration: false,
             trailing: Vec::new(),
+            fd_words: FdWords::default(),
         };
+        lower.fd_words = FdWords::find(root, &prepared.text);
         let span = lower.span(*def);
         let body = lower.function_body(*def, span);
         let frame = std::mem::take(&mut lower.frame);
@@ -2228,6 +2238,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masking: false,
             in_declaration: false,
             trailing: Vec::new(),
+            fd_words: FdWords::default(),
         };
         let node = lower.program(root);
         self.vars = lower.vars;
@@ -2811,9 +2822,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         match n.kind() {
             "file_redirect" => {
-                let fd = n
-                    .child_by_field_name("descriptor")
-                    .and_then(|d| self.text(d).parse().ok());
+                let fd = self.descriptor(n);
                 let op = all_children(n)
                     .into_iter()
                     .find(|k| !k.is_named())
@@ -2901,6 +2910,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn descriptor(&self, n: TsNode) -> Option<u32> {
         n.child_by_field_name("descriptor")
             .and_then(|d| self.text(d).parse().ok())
+            .or_else(|| self.fd_words.fds.get(&n.id()).copied())
     }
 
     /// A heredoc found before parsing (see [`crate::heredoc`]); `n` is its opener.
@@ -4003,6 +4013,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             masking: false,
             in_declaration: false,
             trailing: Vec::new(),
+            fd_words: FdWords::default(),
         };
         lower.program(tree.root_node())
     }
@@ -4893,6 +4904,80 @@ fn leftmost_command_mut(n: &mut Node) -> Option<&mut Node> {
         Node::Pipeline { stages, .. } => stages.first_mut().and_then(leftmost_command_mut),
         Node::Group { body, .. } | Node::Background { body, .. } => leftmost_command_mut(body),
         _ => None,
+    }
+}
+
+/// `cat 0< f`, `0<<EOF`, `0<<<x`: tree-sitter-bash reads the `0` as an argument (`3< f`
+/// as a descriptor). For bash an argument of digits only that ends where a redirect
+/// without a descriptor starts is that redirect's descriptor. Found on the syntax tree,
+/// whose positions hold also in nested code that doesn't map onto the source
+/// ([`Lower::descriptor_words`] reads the words as written, for the rest).
+#[derive(Debug, Default)]
+struct FdWords {
+    /// The words, by syntax node id: no arguments.
+    words: std::collections::HashSet<usize>,
+    /// The descriptor of each redirect after one of them, by syntax node id.
+    fds: std::collections::HashMap<usize, u32>,
+}
+
+impl FdWords {
+    /// One walk over the tree in source order (a loop: the tree is as deep as the input
+    /// is long).
+    fn find(root: TsNode, src: &str) -> Self {
+        let mut out = Self::default();
+        let mut cursor = root.walk();
+        // The end of the node before the current one at its level.
+        let mut prev_end: Option<usize> = None;
+        // A word of digits waiting for a redirect at its end.
+        let mut pending: Option<(TsNode, u32)> = None;
+        // The kinds of the nodes above (`parent()` searches from the root).
+        let mut parents: Vec<&str> = Vec::new();
+        loop {
+            let n = cursor.node();
+            if let Some((word, fd)) = pending {
+                if n.start_byte() > word.end_byte() {
+                    pending = None;
+                } else if n.start_byte() == word.end_byte()
+                    && matches!(
+                        n.kind(),
+                        "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+                    )
+                    && n.child_by_field_name("descriptor").is_none()
+                {
+                    out.words.insert(word.id());
+                    out.fds.insert(n.id(), fd);
+                    pending = None;
+                }
+            }
+            let digits = src
+                .get(n.byte_range())
+                .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(fd) = digits.and_then(|t| t.parse().ok())
+                && matches!(n.kind(), "number" | "word")
+                && cursor.field_name() == Some("argument")
+                && parents.last() == Some(&"command")
+                // Not glued to what is before it (`"a"0< f` is the word `a0`).
+                && prev_end != Some(n.start_byte())
+            {
+                pending = Some((n, fd));
+            }
+            if cursor.goto_first_child() {
+                parents.push(n.kind());
+                prev_end = None;
+                continue;
+            }
+            loop {
+                let end = cursor.node().end_byte();
+                if cursor.goto_next_sibling() {
+                    prev_end = Some(end);
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    return out;
+                }
+                parents.pop();
+            }
+        }
     }
 }
 
