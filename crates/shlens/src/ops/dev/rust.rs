@@ -19,6 +19,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
     Some(match cx.name {
         "cargo" => cargo(cx),
         "mbx" => super::mbx::mbx(cx),
+        "rustup" => super::rustup::rustup(cx),
+        "rustc" => super::rustup::rustc(cx),
         _ => return None,
     })
 }

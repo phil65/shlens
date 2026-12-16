@@ -1,6 +1,7 @@
 //! Runners of the Rust toolchain: `mbx` (a build cache in front of cargo, 1.32.0) runs
 //! the cargo command of the same name (`mbx test` is `cargo test`), `mbx exec` and `mbx
-//! reserve` run any command.
+//! reserve` run any command; `rustup run TOOLCHAIN CMD…` (rustup 1.29.3) runs one with
+//! that toolchain.
 
 use super::Runner;
 use crate::ir::Word;
@@ -102,3 +103,41 @@ fn options(args: &[Word], start: usize, value: &[&str]) -> Option<usize> {
     None
 }
 
+/// `rustup [+TOOLCHAIN] [-v|-q] run [--install] TOOLCHAIN CMD…`.
+pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        match w.text.as_str() {
+            t if t.starts_with('+') && i == 0 => {}
+            "-v" | "--verbose" | "-q" | "--quiet" => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if args.get(i)?.text != "run" {
+        return None;
+    }
+    i += 1;
+    if args.get(i)?.text == "--install" {
+        i += 1;
+    }
+    let toolchain = args.get(i)?;
+    if toolchain.dynamic || toolchain.glob || toolchain.text.starts_with('-') {
+        return None;
+    }
+    let first = args.get(i + 1)?;
+    if first.text.starts_with('-') && first.text != "--" {
+        return None;
+    }
+    let skip = if first.text == "--" { i + 2 } else { i + 1 };
+    args.get(skip)?;
+    Some(Runner {
+        skip,
+        prefix: &[],
+        dir: None,
+        note: format!(
+            "via rustup with the toolchain {}",
+            crate::ops::q(&toolchain.text)
+        ),
+    })
+}

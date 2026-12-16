@@ -553,3 +553,172 @@ fn mbx_own_commands() {
     unknown("mbx settings set gc.max_size");
 }
 
+// ------------------------------------------------------------------ rustup, rustc
+
+#[test]
+fn rustup_commands() {
+    says(
+        "rustup update",
+        "update the Rust toolchains and rustup",
+        Category::Fetch,
+    );
+    says(
+        "rustup update stable --no-self-update",
+        "update the toolchain `stable`",
+        Category::Fetch,
+    );
+    says(
+        "rustup toolchain install nightly -c rustfmt,clippy --profile minimal",
+        "install the toolchain `nightly`",
+        Category::Fetch,
+    );
+    says(
+        "rustup toolchain uninstall 1.80.0",
+        "uninstall the toolchain `1.80.0`",
+        Category::Delete,
+    );
+    says(
+        "rustup toolchain list -v",
+        "list the installed toolchains",
+        Category::Print,
+    );
+    says(
+        "rustup target add wasm32-unknown-unknown",
+        "install the target `wasm32-unknown-unknown`",
+        Category::Fetch,
+    );
+    says(
+        "rustup target add --toolchain nightly wasm32-wasip2",
+        "install the target `wasm32-wasip2` for the toolchain `nightly`",
+        Category::Fetch,
+    );
+    says(
+        "rustup target list --installed",
+        "list the installed targets",
+        Category::Print,
+    );
+    says(
+        "rustup component add rust-src llvm-tools",
+        "install the components `rust-src` and `llvm-tools`",
+        Category::Fetch,
+    );
+    says(
+        "rustup component remove rust-docs",
+        "remove the component `rust-docs`",
+        Category::Delete,
+    );
+    says(
+        "rustup default nightly",
+        "make `nightly` the default toolchain",
+        Category::Edit,
+    );
+    says(
+        "rustup show",
+        "show the installed toolchains",
+        Category::Print,
+    );
+    says(
+        "rustup show active-toolchain",
+        "show the active toolchain",
+        Category::Print,
+    );
+    says(
+        "rustup check",
+        "check for updates of the Rust toolchains and rustup",
+        Category::Fetch,
+    );
+    says(
+        "rustup override set nightly --path web",
+        "use the toolchain `nightly` in web",
+        Category::Edit,
+    );
+    says(
+        "rustup override unset",
+        "remove the toolchain override of the current folder",
+        Category::Edit,
+    );
+    says(
+        "rustup which cargo",
+        "print the path of `cargo`",
+        Category::Print,
+    );
+    says(
+        "rustup doc --std",
+        "open the Rust documentation",
+        Category::Other,
+    );
+    says("rustup self update", "update rustup", Category::Fetch);
+    says(
+        "rustup set profile minimal",
+        "set the rustup setting `profile` to `minimal`",
+        Category::Edit,
+    );
+    says(
+        "rustup --version",
+        "print the rustup version",
+        Category::Print,
+    );
+    says(
+        "rustup target add --help",
+        "show the help of `rustup target add`",
+        Category::Print,
+    );
+    // `rustup run TOOLCHAIN CMD…` runs the command.
+    let s = step("rustup run nightly cargo build --release");
+    assert_eq!(s.argv, ["cargo", "build", "--release"]);
+    assert_eq!(
+        s.phrase,
+        "build the project in release mode, via rustup with the toolchain `nightly`"
+    );
+    unknown("rustup target add --frob x");
+    unknown("rustup frob");
+    unknown("rustup toolchain");
+}
+
+#[test]
+fn rustc_compiles() {
+    says(
+        "rustc main.rs",
+        "compile main.rs into main",
+        Category::Other,
+    );
+    assert_eq!(files("rustc main.rs").read, ["/w/main.rs"]);
+    assert_eq!(files("rustc main.rs").written, ["/w/main"]);
+    says(
+        "rustc -O --edition 2024 -o build/app src/main.rs",
+        "compile src/main.rs into build/app",
+        Category::Other,
+    );
+    assert_eq!(
+        files("rustc -o build/app src/main.rs").written,
+        ["/w/build/app"]
+    );
+    says(
+        "rustc --out-dir build src/main.rs",
+        "compile src/main.rs into build/main",
+        Category::Other,
+    );
+    says(
+        "rustc --crate-type lib lib.rs",
+        "compile lib.rs",
+        Category::Other,
+    );
+    says(
+        "rustc --explain E0308",
+        "explain the compiler error `E0308`",
+        Category::Print,
+    );
+    says(
+        "rustc --print cfg",
+        "print the compiler's `cfg`",
+        Category::Print,
+    );
+    says("rustc -vV", "print the rustc version", Category::Print);
+    says(
+        "rustc --version",
+        "print the rustc version",
+        Category::Print,
+    );
+    unknown("rustc --frob main.rs");
+    unknown("rustc a.rs b.rs");
+}

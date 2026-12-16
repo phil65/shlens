@@ -431,7 +431,7 @@ fn rust_tools() {
     );
     unknown("rustfmt --frob a.rs");
     assert_eq!(phrase("rustc --version"), "print the rustc version");
-    unknown("rustc main.rs");
+    assert_eq!(phrase("rustc main.rs"), "compile main.rs into main");
 
     let cmd = "maturin develop --release -q";
     assert_eq!(
@@ -478,8 +478,10 @@ fn help_as_an_option_value_is_no_help() {
         category("deptry --config --help src"),
         Some(Category::Other)
     );
-    unknown("rustc -o -h main.rs");
-    unknown("rustc main.rs --help");
+    // rustc's `-o` takes the next word (getopts): the output is a file named `-h`.
+    assert_eq!(phrase("rustc -o -h main.rs"), "compile main.rs into -h");
+    // rustc reads `--help` after the input too.
+    assert_eq!(phrase("rustc main.rs --help"), "show the help of `rustc`");
     // Help among the options still is help.
     assert_eq!(
         phrase("mkdocs build --help"),

@@ -252,6 +252,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             Some(finish(args, &opts, &[])?.note("pixi", opts.values(&["-s", "--spec"]), with, None))
         }
         "mbx" => rust::mbx(args),
+        "rustup" => rust::rustup(args),
         "bundle" | "bundler" => {
             let global = scan(args, 0, &NONE)?;
             if global.dashdash || word(args, global.end)? != "exec" {
@@ -369,6 +370,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "bundle"
             | "bundler"
             | "mbx"
+            | "rustup"
     )
 }
 

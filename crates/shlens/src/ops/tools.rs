@@ -2,6 +2,8 @@
 //! mkdocs-mknodes, zensical), tombi (TOML), deptry and knip (unused dependencies and
 //! code), esbuild, dpkg-deb, tsx, poppler (pdfinfo, pdftotext, pdftoppm), rustfmt and rustc
 //! (version only). maturin is with the Python tools (`dev/pycheck.rs`). Option tables follow each tool's `--help`; an
+//! code), esbuild, dpkg-deb, tsx, poppler (pdfinfo, pdftotext, pdftoppm), rustfmt and
+//! maturin. Option tables follow each tool's `--help`; an
 //! option not in the table, or a wrong number of operands, leaves the command unknown.
 
 use super::dev::{format, lint};
@@ -47,6 +49,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         Tool::Pdfinfo | Tool::Pdftotext | Tool::Pdftoppm => poppler(cx, tool, help),
         Tool::Rustfmt => rustfmt(cx, help),
         Tool::Rustc => None,
+        Tool::Maturin => maturin(cx, help),
     }
 }
 
@@ -67,6 +70,7 @@ enum Tool {
     Pdftoppm,
     Rustfmt,
     Rustc,
+    Maturin,
 }
 
 impl Tool {
@@ -87,6 +91,7 @@ impl Tool {
             "pdftoppm" => Self::Pdftoppm,
             "rustfmt" => Self::Rustfmt,
             "rustc" => Self::Rustc,
+            "maturin" => Self::Maturin,
             _ => return None,
         })
     }
@@ -99,6 +104,7 @@ impl Tool {
             Self::DpkgDeb => &["--help", "-?"],
             Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-h", "-help", "--help", "-?"],
             Self::Rustfmt | Self::Rustc => &["--help", "-h"],
+            Self::Rustfmt | Self::Maturin => &["--help", "-h"],
             // `-h` is the script's after its name; before it, tsx's.
             Self::Tsx => &[],
             Self::Mknodes | Self::Zensical | Self::Deptry => &["--help"],
@@ -113,6 +119,7 @@ impl Tool {
             Self::Mknodes => &[],
             Self::Pdfinfo | Self::Pdftotext | Self::Pdftoppm => &["-v"],
             Self::Rustfmt | Self::Rustc => &["--version", "-V"],
+            Self::Rustfmt | Self::Maturin => &["--version", "-V"],
         }
     }
 

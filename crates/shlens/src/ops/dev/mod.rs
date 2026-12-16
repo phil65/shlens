@@ -21,6 +21,7 @@ mod pytasks;
 mod python;
 mod pytools;
 mod rust;
+mod rustup;
 mod uv;
 
 use super::{Args, Cx, OpExt, list, misc, op, q};
