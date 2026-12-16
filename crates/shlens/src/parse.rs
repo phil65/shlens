@@ -44,6 +44,8 @@ pub(crate) enum Call {
     Followed,
     /// Maybe that function, maybe something else, or beyond a limit: not followed.
     Uncertain,
+    /// No call: a command with a word tree-sitter-bash can't parse (see [`Unread`]).
+    Unread,
 }
 
 /// Bytes of function definitions parsed again for calls in one parse, and the number of
@@ -123,6 +125,10 @@ pub(crate) struct Lower<'a, 'c> {
     /// `cat 0< f`: the words of digits that are the descriptor of the redirect after
     /// them (see [`FdWords`]).
     fd_words: FdWords,
+    /// Commands and redirects with a word tree-sitter-bash can't parse (see [`Unread`]).
+    unread: Unread,
+    /// The command being built is one of `unread`'s (set right before `make_command`).
+    unread_now: bool,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -184,12 +190,15 @@ impl<'a, 'c> Lower<'a, 'c> {
             in_declaration: false,
             trailing: Vec::new(),
             fd_words: FdWords::default(),
+            unread: Unread::default(),
+            unread_now: false,
         }
     }
 
     /// Lowers a whole program (the root of a tree).
     pub(crate) fn program(&mut self, root: TsNode) -> Node {
         self.fd_words = FdWords::find(root, self.src);
+        self.unread = Unread::find(root, self.src);
         self.statements(root, &[])
     }
 
@@ -1137,6 +1146,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             in_declaration: false,
             trailing: Vec::new(),
             fd_words: FdWords::default(),
+            unread: Unread::default(),
+            unread_now: false,
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
@@ -1619,6 +1630,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             subst_nodes.extend(extra_subst);
         }
         let group = group.unwrap_or_else(|| self.next_group());
+        self.unread_now = tail.is_some_and(|t| self.unread.commands.contains(&t.id()));
         self.make_command(argv, env, redirects, subst_nodes, Some(group), span)
     }
 
@@ -1675,10 +1687,12 @@ impl<'a, 'c> Lower<'a, 'c> {
         group: Option<usize>,
         span: Span,
     ) -> Node {
+        // Taken before the substitutions are lowered: their commands are others.
+        let unread = std::mem::take(&mut self.unread_now);
         let id = self.next_id();
         let group = group.unwrap_or_else(|| self.next_group());
         let substitutions = self.lower_substitutions(subst_nodes);
-        self.finish_command(id, group, argv, env, redirects, substitutions, span)
+        self.finish_command(id, group, argv, env, redirects, substitutions, span, unread)
     }
 
     /// A command whose `$(…)` are lowered already.
@@ -1692,6 +1706,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         redirects: Vec<Redirect>,
         substitutions: Vec<Node>,
         span: Span,
+        unread: bool,
     ) -> Node {
         let declaration = std::mem::take(&mut self.in_declaration);
         let (mut argv, mut redirects) = (argv, redirects);
@@ -1732,6 +1747,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             |name| self.vars.function(name).is_some(),
             time_keyword,
         );
+        if unread {
+            // A word tree-sitter-bash can't read: what the command is, does and changes
+            // is not known (a `cd`, an assignment, a function call alike).
+            self.unknown_call();
+            self.counters.calls.insert(cmd.id, Call::Unread);
+            return Node::Command(Box::new(cmd));
+        }
         match self.called(&cmd).filter(|_| !declaration) {
             None => {
                 self.specials(&mut cmd);
@@ -1941,8 +1963,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             in_declaration: false,
             trailing: Vec::new(),
             fd_words: FdWords::default(),
+            unread: Unread::default(),
+            unread_now: false,
         };
         lower.fd_words = FdWords::find(root, &prepared.text);
+        lower.unread = Unread::find(root, &prepared.text);
         let span = lower.span(*def);
         let body = lower.function_body(*def, span);
         let frame = std::mem::take(&mut lower.frame);
@@ -2239,6 +2264,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             in_declaration: false,
             trailing: Vec::new(),
             fd_words: FdWords::default(),
+            unread: Unread::default(),
+            unread_now: false,
         };
         let node = lower.program(root);
         self.vars = lower.vars;
@@ -2280,7 +2307,21 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         let span = self.span(n);
-        self.finish_command(id, group, Vec::new(), env, Vec::new(), substitutions, span)
+        let node = self.finish_command(
+            id,
+            group,
+            Vec::new(),
+            env,
+            Vec::new(),
+            substitutions,
+            span,
+            false,
+        );
+        if self.unread.commands.contains(&n.id()) {
+            // `X=notes${x#{}…`: the value is not what was read.
+            self.forget_everything();
+        }
+        node
     }
 
     /// `export A=1`, `local x`, `unset y`.
@@ -2378,6 +2419,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             first.text = builtin.to_string();
         }
         self.in_declaration = true;
+        let unread = self.unread.commands.contains(&n.id());
+        self.unread_now = unread;
         let node = self.make_command(argv, env, Vec::new(), subst, None, self.span(n));
         self.in_declaration = false;
         let mut decl = Declaration::new(builtin);
@@ -2391,6 +2434,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 DeclArg::Unknown if builtin == "unset" => self.forget_everything(),
                 DeclArg::Unknown => self.vflags.disabled = true,
             }
+        }
+        if unread {
+            self.forget_everything();
         }
         node
     }
@@ -2434,6 +2480,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             rest.iter().for_each(|k| self.glue(&mut word, *k));
             argv.push(word);
         }
+        self.unread_now = self.unread.commands.contains(&n.id());
         self.make_command(argv, Vec::new(), Vec::new(), subst, None, self.span(n))
     }
 
@@ -2462,6 +2509,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
             }
         }
+        self.unread_now = self.unread.commands.contains(&n.id());
         self.make_command(argv, Vec::new(), Vec::new(), subst, group, span)
     }
 
@@ -2844,6 +2892,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                         && (w.text.starts_with("<(") || w.text.starts_with(">("))
                     {
                         w.text.insert_str(0, "./");
+                    }
+                    // `> out${x#{}…`: tree-sitter-bash can't read the rest of the word.
+                    if let Some(glued) = self.unread.redirects.get(&n.id()) {
+                        if let Some(end) = *glued {
+                            w.text = self.between(d.start_byte(), end).to_string();
+                        }
+                        w.dynamic = true;
                     }
                     w
                 });
@@ -4014,6 +4069,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             in_declaration: false,
             trailing: Vec::new(),
             fd_words: FdWords::default(),
+            unread: Unread::default(),
+            unread_now: false,
         };
         lower.program(tree.root_node())
     }
@@ -4978,6 +5035,145 @@ impl FdWords {
                 parents.pop();
             }
         }
+    }
+}
+
+/// Commands with a word tree-sitter-bash can't parse (an ERROR or MISSING node among
+/// their words, or an ERROR right after them on their line: `cp a ${x#{}{b,c}` is `cp
+/// a` and an error): what they are and do is not known. The redirects whose target is
+/// such a word (`> out${x#{}…`) are only known to write somewhere.
+#[derive(Debug, Default)]
+struct Unread {
+    /// Commands, declarations, tests and assignments, by syntax node id.
+    commands: std::collections::HashSet<usize>,
+    /// File redirects, by syntax node id; with where the word really ends when the
+    /// error follows the target (`> out${x#{}{b,c}`).
+    redirects: std::collections::HashMap<usize, Option<usize>>,
+}
+
+impl Unread {
+    /// Walks the parts of the tree with errors (a loop; `has_error` is known for every
+    /// node), as [`has_real_error`] does: the errors that `heredoc_line` and
+    /// [`assignment_parts`] deal with don't count.
+    fn find(root: TsNode, src: &str) -> Self {
+        let mut out = Self::default();
+        // A node, the command its words belong to, the redirect they are the target of.
+        let mut stack = vec![(root, None, None)];
+        while let Some((n, owner, redirect)) = stack.pop() {
+            if !n.has_error() || n.kind() == "heredoc_redirect" {
+                continue;
+            }
+            if n.is_error() || n.is_missing() {
+                out.commands.extend(owner);
+                if let Some(r) = redirect {
+                    out.redirects.entry(r).or_insert(None);
+                }
+            }
+            let kids = all_children(n);
+            let parts = (n.kind() == "command")
+                .then(|| assignment_parts(&kids, src))
+                .flatten();
+            let kids: Vec<TsNode> = match parts {
+                Some(parts) => parts.into_iter().flat_map(|r| kids[r].to_vec()).collect(),
+                None => kids,
+            };
+            // An error right after a statement on its line: more words of its last
+            // command; right after a redirect's target, the rest of that word.
+            for pair in kids.windows(2) {
+                let [prev, next] = [pair[0], pair[1]];
+                if !next.is_error() {
+                    continue;
+                }
+                let Some(gap) = src.get(prev.end_byte()..next.start_byte()) else {
+                    continue;
+                };
+                if !gap
+                    .replace("\\\n", "")
+                    .bytes()
+                    .all(|b| b == b' ' || b == b'\t')
+                {
+                    continue;
+                }
+                let owner_of_prev = if is_unread_owner(prev.kind()) {
+                    Some(prev)
+                } else {
+                    trailing_command(prev)
+                };
+                out.commands.extend(owner_of_prev.map(|c| c.id()));
+                if gap.is_empty()
+                    && let Some(r) = last_redirect(prev)
+                {
+                    out.redirects.insert(r.id(), Some(next.end_byte()));
+                }
+            }
+            let body = n.child_by_field_name("body").map(|b| b.id());
+            for k in kids {
+                let (o, r) = match n.kind() {
+                    // Code of its own: its commands own their words.
+                    "command_substitution" | "process_substitution" => (None, None),
+                    "redirected_statement" if Some(k.id()) != body => {
+                        (trailing_command(n).map(|c| c.id()), Some(k.id()))
+                    }
+                    "file_redirect" => (owner, Some(n.id())),
+                    kind if is_unread_owner(kind) => (owner.or(Some(n.id())), redirect),
+                    kind if is_statement(kind) || kind == "program" => (None, None),
+                    _ => (owner, redirect),
+                };
+                stack.push((k, o, r));
+            }
+        }
+        out
+    }
+}
+
+/// Statements whose words are their own (see [`Unread`]).
+fn is_unread_owner(kind: &str) -> bool {
+    matches!(
+        kind,
+        "command"
+            | "declaration_command"
+            | "unset_command"
+            | "test_command"
+            | "variable_assignment"
+            | "variable_assignments"
+    )
+}
+
+/// The command that gets words written after statement `n` on its line: its last one.
+fn trailing_command(n: TsNode) -> Option<TsNode> {
+    let mut cur = n;
+    loop {
+        match cur.kind() {
+            kind if is_unread_owner(kind) => return Some(cur),
+            "redirected_statement" => cur = cur.child_by_field_name("body")?,
+            "list" | "pipeline" | "negated_command" => cur = last_statement(cur)?,
+            _ => return None,
+        }
+    }
+}
+
+/// The file redirect `n` ends with (`cat > out`), if any.
+fn last_redirect(n: TsNode) -> Option<TsNode> {
+    let mut cur = n;
+    loop {
+        if cur.kind() == "file_redirect" {
+            return Some(cur);
+        }
+        let last = cur.child(cur.child_count().checked_sub(1)?)?;
+        if last.end_byte() != cur.end_byte()
+            || !matches!(
+                last.kind(),
+                "file_redirect"
+                    | "redirected_statement"
+                    | "list"
+                    | "pipeline"
+                    | "negated_command"
+                    | "command"
+            )
+        {
+            return None;
+        }
+        cur = last;
     }
 }
 

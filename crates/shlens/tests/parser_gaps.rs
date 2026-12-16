@@ -215,3 +215,106 @@ fn digits_apart_from_a_redirect_stay_arguments_in_nested_code() {
         assert_eq!(inner[1..], phrases(plain), "{nested}");
     }
 }
+
+// ------------------------------------------------ words tree-sitter can't parse
+
+/// Whether the command whose text starts with `start` is unknown: no operation, or one
+/// that only names the files of its redirects.
+fn unknown_step(cmd: &str, start: &str) -> shlens::Step {
+    let steps = shlens::parse(cmd).steps();
+    let step = steps
+        .iter()
+        .find(|s| s.text.contains(start))
+        .unwrap_or_else(|| panic!("{cmd}: no step {start}"));
+    assert!(
+        step.op
+            .as_ref()
+            .is_none_or(|o| o.category == shlens::Category::Other),
+        "{cmd}: {:?}",
+        step.op
+    );
+    step.clone()
+}
+
+#[test]
+fn a_command_with_a_word_that_does_not_parse_is_unknown() {
+    for cmd in [
+        "cp a ${x#{}{b,c}",
+        "rm a ${x#{} b",
+        "a && cp a ${x#{}{b,c}",
+        "cp a ${x#{}{b,c} | b",
+        "cp a ${x#{}{b,c} && b",
+        "cat \"notes.txt",
+        "echo $((1 +",
+        "sudo rm a ${x#{}{b,c}",
+    ] {
+        let flow = shlens::parse(cmd);
+        assert!(!flow.complete, "{cmd}");
+        let name = cmd.trim_start_matches("a && ").trim_start_matches("{ ");
+        let name = name.trim_start_matches("sudo ");
+        unknown_step(cmd, &name[..3]);
+        let f = flow.files();
+        assert!(f.read.is_empty() && f.deleted.is_empty(), "{cmd}: {f:?}");
+    }
+}
+
+#[test]
+fn a_cd_with_a_word_that_does_not_parse_leaves_the_directory_unknown() {
+    let flow = shlens::parse("cd ${x#{}{b,c}; ls; cat notes.txt");
+    let steps = flow.steps();
+    unknown_step(&flow.source, "cd");
+    let ls = steps.iter().find(|s| s.text == "ls").unwrap();
+    assert_ne!(ls.cwd, None);
+    assert_ne!(ls.cwd.as_deref(), Some("~"));
+    assert_ne!(flow.files().read, ["notes.txt"]);
+}
+
+#[test]
+fn an_assignment_with_a_word_that_does_not_parse_has_no_value() {
+    for cmd in [
+        "X=notes${x#{}{b,c}; cat $X",
+        "export X=notes${x#{}{b,c}; cat $X",
+        "local X=notes${x#{}{b,c}; cat $X",
+    ] {
+        let f = files(cmd);
+        assert_ne!(f.read, ["notes"], "{cmd}");
+    }
+}
+
+#[test]
+fn a_redirect_target_that_does_not_parse_is_no_known_file() {
+    let flow = shlens::parse("cat notes.txt > out${x#{}{b,c}");
+    let step = unknown_step(&flow.source, "cat");
+    let written = flow.files().written;
+    assert!(!written.contains(&"out".to_string()), "{written:?}");
+    assert!(
+        step.phrase.starts_with("run `cat notes.txt`"),
+        "{}",
+        step.phrase
+    );
+    // The rest of the word is written as it is: dynamic.
+    let flow = shlens::parse("{ a; } > out${x#{}{b,c}");
+    assert!(!flow.files().written.contains(&"out".to_string()));
+}
+
+#[test]
+fn the_redirects_of_an_unknown_command_still_count() {
+    let flow = shlens::parse("cat > f ${x#{}{b,c}");
+    unknown_step(&flow.source, "cat");
+    assert_eq!(flow.files().written, ["f"]);
+}
+
+#[test]
+fn errors_elsewhere_leave_a_command_alone() {
+    // An error in nested code is that code's; one on the next line or after `;` is a
+    // statement of its own.
+    assert_eq!(
+        phrases("cat notes.txt; echo $((1 +"),
+        ["show notes.txt", "run `echo`", "(could not parse `$((1 +`)"]
+    );
+    assert_eq!(phrases("cat notes.txt\n)")[0], "show notes.txt");
+    assert_eq!(phrases("P=new > f; b"), ["set P, save to f", "run `b`"]);
+    assert!(shlens::parse("P=new > f; b").complete);
+    let steps = phrases("echo $(cat notes.txt; ls ${x#{}{b,c})");
+    assert!(steps.iter().any(|s| s.starts_with("show ")), "{steps:?}");
+}

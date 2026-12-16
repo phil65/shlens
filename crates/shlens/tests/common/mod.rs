@@ -94,6 +94,12 @@ pub fn deep_shapes() -> Vec<String> {
         format!("{}x", "cat 0< f && ".repeat(n)),
         format!("sh -c \"{}\"", "cat 0< \\\"f\\\"; ".repeat(n)),
         nest("( cat 0", "< f )", n),
+        // Words tree-sitter-bash can't parse, after and among the words of commands.
+        format!("{} ${{x#{{}}{{b,c}}", chain(n, " && ")),
+        "cp a ${x#{}{b,c}; ".repeat(n),
+        "cat > out${x#{}{b,c} ".repeat(n),
+        nest("( cp a ", " ${x#{}{b,c} )", n),
+        format!("echo {}", nest("$(cp a ${x#{} ", ")", n)),
         format!("sh -c '{}'", "P=x > f; ".repeat(n)),
         // Substitutions, wherever a word can stand.
         format!("echo {}", nest("$(echo ", ")", n)),

@@ -258,8 +258,11 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened) {
     } else {
         shell_cwd.clone()
     };
-    let call = io.calls.get(&cmd.id).copied();
+    // A command with a word that doesn't parse: unknown (only its redirects are known).
+    let unread = matches!(io.calls.get(&cmd.id), Some(Call::Unread));
+    let call = io.calls.get(&cmd.id).copied().filter(|_| !unread);
     let ssh = call.is_none()
+        && !unread
         && cmd
             .argv
             .first()
@@ -271,7 +274,8 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened) {
         // A function of the flow: its steps follow.
         Some(Call::Followed) => Some(ops::misc::function_call(cmd)),
         // Maybe a function, maybe the command of that name.
-        Some(Call::Uncertain) => ops::unknown(cmd, &io),
+        Some(Call::Uncertain | Call::Unread) => ops::unknown(cmd, &io),
+        None if unread => ops::unknown(cmd, &io),
         None => ops::describe(cmd, &io).or_else(|| ops::unknown(cmd, &io)),
     };
     // Files the wrappers open themselves (`time -o FILE`, `flock FILE`).

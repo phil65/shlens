@@ -40,7 +40,7 @@ flowchart TD
 
 $ echo "unterminated && ls
 flowchart TD
-    s1["print an empty line"]
+    s1["run #96;echo#96;"]
     u1["(could not parse #96;#quot;unterminated #amp;#amp; ls#96;)"]
     s1 --> u1
     classDef opaque stroke-dasharray:4 3,color:#888
