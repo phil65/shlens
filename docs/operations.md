@@ -164,7 +164,7 @@ name for `-r`, `-E`, `--content-disposition`, `--spider`.
 Left unknown on purpose: options that run programs (`tar --to-command`, `-I`,
 `--checkpoint-action`, `split --filter`, `sort --compress-program`, `diff -l`, `zip -TT`,
 `wget --use-askpass`) or write files shlens doesn't name (`tar -g`, `--index-file`,
-`tree -R`, `file -C`, `less -o`, curl's `-w '%output{…}'`, wget's WARC options and `-b`),
+`tree -R`, `file -C`, `less -o`, curl's `-w '%output{…}'` (also a format from a file, `-w @f`, or one that is only a variable, `-w "$FMT"`; a variable next to curl's own `%{…}` is a label and stays known), wget's WARC options and `-b`),
 sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e` and those sed's rules
 don't read to the end (the reader fails closed; an expansion may stand for an address or
 a number or be part of a pattern, replacement or text, not a command or flags: `sed

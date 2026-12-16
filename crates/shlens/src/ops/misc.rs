@@ -512,11 +512,13 @@ fn fetch(cx: &Cx) -> Option<Operation> {
         return None;
     }
     // `--write-out` may write files (`%output{file}`): also a format from a file
-    // (`@file`) or one known only at runtime.
-    if a.values(&["--write-out"])
-        .iter()
-        .any(|w| w.dynamic || w.text.starts_with('@') || w.text.contains("%output{"))
-    {
+    // (`@file`) or one known only at runtime. A variable next to one of curl's own
+    // `%{…}` is a label (`"$name %{http_code}"`): a value like any other.
+    if a.values(&["--write-out"]).iter().any(|w| {
+        (w.dynamic && !w.text.contains("%{"))
+            || w.text.starts_with('@')
+            || w.text.contains("%output{")
+    }) {
         return None;
     }
     let urls: Vec<&Word> = a

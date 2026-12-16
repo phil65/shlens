@@ -349,6 +349,13 @@ fn curl_write_out_formats() {
     unknown("curl -w @fmt.txt https://example.com/a");
     unknown("curl -w \"$FMT\" https://example.com/a");
     unknown("curl --expand-write-out '{{f}}' https://example.com/a");
+    unknown("curl -w \"$A$B\" https://example.com/a");
+    unknown("curl -w \"@$F\" https://example.com/a");
+    // A variable as a label next to curl's own `%{…}` is a value like any other.
+    assert_eq!(
+        url("curl -s -o /dev/null -w \"$NAME %{http_code}\\n\" https://example.com/a"),
+        "https://example.com/a"
+    );
     assert_eq!(
         url("curl -w '%{http_code}' https://example.com/a"),
         "https://example.com/a"
