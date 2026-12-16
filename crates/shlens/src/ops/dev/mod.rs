@@ -23,7 +23,6 @@ mod uv;
 
 use super::{Args, Cx, OpExt, list, misc, op, q};
 use crate::ir::{Category, Operation, Target, Word};
-use crate::runner::BUN_VALUE;
 
 use deno::*;
 use js::*;
