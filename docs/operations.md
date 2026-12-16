@@ -13,7 +13,7 @@ Some operations have `details`, told apart by `details.kind`:
 | `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
 | `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, xan (`run`, expressions from a file, preprocessing) |
-| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (`-K`, wget `--config`) are `send`) |
+| `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (`-K`) are `send`; wget's `--config` and `-e` settings beyond how it talks to the server leave it unknown) |
 
 ## Wrappers
 
@@ -119,6 +119,48 @@ Each entry of `inputs` and `outputs` has a `kind`:
 | `matching` | the entries of a folder that match a filter (`find out -name '*.png'`, `rm build/*.log`, `rm build/{a,b}.log`): `path`, `resolved`, `patterns`, `file_type`, `recursive`, `conditions` |
 | `url` | `url` |
 | `stdin`, `stdout` | the pipeline, a heredoc or the terminal (also the archive of `tar` without `-f` or with `-f -`: "pack dir to stdout", "unpack the input") |
+
+## Files and text
+
+The file and text tools (`ls`, `cp`, `mv`, `ln`, `rm`, `chmod`, `tar`, the compressors,
+`zip` / `unzip`, `cat`, `head`, `tail`, `sed`, `sort`, `uniq`, `cut`, `wc`, `diff`, `jq`,
+`yq`, `sqlite3`, …) and `curl` / `wget` read their options from tables of the real
+tools: GNU coreutils 9.7 and uutils 0.10.0 (an option only one of them has counts where
+the other gives it no other meaning; one they read differently counts only with its value
+attached: `mkdir --context=X`), GNU tar 1.35 without what bsdtar reads otherwise
+(`-s`, `-H`, `-L`, `-n`, `-W`), gzip 1.14, bzip2 1.0.8, xz 5.8, zstd 1.6, Info-ZIP zip 3.0
+and UnZip 6.0, GNU sed 4.9 (and BSD's `-i ''`), diffutils 3.12, util-linux 2.42, binutils
+2.46 (`strings`), less 668, xxd, jq 1.8.1, sqlite3 3.54, curl 8.23 and GNU Wget 1.25 (yq from
+the documentation of its Go and Python versions, where both mean the same). Long options
+are abbreviated where the tool allows it (`--recurs`), options may follow operands
+(not after `--`; with `POSIXLY_CORRECT` set where GNU and uutils then differ, the command
+stays unknown), the obsolete counts are read (`head -20`, `tail +3`, `tar czf`'s values
+in order). An option not in a table, a missing value, an option word only known at runtime
+(`-$FLAGS`) or a value the shell may split leaves the command unknown.
+
+What options change is followed: `cp` / `mv` / `ln` with `-t DIR`, backups (`-b`, `-S`,
+`--backup`: "…, keeping backups of replaced files"), `cp -l` / `-s` (links), `mv
+--exchange` ("swap a and b"), a symlink's text (read from the link's folder: not a file
+read here unless absolute or `-r`), `chmod --reference` and modes with a dash (`chmod
+-x f`), `rmdir -p` (the parents), `tar -C DIR` for the names after it, `-T` / `-X` lists,
+`--remove-files` (a `move`), `--delete`, `-O`, `-P`; `zstd -o`, `unzip -d` (the names after
+the archive are inside it), `zip -m` / `-d`; `sed -i SUFFIX` (the backups are written;
+`-in` is the suffix `n`), `sed -f`, `sort -o` / `-c` / `--files0-from`, `uniq IN OUT`, `wc
+--files0-from`, `cmp`'s skip counts, `jq -f` (the filter file is the first operand),
+`--slurpfile` / `--rawfile`, the values after `--args`; curl's `-o` / `-O` with
+`--output-dir`, `-c`, `-D`, `--trace`, `--stderr`, `-b FILE`, `@file` data, headers and
+`-F name=@file;type=…`; wget's `-P`, `-o` / `-a` logs, `-i`, cookies, and no single file
+name for `-r`, `-E`, `--content-disposition`, `--spider`.
+
+Left unknown on purpose: options that run programs (`tar --to-command`, `-I`,
+`--checkpoint-action`, `split --filter`, `sort --compress-program`, `diff -l`, `zip -TT`,
+`wget --use-askpass`) or write files shlens doesn't name (`tar -g`, `--index-file`,
+`tree -R`, `file -C`, `less -o`, curl's `-w '%output{…}'`, wget's WARC options and `-b`),
+sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e`, sqlite3 dot-commands
+beyond those that show things (`.output`, `.import`, `.shell`, …) and `-init`, options
+from the environment (`TAR_OPTIONS`, `GZIP`, `XZ_OPT`, `UNZIP`, `ZIPOPT`, `LESS`,
+`LESSOPEN`, `CURL_HOME`, `WGETRC`) and options two implementations read differently
+(`uniq +1`, `od -w 16`, `ls -T`, `yq -s`).
 
 ## grep and ripgrep
 

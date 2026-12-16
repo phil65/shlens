@@ -216,26 +216,28 @@ the steps get a description, 13 blocks are left unparsed, no panics.
 
 ### 1. Strict options in the older handlers
 
-The first handlers take any unknown option as a switch, so a value option they don't
-know makes its value an operand (as `podman rm --time 5 web` once deleted the container
+The first handlers took any unknown option as a switch, so a value option they didn't
+know made its value an operand (as `podman rm --time 5 web` once deleted the container
 `5`). Since 0.3.3 the newer ones are strict, each built from the real tool's option set
 and checked against the binary: ssh, scp, rsync, docker / podman / Compose, xan,
 grep / rg, the modern tools (`ops/modern/`), the wrappers and runners (`wrappers.rs`,
-`runner.rs`).
+`runner.rs`). Since then also `ops/files.rs`, `ops/text.rs` and curl / wget in
+`ops/misc.rs`, with `ops::strict` (a strict sibling of `Args::parse`: the complete table,
+abbreviations, options after operands, `--no-NAME`; see the operations docs, "Files and
+text").
 
 Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
 unknown option is a switch). In the order to do them:
 
-1. `ops/files.rs` (20 uses): `cp`, `mv`, `ls`, `tar`, the compressors, …
-2. `ops/text.rs` (22): `cat`, `head`, `tail`, `cut`, `sort`, `uniq`, `tr`, `wc`, `sed`,
-   `jq`, `yq`, `sqlite3`
-3. `ops/misc.rs`: `curl` / `wget`
-4. `ops/git.rs` (40)
-5. `ops/dev/` (33; `python.rs`, `js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, uv, pytest, ruff, the package managers, …
-6. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
+1. `ops/dev/` (33; `python.rs`, `js.rs`, `rust.rs`, shared parts in `mod.rs`): cargo, uv,
+   pytest, ruff, the package managers, …
+2. `ops/git.rs` (40)
+3. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
 
-`gh.rs`, `media.rs`, `tools.rs` and `browser.rs` have readers of their own that were not
-looked at for this yet.
+Also lenient, with readers of their own: `find` (`FindExpr` in `files.rs`), `awk` (its
+script is found by `parse::awk_script`), `echo`. `gh.rs`, `media.rs`, `tools.rs` and
+`browser.rs` have readers of their own that were not looked at for this yet. `install`
+(coreutils) has no handler.
 
 Per family: the full option set from the real tool (getopt string or `--help`, checked
 by running every option), one table, and a run over the real commands to see that valid

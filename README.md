@@ -206,6 +206,13 @@ outputs    files written (incl. in-place edits and redirects), stdout
 details    per-category fields: pattern, replacement, query, language, …
 ```
 
+Options are read the way each tool reads them, from its complete option table (checked
+against the real tool): a value is never taken for a file (`cp --suffix .bak a b`,
+`tail -s 2 -f log`), options that change what a command touches are followed (`cp -t
+DIR`, `sed -i.bak`, `tar -C DIR`, `curl -c jar`), and an option shlens doesn't know
+leaves the command unknown (see
+[Operations](https://phil65.github.io/shlens/operations/#files-and-text)).
+
 `fetch` gets something from the network or reads from a remote (`curl URL`, `git pull`,
 `gh pr view`, installs); `send` changes something outside this machine (`git push`,
 `gh pr merge`, `curl -X POST`, `npm publish`). When that cannot be told (`curl -X "$M"`,
