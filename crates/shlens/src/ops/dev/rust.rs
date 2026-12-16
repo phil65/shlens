@@ -18,6 +18,7 @@ use crate::path;
 pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
     Some(match cx.name {
         "cargo" => cargo(cx),
+        "mbx" => super::mbx::mbx(cx),
         _ => return None,
     })
 }

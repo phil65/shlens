@@ -11,6 +11,8 @@
 use crate::ir::Word;
 use crate::ops::{list, q};
 
+mod rust;
+
 /// What [`runner`] found in front of the command a runner runs.
 pub(crate) struct Runner {
     /// How many words after the runner's name are its own (subcommand, options, values).
@@ -249,6 +251,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             let with = with_parts(&opts, &[], &["-w", "--with"]);
             Some(finish(args, &opts, &[])?.note("pixi", opts.values(&["-s", "--spec"]), with, None))
         }
+        "mbx" => rust::mbx(args),
         "bundle" | "bundler" => {
             let global = scan(args, 0, &NONE)?;
             if global.dashdash || word(args, global.end)? != "exec" {
@@ -365,6 +368,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "mise"
             | "bundle"
             | "bundler"
+            | "mbx"
     )
 }
 

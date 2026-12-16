@@ -390,3 +390,166 @@ fn cargo_clean_and_small_commands() {
     );
 }
 
+// ------------------------------------------------------------------ mbx
+
+#[test]
+fn mbx_runs_cargo_commands() {
+    says(
+        "mbx test -p parser",
+        "run the tests of `parser`, via mbx",
+        Category::RunCode,
+    );
+    says(
+        "mbx clippy --workspace --all-targets -- -D warnings",
+        "lint the workspace with clippy, via mbx",
+        Category::Other,
+    );
+    says(
+        "mbx fmt --all --check",
+        "check the formatting of the workspace with rustfmt, via mbx",
+        Category::Other,
+    );
+    says(
+        "mbx +nightly build --release",
+        "build the project in release mode, via mbx",
+        Category::Other,
+    );
+    says(
+        "mbx update --workspace",
+        "update the workspace packages in Cargo.lock, via mbx",
+        Category::Edit,
+    );
+    says(
+        "mbx test --help",
+        "show the help of `cargo test`, via mbx",
+        Category::Print,
+    );
+    says(
+        "mbx explain build --workspace",
+        "build the workspace, via mbx explaining its cache misses",
+        Category::Other,
+    );
+    let s = step("mbx exec --project-root . make -j8 -- all");
+    assert_eq!(s.argv, ["make", "-j8", "--", "all"]);
+    assert_eq!(s.wrappers[0].name, "mbx");
+    let s = step("mbx reserve --memory 6GiB --cpus 4 -- ./vm.sh");
+    assert_eq!(s.argv, ["./vm.sh"]);
+    assert_eq!(
+        s.wrappers[0].note.as_deref(),
+        Some("via mbx, holding build capacity")
+    );
+    // cargo reads the options: one it doesn't know leaves the command unknown.
+    unknown("mbx build --frob");
+    // `mbx cargo …` runs `cargo cargo …`, which cargo doesn't have.
+    unknown("mbx cargo test");
+    // mbx takes no cargo options before the subcommand, and a toolchain only as `+NAME`.
+    unknown("mbx -q build");
+    unknown("mbx nightly build");
+    unknown("mbx +nightly clean");
+}
+
+#[test]
+fn mbx_own_commands() {
+    says("mbx --version", "print the mbx version", Category::Print);
+    says("mbx --help", "show the help of `mbx`", Category::Print);
+    says(
+        "mbx gc --help",
+        "show the help of `mbx gc`",
+        Category::Print,
+    );
+    says(
+        "mbx clean",
+        "delete the managed build output of the current workspace",
+        Category::Delete,
+    );
+    says(
+        "mbx clean --under /srv/work",
+        "delete the managed build output of every workspace under /srv/work",
+        Category::Delete,
+    );
+    says(
+        "mbx gc --max-size 20GiB",
+        "delete old build state and cache objects",
+        Category::Delete,
+    );
+    says(
+        "mbx gc --dry-run",
+        "check what deleting old build state and cache objects would do",
+        Category::Other,
+    );
+    says(
+        "mbx stats --json",
+        "show the build time mbx saved",
+        Category::Print,
+    );
+    says(
+        "mbx cache stats",
+        "show the mbx cache statistics",
+        Category::Print,
+    );
+    says(
+        "mbx cache export --format tar build/cache.tar",
+        "export the cache entries of the last build to build/cache.tar",
+        Category::Archive,
+    );
+    assert_eq!(
+        files("mbx cache export build/cache.tar").written,
+        ["/w/build/cache.tar"]
+    );
+    says(
+        "mbx cache import build/cache.tar",
+        "import the cache export build/cache.tar into the mbx store",
+        Category::Archive,
+    );
+    says(
+        "mbx cache remove",
+        "delete the managed build output and cache claims of the current workspace",
+        Category::Delete,
+    );
+    says(
+        "mbx settings set gc.max_size 20GiB",
+        "set the mbx setting `gc.max_size` to `20GiB`",
+        Category::Edit,
+    );
+    says(
+        "mbx settings get gc.max_size",
+        "print the mbx setting `gc.max_size`",
+        Category::Print,
+    );
+    says(
+        "mbx doctor --json",
+        "check the mbx installation, cache and toolchain",
+        Category::Other,
+    );
+    says(
+        "mbx setup --yes",
+        "make plain cargo commands run through mbx",
+        Category::Edit,
+    );
+    says("mbx setup --status", "check the mbx setup", Category::Other);
+    says(
+        "mbx adopt --dry-run",
+        "check what moving the target folder of the current folder under mbx management would do",
+        Category::Other,
+    );
+    says(
+        "mbx explain --last",
+        "explain the cache misses of the last build",
+        Category::Print,
+    );
+    says(
+        "mbx prefetch build --workspace",
+        "download the predicted build results from the remote cache",
+        Category::Fetch,
+    );
+    says(
+        "mbx tui --once",
+        "show the mbx cache activity",
+        Category::Print,
+    );
+    unknown("mbx gc --frob");
+    unknown("mbx stats --json=1");
+    unknown("mbx cache frob");
+    unknown("mbx settings set gc.max_size");
+}
+
