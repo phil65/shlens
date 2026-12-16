@@ -96,6 +96,19 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
         }
         "mise" => mise(args),
+        // `coverage run [options] PROGRAM ARGS`: optparse stops at the program.
+        "coverage" => {
+            if word(args, 0)? != "run" {
+                return None;
+            }
+            let opts = scan(args, 1, &COVERAGE_RUN)?;
+            let prefix: &'static [&'static str] = if opts.has(&["-m", "--module"]) {
+                &["python", "-m"]
+            } else {
+                &["python"]
+            };
+            Some(finish(args, &opts, prefix)?.note("coverage", Vec::new(), Vec::new(), None))
+        }
         "pixi" => {
             let global = scan(args, 0, &PIXI)?;
             if global.dashdash || word(args, global.end)? != "exec" {
@@ -154,6 +167,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "pipx"
             | "poetry"
             | "pixi"
+            | "coverage"
             | "mise"
             | "bundle"
             | "bundler"
@@ -1108,6 +1122,34 @@ const PIXI_EXEC: Options = Options {
         "--no-progress",
     ],
     attached: &["--list", "--offline"],
+};
+
+/// `coverage run --help` (coverage 7.18).
+const COVERAGE_RUN: Options = Options {
+    value: &[
+        "--concurrency",
+        "--context",
+        "--data-file",
+        "--include",
+        "--omit",
+        "--save-signal",
+        "--source",
+        "--debug",
+        "--rcfile",
+    ],
+    switch: &[
+        "-a",
+        "--append",
+        "--branch",
+        "-m",
+        "--module",
+        "-L",
+        "--pylib",
+        "-p",
+        "--parallel-mode",
+        "--timid",
+    ],
+    attached: &[],
 };
 
 /// mise (not installed here): only the options with a value it documents.

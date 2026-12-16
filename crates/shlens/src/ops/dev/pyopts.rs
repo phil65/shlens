@@ -46,6 +46,13 @@ pub(super) const CLICK: Style = Style {
     short_equals: false,
 };
 
+/// optparse: abbreviations, the next word is the value whatever it looks like.
+pub(super) const OPTPARSE: Style = Style {
+    abbreviate: true,
+    dash_values: true,
+    short_equals: false,
+};
+
 /// cleo (poetry): exact names, no option as a value, `-G=dev` keeps the `=`.
 pub(super) const CLEO: Style = Style {
     abbreviate: false,

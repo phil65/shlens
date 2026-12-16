@@ -8,6 +8,7 @@
 mod js;
 mod pyenv;
 mod pyopts;
+mod pytasks;
 mod python;
 mod pytools;
 mod rust;

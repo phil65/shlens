@@ -238,3 +238,118 @@ fn pixi() {
     unknown("pixi add --frobnicate numpy");
     unknown("pixi frobnicate");
 }
+
+// ------------------------------------------------------------------ tox, nox, coverage, twine
+
+#[test]
+fn tox_and_nox() {
+    assert_eq!(phrase("tox"), "run the default tox environments");
+    assert_eq!(category("tox"), Some(Category::RunCode));
+    assert_eq!(
+        phrase("tox -e py314,lint"),
+        "run the tox environments `py314,lint`"
+    );
+    assert_eq!(
+        phrase("tox run -e py314 -- -x tests"),
+        "run the tox environments `py314` with `-x tests`"
+    );
+    assert_eq!(
+        phrase("tox p -m test"),
+        "run the tox environments labelled `test`"
+    );
+    assert_eq!(phrase("tox -l"), "list the tox environments");
+    assert_eq!(phrase("tox list"), "list the tox environments");
+    assert_eq!(read("tox -c ci/tox.ini -e lint"), ["ci/tox.ini"]);
+    assert_eq!(
+        written("tox run --result-json build/tox.json"),
+        ["build/tox.json"]
+    );
+    assert_eq!(
+        phrase("tox exec -e py314 -- python -V"),
+        "run `python -V` in the tox environment `py314`"
+    );
+    assert_eq!(
+        phrase("tox --recrea -e lint"),
+        "run the tox environments `lint`"
+    );
+    unknown("tox --frobnicate");
+    assert_eq!(phrase("nox"), "run the nox sessions");
+    assert_eq!(
+        phrase("nox -s tests lint"),
+        "run the nox sessions `tests` and `lint`"
+    );
+    assert_eq!(
+        phrase("nox -s tests -- -x"),
+        "run the nox sessions `tests` with `-x`"
+    );
+    assert_eq!(
+        phrase("nox -k 'not slow'"),
+        "run the nox sessions matching `not slow`"
+    );
+    assert_eq!(phrase("nox -l"), "list the nox sessions");
+    assert_eq!(read("nox -f ci/noxfile.py"), ["ci/noxfile.py"]);
+    assert_eq!(
+        phrase("nox --install-only -s tests"),
+        "install the dependencies of the nox sessions `tests`"
+    );
+    unknown("nox --list-sess");
+}
+
+#[test]
+fn coverage_and_twine() {
+    assert_eq!(
+        phrase("coverage run -m pytest -x"),
+        "run the tests, stop at the first failure, via `python -m`, via coverage"
+    );
+    assert_eq!(
+        phrase("coverage run --branch tools/gen.py"),
+        "run the Python script tools/gen.py, via coverage"
+    );
+    assert_eq!(phrase("coverage report -m"), "show the coverage report");
+    assert_eq!(phrase("coverage html"), "write the HTML coverage report");
+    let cmd = "coverage html -d build/htmlcov";
+    assert_eq!(
+        phrase(cmd),
+        "write the HTML coverage report to build/htmlcov"
+    );
+    assert_eq!(written(cmd), ["build/htmlcov"]);
+    let cmd = "coverage xml -o build/coverage.xml";
+    assert_eq!(
+        phrase(cmd),
+        "write the XML coverage report to build/coverage.xml"
+    );
+    assert_eq!(written(cmd), ["build/coverage.xml"]);
+    assert_eq!(phrase("coverage json"), "write the JSON coverage report");
+    assert_eq!(
+        phrase("coverage combine"),
+        "combine the coverage data files"
+    );
+    assert_eq!(phrase("coverage erase"), "erase the coverage data");
+    assert_eq!(category("coverage erase"), Some(Category::Delete));
+    assert_eq!(
+        read("coverage report --data-file build/.coverage"),
+        ["build/.coverage"]
+    );
+    assert_eq!(
+        phrase("coverage report --show-miss"),
+        "show the coverage report"
+    );
+    unknown("coverage report --frobnicate");
+    let cmd = "twine upload dist/*";
+    assert_eq!(phrase(cmd), "upload dist/* to the package index");
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(
+        phrase("twine upload -r testpypi dist/web1-1.0.tar.gz"),
+        "upload dist/web1-1.0.tar.gz to the repository `testpypi`"
+    );
+    assert_eq!(
+        phrase("twine check --strict dist/*"),
+        "check the distributions dist/*"
+    );
+    assert_eq!(
+        read("twine check dist/web1-1.0.tar.gz"),
+        ["dist/web1-1.0.tar.gz"]
+    );
+    unknown("twine upload --frobnicate dist/*");
+    unknown("twine upload");
+}

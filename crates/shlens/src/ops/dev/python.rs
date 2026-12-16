@@ -24,6 +24,7 @@ pub(super) fn is_tool(name: &str) -> bool {
             | "pre-commit"
     ) || super::pytools::is_tool(name)
         || super::pyenv::is_tool(name)
+        || super::pytasks::is_tool(name)
 }
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -38,6 +39,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "prek" => prek(cx),
         "pre-commit" => pre_commit(cx),
         "poetry" | "pdm" | "pixi" => super::pyenv::describe(cx),
+        "tox" | "nox" | "coverage" | "twine" => super::pytasks::describe(cx),
         _ => super::pytools::describe(cx),
     }
 }
