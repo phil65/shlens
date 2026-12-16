@@ -1270,7 +1270,14 @@ fn tar(cx: &Cx) -> Option<Operation> {
             None => cx.target(w),
         }
     };
-    let names = list(a.operands.iter().map(|w| cx.show(w)).collect());
+    // As shown: relative to the `-C` before them (`-C src .` packs src).
+    let shown = |w: &Word| match dir_before(w) {
+        Some(d) if *mode != "--extract" && *mode != "--list" && *mode != "--delete" => {
+            crate::path::join(Some(&d.text), &w.text)
+        }
+        _ => cx.show(w),
+    };
+    let names = list(a.operands.iter().map(|w| shown(w)).collect());
     let lists = a.values(&["--files-from"]);
     let mut inputs_on_disk: Vec<Target> = a.operands.iter().map(|w| on_disk(w)).collect();
     let mut packed = names.clone();

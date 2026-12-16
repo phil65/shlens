@@ -430,7 +430,7 @@ fn tar_values_are_no_files() {
     assert_eq!(phrase("tar xvf a.tar"), "unpack a.tar");
     assert_eq!(
         phrase("tar cfC a.tar build notes.txt"),
-        "pack notes.txt into a.tar"
+        "pack build/notes.txt into a.tar"
     );
     assert_eq!(read("tar cfC a.tar build notes.txt"), ["build/notes.txt"]);
 }
@@ -439,6 +439,11 @@ fn tar_values_are_no_files() {
 fn tar_folders_and_lists() {
     // `-C DIR` applies to the names after it.
     assert_eq!(read("tar -czf a.tgz -C src ."), ["src"]);
+    assert_eq!(phrase("tar -czf a.tgz -C src ."), "pack src into a.tgz");
+    assert_eq!(
+        phrase("tar -czf a.tgz notes.txt -C src lib"),
+        "pack notes.txt and src/lib into a.tgz"
+    );
     assert_eq!(
         read("tar -czf a.tgz notes.txt -C src lib"),
         ["notes.txt", "src/lib"]
