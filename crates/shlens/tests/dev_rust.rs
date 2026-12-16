@@ -1177,3 +1177,107 @@ fn mise_commands() {
     unknown("mise up --pr");
     unknown("mise build");
 }
+
+#[test]
+fn cargo_plugins_from_their_source() {
+    says(
+        "cargo nextest run -p parser",
+        "run the tests of `parser` with nextest",
+        Category::RunCode,
+    );
+    says(
+        "cargo nextest run -E 'test(lexer)' --no-capture",
+        "run the tests matching the filter `test(lexer)` with nextest",
+        Category::RunCode,
+    );
+    says(
+        "cargo nextest r tokens -- --ignored",
+        "run the ignored tests matching `tokens` with nextest",
+        Category::RunCode,
+    );
+    says(
+        "cargo nextest list --workspace",
+        "list the tests of the workspace with nextest",
+        Category::Other,
+    );
+    says(
+        "cargo nextest archive --archive-file tests.tar.zst",
+        "build the tests and archive them into tests.tar.zst",
+        Category::Archive,
+    );
+    assert_eq!(
+        files("cargo nextest archive --archive-file tests.tar.zst").written,
+        ["/w/tests.tar.zst"]
+    );
+    unknown("cargo nextest run -- --frob");
+    unknown("cargo nextest run --frob");
+    says(
+        "cargo insta test --accept",
+        "run the tests and accept the new snapshots",
+        Category::RunCode,
+    );
+    says(
+        "cargo insta test --unreferenced=delete",
+        "run the tests and check the snapshots, deleting unreferenced snapshots",
+        Category::RunCode,
+    );
+    says(
+        "cargo insta review",
+        "review the pending snapshots",
+        Category::Edit,
+    );
+    says(
+        "cargo insta accept",
+        "accept the pending snapshots",
+        Category::Edit,
+    );
+    says(
+        "cargo insta reject",
+        "reject the pending snapshots",
+        Category::Delete,
+    );
+    says(
+        "cargo insta pending-snapshots",
+        "list the pending snapshots",
+        Category::Print,
+    );
+    // `-e` takes every word up to the next option.
+    unknown("cargo insta show -e snap tests/snapshots/a.snap");
+    says(
+        "cargo audit",
+        "check Cargo.lock for crates with security advisories",
+        Category::Fetch,
+    );
+    says(
+        "cargo deny check licenses",
+        "check the dependencies against deny.toml (`licenses`)",
+        Category::Fetch,
+    );
+    says("cargo deny init", "create deny.toml", Category::Write);
+    says(
+        "cargo udeps --all-targets",
+        "find the unused dependencies of the project",
+        Category::Other,
+    );
+    says(
+        "cargo expand --lib parser::span",
+        "show the macro-expanded code of `parser::span`",
+        Category::Other,
+    );
+    says(
+        "cargo machete --fix",
+        "remove the unused dependencies from the Cargo.toml files in the current folder",
+        Category::Edit,
+    );
+    unknown("cargo machete . --fix");
+    says(
+        "bacon test",
+        "run the bacon job `test` each time a file changes",
+        Category::RunCode,
+    );
+    says(
+        "bacon",
+        "run the default bacon job each time a file changes",
+        Category::RunCode,
+    );
+}

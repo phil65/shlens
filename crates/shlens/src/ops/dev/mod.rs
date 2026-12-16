@@ -6,6 +6,7 @@
 //! with their own tables (`pyopts.rs`) and answer help and version themselves.
 
 mod cargo_plugins;
+mod cargo_plugins_src;
 mod deno;
 mod js;
 mod jsargs;

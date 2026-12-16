@@ -3,7 +3,8 @@
 //! cargo-outdated 0.17.0, cargo-edit 0.13.8's `upgrade` / `set-version`,
 //! cargo-update 18.0.0's `install-update`, cargo-about 0.8.4), else from the tool's
 //! source (cargo-llvm-cov 0.9.4, `src/cli.rs`; cargo-miri, which takes cargo's own
-//! options). A plugin without a table is unknown.
+//! options). More, read from their source only, in [`super::cargo_plugins_src`]. A
+//! plugin without a table is unknown.
 
 use super::rust::{Scope, asks_help, dry, parse, printed, split_dashdash, test, uncertain};
 use super::*;
@@ -21,6 +22,13 @@ pub(super) fn plugin(cx: &Cx, sub: &str) -> Option<Operation> {
         "about" => about(cx),
         "miri" => miri(cx),
         "llvm-cov" => llvm_cov(cx),
+        "nextest" => super::cargo_plugins_src::nextest(cx),
+        "insta" => super::cargo_plugins_src::insta(cx),
+        "audit" => super::cargo_plugins_src::audit(cx),
+        "deny" => super::cargo_plugins_src::deny(cx),
+        "udeps" => super::cargo_plugins_src::udeps(cx),
+        "expand" => super::cargo_plugins_src::expand(cx),
+        "machete" => super::cargo_plugins_src::machete(cx),
         _ => None,
     }
 }

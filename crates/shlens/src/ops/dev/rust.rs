@@ -25,6 +25,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
         "wasm-opt" => super::rust_tools::wasm_opt(cx),
         "mdbook" => super::rust_tools::mdbook(cx),
         "tspin" => super::rust_tools::tspin(cx),
+        "bacon" => super::cargo_plugins_src::bacon(cx),
         _ => return None,
     })
 }
