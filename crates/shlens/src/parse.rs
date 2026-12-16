@@ -25,7 +25,8 @@ pub(crate) struct Counters {
     /// Bytes of variable values put into words so far (see
     /// [`vars::SUBSTITUTION_BUDGET`]).
     pub substituted: std::cell::Cell<usize>,
-    /// Bytes of `ssh` command text parsed so far (see [`REMOTE_BUDGET`]).
+    /// Bytes of `ssh`, `fd -x` and `find -exec` command text parsed so far (see
+    /// [`REMOTE_BUDGET`]).
     pub remote: usize,
     /// Bytes of function definitions parsed again for calls so far, and the calls
     /// followed (see [`CALL_BUDGET`]).
@@ -139,9 +140,10 @@ struct Frame {
     maybe_locals: Vec<String>,
 }
 
-/// Bytes of the command text of `ssh` parsed as inner flows in one parse. Each hop of
-/// `ssh a ssh b …` parses the rest of the line again; past the budget the text stays
-/// as written (the command is described, not its steps).
+/// Bytes of the command text of `ssh`, `fd -x` and `find -exec` parsed as inner flows in
+/// one parse. Each hop of `ssh a ssh b …` (`find -exec find -exec …`) parses (copies) the
+/// rest of the line again; past the budget the text stays as written (the command is
+/// described, not its steps).
 const REMOTE_BUDGET: usize = 64 << 10;
 
 pub(crate) struct Lower<'a, 'c> {
@@ -4231,6 +4233,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             self.counters.error = true;
             return;
         }
+        // … and each copies the rest of the line: counted as `fd -x` and `ssh` count it.
+        let size: usize = rest.iter().map(|w| w.text.len() + 1).sum();
+        if self.counters.remote + size > REMOTE_BUDGET {
+            return;
+        }
+        self.counters.remote += size;
         let span = Span {
             start: rest[0].span.start,
             end: rest.last().map_or(rest[0].span.end, |w| w.span.end),

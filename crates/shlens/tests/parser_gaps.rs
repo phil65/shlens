@@ -439,3 +439,33 @@ fn a_tilde_in_nested_code_is_read_from_its_own_text() {
         );
     }
 }
+
+// ------------------------------------------------ the size of `find -exec find -exec …`
+
+#[test]
+fn nested_find_exec_is_bounded_in_size() {
+    // Each level copies the rest of the line: without a budget 5,000 of them made
+    // 180 MB of JSON. They count against the budget of `fd -x` and `ssh`; past it a
+    // command is described, not its steps.
+    for cmd in [
+        format!("{}x", "find . -exec ".repeat(5000)),
+        format!("{}x", "find . -execdir ".repeat(5000)),
+        format!("{}x", "find . -ok ".repeat(5000)),
+        format!("{}x", "fd -x ".repeat(5000)),
+    ] {
+        let start = std::time::Instant::now();
+        let json = shlens::analyze_json(&cmd, None, shlens::Offsets::Bytes);
+        assert!(
+            json.len() < 16 << 20,
+            "{}: {} bytes",
+            &cmd[..20],
+            json.len()
+        );
+        assert!(start.elapsed().as_secs() < 20, "{}", &cmd[..20]);
+    }
+    // A few levels are read in full.
+    let flow = shlens::parse(r"find . -exec sh -c 'find . -exec rm {} +' \;");
+    assert!(flow.complete);
+    let phrases: Vec<String> = flow.steps().iter().map(|s| s.phrase.clone()).collect();
+    assert_eq!(phrases.len(), 4, "{phrases:?}");
+}
