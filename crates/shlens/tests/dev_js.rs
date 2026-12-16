@@ -741,3 +741,148 @@ fn bun_runs_files_and_commands() {
         "run `bun test --frobnicate`"
     );
 }
+
+// ------------------------------------------------------------------ the rest of the stack
+
+#[test]
+fn vite_and_the_bundlers() {
+    assert_eq!(phrase("vite"), "start the Vite development server");
+    assert_eq!(
+        phrase("vite dev --port 3000 --strictPort"),
+        "start the Vite development server"
+    );
+    assert_eq!(
+        phrase("vite build --outDir build web"),
+        "build the Vite app in web into build"
+    );
+    assert_eq!(written("vite build --outDir build"), ["build"]);
+    assert_eq!(
+        phrase("vite preview"),
+        "start a server to preview the Vite build"
+    );
+    unknown("vite build --port 3000");
+    assert_eq!(
+        phrase("tsup src/index.ts --format esm,cjs --dts"),
+        "bundle src/index.ts with tsup into dist"
+    );
+    assert_eq!(
+        written("tsup --define.VERSION 1.0 src/index.ts -d lib"),
+        ["lib"]
+    );
+    assert_eq!(
+        phrase("tsdown --on-success 'node dist/index.js'"),
+        "bundle the entries of the configuration with tsdown into dist, then run `node dist/index.js`"
+    );
+    assert_eq!(
+        category("tsdown --on-success 'node dist/index.js'"),
+        Some(Category::RunCode)
+    );
+    unknown("tsup --frobnicate src/index.ts");
+}
+
+#[test]
+fn turbo_runs_tasks_across_the_workspace() {
+    assert_eq!(
+        phrase("turbo run build test --filter web"),
+        "run the tasks `build` and `test` in the workspace packages matching `web`"
+    );
+    assert_eq!(
+        phrase("turbo build"),
+        "run the task `build` in the workspace packages"
+    );
+    assert_eq!(
+        phrase("turbo lint -- --fix"),
+        "run the task `lint` in the workspace packages with `--fix`"
+    );
+    assert_eq!(category("turbo build --dry-run"), Some(Category::Print));
+    unknown("turbo prune web");
+    unknown("turbo build --frobnicate");
+}
+
+#[test]
+fn database_and_release_tools() {
+    assert_eq!(
+        phrase("drizzle-kit generate --out migrations"),
+        "generate SQL migrations from the schema into migrations"
+    );
+    assert_eq!(
+        written("drizzle-kit generate --out migrations"),
+        ["migrations"]
+    );
+    assert_eq!(category("drizzle-kit migrate"), Some(Category::Send));
+    assert_eq!(category("drizzle-kit push --force"), Some(Category::Send));
+    assert_eq!(
+        read("drizzle-kit push --config drizzle.config.ts"),
+        ["drizzle.config.ts"]
+    );
+    unknown("drizzle-kit push --frobnicate");
+    assert_eq!(phrase("changeset"), "write a changeset");
+    assert_eq!(written("changeset add --empty"), [".changeset"]);
+    assert_eq!(category("changeset version"), Some(Category::Edit));
+    assert_eq!(category("changeset publish"), Some(Category::Send));
+    assert_eq!(
+        phrase("changeset status --since main"),
+        "show the pending changesets"
+    );
+}
+
+#[test]
+fn wrangler_commands() {
+    assert_eq!(phrase("wrangler deploy"), "deploy the Worker to Cloudflare");
+    assert_eq!(category("wrangler deploy"), Some(Category::Send));
+    assert_eq!(
+        phrase("wrangler deploy --dry-run --outdir build"),
+        "check what deploying the Worker would do"
+    );
+    assert_eq!(
+        phrase("wrangler d1 execute web1 --remote --command 'select 1'"),
+        "run the SQL `select 1` on the remote D1 database `web1`"
+    );
+    assert_eq!(
+        category("wrangler d1 execute web1 --remote --command 'select 1'"),
+        Some(Category::Send)
+    );
+    assert_eq!(
+        read("wrangler d1 execute web1 --file schema.sql"),
+        ["schema.sql"]
+    );
+    assert_eq!(
+        category("wrangler secret put API_KEY"),
+        Some(Category::Send)
+    );
+    assert_eq!(written("wrangler types"), ["worker-configuration.d.ts"]);
+    assert_eq!(
+        phrase("wrangler pages deploy dist"),
+        "deploy dist to Cloudflare Pages"
+    );
+    assert_eq!(
+        phrase("wrangler deploy --help"),
+        "show the help of `wrangler deploy`"
+    );
+    unknown("wrangler deploy --frobnicate");
+}
+
+#[test]
+fn env_wrappers_describe_the_command_they_run() {
+    assert_eq!(
+        phrase("cross-env NODE_ENV=production vite build"),
+        "build the Vite app, via cross-env with `NODE_ENV=production`"
+    );
+    assert_eq!(
+        phrase("dotenv -e .env.local -- vitest run"),
+        "run the tests, via dotenv with .env.local"
+    );
+    // python-dotenv's commands, and the forms that run nothing.
+    unknown("dotenv list");
+    unknown("dotenv -p FOO");
+}
+
+#[test]
+fn tsx_runs_node_s_test_runner() {
+    assert_eq!(phrase("tsx --test"), "run the tests");
+    assert_eq!(
+        phrase("tsx --test test/a.test.ts"),
+        "run the tests in test/a.test.ts"
+    );
+    assert_eq!(phrase("tsx watch --test"), "run the tests in watch mode");
+}

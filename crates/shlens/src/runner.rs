@@ -78,6 +78,50 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 None,
             ))
         }
+        // `cross-env A=1 B=2 cmd …` (cross-env 10, no options of its own).
+        "cross-env" => {
+            let n = args
+                .iter()
+                .take_while(|w| {
+                    !w.glob
+                        && w.text.split_once('=').is_some_and(|(k, _)| {
+                            !k.is_empty()
+                                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && !k.starts_with(|c: char| c.is_ascii_digit())
+                        })
+                })
+                .count();
+            if n == 0 || args.get(n).is_none_or(|w| w.text.starts_with('-')) {
+                return None;
+            }
+            let set: Vec<String> = args[..n].iter().map(|w| q(&w.text)).collect();
+            let partial = Partial {
+                skip: n,
+                prefix: &[],
+            };
+            Some(partial.note("cross-env", Vec::new(), set, None))
+        }
+        // `dotenv -e .env.local -- cmd …` (dotenv-cli 11); `-p` prints a variable and
+        // `--debug` runs nothing, `-c [env]` may take the command's name.
+        "dotenv" => {
+            let opts = scan(args, 0, &DOTENV)?;
+            // python-dotenv's `dotenv run|list|get|set|unset` has the same name.
+            if !opts.dashdash
+                && matches!(
+                    word(args, opts.end)?,
+                    "run" | "list" | "get" | "set" | "unset"
+                )
+            {
+                return None;
+            }
+            let files = opts.values(&["-e"]);
+            let with = if files.is_empty() {
+                vec![".env".to_string()]
+            } else {
+                files
+            };
+            Some(finish(args, &opts, &[])?.note("dotenv", Vec::new(), with, None))
+        }
         // `deno x PKG …`, `dx PKG …` (deno 2.9): a package's binary, like `npx`.
         "deno" | "dx" => {
             let start = if name == "deno" {
@@ -268,6 +312,8 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "corepack"
             | "deno"
             | "dx"
+            | "cross-env"
+            | "dotenv"
             | "pipx"
             | "poetry"
             | "pixi"
@@ -1140,6 +1186,13 @@ const YARN: Options = Options {
         "--non-interactive",
         "--no-node-version-check",
     ],
+    attached: &[],
+};
+
+/// `dotenv --help` (dotenv-cli 11.1), the options that run the command.
+const DOTENV: Options = Options {
+    value: &["-e", "-v"],
+    switch: &["--no-expand", "-o", "--override", "-q", "--quiet"],
     attached: &[],
 };
 

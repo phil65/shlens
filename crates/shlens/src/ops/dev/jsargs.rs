@@ -264,11 +264,16 @@ fn find(table: &'static str, name: &str, style: Style) -> Option<(String, Takes)
     if let Some(o) = lookup(table, &format!("--{name}")) {
         return Some((o.canonical.to_string(), o.takes));
     }
-    if style.camel && name.contains('-') {
-        let o = lookup(table, &format!("--{}", camel(name)))?;
+    if style.camel
+        && name.contains('-')
+        && let Some(o) = lookup(table, &format!("--{}", camel(name)))
+    {
         return Some((o.canonical.to_string(), o.takes));
     }
-    None
+    // cac's dot notation: `--define.NAME` of a table's `--define.*`.
+    let (head, _) = name.split_once('.')?;
+    let o = lookup(table, &format!("--{head}.*"))?;
+    Some((o.canonical.to_string(), o.takes))
 }
 
 /// `--no-NAME` of an option of the table: `--no-` and its first long name, and what the

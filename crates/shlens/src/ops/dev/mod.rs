@@ -8,6 +8,7 @@
 mod deno;
 mod js;
 mod jsargs;
+mod jstools;
 mod node;
 mod pm;
 mod pyapps;
@@ -26,6 +27,7 @@ use crate::runner::BUN_VALUE;
 
 use deno::*;
 use js::*;
+use jstools::*;
 use node::*;
 use pm::*;
 use rust::*;
@@ -84,6 +86,12 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "corepack" => corepack(cx),
         "deno" => deno(cx),
         "node" => node(cx),
+        "vite" => vite(cx),
+        "tsup" | "tsdown" => bundler(cx),
+        "turbo" => turbo(cx),
+        "drizzle-kit" => drizzle(cx),
+        "changeset" => changeset(cx),
+        "wrangler" => wrangler(cx),
         "next" => next(cx),
         _ => None,
     }
@@ -112,6 +120,13 @@ fn is_tool(name: &str) -> bool {
             | "corepack"
             | "deno"
             | "node"
+            | "vite"
+            | "tsup"
+            | "tsdown"
+            | "turbo"
+            | "drizzle-kit"
+            | "changeset"
+            | "wrangler"
             | "next"
     )
 }
@@ -146,7 +161,8 @@ fn help(cx: &Cx) -> Option<Operation> {
     }
     // The subcommands it is about: `cargo clean`, `npm install`.
     let depth = match cx.name {
-        "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "playwright" | "biome" | "next" | "vitest" => 1,
+        "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "playwright" | "biome" | "next" | "vitest"
+        | "vite" | "drizzle-kit" | "changeset" | "wrangler" => 1,
         _ => 0,
     };
     let mut what = vec![cx.name.to_string()];

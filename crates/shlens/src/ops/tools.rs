@@ -1396,14 +1396,35 @@ fn tsx(cx: &Cx) -> Option<Operation> {
         words = &words[1..];
     }
     let mut i = 0;
+    // `tsx --test`: node's test runner (tsx passes node's options on).
+    let mut test = false;
     while let Some(w) = words.get(i) {
         match w.text.as_str() {
             "--no-cache" => i += 1,
+            "--test" => {
+                test = true;
+                i += 1;
+            }
             "--tsconfig" => i += 2,
             t if t.starts_with("--tsconfig=") => i += 1,
             t if t.starts_with('-') => return None,
             _ => break,
         }
+    }
+    if test {
+        let files = words.get(i..).unwrap_or_default();
+        if files.iter().any(|w| w.text.starts_with('-')) {
+            return None;
+        }
+        let mut phrase = "run the tests".to_string();
+        if !files.is_empty() {
+            let shown: Vec<String> = files.iter().map(|w| cx.show(w)).collect();
+            phrase.push_str(&format!(" in {}", list(shown)));
+        }
+        if watch {
+            phrase.push_str(" in watch mode");
+        }
+        return Some(op(Category::RunCode, &phrase, "run tests"));
     }
     let script = words.get(i)?;
     let args = words.get(i + 1..).unwrap_or_default();
