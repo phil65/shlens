@@ -900,7 +900,11 @@ fn words_added_at_runtime_make_ssh_unknown() {
     // The words come from args.txt: the step reads it, nothing is known about the host.
     let s = steps("xargs -a args.txt ssh web1 echo");
     assert!(s.iter().all(|s| host(s).is_none()));
-    assert_eq!(s[0].phrase, "run `ssh web1 echo`, input from args.txt");
+    assert_eq!(s[0].phrase, "run `ssh web1 echo`");
+    assert_eq!(
+        sorted_files("xargs -a args.txt ssh web1 echo").0,
+        ["/home/me/proj/args.txt"]
+    );
     unknown_step("echo x | xargs ssh web1 echo");
     unknown_step("cat hosts | xargs -I{} ssh {} uptime");
     unknown_step(r"find . -name '*.txt' -exec ssh web1 cat {} \;");

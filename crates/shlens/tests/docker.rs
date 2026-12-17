@@ -1114,3 +1114,75 @@ fn podman_file_options() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn build_secret_ssh_context_and_cache_targets() {
+    let f = files(
+        "docker build \
+         --secret id=tok,src=secrets/token.txt \
+         --secret id=other,source=./other.key \
+         --secret id=envonly,env=MY_TOKEN \
+         --secret type=env,id=env2,src=MY_ENV \
+         --ssh default \
+         --ssh github=keys/id_ed25519,keys/extra \
+         --build-context docs=./docs \
+         --build-context base=docker-image://alpine:3.20 \
+         --build-context stage=target:builder \
+         --build-context repo=https://example.com/repo.git \
+         --build-context oci=oci-layout://./oci \
+         --cache-from type=local,src=./cache-in \
+         --cache-from type=registry,ref=example.com/app:cache \
+         --cache-to type=local,dest=./cache-out,mode=max \
+         --cache-to type=inline \
+         -t app .",
+    );
+    assert_eq!(
+        f.read,
+        [
+            "/srv/app/secrets/token.txt",
+            "/srv/app/other.key",
+            "/srv/app/keys/id_ed25519",
+            "/srv/app/keys/extra",
+            "/srv/app/docs",
+            "/srv/app/oci",
+            "/srv/app/cache-in",
+            "/srv/app",
+        ]
+    );
+    assert_eq!(f.written, ["/srv/app/cache-out"]);
+    assert_eq!(
+        files("podman build --secret id=s,src=s.txt --cache-to type=local,dest=out .").written,
+        ["/srv/app/out"]
+    );
+    assert_eq!(
+        files("podman build --secret id=s,src=s.txt .").read,
+        ["/srv/app/s.txt", "/srv/app"]
+    );
+    assert_eq!(
+        files("docker compose build --ssh default=keys/id_ed25519 web").read,
+        ["/srv/app/keys/id_ed25519"]
+    );
+}
+
+#[test]
+fn run_refuses_splittable_or_dynamic_option_words() {
+    unknown("docker run $OPTS alpine echo hi");
+    unknown("docker run --rm $OPTS alpine echo hi");
+    unknown("docker run ${OPTS} alpine");
+    unknown("docker run $(opts) alpine echo hi");
+    unknown("docker run {a,b} echo hi");
+    unknown("docker create $OPTS alpine");
+    unknown("docker exec $OPTS web ls");
+    unknown("docker compose run $OPTS web ls");
+    unknown("docker compose exec $OPTS web ls");
+    unknown("podman run $OPTS alpine sh");
+    // A literal prefix cannot become an option; `--` ends option parsing.
+    assert_eq!(
+        phrase("docker run --rm myrepo/app:$TAG pytest"),
+        "run `pytest` in a new container from `myrepo/app:$TAG`"
+    );
+    assert_eq!(
+        phrase("docker run -- \"$IMG\" echo hi"),
+        "run `echo hi` in a new container from `$IMG`"
+    );
+}

@@ -1272,3 +1272,62 @@ fn shell_code_that_expands_is_not_parsed() {
         assert_eq!(shlens::parse(cmd).steps().len(), 1, "{cmd}");
     }
 }
+
+/// Without `-a`, xargs gives the child `/dev/null` as stdin (not the pipe); with `-a`
+/// and no `-I`, the child keeps xargs' own stdin rather than reading the list file.
+#[test]
+fn xargs_stdin_isolation_with_replace_and_arg_file() {
+    // Under `-I`, rg sees `/dev/null` and searches the current folder (not the pipe).
+    let flow = shlens::parse_with("ls | xargs -I {} rg {}", Some("/work"));
+    assert_eq!(flow.steps()[1].phrase, "search the current folder for `{}`");
+    assert_eq!(flow.files().read, ["/work"]);
+    // Under `-I`, grep sees `/dev/null` (not the pipe).
+    let flow = shlens::parse_with("ls | xargs -I {} grep {}", Some("/work"));
+    assert_eq!(flow.steps()[1].phrase, "search /dev/null for `{}`");
+    // Under `-I`, nested shell commands also get `/dev/null`.
+    let flow = shlens::parse("ls | xargs -I {} sh -c 'cat'");
+    assert_eq!(flow.steps()[2].phrase, "show /dev/null");
+    // `< list.txt` is still recorded as read when xargs consumes stdin.
+    let f = files("xargs -I {} mv {} dst < list.txt");
+    assert_eq!(f.read, ["/work/list.txt"]);
+    assert_eq!(f.written, ["/work/dst"]);
+    assert!(f.deleted.is_empty(), "{:?}", f.deleted);
+    let f = files("xargs mv -t dst < list.txt");
+    assert_eq!(f.read, ["/work/list.txt"]);
+    assert_eq!(f.written, ["/work/dst"]);
+    assert!(f.deleted.is_empty(), "{:?}", f.deleted);
+    // With `-a FILE` and no `-I`, a command reading stdin keeps xargs' stdin, not FILE.
+    let flow = shlens::parse_with("xargs -a list.txt cat - a.txt < in.txt", Some("/work"));
+    assert_eq!(flow.steps()[0].phrase, "show in.txt and a.txt");
+    assert_eq!(
+        flow.files().read,
+        ["/work/in.txt", "/work/a.txt", "/work/list.txt"]
+    );
+    let flow = shlens::parse_with("xargs -a list.txt sh -c 'cat' _ < in.txt", Some("/work"));
+    assert_eq!(flow.steps()[1].phrase, "show in.txt");
+    assert_eq!(flow.files().read, ["/work/list.txt", "/work/in.txt"]);
+    let f = files("xargs -a list.txt tee < in.txt");
+    assert_eq!(f.read, ["/work/in.txt", "/work/list.txt"]);
+}
+
+/// `nohup` writes `nohup.out` when stdout is a terminal, not when redirected or piped.
+#[test]
+fn nohup_writes_nohup_out_when_stdout_is_not_redirected() {
+    assert_eq!(files("nohup ./server").written, ["/work/nohup.out"]);
+    assert_eq!(
+        files("nohup ./server > server.log 2>&1").written,
+        ["/work/server.log"]
+    );
+    assert!(files("nohup ./server > /dev/null 2>&1").written.is_empty());
+    assert!(files("nohup ./server | cat").written.is_empty());
+    assert_eq!(
+        files("nohup env -C sub ./server").written,
+        ["/work/nohup.out"]
+    );
+    let f = files("nohup rm foo");
+    assert_eq!(f.written, ["/work/nohup.out"]);
+    assert_eq!(f.deleted, ["/work/foo"]);
+    let f = files("nohup rm nohup.out > out.log");
+    assert_eq!(f.written, ["/work/out.log"]);
+    assert_eq!(f.deleted, ["/work/nohup.out"]);
+}

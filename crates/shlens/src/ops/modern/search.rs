@@ -324,15 +324,25 @@ fn sg_run(cx: &Cx, a: &Parsed) -> Option<Operation> {
         cx.files_phrase(&a.operands).unwrap_or_else(|| cx.here())
     };
     let (what, pattern) = match (a.value("--pattern"), a.value("--kind")) {
-        (Some(p), _) => (format!("the code pattern {}", q(&p.text)), p.text.clone()),
-        (None, Some(k)) => (format!("{} nodes", q(&k.text)), k.text.clone()),
-        (None, None) => return None,
+        (Some(p), _) if !cx.holds_placeholder(p) => {
+            (format!("the code pattern {}", q(&p.text)), p.text.clone())
+        }
+        (None, Some(k)) if !cx.holds_placeholder(k) => {
+            (format!("{} nodes", q(&k.text)), k.text.clone())
+        }
+        _ => return None,
     };
-    let lang = a
-        .value("--lang")
+    let lang_word = a.value("--lang");
+    if lang_word.is_some_and(|l| cx.holds_placeholder(l)) {
+        return None;
+    }
+    let lang = lang_word
         .map(|l| format!(" (language {})", q(&l.text)))
         .unwrap_or_default();
     let rewrite = a.value("--rewrite");
+    if rewrite.is_some_and(|r| cx.holds_placeholder(r)) {
+        return None;
+    }
     let update = a.has(&["--update-all"]);
     let interactive = a.has(&["--interactive"]);
     if stdin && (update || interactive) {
@@ -657,16 +667,37 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
     {
         inputs.push(cx.target(v));
     }
-    let session_path = |w: &Word| w.dynamic || w.text.contains('/');
-    if let Some(s) = xh_value(&a, "--session") {
-        if session_path(s) {
-            inputs.push(cx.target(s));
-            outputs.push(cx.target(s));
+    let session_target = |s: &Word| -> Target {
+        if s.dynamic || s.text.contains('/') {
+            return cx.target(s);
         }
-    } else if let Some(s) = xh_value(&a, "--session-read-only")
-        && session_path(s)
-    {
-        inputs.push(cx.target(s));
+        let authority = shown_url
+            .split_once("://")
+            .map_or(shown_url.as_str(), |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let session_host = if let Some(port) = host_port.strip_prefix(':') {
+            format!("localhost_{port}")
+        } else if host_port.is_empty() {
+            "localhost".to_string()
+        } else {
+            host_port.replace(':', "_")
+        };
+        cx.target(&Word {
+            text: format!("~/.config/xh/sessions/{session_host}/{}.json", s.text),
+            dynamic: url.dynamic,
+            glob: false,
+            span: s.span,
+        })
+    };
+    if let Some(s) = xh_value(&a, "--session") {
+        let t = session_target(s);
+        inputs.push(t.clone());
+        outputs.push(t);
+    } else if let Some(s) = xh_value(&a, "--session-read-only") {
+        inputs.push(session_target(s));
     }
     let reads = matches!(method.as_str(), "GET" | "HEAD") && !body && !unsure;
     let host = shown_url

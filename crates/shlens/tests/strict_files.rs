@@ -798,3 +798,144 @@ fn compressors_per_found_file() {
         "decompress logs/<each input> (replacing it)"
     );
 }
+
+#[test]
+fn split_and_extract_outputs() {
+    assert_eq!(written("split -l 10 in.txt part_"), ["part_*"]);
+    assert_eq!(written("split in.txt"), ["x*"]);
+    assert_eq!(
+        written("split --additional-suffix=.csv in.txt out/part_"),
+        ["out/part_*.csv"]
+    );
+    assert!(written("split -n 1/4 in.txt").is_empty());
+    assert!(written("split -n l/2/4 in.txt").is_empty());
+    assert_eq!(written("split -n 4 in.txt"), ["x*"]);
+    assert_eq!(written("tar -xzf a.tgz"), ["."]);
+    assert_eq!(
+        shlens::parse_with("tar -xzf a.tgz", Some("/work"))
+            .files()
+            .written,
+        ["/work"]
+    );
+    assert_eq!(written("unzip a.zip"), ["."]);
+}
+
+#[test]
+fn install_options_and_targets() {
+    assert_eq!(
+        phrase("install -Dm 755 app /usr/local/bin/app"),
+        "install app to /usr/local/bin/app (mode `755`)"
+    );
+    assert_eq!(read("install -Dm 755 app /usr/local/bin/app"), ["app"]);
+    assert_eq!(
+        written("install -Dm 755 app /usr/local/bin/app"),
+        ["/usr/local/bin/app"]
+    );
+    assert_eq!(
+        phrase("install -d -m 755 -o root -g staff build/out"),
+        "create folder build/out (mode `755`, owner `root`, group `staff`)"
+    );
+    assert_eq!(written("install -d a b"), ["a", "b"]);
+    assert!(read("install -d a b").is_empty());
+    assert_eq!(
+        phrase("install -s -t /usr/local/bin a b"),
+        "install a and b to /usr/local/bin (stripped)"
+    );
+    assert_eq!(read("install -t /usr/local/bin a b"), ["a", "b"]);
+    assert_eq!(written("install -t /usr/local/bin a b"), ["/usr/local/bin"]);
+    assert_eq!(
+        phrase("install -b a b"),
+        "install a to b, keeping backups of replaced files"
+    );
+    assert_eq!(phrase("install --version"), "print the install version");
+    // `--strip-program` runs a program; detached `--context` differs across tools.
+    unknown("install --strip-program=./evil -s a b");
+    unknown("install --context x a b");
+    unknown("install -d -t dir a");
+    unknown("install -T a b c");
+    unknown("install a");
+    unknown("install --bogus a b");
+}
+
+#[test]
+fn dd_operands_and_targets() {
+    assert_eq!(
+        phrase("dd if=/dev/zero of=disk.img bs=1M count=10 status=progress"),
+        "copy /dev/zero to disk.img (10 blocks of 1M)"
+    );
+    assert_eq!(
+        written("dd if=/dev/zero of=disk.img bs=1M count=10"),
+        ["disk.img"]
+    );
+    assert_eq!(read("dd if=a.img of=b.img bs=4M"), ["a.img"]);
+    assert_eq!(written("dd if=a.img of=b.img bs=4M"), ["b.img"]);
+    assert_eq!(
+        step("dd if=a.img of=b.img").op.unwrap().category,
+        shlens::Category::Write
+    );
+    // Writing to /dev/null is a read, not a file write.
+    assert!(written("dd if=a.bin of=/dev/null bs=4k").is_empty());
+    assert_eq!(
+        step("dd if=a.bin of=/dev/null bs=4k").op.unwrap().category,
+        shlens::Category::Read
+    );
+    assert_eq!(
+        step("dd if=a.bin conv=ucase").op.unwrap().category,
+        shlens::Category::Transform
+    );
+    assert_eq!(phrase("dd --help"), "show the help of `dd`");
+    unknown("dd bogus=1");
+    unknown("dd bareword");
+    unknown("dd if=a of=*.img");
+    assert!(shlens::parse("ls | xargs dd if=a").steps()[1].op.is_none());
+}
+
+#[test]
+fn truncate_and_shred() {
+    assert_eq!(phrase("truncate -s 0 app.log"), "empty app.log");
+    assert_eq!(written("truncate -s 0 app.log"), ["app.log"]);
+    assert_eq!(
+        phrase("truncate -s 10M disk.img"),
+        "set the size of disk.img to 10M"
+    );
+    assert_eq!(phrase("truncate -s +1K a.bin"), "resize a.bin (+1K)");
+    assert_eq!(
+        phrase("truncate -r ref.bin a.bin"),
+        "set the size of a.bin to match ref.bin"
+    );
+    assert_eq!(read("truncate -r ref.bin a.bin"), ["ref.bin"]);
+    assert_eq!(written("truncate -r ref.bin a.bin"), ["a.bin"]);
+    unknown("truncate app.log");
+    unknown("truncate --bogus -s 0 app.log");
+
+    assert_eq!(
+        phrase("shred secret.key"),
+        "overwrite secret.key with random data"
+    );
+    assert_eq!(written("shred secret.key"), ["secret.key"]);
+    assert!(deleted("shred secret.key").is_empty());
+    assert_eq!(
+        step("shred secret.key").op.unwrap().category,
+        shlens::Category::Edit
+    );
+    assert_eq!(
+        phrase("shred -uz -n 5 secret.key"),
+        "overwrite and delete secret.key (5 passes, then zeros)"
+    );
+    assert_eq!(deleted("shred -u secret.key"), ["secret.key"]);
+    assert!(written("shred -u secret.key").is_empty());
+    assert_eq!(
+        step("shred -u secret.key").op.unwrap().category,
+        shlens::Category::Delete
+    );
+    assert_eq!(
+        read("shred --random-source=/dev/urandom secret.key"),
+        ["/dev/urandom"]
+    );
+    assert_eq!(
+        phrase("shred --remove=unlink secret.key"),
+        "overwrite and delete secret.key"
+    );
+    unknown("shred --remove=bogus secret.key");
+    unknown("shred --bogus secret.key");
+}

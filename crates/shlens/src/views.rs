@@ -701,7 +701,7 @@ pub struct Files {
 pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
     let mut f = Files::default();
     let mut redirected = HashMap::new();
-    redirected_files(&flow.root, &mut Vec::new(), &mut redirected);
+    redirected_files(&flow.root, &mut RedirectScope::default(), &mut redirected);
     // What each list holds already, as a set: a command can name thousands of files.
     let mut seen: [std::collections::HashSet<String>; 3] = Default::default();
     const READ: usize = 0;
@@ -735,14 +735,20 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
         // Files the wrappers open (`xargs -a list`, `flock lk`) are read and written, also
         // when the command deletes or moves what it names.
         let (wrapper_read, wrapper_written) = crate::wrappers::file_paths(&s.wrappers);
+        let info = redirected.get(&s.id);
         match op.category {
             Category::Delete => {
                 // What it reads besides (`rsync --delete SRC DST` reads SRC).
                 ins.iter().for_each(|p| push(&mut f, READ, p));
-                // Its outputs name what it deletes; the files its redirects write
-                // (`rm x > log`) come last among them.
-                let mut open = redirected.get(&s.id).cloned().unwrap_or_default();
+                // Its outputs name what it deletes; the files its redirects and wrappers
+                // write (`rm x > log`, `nohup rm x`) come last among them.
+                let mut open = info.map(|i| i.writes.clone()).unwrap_or_default();
                 open.extend(wrapper_written);
+                if s.wrappers.iter().any(|w| w.name == "nohup")
+                    && info.is_none_or(|i| !i.stdout_redirected)
+                {
+                    open.push("nohup.out".into());
+                }
                 let mut deleted = op.outputs.len();
                 while let Some(Target::Path { path, .. }) = op.outputs[..deleted].last()
                     && let Some(i) = open.iter().position(|t| t == path)
@@ -766,6 +772,13 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 // The files the wrappers read come last among the inputs (`xargs -a list
                 // mv list dst` moves the list it read: it is there twice).
                 let mut open = wrapper_read;
+                if s.wrappers
+                    .iter()
+                    .any(|w| w.name == "xargs" && crate::wrappers::xargs_input(&w.args).is_none())
+                    && let Some(stdin) = info.and_then(|i| i.stdin_file.as_ref())
+                {
+                    open.push(stdin.clone());
+                }
                 let mut moved = op.inputs.len();
                 while let Some(Target::Path { path, .. }) = op.inputs[..moved].last()
                     && let Some(i) = open.iter().position(|t| t == path)
@@ -793,35 +806,111 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
     f
 }
 
-/// The files the redirects around each command open for writing, as written, by the
-/// command's id: its own and those of the blocks and loops it is in.
-fn redirected_files(node: &Node, scope: &mut Vec<String>, out: &mut HashMap<usize, Vec<String>>) {
-    let writes = |redirects: &[Redirect]| -> Vec<String> {
-        redirects
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.kind,
-                    RedirectKind::Write | RedirectKind::Append | RedirectKind::WriteAll
-                )
-            })
-            .filter_map(|r| r.target.as_ref().map(|t| t.text.clone()))
-            .collect()
+#[derive(Default, Clone)]
+struct RedirectScope {
+    writes: Vec<String>,
+    stdout_redirected: bool,
+    stdin_file: Option<String>,
+}
+
+/// The files the redirects around each command open for writing, whether stdout is
+/// redirected/piped (for `nohup.out`), and `< file` on stdin (for `xargs mv < list`),
+/// by the command's id.
+fn redirected_files(
+    node: &Node,
+    scope: &mut RedirectScope,
+    out: &mut HashMap<usize, RedirectScope>,
+) {
+    let apply = |redirects: &[Redirect], s: &mut RedirectScope| {
+        for r in redirects {
+            let Some(t) = r.target.as_ref() else { continue };
+            match r.kind {
+                RedirectKind::Write | RedirectKind::Append | RedirectKind::WriteAll => {
+                    s.writes.push(t.text.clone());
+                    if r.fd.is_none_or(|fd| fd == 1) && t.text != "/dev/tty" {
+                        s.stdout_redirected = true;
+                    }
+                }
+                RedirectKind::Read if r.fd.is_none_or(|fd| fd == 0) => {
+                    if t.text.starts_with("<(") {
+                        s.stdin_file = None;
+                    } else {
+                        s.stdin_file = Some(t.text.clone());
+                    }
+                }
+                RedirectKind::Heredoc | RedirectKind::Herestring
+                    if r.fd.is_none_or(|fd| fd == 0) =>
+                {
+                    s.stdin_file = None;
+                }
+                _ => {}
+            }
+        }
     };
-    let own = match node {
-        Node::Command(c) => writes(&c.redirects),
-        Node::Group { redirects, .. } | Node::Loop { redirects, .. } => writes(redirects),
-        _ => Vec::new(),
-    };
-    let outer = scope.len();
-    scope.extend(own);
-    if let Node::Command(c) = node {
-        out.insert(c.id, scope.clone());
+    let outer = scope.writes.len();
+    let prev_out = scope.stdout_redirected;
+    let prev_in = scope.stdin_file.clone();
+    match node {
+        Node::Command(c) => {
+            apply(&c.redirects, scope);
+            if c.op
+                .as_ref()
+                .is_some_and(|o| matches!(o.category, Category::Delete | Category::Move))
+            {
+                out.insert(c.id, scope.clone());
+            }
+            for sub in &c.substitutions {
+                let mut sub_scope = RedirectScope {
+                    stdout_redirected: true,
+                    ..RedirectScope::default()
+                };
+                redirected_files(sub, &mut sub_scope, out);
+            }
+            if let Some(inner) = c.inner.as_deref() {
+                redirected_files(inner, scope, out);
+            }
+        }
+        Node::Pipeline { stages, .. } => {
+            let last = stages.len().saturating_sub(1);
+            for (i, stage) in stages.iter().enumerate() {
+                let mut stage_scope = RedirectScope {
+                    writes: scope.writes.clone(),
+                    stdout_redirected: i < last || scope.stdout_redirected,
+                    stdin_file: if i == 0 {
+                        scope.stdin_file.clone()
+                    } else {
+                        None
+                    },
+                };
+                redirected_files(stage, &mut stage_scope, out);
+            }
+        }
+        Node::Group { redirects, .. } | Node::Loop { redirects, .. } => {
+            apply(redirects, scope);
+            for child in node.children() {
+                redirected_files(child, scope, out);
+            }
+        }
+        Node::And { .. } | Node::Or { .. } => {
+            let mut link = node;
+            while let Node::And { left, right, .. } | Node::Or { left, right, .. } = link {
+                redirected_files(right, scope, out);
+                link = left;
+            }
+            redirected_files(link, scope, out);
+        }
+        Node::FunctionDef { body, .. } => {
+            redirected_files(body, &mut RedirectScope::default(), out);
+        }
+        _ => {
+            for child in node.children() {
+                redirected_files(child, scope, out);
+            }
+        }
     }
-    for child in node.children() {
-        redirected_files(child, scope, out);
-    }
-    scope.truncate(outer);
+    scope.writes.truncate(outer);
+    scope.stdout_redirected = prev_out;
+    scope.stdin_file = prev_in;
 }
 
 fn in_function(s: &Step) -> bool {

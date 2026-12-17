@@ -36,8 +36,8 @@ command unknown: the wrapper stays and nothing behind it is described.
 | `timeout` | "for at most 30 seconds" (not for 0); a duration in another form (`1e3`, `0x10`) or an option after it (uutils reads one, GNU runs it) leaves it unknown |
 | `time` | the bash keyword takes `-p` only (`time -o f cmd` runs `-o`); the program (`/usr/bin/time`, `X=1 time`, `command time`) writes its report with `-o FILE` (a file written, "timed (written to t.txt)") |
 | `nice` | "with lower priority" / "with higher priority" (`-n`, `-NUM`, `--NUM`, the last one counts) |
-| `nohup`, `exec`, `command`, `builtin` | "keeps running when the shell exits", "in place of the shell" (`exec -c`: "with an empty environment"); `command -v` / `-V` look the name up |
-| `xargs` | the inputs become arguments ("each listed file"); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read), and the command keeps xargs' stdin; `-p`: "asking before each run" |
+| `nohup`, `exec`, `command`, `builtin` | "keeps running when the shell exits" (writes `nohup.out` when stdout is not redirected), "in place of the shell" (`exec -c`: "with an empty environment"); `command -v` / `-V` look the name up |
+| `xargs` | the inputs become arguments ("each listed file"), giving the command `/dev/null` as stdin (or `/dev/tty` with `-o`); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read), and the command keeps xargs' stdin; `-p`: "asking before each run" |
 | `sshpass` | `-f FILE` is read |
 | `stdbuf`, `setsid`, `taskset`, `chrt` | nothing to say; `taskset -p`, `chrt -p` (a running process) stay unknown |
 | `ionice` | `-c 3`: "with idle I/O priority"; `-p` / `-P` / `-u` stay unknown |
@@ -303,7 +303,8 @@ Each entry of `inputs` and `outputs` has a `kind`:
 
 ## Files and text
 
-The file and text tools (`ls`, `cp`, `mv`, `ln`, `rm`, `chmod`, `tar`, the compressors,
+The file and text tools (`ls`, `cp`, `mv`, `ln`, `rm`, `install`, `dd`, `truncate`,
+`shred`, `chmod`, `tar`, the compressors,
 `zip` / `unzip`, `cat`, `head`, `tail`, `sed`, `sort`, `uniq`, `cut`, `wc`, `diff`, `jq`,
 `yq`, `sqlite3`, …) and `curl` / `wget` read their options from tables of the real
 tools: GNU coreutils 9.7 and uutils 0.10.0 (an option only one of them has counts where
@@ -343,7 +344,7 @@ zstd keeps the original unless `--rm`; where the name isn't certain, `-r`, a glo
 name for `-r`, `-E`, `--content-disposition`, `--spider`.
 
 Left unknown on purpose: options that run programs (`tar --to-command`, `-I`,
-`--checkpoint-action`, `split --filter`, `sort --compress-program`, `diff -l`, `zip -TT`,
+`--checkpoint-action`, `install --strip-program`, `split --filter`, `sort --compress-program`, `diff -l`, `zip -TT`,
 `wget --use-askpass`) or write files shlens doesn't name (`tar -g`, `--index-file`,
 `tree -R`, `file -C`, `less -o`, curl's `-w '%output{…}'` (also a format from a file, `-w @f`, or one that is only a variable, `-w "$FMT"`; a variable next to curl's own `%{…}` is a label and stays known), wget's WARC options and `-b`),
 sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e` and those sed's rules
@@ -561,9 +562,11 @@ them) are in the phrase.
 The command a container runs (`docker run IMAGE CMD…`, `docker exec C CMD…`, `compose
 run`/`exec`) is quoted in one step, not parsed: its paths are inside the container and
 never targets. Options of `run`, `create` and `exec` end at the image or container (`docker
-run alpine ls --help` runs `ls --help`). Targets are the files of this machine: the build
-context and `-f Dockerfile` (`-o DIR`, `--iidfile` and `--metadata-file` are written; a URL
-context is a `url`), the host side of bind mounts (`-v ./src:/src`, `--mount
+run alpine ls --help` runs `ls --help`); a variable or expansion where an option could
+stand (`docker run $OPTS …`) leaves the command unknown. Targets are the files of this machine: the build
+context, `-f Dockerfile`, `--secret src=…`, `--ssh id=…`, `--build-context name=…` and
+`--cache-from type=local,src=…` (`-o DIR`, `--cache-to type=local,dest=…`, `--iidfile` and
+`--metadata-file` are written; a URL context is a `url`), the host side of bind mounts (`-v ./src:/src`, `--mount
 type=bind,source=…`; read, and written unless read-only; named volumes are no files, and
 with `-H` / `--context` or `DOCKER_HOST` the paths are the daemon's, so none), `--env-file`,
 `--label-file`, `--cidfile`, a `< file` passed on with `exec -i`, the local side of `docker
@@ -842,7 +845,8 @@ terminal)", no `details`). A first word of letters before another is the method;
 `k=v`, `k:=json` and `@file` are a body (POST), `k==v` and `Header:v` are not; files
 named by items (`f@file`, `k=@file`, `Header:@file`) are read, `-o` written (with
 `--offline` too: the request), `-d` without `-o` writes a file in the current folder (named
-after the URL or the response: the folder is the output), a `--session` path is read and
+after the URL or the response: the folder is the output), a `--session` path (or bare
+session name in `~/.config/xh/sessions/<host>/<name>.json`) is read and
 written. A first word only known at runtime before another may be the method: unknown. `XH_CONFIG_DIR` (its config can add options) leaves
 the command unknown.
 

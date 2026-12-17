@@ -304,14 +304,15 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 .filter(|w| !w.text.starts_with('-'))
                 .map(|w| w.text.clone())
                 .collect();
-            let phrase = match &cx.io.stdin {
-                // `… | xargs kill`: the processes come from the input.
-                _ if !names.is_empty() => format!("stop the process {}", list(names)),
-                Stdin::File(f) if cx.io.args_from_stdin => {
-                    format!("stop each process listed in {}", f.text)
+            let phrase = if !names.is_empty() {
+                format!("stop the process {}", list(names))
+            } else if cx.io.args_from_stdin {
+                match &cx.io.args_from_file {
+                    Some(f) => format!("stop each process listed in {}", f.text),
+                    None => "stop each listed process".into(),
                 }
-                _ if cx.io.args_from_stdin => "stop each listed process".into(),
-                _ => "stop a process".into(),
+            } else {
+                "stop a process".into()
             };
             op(Category::Other, &phrase, "stop process")
         }

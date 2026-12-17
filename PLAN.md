@@ -296,9 +296,6 @@ Parser and views:
   command, a delimiter with a substitution (all marked incomplete, not misread)
 
 Handlers:
-- `split big.txt part_` lists no written files
-- `tar -xzf a.tgz` without `-C` lists no written folder
-- `install`, `dd`, `truncate` and `shred` have no handler
 - `kill -9 PID` reads "stop the process" (the signal is not named)
 - A quoted `~` is a literal folder name and its target is right (`./~/notes.txt`), but
   the phrase shows `~/notes.txt`
@@ -306,15 +303,6 @@ Handlers:
   delimiters are refused rather than read
 - `cargo +nightly build` and `cargo llvm-cov --html` are vaguer than they could be (the
   toolchain and the report folder are not named)
-- docker / podman `build`: `--secret src=`, `--ssh`, `--build-context`,
-  `--cache-from/to type=local` are no file targets; `docker run $OPTS …` with a variable
-  that may split is not refused
-- `nohup` writes `nohup.out` when stdout is a terminal: not listed
-- `xargs`: under `-I` the command's real input is `/dev/null`, shlens takes it for the
-  pipe; with `-a FILE` and no `-I`, a command that reads its input and also gets
-  arguments is shown reading the list
-- `xh --session NAME` (a bare name) writes into xh's config folder: no target
-- `ast-grep -p {}` behind `xargs` shows `{}` as the pattern
 - `fd -x` / `find -exec`: what the command reads or writes besides the found file is
   not known per file; fd's `{.}`, `{/}`, `{//}`, `{/.}` leave the command as text
 - `watchexec` runs its command with `$SHELL`; shlens reads it as `sh` would (as for

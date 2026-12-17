@@ -90,7 +90,7 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
         .collect();
     let here = super::super::search::here_word(cx);
     if paths.is_empty() && cx.io.args_from_stdin {
-        inputs.push(cx.stdin_target());
+        inputs.push(Target::Stdin);
     }
     let roots: Vec<&Word> = if !paths.is_empty() {
         paths
@@ -656,7 +656,7 @@ pub(super) fn lsd(cx: &Cx) -> Option<Operation> {
 /// appends.
 fn listed(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
     if operands.is_empty() && cx.io.args_from_stdin {
-        vec![cx.stdin_target()]
+        vec![Target::Stdin]
     } else {
         cx.targets(operands)
     }

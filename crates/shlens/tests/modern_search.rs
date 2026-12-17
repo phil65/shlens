@@ -228,6 +228,25 @@ fn ast_grep_scan_test_new() {
         "print the zsh completion script of `ast-grep`"
     );
     unknown("ast-grep scan --bogus");
+    // A placeholder in pattern / kind / rewrite leaves ast-grep unknown; in paths it works.
+    for cmd in [
+        "ls | xargs -I {} ast-grep -p {} src",
+        "ls | xargs -I {} ast-grep -k {} src",
+        "ls | xargs -I {} ast-grep -p a -r {} -U src",
+    ] {
+        assert_eq!(
+            shlens::parse(cmd).steps()[1]
+                .op
+                .as_ref()
+                .map(|o| o.category),
+            None,
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        shlens::parse("ls | xargs -I {} ast-grep -p 'foo($A)' {}").steps()[1].phrase,
+        "search each input for the code pattern `foo($A)`"
+    );
 }
 
 // ------------------------------------------------------------------ xh
@@ -334,6 +353,29 @@ fn xh_files_and_modes() {
     assert_eq!(
         outputs("xh -I --session-read-only ./s.json example.com"),
         ["<stdout>"]
+    );
+    // A bare session name lives in xh's config folder.
+    assert_eq!(
+        inputs("xh -I --session api example.com"),
+        [
+            "url:example.com",
+            "~/.config/xh/sessions/example.com/api.json"
+        ]
+    );
+    assert_eq!(
+        outputs("xh -I --session api example.com"),
+        ["<stdout>", "~/.config/xh/sessions/example.com/api.json"]
+    );
+    assert_eq!(
+        outputs("xh -I --session-read-only api example.com"),
+        ["<stdout>"]
+    );
+    assert_eq!(
+        inputs("xh -I --session-read-only api :8080/health"),
+        [
+            "url::8080/health",
+            "~/.config/xh/sessions/localhost_8080/api.json"
+        ]
     );
     // Nothing is sent.
     assert_eq!(

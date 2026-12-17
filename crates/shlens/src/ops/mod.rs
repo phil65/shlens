@@ -49,6 +49,9 @@ pub(crate) struct Io {
     pub stderr_to: Option<Word>,
     /// Run by `xargs` without `-I`: the inputs become extra arguments.
     pub args_from_stdin: bool,
+    /// When `xargs` reads its appended arguments from a file (`-a FILE` or `< FILE`),
+    /// that file's name as shown, keeping [`Self::stdin`] for the command's own stdin.
+    pub args_from_file: Option<Word>,
     /// A word that stands for each input (`{}` in `find -exec`, `xargs -I R`) and how to
     /// call it.
     pub placeholder: Option<(String, &'static str)>,
@@ -353,7 +356,7 @@ impl Cx<'_> {
                 return None;
             }
         }
-        if DASH_IS_STDIN.contains(&self.name) {
+        if DASH_IS_STDIN.contains(&self.name) && !self.io.args_from_stdin {
             dash_files(&mut a.operands, 0);
         }
         Some(a)
@@ -416,7 +419,7 @@ impl Cx<'_> {
     fn files_phrase(&self, operands: &[&Word]) -> Option<String> {
         if operands.is_empty() {
             if self.io.args_from_stdin {
-                if let Stdin::File(f) = &self.io.stdin {
+                if let Some(f) = &self.io.args_from_file {
                     return Some(format!("each file listed in {}", f.text));
                 }
                 return Some("each listed file".into());
@@ -534,6 +537,9 @@ impl Cx<'_> {
     /// Input targets: the operands, else stdin (or the `< file`).
     fn inputs(&self, operands: &[&Word]) -> Vec<Target> {
         if operands.is_empty() {
+            if self.io.args_from_stdin {
+                return vec![Target::Stdin];
+            }
             return vec![self.stdin_target()];
         }
         operands

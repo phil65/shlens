@@ -240,24 +240,52 @@ fn with_redirects(
 fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     // The command runs where its wrappers take it; its redirects stay with the shell.
     let shell_cwd = cmd.cwd.clone();
-    let (mut io, mut at) = with_redirects(io, at, &cmd.redirects, shell_cwd.as_deref());
+    let (mut io, at) = with_redirects(io, at, &cmd.redirects, shell_cwd.as_deref());
     cmd.cwd = crate::parse::run_cwd(cmd);
+    let mut xargs_stdin_reads = Vec::new();
     for (k, w) in cmd.wrappers.iter().enumerate() {
         if w.name != "xargs" {
             continue;
         }
+        let arg_file = crate::wrappers::xargs_input(&w.args);
+        let open_tty = crate::wrappers::xargs_open_tty(&w.args);
         match w.placeholder() {
             Some(r) => io.placeholder = Some((r.to_string(), "each input")),
             None => io.args_from_stdin = true,
         }
-        // `xargs -a FILE`: the inputs come from the file (opened where xargs runs). The
-        // command keeps xargs' stdin: only the words it is given come from the file.
-        if let Some(mut f) = crate::wrappers::xargs_input(&w.args).filter(|_| io.args_from_stdin) {
-            if let Some(d) = crate::parse::wrapper_cwd(None, &cmd.wrappers[..k]) {
-                f.text = path::join(Some(&d), &f.text);
+        if let Some(mut f) = arg_file {
+            // `xargs -a FILE`: the inputs come from the file (opened where xargs runs).
+            // The command keeps xargs' stdin: only the words it is given come from the file.
+            if io.args_from_stdin {
+                if let Some(d) = crate::parse::wrapper_cwd(None, &cmd.wrappers[..k]) {
+                    f.text = path::join(Some(&d), &f.text);
+                }
+                io.args_from_file = Some(f);
             }
-            io.stdin = Stdin::File(f);
-            at.stdin.clone_from(&shell_cwd);
+            if open_tty {
+                io.stdin = Stdin::Terminal;
+            }
+        } else {
+            // Without `-a`, xargs reads its inputs from its own stdin and runs the child
+            // with `/dev/null` as stdin (or `/dev/tty` with `-o`).
+            if let Stdin::File(f) = &io.stdin {
+                if !ops::is_device(f) {
+                    xargs_stdin_reads.push(file_target(at.stdin.as_deref(), f));
+                }
+                if io.args_from_stdin {
+                    io.args_from_file = Some(f.clone());
+                }
+            }
+            io.stdin = if open_tty {
+                Stdin::Terminal
+            } else {
+                Stdin::File(Word {
+                    text: "/dev/null".into(),
+                    dynamic: false,
+                    glob: false,
+                    span: cmd.span,
+                })
+            };
         }
     }
     // The handlers resolve the file of stdin where the shell opened it.
@@ -292,8 +320,9 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
             described.or_else(|| ops::unknown(cmd, &io))
         }
     };
-    // Files the wrappers open themselves (`time -o FILE`, `flock FILE`).
-    let (read, written) = wrapper_files(cmd, shell_cwd.as_deref());
+    // Files the wrappers open themselves (`time -o FILE`, `flock FILE`, `nohup.out`).
+    let (mut read, written) = wrapper_files(cmd, shell_cwd.as_deref(), &io);
+    read.extend(xargs_stdin_reads);
     // Files the blocks around it create before it runs (`{ a; } > f > g`: f).
     let created: Vec<Target> = at
         .created
@@ -685,12 +714,28 @@ fn is_null(w: &Word) -> bool {
 
 /// The files the wrappers of `cmd` open themselves, read and written, each resolved where
 /// that wrapper runs.
-fn wrapper_files(cmd: &Command, shell_cwd: Option<&str>) -> (Vec<Target>, Vec<Target>) {
+fn wrapper_files(cmd: &Command, shell_cwd: Option<&str>, io: &Io) -> (Vec<Target>, Vec<Target>) {
     let (mut read, mut written) = (Vec::new(), Vec::new());
+    let stdout_terminal = !io.piped_out
+        && io
+            .stdout_to
+            .as_ref()
+            .is_none_or(|(w, _)| w.text == "/dev/tty");
     for (k, w) in cmd.wrappers.iter().enumerate() {
         let mut f = crate::wrappers::files(&w.name, &w.args);
         if w.name == "xargs" {
             f.read.extend(crate::wrappers::xargs_input(&w.args));
+        }
+        if w.name == "nohup" && stdout_terminal {
+            f.written.push((
+                Word {
+                    text: "nohup.out".into(),
+                    dynamic: false,
+                    glob: false,
+                    span: cmd.span,
+                },
+                true,
+            ));
         }
         if f.read.is_empty() && f.written.is_empty() {
             continue;

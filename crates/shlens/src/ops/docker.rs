@@ -5,7 +5,10 @@
 //! and Dockerfile, bind mounts, env files, Compose files and the local side of `docker cp`.
 
 use super::system::{help_op, shown, signal, version_op};
-use super::{Args, Cx, OpExt, Stdin, file_name, list, op, q, sub_word};
+use super::{
+    Args, Cx, OpExt, Stdin, file_name, list, may_expand_braces, may_split, op, q, shell_changes,
+    sub_word,
+};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -536,6 +539,11 @@ fn pflag<'a>(
         }
         if t == "-" || !t.starts_with('-') {
             if !interspersed {
+                // A variable or expansion here may supply options (e.g. `docker run $OPTS
+                // alpine cmd`), not the image / container / subcommand.
+                if may_split(w) || (w.dynamic && t.starts_with(['$', '`'])) {
+                    return None;
+                }
                 return Some((Args { flags, operands }, &words[i..]));
             }
             operands.push(w);
@@ -548,13 +556,25 @@ fn pflag<'a>(
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
+            if shell_changes(w, name) {
+                return None;
+            }
             let (canonical, kind) = lookup(tables, &format!("--{name}"))?;
             match (kind, value) {
                 (Kind::Switch, Some(v)) => set_switch(&mut flags, canonical, v)?,
                 (Kind::Switch | Kind::Optional, None) => set_on(&mut flags, canonical),
-                (_, Some(v)) => flags.push((canonical.into(), Some(sub_word(w, v)))),
+                (_, Some(v)) => {
+                    if may_expand_braces(w) {
+                        return None;
+                    }
+                    flags.push((canonical.into(), Some(sub_word(w, v))));
+                }
                 (Kind::Value, None) => {
-                    flags.push((canonical.into(), Some(words.get(i)?.clone())));
+                    let v = words.get(i)?;
+                    if may_split(v) {
+                        return None;
+                    }
+                    flags.push((canonical.into(), Some(v.clone())));
                     i += 1;
                 }
             }
@@ -562,6 +582,9 @@ fn pflag<'a>(
         }
         let cluster = &t[1..];
         for (pos, c) in cluster.char_indices() {
+            if shell_changes(w, &c.to_string()) {
+                return None;
+            }
             let (canonical, kind) = lookup(tables, &format!("-{c}"))?;
             let rest = &cluster[pos + c.len_utf8()..];
             // `-f=v`: the value after `=` (not with nothing after it).
@@ -573,14 +596,24 @@ fn pflag<'a>(
                 }
                 (Kind::Switch | Kind::Optional, None) => set_on(&mut flags, canonical),
                 (_, Some(v)) => {
+                    if may_expand_braces(w) {
+                        return None;
+                    }
                     flags.push((canonical.into(), Some(sub_word(w, v))));
                     break;
                 }
                 (Kind::Value, None) => {
                     let value = if rest.is_empty() {
                         i += 1;
-                        words.get(i - 1)?.clone()
+                        let v = words.get(i - 1)?;
+                        if may_split(v) {
+                            return None;
+                        }
+                        v.clone()
                     } else {
+                        if may_expand_braces(w) {
+                            return None;
+                        }
                         sub_word(w, rest)
                     };
                     flags.push((canonical.into(), Some(value)));
@@ -1413,6 +1446,31 @@ fn build(d: &D, a: &Args, short: &str) -> Option<Operation> {
     ) {
         inputs.push(cx.target(&f));
     }
+    for s in a.values(&["--secret"]) {
+        if let Some(f) = secret_input(s) {
+            inputs.push(cx.target(&f));
+        }
+    }
+    for s in a.values(&["--ssh"]) {
+        for f in ssh_inputs(s) {
+            inputs.push(cx.target(&f));
+        }
+    }
+    for c in a.values(&["--build-context"]) {
+        if let Some(t) = build_context_input(cx, c) {
+            inputs.push(t);
+        }
+    }
+    for c in a.values(&["--cache-from"]) {
+        if let Some(f) = local_cache_path(c, "src") {
+            inputs.push(cx.target(&f));
+        }
+    }
+    for c in a.values(&["--cache-to"]) {
+        if let Some(f) = local_cache_path(c, "dest") {
+            outputs.push(cx.target(&f));
+        }
+    }
     let remote_context = context.text.contains("://") || context.text.starts_with("git@");
     let from = if context.text == "-" {
         inputs.push(Target::Stdin);
@@ -1490,6 +1548,80 @@ fn build_output(o: &Word) -> Option<BuildOutput> {
         "" => None,
         d => Some(BuildOutput::Path(part(o, d))),
     }
+}
+
+/// File input from `--secret`: `type=file` (or omitted without `env=`) with `src=` / `source=`.
+fn secret_input(w: &Word) -> Option<Word> {
+    let mut kind = None;
+    let mut has_env = false;
+    let mut src = None;
+    for field in w.text.split(',') {
+        match field.split_once('=') {
+            Some(("type", v)) => kind = Some(v),
+            Some(("env", _)) => has_env = true,
+            Some(("src" | "source", v)) => src = Some(v),
+            _ => {}
+        }
+    }
+    let is_file = match kind {
+        Some("file") => true,
+        Some(_) => false,
+        None => !has_env,
+    };
+    is_file
+        .then_some(src)
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(|s| part(w, s))
+}
+
+/// File inputs from `--ssh id=path[,path…]` (`default` without `=` uses `$SSH_AUTH_SOCK`).
+fn ssh_inputs(w: &Word) -> Vec<Word> {
+    let Some((_, paths)) = w.text.split_once('=') else {
+        return Vec::new();
+    };
+    paths
+        .split(',')
+        .filter(|p| !p.is_empty())
+        .map(|p| part(w, p))
+        .collect()
+}
+
+/// Input target from `--build-context name=val`: local path, `oci-layout://path`, or URL;
+/// `docker-image://` and `target:` name no file here.
+fn build_context_input(cx: &Cx, w: &Word) -> Option<Target> {
+    let (_, val) = w.text.split_once('=')?;
+    if val.is_empty() || val.starts_with("docker-image://") || val.starts_with("target:") {
+        return None;
+    }
+    if let Some(path) = val.strip_prefix("oci-layout://") {
+        return (!path.is_empty()).then(|| cx.target(&part(w, path)));
+    }
+    if val.contains("://") || val.starts_with("git@") {
+        return Some(Target::Url {
+            url: val.to_string(),
+        });
+    }
+    Some(cx.target(&part(w, val)))
+}
+
+/// Local path from `--cache-from type=local,src=PATH` or `--cache-to type=local,dest=PATH`.
+fn local_cache_path(w: &Word, key: &str) -> Option<Word> {
+    let mut local = false;
+    let mut path = None;
+    for field in w.text.split(',') {
+        match field.split_once('=') {
+            Some(("type", "local")) => local = true,
+            Some(("type", _)) => local = false,
+            Some((k, v)) if k == key => path = Some(v),
+            _ => {}
+        }
+    }
+    local
+        .then_some(path)
+        .flatten()
+        .filter(|p| !p.is_empty())
+        .map(|p| part(w, p))
 }
 
 /// `NAME:path`: a path in a container (or Compose service).
@@ -1718,18 +1850,39 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
                 read("show the Compose configuration".into())
             }
         }
-        "build" if a.has(&["--print"]) => read(format!("show the build definition of {these}")),
-        "build" if a.has(&["--check"]) => other(format!("check the build of {these}")),
         "build" => {
-            if a.has(&["--push"]) {
-                with(op(
+            let mut build_inputs = inputs.clone();
+            for s in a.values(&["--ssh"]) {
+                for f in ssh_inputs(s) {
+                    build_inputs.push(cx.target(&f));
+                }
+            }
+            let o = if a.has(&["--print"]) {
+                shown(
+                    Category::Read,
+                    format!("show the build definition of {these}"),
+                    &short,
+                )
+            } else if a.has(&["--check"]) {
+                op(
+                    Category::Other,
+                    &format!("check the build of {these}"),
+                    &short,
+                )
+            } else if a.has(&["--push"]) {
+                op(
                     Category::Send,
                     &format!("build and push the images of {these}"),
                     &short,
-                ))
+                )
             } else {
-                other(format!("build the images of {these}"))
-            }
+                op(
+                    Category::Other,
+                    &format!("build the images of {these}"),
+                    &short,
+                )
+            };
+            Some(o.inputs(build_inputs))
         }
         "pull" => with(op(
             Category::Fetch,

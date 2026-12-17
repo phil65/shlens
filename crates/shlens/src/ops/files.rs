@@ -43,6 +43,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "rm" | "unlink" => rm(cx),
         "rmdir" => rmdir(cx),
         "cp" | "mv" | "ln" => copy_move(cx),
+        "install" => install(cx),
+        "dd" => dd(cx),
+        "truncate" => truncate(cx),
+        "shred" => shred(cx),
         "chmod" | "chown" | "chgrp" => chmod(cx),
         "tee" => tee(cx),
         "split" => split(cx),
@@ -533,6 +537,311 @@ fn chmod(cx: &Cx) -> Option<Operation> {
     )
 }
 
+/// `install` of GNU coreutils 9.7 and uutils 0.10.0 (`-U` / `--unprivileged` is uutils').
+/// Left out: `--strip-program` (runs an arbitrary program).
+const INSTALL: &str = "--backup=? -b -c -C|--compare -d|--directory -D --debug -g|--group= \
+    -m|--mode= -o|--owner= -p|--preserve-timestamps -s|--strip -S|--suffix= \
+    -t|--target-directory= -T|--no-target-directory -v|--verbose -P|--preserve-context \
+    -Z --context=? -U|--unprivileged --help --version";
+
+fn install(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, INSTALL, GNU);
+    if a.detached(&["--context"]) {
+        return None;
+    }
+    let mut notes = Vec::new();
+    if let Some(m) = a.value(&["--mode"]) {
+        notes.push(format!("mode {}", q(&m.text)));
+    }
+    if let Some(o) = a.value(&["--owner"]) {
+        notes.push(format!("owner {}", q(&o.text)));
+    }
+    if let Some(g) = a.value(&["--group"]) {
+        notes.push(format!("group {}", q(&g.text)));
+    }
+    if a.has(&["--strip"]) {
+        notes.push("stripped".into());
+    }
+    let note = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    if a.has(&["--directory"]) {
+        if a.has(&["--target-directory", "--no-target-directory"]) {
+            return None;
+        }
+        let dirs = cx.files_phrase(&a.operands)?;
+        let noun = if a.operands.len() > 1 {
+            "folders"
+        } else {
+            "folder"
+        };
+        let outputs = if a.operands.is_empty() && cx.io.args_from_stdin {
+            vec![Target::Stdin]
+        } else {
+            cx.targets(&a.operands)
+        };
+        return Some(
+            op(
+                Category::Write,
+                &format!("create {noun} {dirs}{note}"),
+                &format!("create {dirs}"),
+            )
+            .outputs(outputs),
+        );
+    }
+    let target_dir = a.value(&["--target-directory"]);
+    if target_dir.is_some() && a.has(&["--no-target-directory"]) {
+        return None;
+    }
+    if target_dir.is_none() && a.operands.last().is_some_and(|w| super::may_split(w)) {
+        return None;
+    }
+    let (sources, dest): (Vec<&Word>, &Word) = match target_dir {
+        Some(t) => {
+            if a.operands.is_empty() && !cx.io.args_from_stdin {
+                return None;
+            }
+            (a.operands.clone(), t)
+        }
+        None => {
+            if a.operands.len() < 2 || (a.has(&["--no-target-directory"]) && a.operands.len() != 2)
+            {
+                return None;
+            }
+            let (last, rest) = a.operands.split_last()?;
+            (rest.to_vec(), *last)
+        }
+    };
+    let backup = a.has(&["-b", "--suffix"])
+        || a.flags.iter().any(|(f, v)| {
+            f == "--backup"
+                && v.as_ref()
+                    .is_none_or(|v| v.dynamic || !matches!(v.text.as_str(), "none" | "off"))
+        });
+    let backup = if backup {
+        ", keeping backups of replaced files"
+    } else {
+        ""
+    };
+    let src = cx.files_phrase(&sources).unwrap_or_default();
+    let dst = cx.show(dest);
+    let inputs = if sources.is_empty() && cx.io.args_from_stdin {
+        vec![Target::Stdin]
+    } else {
+        cx.targets(&sources)
+    };
+    Some(
+        op(
+            Category::Write,
+            &format!("install {src} to {dst}{note}{backup}"),
+            &format!("install {src}"),
+        )
+        .inputs(inputs)
+        .outputs(vec![cx.target(dest)]),
+    )
+}
+
+/// `dd` of GNU coreutils 9.7 and uutils 0.10.0 (`KEY=VALUE` operands).
+const DD_KEYS: &[&str] = &[
+    "bs", "cbs", "conv", "count", "ibs", "if", "iflag", "iseek", "obs", "of", "oflag", "oseek",
+    "seek", "skip", "status",
+];
+
+fn dd(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
+    let mut input: Option<Word> = None;
+    let mut output: Option<Word> = None;
+    let mut bs: Option<Word> = None;
+    let mut count: Option<Word> = None;
+    let mut has_conv = false;
+    for w in cx.args {
+        if w.text == "--help" && !w.dynamic && !w.glob {
+            return Some(super::system::help_op(cx.name));
+        }
+        if w.text == "--version" && !w.dynamic && !w.glob {
+            return Some(super::system::version_op(cx.name));
+        }
+        if super::may_split(w) {
+            return None;
+        }
+        let (key, val) = w.text.split_once('=')?;
+        if (w.dynamic && key.contains(['$', '`']))
+            || cx
+                .io
+                .placeholder
+                .as_ref()
+                .is_some_and(|(tok, _)| key.contains(tok.as_str()))
+        {
+            return None;
+        }
+        if !DD_KEYS.contains(&key) {
+            return None;
+        }
+        let v = sub_word(w, val);
+        match key {
+            "if" => input = Some(v),
+            "of" => output = Some(v),
+            "bs" => bs = Some(v),
+            "count" => count = Some(v),
+            "conv" => has_conv = true,
+            _ => {}
+        }
+    }
+    let src = match &input {
+        Some(w) => cx.show(w),
+        None => cx.source_phrase(&[]).unwrap_or_else(|| "the input".into()),
+    };
+    let inputs = match &input {
+        Some(w) if super::is_device(w) => Vec::new(),
+        Some(w) => vec![cx.target(w)],
+        None => vec![cx.stdin_target()],
+    };
+    let (category, dst, outputs) = match &output {
+        Some(w) if super::is_device(w) => {
+            (Category::Read, format!(" to {}", cx.show(w)), Vec::new())
+        }
+        Some(w) => (
+            Category::Write,
+            format!(" to {}", cx.show(w)),
+            vec![cx.target(w)],
+        ),
+        None => (
+            if has_conv {
+                Category::Transform
+            } else {
+                Category::Read
+            },
+            String::new(),
+            vec![Target::Stdout],
+        ),
+    };
+    let size = match (count.as_ref(), bs.as_ref()) {
+        (Some(c), Some(b)) => {
+            let blocks = if c.text == "1" { "block" } else { "blocks" };
+            format!(" ({} {blocks} of {})", c.text, b.text)
+        }
+        (Some(c), None) => {
+            let blocks = if c.text == "1" { "block" } else { "blocks" };
+            format!(" ({} {blocks})", c.text)
+        }
+        (None, Some(b)) => format!(" (block size {})", b.text),
+        (None, None) => String::new(),
+    };
+    Some(
+        op(
+            category,
+            &format!("copy {src}{dst}{size}"),
+            &format!("copy {src}"),
+        )
+        .inputs(inputs)
+        .outputs(outputs),
+    )
+}
+
+/// `truncate` of GNU coreutils 9.7 and uutils 0.10.0.
+const TRUNCATE: &str = "-c|--no-create -o|--io-blocks -r|--reference= -s|--size= \
+    --help --version";
+
+fn truncate(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, TRUNCATE, GNU);
+    let size = a.value(&["--size"]);
+    let reference = a.value(&["--reference"]);
+    if size.is_none() && reference.is_none() {
+        return None;
+    }
+    let files = cx.files_phrase(&a.operands)?;
+    let phrase = match (size, reference) {
+        (Some(s), None) if s.text == "0" && !s.dynamic => format!("empty {files}"),
+        (Some(s), None) if s.text.starts_with(['+', '-', '<', '>', '/', '%']) => {
+            format!("resize {files} ({})", s.text)
+        }
+        (Some(s), None) => format!("set the size of {files} to {}", s.text),
+        (None, Some(r)) => format!("set the size of {files} to match {}", cx.show(r)),
+        (Some(s), Some(r)) => {
+            format!(
+                "set the size of {files} to match {} ({})",
+                cx.show(r),
+                s.text
+            )
+        }
+        (None, None) => return None,
+    };
+    let inputs = reference.map(|r| vec![cx.target(r)]).unwrap_or_default();
+    let outputs = if a.operands.is_empty() && cx.io.args_from_stdin {
+        vec![Target::Stdin]
+    } else {
+        cx.targets(&a.operands)
+    };
+    Some(
+        op(Category::Write, &phrase, &format!("truncate {files}"))
+            .inputs(inputs)
+            .outputs(outputs),
+    )
+}
+
+/// `shred` of GNU coreutils 9.7 and uutils 0.10.0.
+const SHRED: &str = "-f|--force -n|--iterations= --random-source= -s|--size= -u --remove=? \
+    -v|--verbose -x|--exact -z|--zero --help --version";
+
+fn shred(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, SHRED, GNU);
+    if let Some(how) = a.value(&["--remove"])
+        && !how.dynamic
+        && !matches!(how.text.as_str(), "unlink" | "wipe" | "wipesync")
+    {
+        return None;
+    }
+    let files = cx.files_phrase(&a.operands)?;
+    let mut notes = Vec::new();
+    if let Some(n) = a.value(&["--iterations"]) {
+        let passes = if n.text == "1" { "pass" } else { "passes" };
+        notes.push(format!("{} {passes}", n.text));
+    }
+    if a.has(&["--zero"]) {
+        notes.push("then zeros".into());
+    }
+    let note = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
+    let inputs = a
+        .value(&["--random-source"])
+        .map(|r| vec![cx.target(r)])
+        .unwrap_or_default();
+    let remove = a.has(&["-u", "--remove"]);
+    if remove {
+        Some(
+            op(
+                Category::Delete,
+                &format!("overwrite and delete {files}{note}"),
+                &format!("shred {files}"),
+            )
+            .inputs(inputs)
+            .outputs(cx.deleted_targets(&a.operands)),
+        )
+    } else {
+        let outputs = if a.operands.is_empty() && cx.io.args_from_stdin {
+            vec![Target::Stdin]
+        } else {
+            cx.targets(&a.operands)
+        };
+        Some(
+            op(
+                Category::Edit,
+                &format!("overwrite {files} with random data{note}"),
+                &format!("shred {files}"),
+            )
+            .inputs(inputs)
+            .outputs(outputs),
+        )
+    }
+}
+
 /// `tee` of GNU coreutils 9.7 and uutils 0.10.0.
 const TEE: &str = "-a|--append -i|--ignore-interrupts -p --output-error=? --help --version";
 
@@ -552,7 +861,7 @@ fn tee(cx: &Cx) -> Option<Operation> {
             &format!("{verb} the input to {files} and pass it on"),
             &format!("{verb} {files}"),
         )
-        .inputs(vec![Target::Stdin])
+        .inputs(vec![cx.stdin_target()])
         .outputs(outputs),
     )
 }
@@ -583,13 +892,42 @@ fn split(cx: &Cx) -> Option<Operation> {
     } else {
         String::new()
     };
+    let chunk_to_stdout = a.value(&["--number"]).is_some_and(|n| {
+        if n.dynamic {
+            return false;
+        }
+        let parts: Vec<&str> = n.text.split('/').collect();
+        parts.len() == 3 || (parts.len() == 2 && !matches!(parts[0], "l" | "r"))
+    });
+    let outputs = if chunk_to_stdout {
+        vec![Target::Stdout]
+    } else {
+        let extra = a.value(&["--additional-suffix"]);
+        let suffix = extra.map_or("", |w| w.text.as_str());
+        let pattern = match a.operands.get(1).copied() {
+            Some(p) => Word {
+                text: format!("{}*{suffix}", p.text),
+                dynamic: p.dynamic || extra.is_some_and(|w| w.dynamic),
+                glob: true,
+                span: p.span,
+            },
+            None => Word {
+                text: format!("x*{suffix}"),
+                dynamic: extra.is_some_and(|w| w.dynamic),
+                glob: true,
+                span: cx.cmd.span,
+            },
+        };
+        vec![cx.target(&pattern)]
+    };
     Some(
         op(
             Category::Write,
             &format!("split {src} into pieces{by}"),
             "split",
         )
-        .inputs(cx.inputs(&input)),
+        .inputs(cx.inputs(&input))
+        .outputs(outputs),
     )
 }
 
@@ -1377,7 +1715,10 @@ fn tar(cx: &Cx) -> Option<Operation> {
                     format!("unpack {archive}{into_phrase}{only}{absolute}"),
                     format!("unpack {archive}"),
                     archive_input(),
-                    into.map(|d| vec![cx.target(&d)]).unwrap_or_default(),
+                    vec![match into {
+                        Some(d) => cx.target(&d),
+                        None => cx.target(&super::search::here_word(cx)),
+                    }],
                 )
             }
         }
@@ -1925,7 +2266,10 @@ fn unzip(cx: &Cx) -> Option<Operation> {
                 "unpack {files}{}{only}",
                 suffix("into", dir.as_ref().map(|d| cx.show(d)))
             ),
-            dir.as_ref().map(|d| vec![cx.target(d)]).unwrap_or_default(),
+            vec![match dir.as_ref() {
+                Some(d) => cx.target(d),
+                None => cx.target(&super::search::here_word(cx)),
+            }],
         )
     };
     Some(

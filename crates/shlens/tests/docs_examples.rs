@@ -63,7 +63,7 @@ const TABLES: &[Table] = &[
     Table {
         title: "Files",
         intro: "`ls`, `tree`, `find`, `cp`, `mv`, `rm`, `mkdir`, `ln`, `chmod`, `chown`, \
-                `touch`, `du`, `stat`, `tar`, `zip` / `unzip`, `gzip`, `xz`, `zstd`.",
+                `touch`, `install`, `dd`, `truncate`, `shred`, `du`, `stat`, `tar`, `zip` / `unzip`, `gzip`, `xz`, `zstd`.",
         known: true,
         commands: &[
             "ls -la src",
@@ -75,6 +75,10 @@ const TABLES: &[Table] = &[
             "mkdir -p src/components",
             "ln -s ../shared/config.toml config.toml",
             "chmod +x scripts/release.sh",
+            "install -Dm 755 target/release/app /usr/local/bin/app",
+            "dd if=/dev/zero of=disk.img bs=1M count=10",
+            "truncate -s 0 app.log",
+            "shred -uz secret.key",
             "tar -czf backup.tgz -C data .",
             "tar -xzf backup.tgz -C restore",
             "unzip -o bundle.zip -d out",

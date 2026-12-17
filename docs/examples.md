@@ -407,7 +407,7 @@ written: /usr/local/bin/
 
 ## Files
 
-`ls`, `tree`, `find`, `cp`, `mv`, `rm`, `mkdir`, `ln`, `chmod`, `chown`, `touch`, `du`, `stat`, `tar`, `zip` / `unzip`, `gzip`, `xz`, `zstd`.
+`ls`, `tree`, `find`, `cp`, `mv`, `rm`, `mkdir`, `ln`, `chmod`, `chown`, `touch`, `install`, `dd`, `truncate`, `shred`, `du`, `stat`, `tar`, `zip` / `unzip`, `gzip`, `xz`, `zstd`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -420,6 +420,10 @@ written: /usr/local/bin/
 | `mkdir -p src/components` | create folder src/components | write |
 | `ln -s ../shared/config.toml config.toml` | create a symlink config.toml pointing to ../shared/config.toml | write |
 | `chmod +x scripts/release.sh` | make scripts/release.sh executable | write |
+| `install -Dm 755 target/release/app /usr/local/bin/app` | install target/release/app to /usr/local/bin/app (mode `755`) | write |
+| `dd if=/dev/zero of=disk.img bs=1M count=10` | copy /dev/zero to disk.img (10 blocks of 1M) | write |
+| `truncate -s 0 app.log` | empty app.log | write |
+| `shred -uz secret.key` | overwrite and delete secret.key (then zeros) | delete |
 | `tar -czf backup.tgz -C data .` | pack data into backup.tgz | archive |
 | `tar -xzf backup.tgz -C restore` | unpack backup.tgz into restore | archive |
 | `unzip -o bundle.zip -d out` | unpack bundle.zip into out | archive |

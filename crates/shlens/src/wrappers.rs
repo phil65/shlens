@@ -1022,6 +1022,11 @@ pub(crate) fn xargs_input(args: &[Word]) -> Option<Word> {
     p.opts.value("--arg-file").cloned()
 }
 
+/// `xargs -o` / `--open-tty`: the command gets `/dev/tty` as stdin instead of `/dev/null`.
+pub(crate) fn xargs_open_tty(args: &[Word]) -> bool {
+    own("xargs", args).is_some_and(|(p, _)| p.opts.has("--open-tty"))
+}
+
 /// What a wrapper changes about its command, for the phrase: "as root", "for at most 30
 /// seconds", "in sub". `None` for a wrapper with nothing to say.
 pub(crate) fn note(name: &str, args: &[Word]) -> Option<String> {
