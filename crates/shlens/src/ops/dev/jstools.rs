@@ -33,6 +33,10 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
     if a.has(&["--version"]) {
         return Some(super::super::system::version_op(cx.name));
     }
+    // `--profile` writes a CPU profile besides.
+    if a.has(&["--profile"]) {
+        return None;
+    }
     let root = match a.operands.as_slice() {
         [] => None,
         [r] => Some(*r),
@@ -192,6 +196,18 @@ pub(super) fn turbo(cx: &Cx) -> Option<Operation> {
         .map(|d| format!(" of {}", cx.show(d)))
         .unwrap_or_default();
     let args = with_args(pass);
+    // A graph instead of the tasks; profiles, summaries, logs and traces written besides.
+    if a.has(&[
+        "--graph",
+        "--profile",
+        "--anon-profile",
+        "--summarize",
+        "--log-file",
+        "--heap",
+        "--trace",
+    ]) {
+        return None;
+    }
     if a.has(&["--dry-run"]) {
         return Some(
             op(
@@ -431,7 +447,8 @@ pub(super) fn wrangler(cx: &Cx) -> Option<Operation> {
     if a.has(&["--help"]) {
         return Some(super::super::system::help_op(&format!("wrangler {cmd}")));
     }
-    if a.has(&["--version"]) {
+    // `--install-skills` installs agent skills into the project besides.
+    if a.has(&["--version", "--install-skills"]) {
         return None;
     }
     let env = a
@@ -452,17 +469,11 @@ pub(super) fn wrangler(cx: &Cx) -> Option<Operation> {
                 "deploy",
             );
             if a.has(&["--dry-run"]) {
-                let mut d = op(
+                op(
                     Category::Other,
                     &format!("check what deploying the Worker{what} would do{env}"),
                     "deploy (dry run)",
-                );
-                d.outputs = a
-                    .values(&["--outdir"])
-                    .iter()
-                    .map(|w| cx.target(w))
-                    .collect();
-                d
+                )
             } else {
                 o
             }
@@ -588,6 +599,20 @@ pub(super) fn wrangler(cx: &Cx) -> Option<Operation> {
     };
     if let Some(d) = a.value(&["--cwd"]) {
         o.phrase.push_str(&format!(", in {}", cx.show(d)));
+    }
+    o.inputs.extend(
+        a.values(&["--config", "--env-file", "--secrets-file", "--tsconfig"])
+            .iter()
+            .map(|w| cx.target(w)),
+    );
+    // The bundle and its metadata (`deploy`), the local state (`--persist-to`).
+    o.outputs.extend(
+        a.values(&["--outdir", "--outfile", "--metafile", "--persist-to"])
+            .iter()
+            .map(|w| cx.target(w)),
+    );
+    if cmd == "dev" && a.has(&["--types"]) {
+        o.outputs.push(implied(cx, "worker-configuration.d.ts"));
     }
     Some(o)
 }

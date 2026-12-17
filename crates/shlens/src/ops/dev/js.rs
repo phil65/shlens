@@ -8,9 +8,49 @@
 use super::jsargs::{self, CAC, COMMANDER, Negate, Style, YARGS};
 use super::*;
 
+/// A file a tool writes or reads without being named on the command line
+/// (`eslint-suppressions.json`, `coverage/html`).
+pub(super) fn implied(cx: &Cx, path: &str) -> Target {
+    cx.target(&Word {
+        text: path.into(),
+        dynamic: false,
+        glob: false,
+        span: cx.cmd.span,
+    })
+}
+
+/// What tsc writes besides its output, also without emitting: a trace folder, a CPU
+/// profile, the incremental build information.
+fn diagnostics_files(cx: &Cx, a: &Args) -> Vec<Target> {
+    a.values(&[
+        "--generateTrace",
+        "--generateCpuProfile",
+        "--tsBuildInfoFile",
+    ])
+    .iter()
+    .map(|w| cx.target(w))
+    .collect()
+}
+
+/// `tool --help` alone (each tool reads it otherwise with its option table).
+pub(super) fn lone_help(cx: &Cx) -> Option<Operation> {
+    match cx.args {
+        [w] if matches!(w.text.as_str(), "--help" | "-h" | "-?") => {
+            Some(super::super::system::help_op(cx.name))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn vitest(cx: &Cx) -> Option<Operation> {
     let a = jsargs::read(cx.args, VITEST, CAC)?;
-    if let Some(o) = a.special(cx.name) {
+    let what = match a.operands.first().map(|w| w.text.as_str()) {
+        Some(sub @ ("run" | "watch" | "dev" | "bench" | "related" | "list" | "init")) => {
+            format!("vitest {sub}")
+        }
+        _ => "vitest".to_string(),
+    };
+    if let Some(o) = jsargs::special(&a, &what, cx.name) {
         return Some(o);
     }
     // cac takes the first operand as the command.
@@ -179,9 +219,23 @@ pub(super) fn jest(cx: &Cx) -> Option<Operation> {
 }
 
 /// `bun test`: `rest` are the words after `test`, with bun's own options before it.
-pub(super) fn bun_test(cx: &Cx, rest: &[Word]) -> Option<Operation> {
+pub(super) fn bun_test(cx: &Cx, global: &Args, rest: &[Word]) -> Option<Operation> {
     let a = jsargs::read(rest, BUN_TEST, COMMANDER)?;
-    if a.has(&["--help", "--version", "--revision", "--eval", "--print"]) {
+    if let Some(o) = jsargs::special(&a, "bun test", "bun") {
+        return Some(o);
+    }
+    // Code instead of the tests, another folder or the workspace packages (`bun --cwd web
+    // test` looks for the tests there).
+    let both = [global, &a];
+    let has = |names: &[&str]| both.iter().any(|x| x.has(names));
+    if has(&[
+        "--eval",
+        "--print",
+        "--revision",
+        "--filter",
+        "--workspaces",
+    ]) || global.has(&["--cwd"])
+    {
         return None;
     }
     let mut extra = Vec::new();
@@ -199,15 +253,25 @@ pub(super) fn bun_test(cx: &Cx, rest: &[Word]) -> Option<Operation> {
         prep: "in",
         filters: texts(&a.operands),
         matching: a.value(&["--test-name-pattern"]).map(|w| w.text.clone()),
-        watch: a.has(&["--watch", "--hot"]),
+        watch: has(&["--watch", "--hot"]),
         extra: (!extra.is_empty()).then(|| extra.join(", ")),
     }
     .op();
     o.outputs = a
-        .values(&["--reporter-outfile"])
+        .values(&["--reporter-outfile", "--coverage-dir"])
         .iter()
         .map(|w| cx.target(w))
         .collect();
+    let preload: Vec<&Word> = both
+        .iter()
+        .flat_map(|x| x.values(&["--preload", "--require", "--import"]))
+        .collect();
+    loading(&mut o, &preload);
+    o.inputs.extend(
+        both.iter()
+            .flat_map(|x| x.values(&["--env-file"]))
+            .map(|w| cx.target(w)),
+    );
     Some(o)
 }
 
@@ -217,7 +281,7 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
     match sub {
         "test" => {
             let a = jsargs::read(rest, PLAYWRIGHT_TEST, COMMANDER)?;
-            if let Some(o) = a.special(cx.name) {
+            if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
             if a.has(&["--list"]) {
@@ -272,7 +336,7 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
         }
         "install" | "install-deps" => {
             let a = jsargs::read(rest, PLAYWRIGHT_INSTALL, COMMANDER)?;
-            if let Some(o) = a.special(cx.name) {
+            if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
             if a.has(&["--list"]) && sub == "install" {
@@ -312,7 +376,7 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
         }
         "uninstall" => {
             let a = jsargs::read(rest, "--all --help|-h", COMMANDER)?;
-            if let Some(o) = a.special(cx.name) {
+            if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
             if !a.operands.is_empty() {
@@ -326,7 +390,7 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
         }
         "show-report" => {
             let a = jsargs::read(rest, "--host= --port= --help|-h", COMMANDER)?;
-            if let Some(o) = a.special(cx.name) {
+            if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
             let (what, inputs) = match a.operands.as_slice() {
@@ -341,7 +405,7 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
         }
         "codegen" => {
             let a = jsargs::read(rest, PLAYWRIGHT_CODEGEN, COMMANDER)?;
-            if let Some(o) = a.special(cx.name) {
+            if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
             let page = match a.operands.as_slice() {
@@ -392,22 +456,38 @@ pub(super) fn prettier(cx: &Cx) -> Option<Operation> {
     ]) {
         return None;
     }
-    if a.has(&["--write"]) {
-        return Some(format(cx, "prettier", &a.operands, false));
-    }
-    if a.has(&["--check", "--list-different"]) {
-        return Some(format(cx, "prettier", &a.operands, true));
-    }
-    let what = place(cx, &a.operands);
-    Some(
+    let mut o = if a.has(&["--write"]) {
+        format(cx, "prettier", &a.operands, false)
+    } else if a.has(&["--check", "--list-different"]) {
+        format(cx, "prettier", &a.operands, true)
+    } else {
+        let what = place(cx, &a.operands);
         op(
             Category::Transform,
             &format!("print {what} formatted with prettier"),
             "format",
         )
         .inputs(paths(cx, &a.operands))
-        .outputs(vec![Target::Stdout]),
-    )
+        .outputs(vec![Target::Stdout])
+    };
+    let plugins = a.values(&["--plugin"]);
+    if !plugins.is_empty() {
+        o.phrase
+            .push_str(&format!(", loading {}", list(quoted(&plugins))));
+        o.category = Category::RunCode;
+    }
+    o.inputs.extend(
+        a.values(&["--config", "--ignore-path"])
+            .iter()
+            .map(|w| cx.target(w)),
+    );
+    if a.has(&["--cache"]) {
+        o.outputs.push(match a.value(&["--cache-location"]) {
+            Some(w) => cx.target(w),
+            None => implied(cx, "node_modules/.cache/prettier/.prettier-cache"),
+        });
+    }
+    Some(o)
 }
 
 /// prettier's reader (minimist underneath): `--no-NAME` for its switches.
@@ -444,10 +524,32 @@ pub(super) fn biome(cx: &Cx) -> Option<Operation> {
         return Some(super::super::system::help_op(&format!("biome {sub}")));
     }
     let write = a.has(&["--write", "--fix"]);
-    // Read from stdin, written to stdout; staged or changed files: what git says.
-    if a.has(&["--stdin-file-path", "--staged", "--changed", "--since"]) {
+    // Read from stdin, written to stdout; staged or changed files: what git says;
+    // suppression comments written into the files.
+    if a.has(&[
+        "--stdin-file-path",
+        "--staged",
+        "--changed",
+        "--since",
+        "--suppress",
+    ]) {
         return None;
     }
+    let mut o = biome_command(cx, sub, &a, write)?;
+    if a.has(&["--watch"]) {
+        o.phrase.push_str(" in watch mode");
+    }
+    o.inputs
+        .extend(a.values(&["--config-path"]).iter().map(|w| cx.target(w)));
+    o.outputs.extend(
+        a.values(&["--reporter-file", "--log-file", "--log-path"])
+            .iter()
+            .map(|w| cx.target(w)),
+    );
+    Some(o)
+}
+
+fn biome_command(cx: &Cx, sub: &str, a: &Args, write: bool) -> Option<Operation> {
     Some(match sub {
         "lint" => lint(cx, "biome", &a.operands, write),
         "format" => format(cx, "biome", &a.operands, !write),
@@ -591,10 +693,52 @@ pub(super) fn eslint(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let mut o = lint(cx, "eslint", &a.operands, a.has(&["--fix"]));
+    // Suppressions: recorded for every violation (or a rule's), or the unused removed.
+    let suppress = a.has(&["--suppress-all", "--suppress-rule"]);
+    if suppress || a.has(&["--prune-suppressions"]) {
+        o.phrase.push_str(if suppress {
+            " and record its violations as suppressions"
+        } else {
+            " and remove the unused suppressions"
+        });
+        o.category = if o.category == Category::Other {
+            Category::Edit
+        } else {
+            o.category
+        };
+        o.outputs.push(match a.value(&["--suppressions-location"]) {
+            Some(w) => cx.target(w),
+            None => implied(cx, "eslint-suppressions.json"),
+        });
+    }
+    // Plugins, a parser and a formatter that is not built in are code eslint loads.
+    let builtin = ["stylish", "json", "json-with-metadata", "html"];
+    let mut loads = a.values(&["--plugin", "--parser"]);
+    loads.extend(
+        a.values(&["--format"])
+            .into_iter()
+            .filter(|w| !builtin.contains(&w.text.as_str())),
+    );
+    if !loads.is_empty() {
+        o.phrase
+            .push_str(&format!(", loading {}", list(quoted(&loads))));
+        o.category = Category::RunCode;
+    }
     o.inputs
         .extend(a.values(&["--config"]).iter().map(|w| cx.target(w)));
     o.outputs
         .extend(a.values(&["--output-file"]).iter().map(|w| cx.target(w)));
+    if a.has(&["--cache"]) {
+        o.outputs.push(
+            match a
+                .value(&["--cache-location"])
+                .or(a.value(&["--cache-file"]))
+            {
+                Some(w) => cx.target(w),
+                None => implied(cx, ".eslintcache"),
+            },
+        );
+    }
     Some(o)
 }
 
@@ -627,7 +771,13 @@ pub(super) fn oxfmt(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let check = a.has(&["--check", "--list-different"]);
-    Some(format(cx, "oxfmt", &a.operands, check))
+    let mut o = format(cx, "oxfmt", &a.operands, check);
+    o.inputs.extend(
+        a.values(&["--config", "--ignore-path"])
+            .iter()
+            .map(|w| cx.target(w)),
+    );
+    Some(o)
 }
 
 pub(super) fn tsc(cx: &Cx) -> Option<Operation> {
@@ -724,7 +874,11 @@ pub(super) fn tsc(cx: &Cx) -> Option<Operation> {
         if a.has(&["--watch"]) {
             phrase.push_str(" in watch mode");
         }
-        return Some(op(Category::Other, &phrase, "build").inputs(inputs));
+        return Some(
+            op(Category::Other, &phrase, "build")
+                .inputs(inputs)
+                .outputs(diagnostics_files(cx, &a)),
+        );
     }
     let what = of;
     let no_emit = a.on(&["--noEmit"], "--no-noEmit");
@@ -737,7 +891,7 @@ pub(super) fn tsc(cx: &Cx) -> Option<Operation> {
     if a.has(&["--watch"]) {
         phrase.push_str(" in watch mode");
     }
-    let mut outputs = Vec::new();
+    let mut outputs = diagnostics_files(cx, &a);
     if !no_emit {
         for name in ["--outDir", "--outFile", "--declarationDir"] {
             outputs.extend(a.values(&[name]).iter().map(|w| cx.target(w)));

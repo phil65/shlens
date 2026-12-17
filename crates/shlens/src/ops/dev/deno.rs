@@ -101,7 +101,21 @@ fn run(cx: &Cx, a: &Args, words: &[Word], sub: &str) -> Option<Operation> {
     if is_script(t) && !remote && !package {
         o.inputs = vec![cx.target(script)];
     }
+    loading(&mut o, &a.values(&["--preload", "--require"]));
+    o.inputs.extend(env_files(cx, a));
     Some(o)
+}
+
+/// The files `--env-file` reads (`.env` without a value).
+fn env_files(cx: &Cx, a: &Args) -> Vec<Target> {
+    a.flags
+        .iter()
+        .filter(|(f, _)| f == "--env-file")
+        .map(|(_, v)| match v {
+            Some(w) => cx.target(w),
+            None => implied(cx, ".env"),
+        })
+        .collect()
 }
 
 /// ", with all permissions", ", allowed to read and write files".
@@ -254,14 +268,15 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
         return Some(super::super::system::help_op(&format!("deno {sub}")));
     }
     let rest = &a.operands;
-    // Words after `--` go to the tests (`deno test -- --flag`).
+    // Words after `--` go to the tests (`deno test -- --flag`); for the other commands
+    // they are files or packages too (`deno fmt -- -x.ts`).
     let files: Vec<&Word> = match after.iter().position(|w| w.text == "--") {
-        Some(i) => rest
+        Some(i) if matches!(sub, "test" | "bench") => rest
             .iter()
             .copied()
             .filter(|w| after[..i].iter().any(|x| std::ptr::eq(x, *w)))
             .collect(),
-        None => rest.clone(),
+        _ => rest.clone(),
     };
     Some(match sub {
         "test" | "bench" => {
@@ -290,6 +305,8 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
             .op();
             phrase.phrase.push_str(&permissions(&a));
             phrase.inputs = cx.targets(&files);
+            loading(&mut phrase, &a.values(&["--preload", "--require"]));
+            phrase.inputs.extend(env_files(cx, &a));
             phrase
         }
         "fmt" => {
@@ -328,7 +345,8 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
             o
         }
         "bundle" => {
-            if files.is_empty() {
+            // `--external a b` takes every word up to the next option.
+            if files.is_empty() || after.iter().any(|w| w.text == "--") {
                 return None;
             }
             let out = a.value(&["--output"]).or_else(|| a.value(&["--outdir"]));
@@ -361,6 +379,21 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
             ),
             "cache",
         ),
+        "install" | "i" if a.has(&["--entrypoint"]) => {
+            // deno refuses `--entrypoint` with `--global`.
+            if files.is_empty() || a.has(&["--global"]) {
+                return None;
+            }
+            op(
+                Category::Fetch,
+                &format!(
+                    "install the dependencies of {}",
+                    list(files.iter().map(|w| cx.show(w)).collect())
+                ),
+                "install",
+            )
+            .inputs(cx.targets(&files))
+        }
         "install" | "i" => {
             if a.has(&["--global"]) {
                 let (pkg, _) = files.split_first()?;
@@ -483,7 +516,7 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
                         &format!("write the HTML documentation of {what} into {dir}"),
                         "doc",
                     );
-                    o.outputs = out.map(|o| cx.target(o)).into_iter().collect();
+                    o.outputs = vec![out.map_or_else(|| implied(cx, "docs"), |o| cx.target(o))];
                     o
                 }
                 (false, _) => op(
@@ -494,6 +527,24 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
                 .outputs(vec![Target::Stdout]),
             }
         }
+        "coverage" if a.has(&["--html"]) => {
+            // The HTML report goes into the coverage folder (`coverage/html`).
+            let dir = match files.as_slice() {
+                [] => "coverage".to_string(),
+                [d] if !d.dynamic => cx.show(d),
+                _ => return None,
+            };
+            let mut o = op(
+                Category::Write,
+                &format!("write the HTML coverage report of {dir} into {dir}/html"),
+                "coverage",
+            );
+            let base = files.first().map_or("coverage", |d| d.text.as_str());
+            o.outputs = vec![implied(cx, &format!("{base}/html"))];
+            o
+        }
+        // `--output` writes an lcov report (deno refuses it without `--lcov`).
+        "coverage" if a.has(&["--output"]) && !a.has(&["--lcov"]) => return None,
         "coverage" => {
             let what = match files.as_slice() {
                 [] => String::new(),
@@ -511,6 +562,29 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
             o
         }
         "upgrade" => op(Category::Fetch, "upgrade deno", "upgrade deno"),
+        "clean" if a.has(&["--except"]) => {
+            if files.is_empty() {
+                return None;
+            }
+            let what = list(files.iter().map(|w| cx.show(w)).collect());
+            if a.has(&["--dry-run"]) {
+                op(
+                    Category::Other,
+                    &format!(
+                        "check what deleting the Deno cache except what {what} needs would do"
+                    ),
+                    "clean (dry run)",
+                )
+            } else {
+                op(
+                    Category::Delete,
+                    &format!("delete the Deno cache except what {what} needs"),
+                    "clean cache",
+                )
+                .inputs(cx.targets(&files))
+            }
+        }
+        "clean" if !files.is_empty() => return None,
         "clean" => {
             let o = op(Category::Delete, "delete the Deno cache", "clean cache");
             if a.has(&["--dry-run"]) {
@@ -538,6 +612,11 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
         "list" => {
             op(Category::Print, "list the dependencies", "list").outputs(vec![Target::Stdout])
         }
+        "audit" if files.is_empty() && a.has(&["--fix"]) => op(
+            Category::Fetch,
+            "update the dependencies with known vulnerabilities",
+            "audit fix",
+        ),
         "audit" if files.is_empty() => op(
             Category::Fetch,
             "audit the dependencies for known vulnerabilities",
@@ -640,7 +719,7 @@ const DENO_UPGRADE: &str = concat!(
     deno_global!(),
     " ",
     "--dry-run --force|-f --canary --release-candidate --output|-o= --cert= \
-         --unsafely-ignore-certificate-errors --pr= --checksum= --branch= --no-delta"
+         --unsafely-ignore-certificate-errors=% --pr= --checksum= --branch= --no-delta"
 );
 
 /// `deno cache --help`.
@@ -837,7 +916,7 @@ const DENO_CLEAN: &str = concat!(
 const DENO_BUNDLE: &str = concat!(
     deno_global!(),
     " ",
-    "--output|-o= --outdir= --format= --packages= --platform= --sourcemap=? --external \
+    "--output|-o= --outdir= --format= --packages= --platform= --sourcemap=? --external=% \
          --watch --minify --keep-names --code-splitting --inline-imports=? --declaration \
          --check=? --no-check=? --import-map= --no-remote --no-npm --node-modules-dir=? \
          --vendor=? --node-modules-linker= --config|-c= --no-config --reload|-r=? --lock=* \

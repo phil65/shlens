@@ -1380,9 +1380,8 @@ fn dpkg_deb(cx: &Cx, h: Help) -> Option<Operation> {
     })
 }
 
-/// `tsx [--tsconfig F] [--no-cache] SCRIPT ARGS…`, `tsx watch SCRIPT`. Node's own options
-/// and inline code (`-e`, `-p`) are left unknown: inline code would need the parser to keep
-/// it as embedded code, as it does for `node -e`.
+/// `tsx [--tsconfig F] [--no-cache] SCRIPT ARGS…`, `tsx watch SCRIPT`, `tsx -e CODE`.
+/// Node's own options are left unknown.
 fn tsx(cx: &Cx) -> Option<Operation> {
     let mut words = cx.args;
     if words
@@ -1398,9 +1397,16 @@ fn tsx(cx: &Cx) -> Option<Operation> {
     let mut i = 0;
     // `tsx --test`: node's test runner (tsx passes node's options on).
     let mut test = false;
+    let mut code: Option<&Word> = None;
     while let Some(w) = words.get(i) {
         match w.text.as_str() {
             "--no-cache" => i += 1,
+            // `tsx -e CODE ARGS…`: the code, then its arguments.
+            "-e" | "--eval" | "-p" | "--print" if code.is_none() && !watch => {
+                code = Some(words.get(i + 1)?);
+                i += 2;
+                break;
+            }
             "--test" => {
                 test = true;
                 i += 1;
@@ -1410,6 +1416,28 @@ fn tsx(cx: &Cx) -> Option<Operation> {
             t if t.starts_with('-') => return None,
             _ => break,
         }
+    }
+    if let Some(c) = code {
+        if test || c.dynamic {
+            return None;
+        }
+        let lines = c.text.lines().count().max(1);
+        let phrase = if lines == 1 && c.text.trim().chars().count() <= 60 {
+            format!("run TypeScript: {}", q(&c.text))
+        } else {
+            let n = if lines == 1 {
+                "1 line".to_string()
+            } else {
+                format!("{lines} lines")
+            };
+            format!("run TypeScript code ({n})")
+        };
+        return Some(op(Category::RunCode, &phrase, "run TypeScript").details(
+            crate::ir::Details::Code {
+                language: "typescript".into(),
+                source: Some(c.text.clone()),
+            },
+        ));
     }
     if test {
         let files = words.get(i..).unwrap_or_default();

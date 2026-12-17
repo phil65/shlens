@@ -129,7 +129,7 @@ fn bun_test_reads_bun_options() {
     );
     assert_eq!(
         phrase("bun test --preload ./setup.ts src"),
-        "run the tests in src"
+        "run the tests in src, loading `./setup.ts` first"
     );
     // `--bail` takes its value only attached.
     assert_eq!(phrase("bun test --bail 3"), "run the tests in 3");

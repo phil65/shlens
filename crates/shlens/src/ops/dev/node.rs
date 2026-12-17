@@ -34,10 +34,23 @@ pub(super) fn node(cx: &Cx) -> Option<Operation> {
             .outputs(vec![Target::Stdout]),
         );
     }
-    // `node --run build`: a package script.
+    // Modules node loads before the program, in every mode (`--check` and `--test` too),
+    // and files with variables for it.
+    let preload: Vec<&Word> = a.values(&["--require", "--import", "--loader"]);
+    let env_files: Vec<Target> = a
+        .values(&["--env-file", "--env-file-if-exists"])
+        .iter()
+        .map(|w| cx.target(w))
+        .collect();
+    // `node --run build`: a package script (node loads no module for it).
     if let Some(script) = a.value(&["--run"]) {
+        if !preload.is_empty() {
+            return None;
+        }
         let args: Vec<Word> = a.operands.iter().map(|w| (*w).clone()).collect();
-        return Some(script_op(&script.text, &args));
+        let mut o = script_op(&script.text, &args);
+        o.inputs.extend(env_files);
+        return Some(o);
     }
     if a.has(&["--test"]) {
         let mut extra = Vec::new();
@@ -62,18 +75,21 @@ pub(super) fn node(cx: &Cx) -> Option<Operation> {
             .filter(|w| !matches!(w.text.as_str(), "stdout" | "stderr"))
             .map(|w| cx.target(w))
             .collect();
+        loading(&mut o, &preload);
+        o.inputs.extend(env_files);
         return Some(o);
     }
     if a.has(&["--check"]) {
         let (file, _) = a.operands.split_first()?;
-        return Some(
-            op(
-                Category::Other,
-                &format!("check the syntax of {}", cx.show(file)),
-                "check syntax",
-            )
-            .inputs(vec![cx.target(file)]),
-        );
+        let mut o = op(
+            Category::Other,
+            &format!("check the syntax of {}", cx.show(file)),
+            "check syntax",
+        )
+        .inputs(vec![cx.target(file)]);
+        loading(&mut o, &preload);
+        o.inputs.extend(env_files);
+        return Some(o);
     }
     // Where `misc` would take another word for the script: the script node runs.
     if !runtime_args_ok("node", cx.args) {
@@ -89,28 +105,32 @@ pub(super) fn node(cx: &Cx) -> Option<Operation> {
         if a.has(&["--watch", "--watch-path"]) {
             o.phrase.push_str(" in watch mode");
         }
+        loading(&mut o, &preload);
+        o.inputs.extend(env_files);
         return Some(o);
     }
     // A script or code (`misc`), with what node does besides.
-    let mut extra = Vec::new();
-    let preload: Vec<&Word> = a.values(&["--require", "--import", "--loader"]);
-    if !preload.is_empty() {
-        extra.push(format!("loading {} first", list(quoted(&preload))));
-    }
     let watch = a.has(&["--watch", "--watch-path"]);
-    let env_files = a.values(&["--env-file", "--env-file-if-exists"]);
-    if extra.is_empty() && !watch && env_files.is_empty() {
+    if preload.is_empty() && !watch && env_files.is_empty() {
         return None;
     }
     let mut o = misc::run_code(cx);
     if watch {
         o.phrase.push_str(" in watch mode");
     }
-    for e in extra {
-        o.phrase.push_str(&format!(", {e}"));
-    }
-    o.inputs.extend(env_files.iter().map(|w| cx.target(w)));
+    loading(&mut o, &preload);
+    o.inputs.extend(env_files);
     Some(o)
+}
+
+/// ", loading `./setup.js` first": modules node, bun or deno load before what they run,
+/// which makes any of their modes run code.
+pub(super) fn loading(o: &mut Operation, preload: &[&Word]) {
+    if !preload.is_empty() {
+        o.phrase
+            .push_str(&format!(", loading {} first", list(quoted(preload))));
+        o.category = Category::RunCode;
+    }
 }
 
 /// "run the JavaScript script x.js with `a b`", as `misc` says it.
@@ -151,6 +171,10 @@ pub(super) fn runtime_args_ok(name: &str, args: &[Word]) -> bool {
     let program = interpreter_args(name, args);
     if program.code.is_some() {
         return true;
+    }
+    // `bun --cwd web main.ts` runs web/main.ts.
+    if name == "bun" && a.has(&["--cwd"]) {
+        return false;
     }
     match (a.operands.first(), program.script) {
         (Some(first), Some(script)) => std::ptr::eq(*first, script),

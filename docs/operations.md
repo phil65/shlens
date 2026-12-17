@@ -93,7 +93,7 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `dpkg-deb -c` / `-I` / `-f` / `-W` | `read` | "show the fields Package and Version of tool.deb" |
 | `dpkg-deb -b` / `-x` / `-X` / `-R` / `-e` | `archive` | "build the package dist/tool.deb from pkgroot", "extract tool.deb into out" |
 | `rustfmt [+TOOLCHAIN] FILES` (`--check`: `other`; without files or with `--emit stdout`: `transform`), `rustc --version` | `edit` | "format src/lib.rs with rustfmt" |
-| `tsx SCRIPT`, `tsx watch SCRIPT` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`" (inline code, `tsx -e`, stays unknown) |
+| `tsx SCRIPT`, `tsx watch SCRIPT`, `tsx -e CODE` | `run_code` | "run the TypeScript script scripts/gen.ts with `--dry-run`", "run TypeScript: `console.log(1)`" |
 
 The JavaScript tools read their options with the parser each uses (`ops/dev/jsargs.rs`):
 cac (vitest, vite, tsup, tsdown, changeset: `--kebab-case` names the camel-case option,
@@ -108,14 +108,23 @@ in any case, a boolean may take `true` / `false`). The tables follow the tools' 
 and 4.12 (an option both lines read), bun 1.4.5, deno 2.9.9, node 24.0 with its V8 flags,
 vite 8.4, tsup 9.0, tsdown 0.23, turbo 2.11, drizzle-kit 0.31, @changesets/cli 3.2,
 wrangler 4.175, corepack 0.34, dotenv-cli 11.1); another option leaves the command
-unknown. Where a package manager works is part of its phrase: `--prefix` / `-C` / `--dir`
+unknown. The last of a switch and its negation counts (`--dry-run --no-dry-run` is no dry
+run, `--help --no-help` no help), also with a `true` / `false` after a short switch (`-h
+false`). Where a package manager works is part of its phrase: `--prefix` / `-C` / `--dir`
 / `--cwd` ("in web"), `-w` / `--workspace` ("in the workspace `web`"), `--workspaces` /
 `-r` ("in every workspace package"), `--filter` ("in the workspace packages matching
 `web`"), `-g` ("globally"). What a command writes is read: snapshot updates ("updating the
 snapshots"), `--outputFile`, tsc `--outDir` / `--outFile` (not with `--noEmit`), `tsc
 --init`, `tsc -b --clean` (`delete`), `playwright codegen -o`, `eslint -o`, `biome init` /
 `migrate --write`, `oxfmt --migrate`, `bun build --outfile` / `--outdir` / `--compile`,
-`npm pack --pack-destination`, `npm shrinkwrap`, `pnpm import` / `deploy`. A bun command
+`npm pack --pack-destination`, `npm shrinkwrap`, `pnpm import` / `deploy`, eslint's
+suppressions (`--suppress-all`, `--prune-suppressions`) and caches, wrangler's
+`--outfile` / `--metafile`, biome's `--reporter-file` / `--log-file`, `deno coverage
+--html`. Code a tool loads besides is part of the phrase ("loading `./plugin.js`"): eslint
+`--plugin` / `--parser` / a formatter that is not built in, prettier `--plugin`, and node's,
+bun's and deno's preloads (`--require`, `--import`, `--preload`), in every mode (`node -r
+./x.js --check app.js` runs code). The words after a package script's name are the
+script's (`pnpm build --watch`: "run the package script `build` with `--watch`"). A bun command
 bun refuses (an unknown option) is no package script of that name, and a file named like
 one (`bun pm.ts`) is the file. node's and bun's options before the script are read too:
 a value option's value is no script (`node --inspect-port 9229 x.js`).

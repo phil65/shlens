@@ -105,6 +105,14 @@ pub(super) fn install(packages: &[&Word]) -> Operation {
 /// `runner.rs`) and the commands that open an editor or a shell.
 pub(super) fn npm(cx: &Cx) -> Option<Operation> {
     let a = jsargs::read(cx.args, NPM, NOPT)?;
+    // `-h`, `--help`, `-?` are npm's `--usage`.
+    if a.has(&["--usage"]) {
+        let what = match a.operands.first() {
+            Some(sub) if !sub.dynamic => format!("npm {}", sub.text),
+            _ => "npm".to_string(),
+        };
+        return Some(super::super::system::help_op(&what));
+    }
     let (sub, rest) = a.operands.split_first()?;
     let rest: Vec<&Word> = rest.to_vec();
     let sub = npm_command(&sub.text)?;
@@ -807,36 +815,45 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
         "c" => "config",
         s => s,
     };
-    // A script's own options follow its name.
+    if global.has(&["--help"]) {
+        return Some(super::super::system::help_op(&format!("pnpm {sub}")));
+    }
+    // A script's own options follow its name: `pnpm build --watch`. Between `run` and
+    // the name they are pnpm's.
     if matches!(sub, "run" | "test" | "start") || !PNPM_COMMANDS.contains(&sub) {
-        let (own, at) = before_command(after, PNPM, NOPT)?;
-        let here = pnpm_scope(cx, &[&global, &own]);
-        let (name, args) = match sub {
-            "run" => match at {
-                None => {
-                    return Some(
-                        op(Category::Print, "list the package scripts", "list scripts")
-                            .outputs(vec![Target::Stdout]),
-                    );
-                }
-                Some(j) => (after.get(j)?.text.as_str(), after.get(j + 1..)?),
-            },
-            "test" | "start" => {
-                // The words after them are the script's.
-                (sub, after)
-            }
-            s => (s, after),
-        };
         if cx.args.get(i).is_some_and(|w| w.dynamic) {
             return None;
         }
+        let (name, args, here) = if sub == "run" {
+            let (own, at) = before_command(after, PNPM, NOPT)?;
+            if own.has(&["--help"]) {
+                return Some(super::super::system::help_op("pnpm run"));
+            }
+            let here = pnpm_scope(cx, &[&global, &own]);
+            let Some(j) = at else {
+                return Some(
+                    op(Category::Print, "list the package scripts", "list scripts")
+                        .outputs(vec![Target::Stdout]),
+                );
+            };
+            let name = after.get(j)?;
+            if name.dynamic {
+                return None;
+            }
+            (name.text.as_str(), after.get(j + 1..)?, here)
+        } else {
+            (sub, after, pnpm_scope(cx, &[&global]))
+        };
         return Some(at_scope(script_op(name, args), &here));
     }
     let own = jsargs::read(after, PNPM, NOPT)?;
+    if own.has(&["--help"]) {
+        return Some(super::super::system::help_op(&format!("pnpm {sub}")));
+    }
     let here = pnpm_scope(cx, &[&global, &own]);
     let a = Merged(&global, &own);
     let rest = &own.operands;
-    let dry = a.has(&["--dry-run"]) && !dry_run_taken(cx.args);
+    let dry = a.on("--dry-run") && !dry_run_taken(cx.args);
     let o = match sub {
         "add" => {
             if rest.is_empty() {
@@ -1186,6 +1203,21 @@ struct Merged<'a, 'b>(&'a Args<'b>, &'a Args<'b>);
 impl Merged<'_, '_> {
     fn has(&self, names: &[&str]) -> bool {
         self.0.has(names) || self.1.has(names)
+    }
+
+    /// The switch `name` as the last reading leaves it (`--dry-run` before the command,
+    /// `--no-dry-run` after it).
+    fn on(&self, name: &str) -> bool {
+        let off = format!("--no-{}", name.trim_start_matches('-'));
+        for a in [self.1, self.0] {
+            if a.has(&[name]) {
+                return true;
+            }
+            if a.has(&[&off]) {
+                return false;
+            }
+        }
+        false
     }
     fn value(&self, names: &[&str]) -> Option<&Word> {
         self.1.value(names).or_else(|| self.0.value(names))
@@ -1541,7 +1573,10 @@ fn yarn_other(cx: &Cx, sub: &str, after: &[Word], here: &str) -> Option<Operatio
 /// `None` for running a file (`misc`), `bun x` (a runner), and code (`-e`).
 pub(super) fn bun(cx: &Cx) -> Option<Operation> {
     let (global, at) = before_command(cx.args, BUN_RUNTIME, COMMANDER)?;
-    if global.has(&["--eval", "--print", "--help", "--version", "--revision"]) {
+    if let Some(o) = jsargs::special(&global, "bun", "bun") {
+        return Some(o);
+    }
+    if global.has(&["--eval", "--print", "--revision"]) {
         return None;
     }
     let i = at?;
@@ -1572,9 +1607,11 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
         "build" => BUN_BUILD,
         "upgrade" => "--canary --stable --help|-h",
         "pm" => return bun_pm(cx, &global, after),
-        "test" => return bun_test(cx, after),
+        "test" => return bun_test(cx, &global, after),
         "run" => return bun_run(cx, &global, after),
-        "create" | "c" => return bun_create(after),
+        // The template's files land in `--cwd`.
+        "create" | "c" if !global.has(&["--cwd"]) => return bun_create(after),
+        "create" | "c" => return None,
         "repl" => {
             jsargs::read(after, BUN_RUNTIME, COMMANDER)?;
             return Some(op(Category::RunCode, "start a JavaScript REPL", "repl"));
@@ -1585,14 +1622,26 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
         // `bun file.ts`: `misc` describes running the file (where it finds the file bun
         // runs), in watch mode here.
         s if looks_like_file(s) => {
+            // `bun --cwd web main.ts` runs web/main.ts.
+            if global.has(&["--cwd"]) {
+                return None;
+            }
             let watch = global.has(&["--watch", "--hot"]);
-            if runtime_args_ok("bun", cx.args) && !watch {
+            let preload = global.values(&["--preload", "--require", "--import"]);
+            let env_files = global.values(&["--env-file"]);
+            if runtime_args_ok("bun", cx.args)
+                && !watch
+                && preload.is_empty()
+                && env_files.is_empty()
+            {
                 return None;
             }
             let mut o = run_script(cx, word, after);
             if watch {
                 o.phrase.push_str(" in watch mode");
             }
+            loading(&mut o, &preload);
+            o.inputs.extend(env_files.iter().map(|w| cx.target(w)));
             return Some(o);
         }
         // `bun build-docs`: a package script (or a file or a package binary of that

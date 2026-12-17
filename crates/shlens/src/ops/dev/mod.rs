@@ -51,7 +51,14 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     if !is_tool(cx.name) {
         return None;
     }
-    if let Some(help) = help(cx) {
+    // The JavaScript tools read a help flag with their own tables (`-h false`, `--help
+    // --no-help`); here only one alone.
+    let help = if cx.name == "cargo" {
+        help(cx)
+    } else {
+        lone_help(cx)
+    };
+    if let Some(help) = help {
         return Some(help);
     }
     if is_version(cx) {
@@ -130,40 +137,18 @@ fn is_tool(name: &str) -> bool {
     )
 }
 
-/// `tool --help`, `tool sub -h`: a help request before `--` (after it, the words are
-/// the program's). For the package managers only before the script name (`bun run dev
-/// --help` passes it to the script).
+/// `cargo --help`, `cargo clean -h`: a help request before `--` (after it, the words are
+/// the program's).
 fn help(cx: &Cx) -> Option<Operation> {
     let (words, _) = after_dashdash(cx.args);
-    let limit = match cx.name {
-        "npm" | "pnpm" | "yarn" | "bun" => 2,
-        "deno" | "node" => 1,
-        _ => usize::MAX,
-    };
-    let mut operands = 0;
-    let mut asked = false;
-    for w in words {
-        let t = w.text.as_str();
-        if matches!(t, "--help" | "-h" | "-?") {
-            asked = true;
-            break;
-        }
-        if !t.starts_with('-') {
-            operands += 1;
-            if operands >= limit {
-                break;
-            }
-        }
-    }
-    if !asked {
+    if !words
+        .iter()
+        .any(|w| matches!(w.text.as_str(), "--help" | "-h" | "-?"))
+    {
         return None;
     }
-    // The subcommands it is about: `cargo clean`, `npm install`.
-    let depth = match cx.name {
-        "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "playwright" | "biome" | "next" | "vitest"
-        | "vite" | "drizzle-kit" | "changeset" | "wrangler" => 1,
-        _ => 0,
-    };
+    // The subcommand it is about: `cargo clean`.
+    let depth = 1;
     let mut what = vec![cx.name.to_string()];
     what.extend(
         cx.args

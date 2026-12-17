@@ -8,8 +8,19 @@
 
 use super::super::modern::{Takes, lookup};
 use super::super::search::{attached_value, next_value};
+use super::super::system::{help_op, version_op};
 use super::super::{Args, shell_changes};
-use crate::ir::Word;
+use crate::ir::{Operation, Word};
+
+/// The help or the version the options ask for (the first of them; a switch turned off
+/// again later is gone, [`last_wins`]): "show the help of `vite build`".
+pub(super) fn special(a: &Args, what: &str, name: &str) -> Option<Operation> {
+    a.flags.iter().find_map(|(f, _)| match f.as_str() {
+        "--help" => Some(help_op(what)),
+        "--version" => Some(version_op(name)),
+        _ => None,
+    })
+}
 
 /// How a parser family reads options.
 #[derive(Clone, Copy)]
@@ -161,6 +172,11 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
             let canonical = o.canonical.to_string();
             let rest = &cluster[pos + c.len_utf8()..];
             match o.takes {
+                // `-h false` (yargs, nopt): the last letter of a cluster takes the word.
+                Takes::Nothing if rest.is_empty() => {
+                    let on = bool_word(words, &mut i, style);
+                    flags.push(switch(canonical, on));
+                }
                 Takes::Nothing => {
                     flags.push((canonical, None));
                     continue;
@@ -178,7 +194,31 @@ pub(super) fn read<'a>(words: &'a [Word], table: &'static str, style: Style) -> 
             break;
         }
     }
-    Some(Args { flags, operands })
+    Some(Args {
+        flags: last_wins(flags),
+        operands,
+    })
+}
+
+/// The flags as the tool ends up with them: of a switch and its negation (`--dry-run`,
+/// `--no-dry-run`, `--dry-run=false`) only the last given stays, as every one of these
+/// parsers reads them; values of an option given several times all stay.
+fn last_wins(flags: Vec<(String, Option<Word>)>) -> Vec<(String, Option<Word>)> {
+    let base = |n: &str| match n.strip_prefix("--no-") {
+        Some(b) => format!("--{b}"),
+        None => n.trim_start_matches('!').to_string(),
+    };
+    let mut out: Vec<(String, Option<Word>)> = Vec::with_capacity(flags.len());
+    for (name, value) in flags {
+        let b = base(&name);
+        if value.is_none() {
+            out.retain(|(m, _)| base(m) != b);
+        } else {
+            out.retain(|(m, v)| !(v.is_none() && base(m) == b && *m != name));
+        }
+        out.push((name, value));
+    }
+    out
 }
 
 /// A switch's following `true` / `false` (with [`Style::bool_word`]): whether it is on.
@@ -205,10 +245,14 @@ fn bool_word(words: &[Word], i: &mut usize, style: Style) -> bool {
 
 /// A switch as listed: its name, or `--no-` and its name when turned off.
 fn switch(canonical: String, on: bool) -> (String, Option<Word>) {
-    if on || !canonical.starts_with("--") {
+    if on {
         return (canonical, None);
     }
-    (format!("--no-{}", &canonical[2..]), None)
+    // A short switch without a long name, turned off: `!-x` (no name a handler asks for).
+    match canonical.strip_prefix("--") {
+        Some(name) => (format!("--no-{name}"), None),
+        None => (format!("!{canonical}"), None),
+    }
 }
 
 /// The values of an option from the words after it.
@@ -360,5 +404,8 @@ pub(super) fn typescript<'a>(words: &'a [Word], table: &'static str) -> Option<A
         }
         flags.push((canonical, Some(next_value(words, &mut i)?.clone())));
     }
-    Some(Args { flags, operands })
+    Some(Args {
+        flags: last_wins(flags),
+        operands,
+    })
 }

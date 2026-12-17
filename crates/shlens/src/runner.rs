@@ -115,11 +115,13 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 return None;
             }
             let files = opts.values(&["-e"]);
-            let with = if files.is_empty() {
+            let mut with = if files.is_empty() {
                 vec![".env".to_string()]
             } else {
                 files
             };
+            // `-v NAME=value`: variables set besides.
+            with.extend(opts.values(&["-v"]).iter().map(|v| q(v)));
             Some(finish(args, &opts, &[])?.note("dotenv", Vec::new(), with, None))
         }
         // `deno x PKG …`, `dx PKG …` (deno 2.9): a package's binary, like `npx`.
@@ -134,10 +136,25 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             if args.get(opts.end)?.text.contains(':') {
                 return None;
             }
+            // All permissions, or those named.
+            let with = if opts.has(&["-A", "--allow-all"]) {
+                vec!["all permissions".to_string()]
+            } else {
+                let mut granted: Vec<String> = Vec::new();
+                for (f, v) in &opts.opts {
+                    let named = f.starts_with("--allow-")
+                        || matches!(f.as_str(), "-P" | "-R" | "-W" | "-I" | "-N" | "-E" | "-S");
+                    if named {
+                        let w = v.as_ref().map_or(f.clone(), |v| format!("{f}={v}"));
+                        granted.push(q(&w));
+                    }
+                }
+                granted
+            };
             Some(finish(args, &opts, &[])?.note(
                 if name == "deno" { "deno x" } else { "dx" },
                 opts.values(&["-p", "--package"]),
-                Vec::new(),
+                with,
                 None,
             ))
         }
@@ -254,8 +271,33 @@ pub(crate) fn written(name: &str, args: &[Word]) -> Vec<Word> {
         ("coverage", Some("run")) => (&COVERAGE_RUN, &["--data-file"]),
         _ => return Vec::new(),
     };
+    option_words(args, 1, known, names)
+}
+
+/// The files a runner reads itself: `dotenv -e FILE` (`.env` without one).
+pub(crate) fn read(name: &str, args: &[Word]) -> Vec<Word> {
+    if name != "dotenv" {
+        return Vec::new();
+    }
+    let files = option_words(args, 0, &DOTENV, &["-e"]);
+    if !files.is_empty() {
+        return files;
+    }
+    vec![Word {
+        text: ".env".into(),
+        dynamic: false,
+        glob: false,
+        span: args
+            .first()
+            .map_or(crate::ir::Span { start: 0, end: 0 }, |w| w.span),
+    }]
+}
+
+/// The values of the options `names` among a runner's options from `args[start..]`, as
+/// words.
+fn option_words(args: &[Word], start: usize, known: &Options, names: &[&str]) -> Vec<Word> {
     let mut out = Vec::new();
-    let mut i = 1;
+    let mut i = start;
     while let Some(w) = args.get(i) {
         let t = w.text.as_str();
         if t == "--" || t == "-" || !t.starts_with('-') {
@@ -1197,21 +1239,19 @@ const DOTENV: Options = Options {
 };
 
 /// `deno x --help` (deno 2.9.9); `--lock [<VALUE>]` is left out (it may take the next
-/// word or not), as are values only attached to a short option (`-R=/tmp`).
+/// word or not), as are values only attached to a short option (`-R=/tmp`), and what
+/// changes the program or the project unseen: modules loaded first (`--preload`,
+/// `--require`), env files, a configuration or import map, lifecycle scripts
+/// (`--allow-scripts`) and a local `node_modules` or vendor folder.
 const DENO_X: Options = Options {
     value: &[
         "--package",
         "-p",
-        "--import-map",
         "--node-modules-linker",
-        "--config",
-        "-c",
         "--cert",
         "--min-dep-age",
         "--location",
         "--seed",
-        "--preload",
-        "--require",
         "--conditions",
         "--inspect-publish-uid",
         "--log-level",
@@ -1222,7 +1262,6 @@ const DENO_X: Options = Options {
         "-y",
         "--no-remote",
         "--no-npm",
-        "--no-config",
         "--no-lock",
         "--cached-only",
         "--allow-all",
@@ -1243,11 +1282,7 @@ const DENO_X: Options = Options {
     attached: &[
         "--ignore-scripts",
         "--check",
-        "--env-file",
-        "--allow-scripts",
         "--no-check",
-        "--node-modules-dir",
-        "--vendor",
         "--reload",
         "--frozen-lockfile",
         "--unsafely-ignore-certificate-errors",

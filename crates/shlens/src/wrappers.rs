@@ -978,6 +978,7 @@ pub(crate) fn files(name: &str, args: &[Word]) -> Files {
             .into_iter()
             .map(|w| (w, false)),
     );
+    f.read.extend(crate::runner::read(name, args));
     let Some((p, words)) = own(name, args) else {
         return f;
     };

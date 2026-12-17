@@ -350,7 +350,6 @@ fn tsx() {
         "run the TypeScript script src/a.ts"
     );
     // Inline code would need the parser to keep it as embedded code.
-    unknown("tsx -e 'console.log(1)'");
     unknown("tsx --inspect src/a.ts");
     unknown("tsx");
 }
