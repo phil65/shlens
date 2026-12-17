@@ -1223,7 +1223,13 @@ fn rebase_root_and_show_patch() {
 
 #[test]
 fn pull_and_fetch_option_values() {
-    assert_eq!(phrase("git pull -j 4 origin main"), "pull main from origin");
+    // `git pull -j[=<n>]` takes an attached value only; detached `-j 4` fails in git.
+    assert_eq!(phrase("git pull -j4 origin main"), "pull main from origin");
+    assert_eq!(
+        phrase("git pull --jobs=4 origin main"),
+        "pull main from origin"
+    );
+    unknown("git pull -j 4 origin main");
     assert_eq!(
         phrase("git pull --shallow-since 2026-01-01 origin"),
         "pull changes from origin"

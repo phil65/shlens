@@ -1,41 +1,145 @@
 //! `git` and its subcommands.
 //!
-//! Each subcommand is a flat function over its arguments. Operands that git itself tells
-//! apart by looking into the repository (a branch or a file?) are guessed from their
-//! shape ([`kind`]); only paths that are certain become targets.
+//! Each subcommand parses its arguments strictly against the option tables of git 2.53.0
+//! ([`tables`]) using [`opts::parse`]: an option not in the table, an ambiguous
+//! abbreviation, a missing or unexpected value, or a splittable option value leaves the
+//! command unknown. Operands that git itself tells apart by looking into the repository
+//! (a branch or a file?) are guessed from their shape ([`kind`]); only paths that are
+//! certain become targets.
 
-use super::{Args, Cx, OpExt, Stdin, list, op, q};
+mod opts;
+mod tables;
+
+use opts::{EXACT_GIT, PARSE_OPT, PARSE_OPT_NUM, REV_DIFF, STOP_AT_OPERAND, all_operands};
+
+use super::{Args, Cx, OpExt, Stdin, list, may_expand_braces, may_split, op, q, shell_changes};
 use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
 use crate::path;
+
+/// Parse `$words` strictly with `$tables` and `$syntax`, returning the help operation for
+/// `$sub` when `--help` / `-h` was requested.
+macro_rules! git_args {
+    ($words:expr, $sub:expr, $tables:expr, $syntax:expr) => {
+        match opts::parse($words, $tables, $syntax)? {
+            opts::Parsed::Help => return Some(help_for($sub)),
+            opts::Parsed::Args { args, after } => (args, after),
+        }
+    };
+}
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     if cx.name != "git" {
         return None;
     }
     let args = cx.args;
-    // Global options before the subcommand; `-C` changes the folder it runs in.
+    // Global options before the subcommand (`git -h`); exact names, stop at subcommand.
     let mut i = 0;
     let mut dir: Option<String> = None;
     while let Some(w) = args.get(i) {
-        match w.text.as_str() {
+        let t = w.text.as_str();
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        let opt_name = t.split_once('=').map_or(t, |(n, _)| n);
+        if shell_changes(w, opt_name) {
+            return None;
+        }
+        match t {
             "-C" => {
                 let d = args.get(i + 1)?;
+                if may_split(d) {
+                    return None;
+                }
                 if !d.text.is_empty() {
                     dir = Some(path::join(dir.as_deref(), &d.text));
                 }
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
-            | "--super-prefix" | "--attr-source" | "--list-cmds" => i += 2,
-            "--version" | "-v" => return Some(version()),
-            "--help" | "-h" => {
-                return Some(printed(Category::Print, "show git help".into(), "git help"));
+            "-c" => {
+                let kv = args.get(i + 1)?;
+                if may_split(kv) || !safe_config_override(&kv.text) {
+                    return None;
+                }
+                i += 2;
             }
-            t if t.starts_with('-') => i += 1,
-            _ => break,
+            "--config-env" => {
+                let kv = args.get(i + 1)?;
+                if may_split(kv) || !safe_config_override(&kv.text) {
+                    return None;
+                }
+                i += 2;
+            }
+            "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => {
+                let v = args.get(i + 1)?;
+                if may_split(v) {
+                    return None;
+                }
+                i += 2;
+            }
+            "-v" | "--version" => {
+                let (a, after) =
+                    git_args!(&args[i + 1..], "version", &[tables::VERSION], PARSE_OPT);
+                if !all_operands(&a, after).is_empty() {
+                    return None;
+                }
+                return Some(version());
+            }
+            "-h" | "--help" => {
+                return help_with(&args[i + 1..]);
+            }
+            "--exec-path" | "--html-path" | "--man-path" | "--info-path" => {
+                if i + 1 != args.len() {
+                    return None;
+                }
+                let what = match t {
+                    "--exec-path" => "the git executables path",
+                    "--html-path" => "the git HTML documentation path",
+                    "--man-path" => "the git man page path",
+                    _ => "the git info documentation path",
+                };
+                return Some(printed(Category::Print, format!("print {what}"), "git"));
+            }
+            "-p"
+            | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--bare"
+            | "--no-replace-objects"
+            | "--no-lazy-fetch"
+            | "--no-optional-locks"
+            | "--no-advice"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs" => i += 1,
+            _ => {
+                if let Some((k, v)) = t.split_once('=') {
+                    if may_expand_braces(w) {
+                        return None;
+                    }
+                    match k {
+                        "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => i += 1,
+                        "--config-env" if safe_config_override(v) => i += 1,
+                        "--list-cmds" if i + 1 == args.len() => {
+                            return Some(printed(
+                                Category::Print,
+                                "list git commands".into(),
+                                "git",
+                            ));
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
         }
     }
-    let sub = args.get(i)?.text.as_str();
+    let sub_word = args.get(i)?;
+    if may_split(sub_word) || sub_word.dynamic {
+        return None;
+    }
+    let sub = sub_word.text.as_str();
     let dir = dir.filter(|d| d != ".");
     let moved;
     let cmd = match &dir {
@@ -51,21 +155,60 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         name: cx.name,
         args: &args[i + 1..],
     };
-    let mut o = if asks_for_help(g.args)? {
-        printed(
-            Category::Print,
-            format!("show help for git {sub}"),
-            "git help",
-        )
-    } else {
-        subcommand(&g, sub)?
-    };
+    let mut o = subcommand(&g, sub)?;
     if let Some(d) = dir
         && !(matches!(sub, "init" | "clean") && o.phrase.contains(&g.here()))
     {
         o.phrase = format!("{}, in {d}", o.phrase);
     }
     Some(o)
+}
+
+/// Config overrides passed to `git -c` / `--config-env` that run an arbitrary command
+/// leave the command unknown.
+fn safe_config_override(kv: &str) -> bool {
+    let (raw_key, val) = match kv.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (kv, None),
+    };
+    let key = raw_key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    if matches!(
+        key.as_str(),
+        "core.fsmonitor"
+            | "core.sshcommand"
+            | "diff.external"
+            | "core.askpass"
+            | "credential.helper"
+            | "core.alternateeditor"
+    ) {
+        return false;
+    }
+    if key.starts_with("filter.")
+        && (key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process"))
+    {
+        return false;
+    }
+    if (key.starts_with("difftool.") || key.starts_with("mergetool.")) && key.ends_with(".cmd") {
+        return false;
+    }
+    if key == "core.pager" || key.starts_with("pager.") {
+        return match val {
+            None => true,
+            Some(v) => {
+                let v = v.trim();
+                v.is_empty()
+                    || matches!(v, "cat" | "false" | "true" | "less" | "more" | "delta")
+                    || v.starts_with("less ")
+            }
+        };
+    }
+    if key == "core.editor" || key == "sequence.editor" {
+        return matches!(val.map(str::trim), Some("true" | ":" | ""));
+    }
+    true
 }
 
 /// The command as it runs after `git -C DIR`: paths resolve against DIR. Only what the
@@ -88,7 +231,7 @@ fn in_dir(cmd: &Command, cwd: String) -> Command {
 }
 
 fn subcommand(cx: &Cx, sub: &str) -> Option<Operation> {
-    Some(match sub {
+    match sub {
         "status" => status(cx),
         "log" => log(cx),
         "diff" => diff(cx),
@@ -106,9 +249,9 @@ fn subcommand(cx: &Cx, sub: &str) -> Option<Operation> {
         "merge" => merge(cx),
         "rebase" => rebase(cx),
         "reset" => reset(cx),
-        "stash" => stash(cx)?,
+        "stash" => stash(cx),
         "tag" => tag(cx),
-        "remote" => remote(cx)?,
+        "remote" => remote(cx),
         "rm" => rm(cx),
         "mv" => mv(cx),
         "rev-parse" => rev_parse(cx),
@@ -116,74 +259,67 @@ fn subcommand(cx: &Cx, sub: &str) -> Option<Operation> {
         "ls-tree" => ls_tree(cx),
         "grep" => grep(cx),
         "blame" | "annotate" => blame(cx, sub),
-        "worktree" => worktree(cx)?,
+        "worktree" => worktree(cx),
         "cherry-pick" | "revert" => pick(cx, sub),
         "clean" => clean(cx),
-        "config" => config(cx)?,
+        "config" => config(cx),
         "init" => init(cx),
         "apply" => apply(cx),
-        "bisect" => bisect(cx)?,
+        "bisect" => bisect(cx),
         "merge-base" => merge_base(cx),
         "rev-list" => rev_list(cx),
         "describe" => describe_rev(cx),
-        "reflog" => reflog(cx)?,
+        "reflog" => reflog(cx),
         "ls-remote" => ls_remote(cx),
         "check-ignore" => check_ignore(cx),
-        "cat-file" => cat_file(cx)?,
+        "cat-file" => cat_file(cx),
         "symbolic-ref" => symbolic_ref(cx),
         "for-each-ref" => for_each_ref(cx),
         "shortlog" => shortlog(cx),
         "cherry" => cherry(cx),
         "format-patch" => format_patch(cx),
         "archive" => archive(cx),
-        "bundle" => bundle(cx)?,
-        "merge-tree" => merge_tree(cx)?,
-        "hash-object" => hash_object(cx)?,
-        "write-tree" => write_tree(cx)?,
-        "commit-tree" => commit_tree(cx)?,
-        "update-index" => update_index(cx)?,
-        "update-ref" => update_ref(cx)?,
-        "read-tree" => read_tree(cx)?,
-        "sparse-checkout" => sparse_checkout(cx)?,
-        "show-ref" => show_ref(cx)?,
-        "fsck" => fsck(cx)?,
-        "submodule" => submodule(cx)?,
-        "gc" => op(Category::Other, "clean up the repository", "git gc"),
-        "version" => version(),
-        "help" => {
-            let topic = cx.parse(&[]).operands.first().map(|w| w.text.clone());
-            let phrase = match topic {
-                Some(t) => format!("show help for git {t}"),
-                None => "show git help".into(),
-            };
-            printed(Category::Print, phrase, "git help")
-        }
-        _ => return None,
-    })
+        "bundle" => bundle(cx),
+        "merge-tree" => merge_tree(cx),
+        "hash-object" => hash_object(cx),
+        "write-tree" => write_tree(cx),
+        "commit-tree" => commit_tree(cx),
+        "update-index" => update_index(cx),
+        "update-ref" => update_ref(cx),
+        "read-tree" => read_tree(cx),
+        "sparse-checkout" => sparse_checkout(cx),
+        "show-ref" => show_ref(cx),
+        "fsck" => fsck(cx),
+        "submodule" => submodule(cx),
+        "gc" => gc(cx),
+        "version" => version_cmd(cx),
+        "help" => help_with(cx.args),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------------------------ helpers
 
-/// `git SUB --help`, or `git SUB -h` alone (elsewhere `-h` can be an option: `grep -h`).
-/// `--help` right after an option that may take a value is that value (`git commit -m
-/// --help` commits with that message): `None`, unsure.
-fn asks_for_help(args: &[Word]) -> Option<bool> {
-    if matches!(args, [w] if w.text == "-h") {
-        return Some(true);
-    }
-    let words: Vec<&Word> = args.iter().take_while(|w| w.text != "--").collect();
-    let Some(i) = words.iter().position(|w| w.text == "--help") else {
-        return Some(false);
-    };
-    let after_option = i > 0 && {
-        let before = words[i - 1].text.as_str();
-        before.starts_with('-') && before != "-" && !before.contains('=')
-    };
-    if after_option { None } else { Some(true) }
-}
-
 fn short(sub: &str) -> String {
     format!("git {sub}")
+}
+
+fn help_for(sub: &str) -> Operation {
+    printed(
+        Category::Print,
+        format!("show help for git {sub}"),
+        "git help",
+    )
+}
+
+fn help_with(args: &[Word]) -> Option<Operation> {
+    let (a, after) = git_args!(args, "help", &[tables::HELP], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let phrase = match ops.first() {
+        Some(t) => format!("show help for git {}", t.text),
+        None => "show git help".into(),
+    };
+    Some(printed(Category::Print, phrase, "git help"))
 }
 
 fn version() -> Operation {
@@ -192,6 +328,22 @@ fn version() -> Operation {
         "print the git version".into(),
         "git version",
     )
+}
+
+fn version_cmd(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "version", &[tables::VERSION], PARSE_OPT);
+    if !all_operands(&a, after).is_empty() {
+        return None;
+    }
+    Some(version())
+}
+
+fn gc(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "gc", &[tables::GC], PARSE_OPT);
+    if !all_operands(&a, after).is_empty() {
+        return None;
+    }
+    Some(op(Category::Other, "clean up the repository", "git gc"))
 }
 
 /// An operation whose result is printed.
@@ -218,37 +370,11 @@ fn texts(ws: &[&Word]) -> String {
     list(ws.iter().map(|w| w.text.clone()).collect())
 }
 
-/// The options and operands before `--`, and the words after it (`None` without `--`).
-pub(super) fn split<'a>(args: &'a [Word], value_flags: &[&str]) -> (Args<'a>, Option<&'a [Word]>) {
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "--" {
-            return (Args::parse(&args[..i], value_flags), Some(&args[i + 1..]));
-        }
-        i += if takes_next(t, value_flags) { 2 } else { 1 };
+/// Push a non-`-` file value from `a` onto `targets`.
+fn push_file(cx: &Cx, targets: &mut Vec<Target>, w: Option<&Word>) {
+    if let Some(f) = w.filter(|f| f.text != "-") {
+        targets.push(cx.target(f));
     }
-    (Args::parse(args, value_flags), None)
-}
-
-/// True when the option takes the next word as its value (`-m msg`, `-qm msg`).
-fn takes_next(t: &str, value_flags: &[&str]) -> bool {
-    if t.starts_with("--") {
-        return value_flags.contains(&t);
-    }
-    let Some(cluster) = t.strip_prefix('-') else {
-        return false;
-    };
-    if cluster.starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
-    }
-    let chars: Vec<char> = cluster.chars().collect();
-    for (j, c) in chars.iter().enumerate() {
-        if value_flags.contains(&format!("-{c}").as_str()) {
-            return j + 1 == chars.len();
-        }
-    }
-    false
 }
 
 /// What an operand looks like: git decides by looking into the repository.
@@ -466,24 +592,22 @@ pub(super) fn message(text: &str) -> String {
 
 // ------------------------------------------------------------------ reading
 
-fn status(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &[]);
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn status(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "status", &[tables::STATUS], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let mut notes = Vec::new();
-    if a.has(&["--porcelain"]) {
+    if a.on(&["--porcelain"], "--no-porcelain") {
         notes.push("machine-readable");
-    } else if a.has(&["-s", "--short"]) {
+    } else if a.on(&["--short"], "--no-short") {
         notes.push("short");
     }
-    if a.has(&["-b", "--branch"]) {
+    if a.on(&["--branch"], "--no-branch") {
         notes.push("with the branch");
     }
-    if a.has(&["--ignored"]) {
+    if a.on(&["--ignored"], "--no-ignored")
+        && a.value(&["--ignored", "--no-ignored"])
+            .is_none_or(|v| v.text != "no")
+    {
         notes.push("including ignored files");
     }
     let of = if paths.is_empty() {
@@ -491,66 +615,14 @@ fn status(cx: &Cx) -> Operation {
     } else {
         format!(" of {}", shown(cx, &paths))
     };
-    printed(
-        Category::Read,
-        noted(format!("show the working tree status{of}"), &notes),
-        &short("status"),
+    Some(
+        printed(
+            Category::Read,
+            noted(format!("show the working tree status{of}"), &notes),
+            &short("status"),
+        )
+        .inputs(path_targets(cx, &paths)),
     )
-    .inputs(path_targets(cx, &paths))
-}
-
-/// Revision options (log, show, rev-list, shortlog) that take the next word as value.
-const REV_VALUES: &[&str] = &[
-    "-n",
-    "--max-count",
-    "--grep",
-    "--author",
-    "--committer",
-    "--since",
-    "--until",
-    "--after",
-    "--before",
-    "--skip",
-    "-L",
-    "--decorate-refs",
-    "--decorate-refs-exclude",
-];
-
-/// Diff options (diff, log, show) that take the next word as value (`git diff -h`).
-const DIFF_VALUES: &[&str] = &[
-    "-S",
-    "-G",
-    "-O",
-    "-I",
-    "--ignore-matching-lines",
-    "-l",
-    "--diff-filter",
-    "--stat-width",
-    "--stat-name-width",
-    "--stat-graph-width",
-    "--stat-count",
-    "--ws-error-highlight",
-    "--src-prefix",
-    "--dst-prefix",
-    "--line-prefix",
-    "--inter-hunk-context",
-    "--output-indicator-new",
-    "--output-indicator-old",
-    "--output-indicator-context",
-    "--diff-algorithm",
-    "--anchored",
-    "--word-diff-regex",
-    "--color-moved-ws",
-    "--rotate-to",
-    "--skip-to",
-    "--find-object",
-    "--max-depth",
-    "--output",
-];
-
-/// Both tables, for `log` and `show`.
-fn log_values() -> Vec<&'static str> {
-    REV_VALUES.iter().chain(DIFF_VALUES).copied().collect()
 }
 
 /// `--output FILE` (diff options): the result goes to the file, not to stdout.
@@ -564,12 +636,15 @@ fn with_output(cx: &Cx, a: &Args, o: Operation) -> Operation {
     o
 }
 
-fn log(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &log_values());
+fn log(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(
+        cx.args,
+        "log",
+        &[tables::LOG_CMD, tables::REV, tables::DIFF],
+        REV_DIFF
+    );
     let o = sort(&a.operands, after);
-    let count = a
-        .value(&["-n", "--max-count", "-#"])
-        .map(|w| w.text.clone());
+    let count = a.value(&["--max-count", "-#"]).map(|w| w.text.clone());
     let ranges: Vec<(&str, &str, bool)> = o.revs.iter().filter_map(|w| range(&w.text)).collect();
     let others: Vec<&Word> = o
         .revs
@@ -619,7 +694,7 @@ fn log(cx: &Cx) -> Operation {
         } else {
             "one line each"
         });
-    } else if a.has(&["--format", "--pretty"]) {
+    } else if a.has(&["--format", "--tformat", "--pretty"]) {
         notes.push("custom format");
     }
     if a.has(&[
@@ -631,7 +706,7 @@ fn log(cx: &Cx) -> Operation {
     ]) {
         notes.push("with changed files");
     }
-    if a.has(&["-p", "-u", "--patch"]) {
+    if a.on(&["--patch"], "--no-patch") {
         notes.push("with changes");
     }
     if a.has(&["--graph"]) {
@@ -643,26 +718,25 @@ fn log(cx: &Cx) -> Operation {
     if a.has(&["--reverse"]) {
         notes.push("oldest first");
     }
-    let o = printed(Category::Read, noted(phrase, &notes), &short("log"))
-        .inputs(path_targets(cx, &o.paths));
-    with_output(cx, &a, o)
+    let mut inputs = path_targets(cx, &o.paths);
+    push_file(cx, &mut inputs, a.value(&["-O"]));
+    let o = printed(Category::Read, noted(phrase, &notes), &short("log")).inputs(inputs);
+    Some(with_output(cx, &a, o))
 }
 
-fn diff(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, DIFF_VALUES);
+fn diff(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "diff", &[tables::DIFF_CMD, tables::DIFF], REV_DIFF);
     if a.has(&["--no-index"]) {
-        let files: Vec<&Word> = a
-            .operands
-            .iter()
-            .copied()
-            .chain(after.unwrap_or_default())
-            .collect();
-        return printed(
+        let files = all_operands(&a, after);
+        let mut inputs = cx.targets(&files);
+        push_file(cx, &mut inputs, a.value(&["-O"]));
+        let o = printed(
             Category::Compare,
             format!("compare {}", shown(cx, &files)),
             &short("diff"),
         )
-        .inputs(cx.targets(&files));
+        .inputs(inputs);
+        return Some(with_output(cx, &a, o));
     }
     let o = sort(&a.operands, after);
     let cached = a.has(&["--cached", "--staged"]);
@@ -686,7 +760,7 @@ fn diff(cx: &Cx) -> Operation {
             }
         }
     };
-    let quiet = a.has(&["--quiet", "--exit-code"]);
+    let quiet = a.on(&["--quiet"], "--no-quiet") || a.on(&["--exit-code"], "--no-exit-code");
     let mut phrase = if quiet {
         format!("check for {what}")
     } else if a.has(&["--check"]) {
@@ -707,16 +781,25 @@ fn diff(cx: &Cx) -> Operation {
     if !place.is_empty() {
         phrase.push_str(&format!(" in {}", shown(cx, &place)));
     }
-    let o2 = op(Category::Compare, &phrase, &short("diff")).inputs(path_targets(cx, &o.paths));
-    if quiet {
-        o2
+    let mut inputs = path_targets(cx, &o.paths);
+    push_file(cx, &mut inputs, a.value(&["-O"]));
+    let o2 = op(Category::Compare, &phrase, &short("diff")).inputs(inputs);
+    if a.value(&["--output"]).is_some() {
+        Some(with_output(cx, &a, o2))
+    } else if quiet {
+        Some(o2)
     } else {
-        with_output(cx, &a, o2.outputs(vec![Target::Stdout]))
+        Some(o2.outputs(vec![Target::Stdout]))
     }
 }
 
-fn show(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &log_values());
+fn show(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(
+        cx.args,
+        "show",
+        &[tables::LOG_CMD, tables::REV, tables::DIFF],
+        REV_DIFF
+    );
     let objects = &a.operands;
     let plain = objects
         .iter()
@@ -732,13 +815,15 @@ fn show(cx: &Cx) -> Operation {
         phrase.push_str(&format!(" in {}", shown(cx, &paths)));
     }
     let mut notes = Vec::new();
-    if a.has(&["-s", "--no-patch"]) {
+    if a.on(&["--no-patch"], "--patch") {
         notes.push("without the diff");
     } else if a.has(&["--stat", "--name-only", "--name-status", "--numstat"]) {
         notes.push("with changed files");
     }
-    let o = printed(Category::Read, noted(phrase, &notes), &short("show"));
-    with_output(cx, &a, o)
+    let mut inputs = Vec::new();
+    push_file(cx, &mut inputs, a.value(&["-O"]));
+    let o = printed(Category::Read, noted(phrase, &notes), &short("show")).inputs(inputs);
+    Some(with_output(cx, &a, o))
 }
 
 /// One object of `git show`: a commit, a file in a commit, a range.
@@ -766,19 +851,8 @@ fn object(t: &str) -> String {
     }
 }
 
-fn blame(cx: &Cx, sub: &str) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-L",
-            "-S",
-            "--contents",
-            "--since",
-            "--ignore-rev",
-            "--ignore-revs-file",
-            "--diff-algorithm",
-        ],
-    );
+fn blame(cx: &Cx, sub: &str) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, sub, &[tables::BLAME], PARSE_OPT);
     let (rev, file): (Option<&Word>, Option<&Word>) = match after {
         Some(after) => (a.operands.first().copied(), after.first()),
         None => match a.operands.as_slice() {
@@ -803,28 +877,19 @@ fn blame(cx: &Cx, sub: &str) -> Operation {
     if let Some(r) = rev {
         phrase.push_str(&format!(" (as of {})", r.text));
     }
-    printed(Category::Read, phrase, &short(sub))
-        .inputs(file.map(|f| vec![cx.target(f)]).unwrap_or_default())
+    let mut inputs: Vec<Target> = file.map(|f| vec![cx.target(f)]).unwrap_or_default();
+    push_file(cx, &mut inputs, a.value(&["--contents", "--no-contents"]));
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--ignore-revs-file", "--no-ignore-revs-file"]),
+    );
+    push_file(cx, &mut inputs, a.value(&["-S"]));
+    Some(printed(Category::Read, phrase, &short(sub)).inputs(inputs))
 }
 
-fn grep(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-e",
-            "-f",
-            "-A",
-            "-B",
-            "-C",
-            "--context",
-            "--after-context",
-            "--before-context",
-            "-m",
-            "--max-count",
-            "--max-depth",
-            "--threads",
-        ],
-    );
+fn grep(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "grep", &[tables::GREP], PARSE_OPT_NUM);
     let mut operands = a.operands.clone();
     let explicit = a.values(&["-e"]);
     let pattern_file = a.value(&["-f"]);
@@ -849,16 +914,19 @@ fn grep(cx: &Cx) -> Operation {
     let o = sort(&operands, after);
     // A word that could be either is more often a folder than a branch here.
     let places: Vec<&Word> = o.unsure.iter().chain(&o.paths).copied().collect();
+    let cached = a.on(&["--cached"], "--no-cached");
+    let untracked = a.on(&["--untracked"], "--no-untracked");
+    let no_index = a.on(&["--no-index"], "--index");
     let mut where_ = if !places.is_empty() && places.iter().all(|w| !is_file_path(w)) {
         let patterns = list(places.iter().map(|w| q(&w.text)).collect());
         format!("tracked {patterns} files")
     } else if !places.is_empty() {
         shown(cx, &places)
-    } else if a.has(&["--cached"]) {
+    } else if cached {
         "staged files".into()
-    } else if a.has(&["--untracked"]) {
+    } else if untracked {
         "tracked and untracked files".into()
-    } else if a.has(&["--no-index"]) {
+    } else if no_index {
         format!("files in {}", cx.here())
     } else {
         "tracked files".into()
@@ -866,10 +934,10 @@ fn grep(cx: &Cx) -> Operation {
     if !o.revs.is_empty() {
         where_.push_str(&format!(" at {}", texts(&o.revs)));
     }
-    let fixed = a.has(&["-F", "--fixed-strings"]);
-    let ignore_case = a.has(&["-i", "--ignore-case", "-y"]);
-    let invert = a.has(&["-v", "--invert-match"]);
-    let quiet = a.has(&["-q", "--quiet"]);
+    let fixed = a.on(&["--fixed-strings"], "--no-fixed-strings");
+    let ignore_case = a.on(&["--ignore-case"], "--no-ignore-case");
+    let invert = a.on(&["--invert-match"], "--no-invert-match");
+    let quiet = a.on(&["--quiet"], "--no-quiet");
     let mut phrase = if quiet {
         format!("check whether {where_} contain {shown_pattern}")
     } else if invert {
@@ -884,18 +952,20 @@ fn grep(cx: &Cx) -> Operation {
     if fixed {
         notes.push("plain text");
     }
-    if a.has(&["-w", "--word-regexp"]) {
+    if a.on(&["--word-regexp"], "--no-word-regexp") {
         notes.push("whole words");
     }
     phrase = noted(phrase, &notes);
     if !quiet {
-        if a.has(&["-l", "--files-with-matches", "--name-only"]) {
+        if a.on(&["--files-with-matches"], "--no-files-with-matches")
+            || a.on(&["--name-only"], "--no-name-only")
+        {
             phrase.push_str(", list matching files");
-        } else if a.has(&["-L", "--files-without-match"]) {
+        } else if a.on(&["--files-without-match"], "--no-files-without-match") {
             phrase.push_str(", list files without a match");
-        } else if a.has(&["-c", "--count"]) {
+        } else if a.on(&["--count"], "--no-count") {
             phrase.push_str(", count matches");
-        } else if a.has(&["-o", "--only-matching"]) {
+        } else if a.on(&["--only-matching"], "--no-only-matching") {
             phrase.push_str(", print only the matches");
         }
     }
@@ -904,13 +974,16 @@ fn grep(cx: &Cx) -> Operation {
     } else {
         format!("search for {}", q(&pattern))
     };
-    let inputs = if !o.paths.is_empty() {
+    let mut inputs = if !o.paths.is_empty() {
         path_targets(cx, &o.paths)
-    } else if places.is_empty() && o.revs.is_empty() && !a.has(&["--cached"]) {
+    } else if places.is_empty() && o.revs.is_empty() && !cached {
         vec![cx.target(&word(cx, "."))]
     } else {
         Vec::new()
     };
+    for f in a.values(&["-f"]) {
+        push_file(cx, &mut inputs, Some(f));
+    }
     let o = op(Category::Search, &phrase, &short)
         .inputs(inputs)
         .details(Details::Search {
@@ -919,17 +992,18 @@ fn grep(cx: &Cx) -> Operation {
             ignore_case,
             invert,
         });
-    if quiet {
+    Some(if quiet {
         o
     } else {
         o.outputs(vec![Target::Stdout])
-    }
+    })
 }
 
-fn rev_parse(cx: &Cx) -> Operation {
-    let a = cx.parse(&["--git-path", "--prefix", "--default", "--resolve-git-dir"]);
+fn rev_parse(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "rev-parse", &[tables::REV_PARSE], EXACT_GIT);
+    let revs = all_operands(&a, after);
     let s = short("rev-parse");
-    let info = |phrase: &str| printed(Category::Print, phrase.to_string(), &s);
+    let info = |phrase: &str| Some(printed(Category::Print, phrase.to_string(), &s));
     if a.has(&["--show-toplevel"]) {
         return info("print the top folder of the repository");
     }
@@ -951,7 +1025,6 @@ fn rev_parse(cx: &Cx) -> Operation {
     if let Some(p) = a.value(&["--git-path"]) {
         return info(&format!("print the path of {} in the git folder", p.text));
     }
-    let revs = &a.operands;
     if revs.is_empty() {
         return info("print repository information");
     }
@@ -969,8 +1042,12 @@ fn rev_parse(cx: &Cx) -> Operation {
             _ => info(&format!("print the branch name of {names}")),
         };
     }
-    if a.has(&["--verify"]) && a.has(&["-q", "--quiet"]) {
-        return op(Category::Other, &format!("check that {names} exists"), &s);
+    if a.has(&["--verify"]) && a.has(&["--quiet"]) {
+        return Some(op(
+            Category::Other,
+            &format!("check that {names} exists"),
+            &s,
+        ));
     }
     let noun = match (a.has(&["--short"]), revs.len()) {
         (true, 1) => "short hash",
@@ -981,48 +1058,32 @@ fn rev_parse(cx: &Cx) -> Operation {
     info(&format!("print the {noun} of {names}"))
 }
 
-fn ls_files(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-x",
-            "--exclude",
-            "-X",
-            "--exclude-from",
-            "--exclude-per-directory",
-            "--with-tree",
-            "--format",
-        ],
-    );
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn ls_files(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "ls-files", &[tables::LS_FILES], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let s = short("ls-files");
-    if a.has(&["--error-unmatch"]) {
+    if a.on(&["--error-unmatch"], "--no-error-unmatch") {
         let verb = if paths.len() == 1 { "is" } else { "are" };
-        return printed(
+        return Some(printed(
             Category::Find,
             format!("check that {} {verb} tracked", shown(cx, &paths)),
             &s,
-        );
+        ));
     }
     let mut kinds = Vec::new();
-    let others = a.has(&["-o", "--others"]);
-    if others && a.has(&["-i", "--ignored"]) {
+    let others = a.on(&["--others"], "--no-others");
+    if others && a.on(&["--ignored"], "--no-ignored") {
         kinds.push("ignored");
     } else if others {
         kinds.push("untracked");
     }
-    if a.has(&["-m", "--modified"]) {
+    if a.on(&["--modified"], "--no-modified") {
         kinds.insert(0, "modified");
     }
-    if a.has(&["-d", "--deleted"]) {
+    if a.on(&["--deleted"], "--no-deleted") {
         kinds.push("deleted");
     }
-    if a.has(&["-u", "--unmerged"]) {
+    if a.on(&["--unmerged"], "--no-unmerged") {
         kinds.push("unmerged");
     }
     if kinds.is_empty() {
@@ -1047,11 +1108,15 @@ fn ls_files(cx: &Cx) -> Operation {
     } else {
         &[]
     };
-    printed(Category::Find, noted(phrase, notes), &s).inputs(path_targets(cx, &paths))
+    let mut inputs = path_targets(cx, &paths);
+    for f in a.values(&["--exclude-from"]) {
+        push_file(cx, &mut inputs, Some(f));
+    }
+    Some(printed(Category::Find, noted(phrase, notes), &s).inputs(inputs))
 }
 
-fn ls_tree(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &["--format"]);
+fn ls_tree(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "ls-tree", &[tables::LS_TREE], PARSE_OPT);
     let tree = a
         .operands
         .first()
@@ -1072,45 +1137,51 @@ fn ls_tree(cx: &Cx) -> Operation {
     if !paths.is_empty() {
         phrase.push_str(&format!(" under {}", texts(&paths)));
     }
-    printed(Category::Find, phrase, &short("ls-tree"))
+    Some(printed(Category::Find, phrase, &short("ls-tree")))
 }
 
-fn merge_base(cx: &Cx) -> Operation {
-    let a = cx.parse(&[]);
-    let revs = texts(&a.operands);
+fn merge_base(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "merge-base", &[tables::MERGE_BASE], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let revs = texts(&ops);
     let s = short("merge-base");
     if a.has(&["--is-ancestor"])
-        && let [x, y] = a.operands.as_slice()
+        && let [x, y] = ops.as_slice()
     {
-        return op(
+        return Some(op(
             Category::Other,
             &format!("check whether {} is an ancestor of {}", x.text, y.text),
             &s,
-        );
+        ));
     }
     if a.has(&["--independent"]) {
-        return printed(
+        return Some(printed(
             Category::Print,
             format!("print which of {revs} are not reachable from the others"),
             &s,
-        );
+        ));
     }
     if a.has(&["--fork-point"]) {
-        return printed(
+        return Some(printed(
             Category::Print,
             format!("print where the current branch forked from {revs}"),
             &s,
-        );
+        ));
     }
-    printed(
+    Some(printed(
         Category::Print,
         format!("print the common ancestor of {revs}"),
         &s,
-    )
+    ))
 }
 
-fn rev_list(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, REV_VALUES);
+fn rev_list(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(
+        cx.args,
+        "rev-list",
+        &[tables::REV_LIST_CMD, tables::REV, tables::DIFF],
+        REV_DIFF
+    );
     let o = sort(&a.operands, after);
     let revs: Vec<&Word> = o.revs.iter().chain(&o.unsure).copied().collect();
     let commits = match revs.as_slice() {
@@ -1125,7 +1196,7 @@ fn rev_list(cx: &Cx) -> Operation {
         [] => "commits".into(),
         many => format!("commits of {}", texts(many)),
     };
-    if a.has(&["--count"]) {
+    Some(if a.has(&["--count"]) {
         printed(
             Category::Print,
             format!("count the {commits}"),
@@ -1137,30 +1208,34 @@ fn rev_list(cx: &Cx) -> Operation {
             format!("list the {commits}"),
             &short("rev-list"),
         )
-    }
+    })
 }
 
-fn describe_rev(cx: &Cx) -> Operation {
-    let a = cx.parse(&["--match", "--exclude", "--candidates"]);
-    let what = match a.operands.as_slice() {
+fn describe_rev(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "describe", &[tables::DESCRIBE], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let what = match ops.as_slice() {
         [] => "the current commit".to_string(),
         revs => list(revs.iter().map(|w| rev_name(&w.text)).collect()),
     };
-    let phrase = if a.has(&["--contains"]) {
+    let phrase = if a.on(&["--contains"], "--no-contains") {
         format!("print the first tag containing {what}")
-    } else if a.has(&["--exact-match"]) {
+    } else if a.on(&["--exact-match"], "--no-exact-match") {
         format!("print the tag at {what}")
-    } else if a.value(&["--abbrev"]).is_some_and(|w| w.text == "0") {
+    } else if a
+        .value(&["--abbrev", "--no-abbrev"])
+        .is_some_and(|w| w.text == "0")
+    {
         format!("print the nearest tag of {what}")
     } else {
         format!("print a name for {what} based on the nearest tag")
     };
-    printed(Category::Print, phrase, &short("describe"))
+    Some(printed(Category::Print, phrase, &short("describe")))
 }
 
 fn reflog(cx: &Cx) -> Option<Operation> {
-    let first = cx.args.iter().find(|w| !w.text.starts_with('-'));
-    let action = first.map(|w| w.text.as_str()).filter(|t| {
+    let first = cx.args.first().map(|w| w.text.as_str());
+    let action = first.filter(|t| {
         matches!(
             *t,
             "show" | "expire" | "delete" | "exists" | "list" | "drop" | "write"
@@ -1172,34 +1247,48 @@ fn reflog(cx: &Cx) -> Option<Operation> {
     };
     match action {
         None | Some("show") => {
-            let a = Args::parse(args, &["-n", "--max-count", "--format", "--date"]);
-            let mut phrase = match a
-                .value(&["-n", "--max-count", "-#"])
-                .map(|w| w.text.as_str())
-            {
+            let (a, after) = git_args!(
+                args,
+                "reflog",
+                &[tables::LOG_CMD, tables::REV, tables::DIFF],
+                REV_DIFF
+            );
+            let ops = all_operands(&a, after);
+            let mut phrase = match a.value(&["--max-count", "-#"]).map(|w| w.text.as_str()) {
                 Some("1") => "show the last reflog entry".to_string(),
                 Some(n) => format!("show the last {n} reflog entries"),
                 None => "show the reflog".into(),
             };
-            if let Some(r) = a.operands.first().filter(|w| w.text != "HEAD") {
+            if let Some(r) = ops.first().filter(|w| w.text != "HEAD") {
                 phrase.push_str(&format!(" of {}", r.text));
             }
             Some(printed(Category::Read, phrase, &short("reflog")))
         }
-        Some("list") => Some(printed(
-            Category::Read,
-            "list the refs with a reflog".into(),
-            "git reflog list",
-        )),
+        Some("list") => {
+            let (a, after) = git_args!(args, "reflog", &[], PARSE_OPT);
+            if !all_operands(&a, after).is_empty() {
+                return None;
+            }
+            Some(printed(
+                Category::Read,
+                "list the refs with a reflog".into(),
+                "git reflog list",
+            ))
+        }
         Some(action @ ("expire" | "delete")) => {
-            let a = Args::parse(args, &[]);
+            let table = if action == "expire" {
+                tables::REFLOG_EXPIRE
+            } else {
+                tables::REFLOG_DELETE
+            };
+            let (a, _) = git_args!(args, "reflog", &[table], PARSE_OPT);
             let what = if action == "expire" {
                 "old reflog entries"
             } else {
                 "reflog entries"
             };
             let s = format!("git reflog {action}");
-            Some(if a.on(&["-n", "--dry-run"], "--no-dry-run") {
+            Some(if a.on(&["--dry-run"], "--no-dry-run") {
                 printed(
                     Category::Read,
                     format!("list the {what} that would be deleted"),
@@ -1209,30 +1298,29 @@ fn reflog(cx: &Cx) -> Option<Operation> {
                 op(Category::Delete, &format!("delete {what}"), &s)
             })
         }
-        Some("drop") => Some(op(Category::Delete, "delete the reflog", "git reflog drop")),
+        Some("drop") => {
+            let _ = git_args!(args, "reflog", &[tables::REFLOG_DROP], PARSE_OPT);
+            Some(op(Category::Delete, "delete the reflog", "git reflog drop"))
+        }
         _ => None,
     }
 }
 
-fn check_ignore(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &[]);
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn check_ignore(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "check-ignore", &[tables::CHECK_IGNORE], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let phrase = match paths.as_slice() {
         [] => "check whether the listed paths are ignored".to_string(),
         [p] => format!("check whether {} is ignored", cx.show(p)),
         many => format!("check whether {} are ignored", shown(cx, many)),
     };
-    printed(Category::Find, phrase, &short("check-ignore"))
+    Some(printed(Category::Find, phrase, &short("check-ignore")))
 }
 
 fn cat_file(cx: &Cx) -> Option<Operation> {
-    let a = cx.parse(&[]);
-    let obj = a.operands.last()?.text.clone();
+    let (a, after) = git_args!(cx.args, "cat-file", &[tables::CAT_FILE], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let obj = ops.last()?.text.clone();
     let s = short("cat-file");
     Some(if a.has(&["-t"]) {
         printed(Category::Print, format!("print the type of {obj}"), &s)
@@ -1245,16 +1333,17 @@ fn cat_file(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn symbolic_ref(cx: &Cx) -> Operation {
-    let a = cx.parse(&["-m"]);
+fn symbolic_ref(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "symbolic-ref", &[tables::SYMBOLIC_REF], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let s = short("symbolic-ref");
-    match a.operands.as_slice() {
+    Some(match ops.as_slice() {
         [name, target] => op(
             Category::Edit,
             &format!("point {} at {}", name.text, target.text),
             &s,
         ),
-        [name] if a.has(&["-d", "--delete"]) => op(
+        [name] if a.on(&["--delete"], "--no-delete") => op(
             Category::Delete,
             &format!("delete the symbolic ref {}", name.text),
             &s,
@@ -1265,39 +1354,27 @@ fn symbolic_ref(cx: &Cx) -> Operation {
             &s,
         ),
         _ => printed(Category::Print, "print the current branch".into(), &s),
-    }
+    })
 }
 
-fn for_each_ref(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "--format",
-        "--sort",
-        "--count",
-        "--points-at",
-        "--merged",
-        "--no-merged",
-        "--contains",
-        "--no-contains",
-        "--start-after",
-        "--exclude",
-    ]);
-    let phrase = if a.operands.is_empty() {
+fn for_each_ref(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "for-each-ref", &[tables::FOR_EACH_REF], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let phrase = if ops.is_empty() {
         "list refs".to_string()
     } else {
-        format!("list refs under {}", texts(&a.operands))
+        format!("list refs under {}", texts(&ops))
     };
-    printed(Category::Read, phrase, &short("for-each-ref"))
+    Some(printed(Category::Read, phrase, &short("for-each-ref")))
 }
 
-fn shortlog(cx: &Cx) -> Operation {
-    // `-n` is `--numbered` here, not a count.
-    let values: Vec<&str> = REV_VALUES
-        .iter()
-        .copied()
-        .filter(|f| *f != "-n")
-        .chain(["--group"])
-        .collect();
-    let (a, after) = split(cx.args, &values);
+fn shortlog(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(
+        cx.args,
+        "shortlog",
+        &[tables::SHORTLOG_CMD, tables::REV],
+        REV_DIFF
+    );
     let o = sort(&a.operands, after);
     let revs: Vec<&Word> = o.revs.iter().chain(&o.unsure).copied().collect();
     let of = match revs.as_slice() {
@@ -1308,78 +1385,72 @@ fn shortlog(cx: &Cx) -> Operation {
         },
         many => format!(" of {}", texts(many)),
     };
-    printed(
+    Some(printed(
         Category::Read,
         format!("summarize the commits{of} by author"),
         &short("shortlog"),
-    )
+    ))
 }
 
 /// `git cherry [UPSTREAM [HEAD]]`: the commits of HEAD not yet in the upstream.
-fn cherry(cx: &Cx) -> Operation {
-    let a = cx.parse(&[]);
-    let upstream = a
-        .operands
+fn cherry(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "cherry", &[tables::CHERRY], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let upstream = ops
         .first()
         .map_or("the upstream".to_string(), |w| w.text.clone());
-    let head = a
-        .operands
+    let head = ops
         .get(1)
         .map_or("the current branch".to_string(), |w| w.text.clone());
-    printed(
+    Some(printed(
         Category::Read,
         format!("list the commits of {head} not yet in {upstream}"),
         &short("cherry"),
-    )
+    ))
 }
 
 // ------------------------------------------------------------------ changing the repository
 
-fn add(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "--chmod",
-            "--pathspec-from-file",
-            "-U",
-            "--unified",
-            "--inter-hunk-context",
-        ],
-    );
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn add(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "add", &[tables::ADD], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let s = short("add");
-    if a.has(&["--refresh"]) {
-        return op(Category::Other, "refresh the staging information", &s);
+    if a.on(&["--refresh"], "--no-refresh") {
+        return Some(op(Category::Other, "refresh the staging information", &s));
     }
-    let tracked = a.has(&["-u", "--update"]);
+    let tracked = a.on(&["--update"], "--no-update");
     let files = shown(cx, &paths);
-    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
+    let mut inputs = path_targets(cx, &paths);
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--pathspec-from-file", "--no-pathspec-from-file"]),
+    );
+    if a.on(&["--dry-run"], "--no-dry-run") {
         let from = if paths.is_empty() {
             String::new()
         } else {
             format!(" from {files}")
         };
-        return printed(
-            Category::Find,
-            format!("list what would be staged{from}"),
-            &s,
+        return Some(
+            printed(
+                Category::Find,
+                format!("list what would be staged{from}"),
+                &s,
+            )
+            .inputs(inputs),
         );
     }
-    let phrase = if a.has(&["-N", "--intent-to-add"]) {
+    let phrase = if a.on(&["--intent-to-add"], "--no-intent-to-add") {
         format!("record that {files} will be added")
-    } else if a.has(&["-p", "--patch", "-i", "--interactive"]) {
+    } else if a.on(&["--patch"], "--no-patch") || a.on(&["--interactive"], "--no-interactive") {
         let what = if paths.is_empty() {
             "changes".to_string()
         } else {
             files
         };
         format!("stage parts of {what} interactively")
-    } else if a.has(&["-e", "--edit"]) {
+    } else if a.on(&["--edit"], "--no-edit") {
         "stage changes by editing the diff".to_string()
     } else if tracked {
         match paths.as_slice() {
@@ -1388,7 +1459,11 @@ fn add(cx: &Cx) -> Operation {
         }
     } else {
         match paths.as_slice() {
-            [] if a.has(&["-A", "--all", "--no-ignore-removal"]) => "stage all changes".into(),
+            [] if a.on(&["--all"], "--no-all")
+                || a.on(&["--no-ignore-removal"], "--ignore-removal") =>
+            {
+                "stage all changes".into()
+            }
             [] => "stage changes".into(),
             [w] if w.text == "." || w.text == "./" => {
                 format!("stage all changes in {}", cx.show(w))
@@ -1396,85 +1471,65 @@ fn add(cx: &Cx) -> Operation {
             _ => format!("stage {files}"),
         }
     };
-    let notes: &[&str] = if a.has(&["-f", "--force"]) {
+    let notes: &[&str] = if a.on(&["--force"], "--no-force") {
         &["even if ignored"]
     } else {
         &[]
     };
-    op(Category::Edit, &noted(phrase, notes), &s).inputs(path_targets(cx, &paths))
+    Some(op(Category::Edit, &noted(phrase, notes), &s).inputs(inputs))
 }
 
-fn commit(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-m",
-            "--message",
-            "-F",
-            "--file",
-            "-C",
-            "--reuse-message",
-            "-c",
-            "--reedit-message",
-            "--author",
-            "--date",
-            "--fixup",
-            "--squash",
-            "-t",
-            "--template",
-            "--cleanup",
-            "--trailer",
-            "--pathspec-from-file",
-            "-U",
-            "--unified",
-            "--inter-hunk-context",
-        ],
-    );
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn commit(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "commit", &[tables::COMMIT], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let s = short("commit");
     // The status formats imply `--dry-run` (`git commit --help`).
-    if a.has(&[
-        "--dry-run",
-        "--short",
-        "--porcelain",
-        "--long",
-        "-z",
-        "--null",
-    ]) {
-        return printed(Category::Read, "show what would be committed".into(), &s);
+    if a.on(&["--dry-run"], "--no-dry-run")
+        || a.on(&["--short"], "--no-short")
+        || a.on(&["--porcelain"], "--no-porcelain")
+        || a.on(&["--long"], "--no-long")
+        || a.on(&["--null"], "--no-null")
+    {
+        return Some(printed(
+            Category::Read,
+            "show what would be committed".into(),
+            &s,
+        ));
     }
-    let amend = a.has(&["--amend"]);
+    let amend = a.on(&["--amend"], "--no-amend");
     let mut phrase = if amend {
         "amend the last commit".to_string()
-    } else if a.has(&["--allow-empty"]) {
+    } else if a.on(&["--allow-empty"], "--no-allow-empty") {
         "create an empty commit".to_string()
-    } else if a.has(&["-p", "--patch", "--interactive"]) {
+    } else if a.on(&["--patch"], "--no-patch") || a.on(&["--interactive"], "--no-interactive") {
         "commit parts of changes chosen interactively".to_string()
     } else if !paths.is_empty() {
         format!("commit changes to {}", shown(cx, &paths))
-    } else if a.has(&["-a", "--all"]) {
+    } else if a.on(&["--all"], "--no-all") {
         "commit all changes to tracked files".to_string()
     } else {
         "commit staged changes".to_string()
     };
-    if let Some(f) = a.value(&["--fixup"]) {
+    if let Some(f) = a.value(&["--fixup", "--no-fixup"]) {
         phrase.push_str(&format!(" as a fixup for {}", f.text));
-    } else if let Some(f) = a.value(&["--squash"]) {
+    } else if let Some(f) = a.value(&["--squash", "--no-squash"]) {
         phrase.push_str(&format!(" to be squashed into {}", f.text));
     }
     let mut inputs = path_targets(cx, &paths);
-    let messages = a.values(&["-m", "--message"]);
+    push_file(cx, &mut inputs, a.value(&["--template", "--no-template"]));
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--pathspec-from-file", "--no-pathspec-from-file"]),
+    );
+    let messages = a.values(&["--message"]);
     let mut kept = false;
-    if let Some(m) = messages.first() {
+    if let Some(m) = messages.first()
+        && a.on(&["--message"], "--no-message")
+    {
         phrase.push_str(&format!(": {}", message(&m.text)));
-    } else if a.has(&["-F", "--file"]) {
-        // `-F -` reads stdin (tree-sitter-bash drops a `-` right before `<<EOF`).
-        match a.value(&["-F", "--file"]).filter(|f| f.text != "-") {
+    } else if a.on(&["--file"], "--no-file") {
+        match a.value(&["--file", "--no-file"]).filter(|f| f.text != "-") {
             Some(f) => {
                 phrase.push_str(&format!(" with the message in {}", cx.show(f)));
                 inputs.push(cx.target(f));
@@ -1488,19 +1543,24 @@ fn commit(cx: &Cx) -> Operation {
                 Stdin::Terminal => phrase.push_str(" with the message from stdin"),
             },
         }
-    } else if let Some(c) = a.value(&["-C", "--reuse-message", "-c", "--reedit-message"]) {
+    } else if let Some(c) = a.value(&[
+        "--reuse-message",
+        "--no-reuse-message",
+        "--reedit-message",
+        "--no-reedit-message",
+    ]) {
         phrase.push_str(&format!(" with the message of {}", c.text));
-    } else if amend && a.has(&["--no-edit"]) {
+    } else if amend && a.on(&["--no-edit"], "--edit") {
         kept = true;
     }
     let mut notes = Vec::new();
     if kept {
         notes.push("keeping its message");
     }
-    if a.has(&["-n", "--no-verify"]) {
+    if a.on(&["--no-verify"], "--verify") {
         notes.push("skipping hooks");
     }
-    op(Category::Edit, &noted(phrase, &notes), &s).inputs(inputs)
+    Some(op(Category::Edit, &noted(phrase, &notes), &s).inputs(inputs))
 }
 
 /// `-b new [start]`: "create the branch new from start and switch to it".
@@ -1534,25 +1594,13 @@ fn switch_to(sub: &str, target: Option<&Word>, detach: bool, force: bool) -> Ope
     op(Category::Navigate, &phrase, &short(sub))
 }
 
-fn checkout(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-b",
-            "-B",
-            "--orphan",
-            "--conflict",
-            "--pathspec-from-file",
-            "-U",
-            "--unified",
-            "--inter-hunk-context",
-        ],
-    );
+fn checkout(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "checkout", &[tables::CHECKOUT], PARSE_OPT);
     let ops = &a.operands;
-    if let Some(new) = a.value(&["-b", "-B", "--orphan"]) {
-        return create_and_switch("checkout", new, ops.first().copied());
+    if let Some(new) = a.value(&["-b", "-B", "--orphan", "--no-orphan"]) {
+        return Some(create_and_switch("checkout", new, ops.first().copied()));
     }
-    let patch = a.has(&["-p", "--patch"]);
+    let patch = a.on(&["--patch"], "--no-patch");
     let (rev, paths): (Option<&Word>, Vec<&Word>) = match after {
         Some(after) => (ops.first().copied(), after.iter().collect()),
         // Versions of a conflict: every operand is a path.
@@ -1566,27 +1614,29 @@ fn checkout(cx: &Cx) -> Operation {
         },
     };
     if patch {
-        return op(
-            Category::Edit,
-            &patch_phrase(cx, "discard", rev, &paths),
-            &short("checkout"),
-        )
-        .outputs(path_targets(cx, &paths));
-    }
-    if paths.is_empty() {
-        return switch_to(
-            "checkout",
-            rev,
-            a.has(&["-d", "--detach"]),
-            a.has(&["-f", "--force"]),
+        return Some(
+            op(
+                Category::Edit,
+                &patch_phrase(cx, "discard", rev, &paths),
+                &short("checkout"),
+            )
+            .outputs(path_targets(cx, &paths)),
         );
     }
-    restore_files(cx, "checkout", &a, rev, &paths)
+    if paths.is_empty() {
+        return Some(switch_to(
+            "checkout",
+            rev,
+            a.on(&["--detach"], "--no-detach"),
+            a.on(&["--force"], "--no-force"),
+        ));
+    }
+    Some(restore_files(cx, "checkout", &a, rev, &paths))
 }
 
 /// `--ours` / `--theirs` (`-2` / `-3`): a side of a conflict.
 fn takes_side(a: &Args) -> bool {
-    a.has(&["--ours", "--theirs", "-2", "-3"])
+    a.has(&["--ours", "--theirs"])
 }
 
 /// `-p`: hunks chosen interactively, from a revision or (`verb`) against the index.
@@ -1609,9 +1659,9 @@ fn patch_phrase(cx: &Cx, verb: &str, rev: Option<&Word>, paths: &[&Word]) -> Str
 /// Files taken from the index or a commit (`checkout -- f`, `checkout REV f`, `restore`).
 fn restore_files(cx: &Cx, sub: &str, a: &Args, rev: Option<&Word>, paths: &[&Word]) -> Operation {
     let files = shown(cx, paths);
-    let phrase = if a.has(&["--ours", "-2"]) {
+    let phrase = if a.has(&["--ours"]) {
         format!("take our version of {files}")
-    } else if a.has(&["--theirs", "-3"]) {
+    } else if a.has(&["--theirs"]) {
         format!("take their version of {files}")
     } else if let Some(r) = rev {
         format!("restore {files} from {}", r.text)
@@ -1621,59 +1671,43 @@ fn restore_files(cx: &Cx, sub: &str, a: &Args, rev: Option<&Word>, paths: &[&Wor
     op(Category::Edit, &phrase, &short(sub)).outputs(path_targets(cx, paths))
 }
 
-fn switch(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-c",
+fn switch(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "switch", &[tables::SWITCH], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    if let Some(new) = a.value(&[
         "--create",
-        "-C",
+        "--no-create",
         "--force-create",
+        "--no-force-create",
         "--orphan",
-        "--conflict",
-    ]);
-    let ops = &a.operands;
-    if let Some(new) = a.value(&["-c", "--create", "-C", "--force-create", "--orphan"]) {
-        return create_and_switch("switch", new, ops.first().copied());
+        "--no-orphan",
+    ]) {
+        return Some(create_and_switch("switch", new, ops.first().copied()));
     }
-    switch_to(
+    Some(switch_to(
         "switch",
         ops.first().copied(),
-        a.has(&["-d", "--detach"]),
-        a.has(&["-f", "--force", "--discard-changes"]),
-    )
+        a.on(&["--detach"], "--no-detach"),
+        a.on(&["--force"], "--no-force") || a.on(&["--discard-changes"], "--no-discard-changes"),
+    ))
 }
 
-fn restore(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "-s",
-            "--source",
-            "--pathspec-from-file",
-            "--conflict",
-            "-U",
-            "--unified",
-            "--inter-hunk-context",
-        ],
-    );
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
-    let staged = a.has(&["-S", "--staged"]);
-    let worktree = a.has(&["-W", "--worktree"]) || !staged;
-    let source = a.value(&["-s", "--source"]);
+fn restore(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "restore", &[tables::RESTORE], PARSE_OPT);
+    let paths = all_operands(&a, after);
+    let staged = a.on(&["--staged"], "--no-staged");
+    let worktree = a.on(&["--worktree"], "--no-worktree") || !staged;
+    let source = a.value(&["--source", "--no-source"]);
     let files = shown(cx, &paths);
     let s = short("restore");
-    if a.has(&["-p", "--patch"]) {
+    if a.on(&["--patch"], "--no-patch") {
         let verb = if worktree { "discard" } else { "unstage" };
         let o = op(Category::Edit, &patch_phrase(cx, verb, source, &paths), &s);
-        return if worktree {
+        return Some(if worktree {
             o.outputs(path_targets(cx, &paths))
         } else {
             o
-        };
+        });
     }
     if !worktree {
         // Only the staged version changes; the file on disk stays.
@@ -1681,7 +1715,7 @@ fn restore(cx: &Cx) -> Operation {
             Some(src) => format!("stage the version of {files} from {}", src.text),
             None => format!("unstage {files}"),
         };
-        return op(Category::Edit, &phrase, &s);
+        return Some(op(Category::Edit, &phrase, &s));
     }
     if staged {
         let phrase = match source {
@@ -1691,45 +1725,43 @@ fn restore(cx: &Cx) -> Operation {
             ),
             None => format!("unstage and discard {}", changes_to(cx, &paths)),
         };
-        return op(Category::Edit, &phrase, &s).outputs(path_targets(cx, &paths));
+        return Some(op(Category::Edit, &phrase, &s).outputs(path_targets(cx, &paths)));
     }
-    restore_files(cx, "restore", &a, source, &paths)
+    Some(restore_files(cx, "restore", &a, source, &paths))
 }
 
-fn branch(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "--contains",
-        "--no-contains",
-        "--merged",
-        "--no-merged",
-        "--points-at",
-        "--format",
-        "--sort",
-        "-u",
-        "--set-upstream-to",
-    ]);
-    let ops = &a.operands;
+fn branch(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "branch", &[tables::BRANCH], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let s = short("branch");
-    if a.has(&["--show-current"]) {
-        return printed(Category::Print, "print the current branch".into(), &s);
+    if a.on(&["--show-current"], "--no-show-current") {
+        return Some(printed(
+            Category::Print,
+            "print the current branch".into(),
+            &s,
+        ));
     }
-    if a.has(&["-d", "-D", "--delete"]) {
+    if a.on(&["--delete"], "--no-delete") || a.has(&["-D"]) {
         let noun = if ops.len() == 1 { "branch" } else { "branches" };
-        let remote = if a.has(&["-r", "--remotes"]) {
+        let remote = if a.has(&["--remotes"]) {
             "remote-tracking "
         } else {
             ""
         };
-        let force = a.has(&["-D"]) || a.has(&["-f", "--force"]);
+        let force = a.has(&["-D"]) || a.on(&["--force"], "--no-force");
         let notes: &[&str] = if force { &["even if not merged"] } else { &[] };
-        return op(
+        return Some(op(
             Category::Delete,
-            &noted(format!("delete the {remote}{noun} {}", texts(ops)), notes),
+            &noted(format!("delete the {remote}{noun} {}", texts(&ops)), notes),
             &s,
-        );
+        ));
     }
-    if a.has(&["-m", "-M", "--move", "-c", "-C", "--copy"]) {
-        let verb = if a.has(&["-c", "-C", "--copy"]) {
+    if a.on(&["--move"], "--no-move")
+        || a.has(&["-M"])
+        || a.on(&["--copy"], "--no-copy")
+        || a.has(&["-C"])
+    {
+        let verb = if a.on(&["--copy"], "--no-copy") || a.has(&["-C"]) {
             "copy"
         } else {
             "rename"
@@ -1739,58 +1771,65 @@ fn branch(cx: &Cx) -> Operation {
             [old, new, ..] => format!("{verb} the branch {} to {}", old.text, new.text),
             [] => format!("{verb} the current branch"),
         };
-        return op(Category::Edit, &phrase, &s);
+        return Some(op(Category::Edit, &phrase, &s));
     }
-    if let Some(up) = a.value(&["-u", "--set-upstream-to"]) {
+    if let Some(up) = a.value(&["--set-upstream-to", "--no-set-upstream-to"]) {
         let of = ops
             .first()
             .map_or("the current branch".to_string(), |w| w.text.clone());
-        return op(
+        return Some(op(
             Category::Edit,
             &format!("set the upstream of {of} to {}", up.text),
             &s,
-        );
+        ));
     }
-    if a.has(&["--edit-description"]) {
+    if a.on(&["--edit-description"], "--no-edit-description") {
         let of = ops
             .first()
             .map_or("the current branch".to_string(), |w| w.text.clone());
-        return op(Category::Edit, &format!("edit the description of {of}"), &s);
+        return Some(op(
+            Category::Edit,
+            &format!("edit the description of {of}"),
+            &s,
+        ));
     }
-    if a.has(&["--unset-upstream"]) {
+    if a.on(&["--unset-upstream"], "--no-unset-upstream") {
         let of = ops
             .first()
             .map_or("the current branch".to_string(), |w| w.text.clone());
-        return op(Category::Edit, &format!("remove the upstream of {of}"), &s);
+        return Some(op(
+            Category::Edit,
+            &format!("remove the upstream of {of}"),
+            &s,
+        ));
     }
     let listing = ops.is_empty()
+        || a.on(&["--list"], "--no-list")
         || a.has(&[
-            "-l",
-            "--list",
-            "-a",
             "--all",
-            "-r",
             "--remotes",
             "--contains",
             "--no-contains",
+            "--with",
+            "--without",
             "--merged",
             "--no-merged",
             "--points-at",
         ]);
     if !listing {
         let phrase = match ops.as_slice() {
-            [name, start, ..] if a.has(&["-f", "--force"]) => {
+            [name, start, ..] if a.on(&["--force"], "--no-force") => {
                 format!("move the branch {} to {}", name.text, start.text)
             }
             [name, start, ..] => format!("create the branch {} at {}", name.text, start.text),
             [name] => format!("create the branch {}", name.text),
             [] => String::new(),
         };
-        return op(Category::Edit, &phrase, &s);
+        return Some(op(Category::Edit, &phrase, &s));
     }
-    let scope = if a.has(&["-a", "--all"]) {
+    let scope = if a.has(&["--all"]) {
         "local and remote branches"
-    } else if a.has(&["-r", "--remotes"]) {
+    } else if a.has(&["--remotes"]) {
         "remote branches"
     } else {
         "branches"
@@ -1798,16 +1837,19 @@ fn branch(cx: &Cx) -> Operation {
     let mut phrase = format!("list {scope}");
     let current =
         |v: Option<&Word>, default: &str| v.map_or(default.to_string(), |w| w.text.clone());
-    if a.has(&["--contains"]) {
+    if a.has(&["--contains", "--with"]) {
         phrase.push_str(&format!(
             " containing {}",
-            current(a.value(&["--contains"]), "the current commit")
+            current(a.value(&["--contains", "--with"]), "the current commit")
         ));
     }
-    if a.has(&["--no-contains"]) {
+    if a.has(&["--no-contains", "--without"]) {
         phrase.push_str(&format!(
             " not containing {}",
-            current(a.value(&["--no-contains"]), "the current commit")
+            current(
+                a.value(&["--no-contains", "--without"]),
+                "the current commit"
+            )
         ));
     }
     if a.has(&["--merged"]) {
@@ -1822,7 +1864,7 @@ fn branch(cx: &Cx) -> Operation {
             current(a.value(&["--no-merged"]), "the current branch")
         ));
     }
-    if let Some(p) = a.value(&["--points-at"]) {
+    if let Some(p) = a.value(&["--points-at", "--no-points-at"]) {
         phrase.push_str(&format!(" pointing at {}", p.text));
     }
     if !ops.is_empty() {
@@ -1831,23 +1873,23 @@ fn branch(cx: &Cx) -> Operation {
             list(ops.iter().map(|w| q(&w.text)).collect())
         ));
     }
-    let notes: &[&str] = if a.has(&["-v", "--verbose"]) {
+    let notes: &[&str] = if a.on(&["--verbose"], "--no-verbose") {
         &["with their last commit"]
     } else {
         &[]
     };
-    printed(Category::Read, noted(phrase, notes), &s)
+    Some(printed(Category::Read, noted(phrase, notes), &s))
 }
 
 /// `--abort`, `--continue`, … of a merge, rebase, cherry-pick or revert in progress.
 fn in_progress(a: &Args, noun: &str, sub: &str) -> Option<Operation> {
-    let phrase = if a.has(&["--abort"]) {
+    let phrase = if a.on(&["--abort"], "--no-abort") {
         format!("abort the {noun}")
-    } else if a.has(&["--continue"]) {
+    } else if a.on(&["--continue"], "--no-continue") {
         format!("continue the {noun}")
-    } else if a.has(&["--skip"]) {
+    } else if a.on(&["--skip"], "--no-skip") {
         format!("skip the current commit of the {noun}")
-    } else if a.has(&["--quit"]) {
+    } else if a.on(&["--quit"], "--no-quit") {
         format!("stop the {noun}, keeping its changes")
     } else {
         return None;
@@ -1855,22 +1897,13 @@ fn in_progress(a: &Args, noun: &str, sub: &str) -> Option<Operation> {
     Some(op(Category::Edit, &phrase, &short(sub)))
 }
 
-fn merge(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-m",
-        "-F",
-        "--file",
-        "-s",
-        "--strategy",
-        "-X",
-        "--strategy-option",
-        "--into-name",
-        "--cleanup",
-    ]);
+fn merge(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "merge", &[tables::MERGE], PARSE_OPT);
     if let Some(o) = in_progress(&a, "merge", "merge") {
-        return o;
+        return Some(o);
     }
-    let what = match a.operands.as_slice() {
+    let ops = all_operands(&a, after);
+    let what = match ops.as_slice() {
         [] => "the upstream".to_string(),
         ops => texts(ops),
     };
@@ -1878,50 +1911,44 @@ fn merge(cx: &Cx) -> Operation {
     if a.has(&["--ff-only"]) {
         notes.push("fast-forward only");
     }
-    if a.has(&["--no-ff"]) {
+    if a.on(&["--no-ff"], "--ff") {
         notes.push("with a merge commit");
     }
-    if a.has(&["--squash"]) {
+    if a.on(&["--squash"], "--no-squash") {
         notes.push("squashed, not committed");
-    } else if a.has(&["--no-commit"]) {
+    } else if a.on(&["--no-commit"], "--commit") {
         notes.push("without committing");
     }
-    op(
-        Category::Edit,
-        &noted(format!("merge {what} into the current branch"), &notes),
-        &short("merge"),
+    let mut inputs = Vec::new();
+    push_file(cx, &mut inputs, a.value(&["--file"]));
+    Some(
+        op(
+            Category::Edit,
+            &noted(format!("merge {what} into the current branch"), &notes),
+            &short("merge"),
+        )
+        .inputs(inputs),
     )
 }
 
-fn rebase(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "--onto",
-        "-s",
-        "--strategy",
-        "-X",
-        "--strategy-option",
-        "-x",
-        "--exec",
-        "-C",
-        "--whitespace",
-        "--empty",
-    ]);
+fn rebase(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "rebase", &[tables::REBASE], PARSE_OPT);
     if let Some(o) = in_progress(&a, "rebase", "rebase") {
-        return o;
+        return Some(o);
     }
     if a.has(&["--edit-todo"]) {
-        return op(Category::Edit, "edit the rebase plan", &short("rebase"));
+        return Some(op(Category::Edit, "edit the rebase plan", &short("rebase")));
     }
     if a.has(&["--show-current-patch"]) {
-        return printed(
+        return Some(printed(
             Category::Read,
             "show the patch the rebase stopped at".into(),
             &short("rebase"),
-        );
+        ));
     }
-    let ops = &a.operands;
-    let root = a.has(&["--root"]);
-    let phrase = match (a.value(&["--onto"]), ops.as_slice()) {
+    let ops = all_operands(&a, after);
+    let root = a.on(&["--root"], "--no-root");
+    let mut phrase = match (a.value(&["--onto", "--no-onto"]), ops.as_slice()) {
         // `--root [BRANCH]`: no upstream, every commit of the branch.
         (onto, ops) if root => {
             let of = ops
@@ -1950,13 +1977,22 @@ fn rebase(cx: &Cx) -> Operation {
         }
     };
     let mut notes = Vec::new();
-    if a.has(&["-i", "--interactive"]) {
+    if a.has(&["--interactive"]) {
         notes.push("interactively");
     }
-    if a.has(&["--keep-base"]) {
+    if a.on(&["--keep-base"], "--no-keep-base") {
         notes.push("keeping its base");
     }
-    op(Category::Edit, &noted(phrase, &notes), &short("rebase"))
+    phrase = noted(phrase, &notes);
+    let execs = a.values(&["--exec"]);
+    let category = if !execs.is_empty() && a.on(&["--exec"], "--no-exec") {
+        let cmds = list(execs.iter().map(|w| q(&w.text)).collect());
+        phrase.push_str(&format!(", running {cmds} after each commit"));
+        Category::RunCode
+    } else {
+        Category::Edit
+    };
+    Some(op(category, &phrase, &short("rebase")))
 }
 
 /// `HEAD~3`, `HEAD^`, `@~`: how many commits back from HEAD.
@@ -1972,17 +2008,15 @@ fn commits_back(t: &str) -> Option<usize> {
     n.parse().ok()
 }
 
-fn reset(cx: &Cx) -> Operation {
-    let (a, after) = split(
-        cx.args,
-        &[
-            "--pathspec-from-file",
-            "-U",
-            "--unified",
-            "--inter-hunk-context",
-        ],
-    );
+fn reset(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "reset", &[tables::RESET], PARSE_OPT);
     let s = short("reset");
+    let mut inputs = Vec::new();
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--pathspec-from-file", "--no-pathspec-from-file"]),
+    );
     let (rev, paths): (Option<&Word>, Vec<&Word>) = match after {
         Some(after) => (a.operands.first().copied(), after.iter().collect()),
         None => {
@@ -1994,7 +2028,7 @@ fn reset(cx: &Cx) -> Operation {
     };
     let from_head = rev.is_none_or(|r| matches!(r.text.as_str(), "HEAD" | "@"));
     // `-p`: hunks of the staged changes, chosen interactively; HEAD never moves.
-    if a.has(&["-p", "--patch"]) {
+    if a.on(&["--patch"], "--no-patch") {
         let what = if paths.is_empty() {
             "changes".to_string()
         } else {
@@ -2004,7 +2038,7 @@ fn reset(cx: &Cx) -> Operation {
         if let Some(r) = rev.filter(|_| !from_head) {
             phrase.push_str(&format!(", taking them from {}", r.text));
         }
-        return op(Category::Edit, &phrase, &s);
+        return Some(op(Category::Edit, &phrase, &s).inputs(inputs));
     }
     if !paths.is_empty() {
         let files = shown(cx, &paths);
@@ -2012,7 +2046,7 @@ fn reset(cx: &Cx) -> Operation {
             None | Some("HEAD" | "@") => format!("unstage {files}"),
             Some(r) => format!("reset the staged {files} to {r}"),
         };
-        return op(Category::Edit, &phrase, &s);
+        return Some(op(Category::Edit, &phrase, &s).inputs(inputs));
     }
     let target = rev
         .map(|r| r.text.as_str())
@@ -2022,16 +2056,27 @@ fn reset(cx: &Cx) -> Operation {
         1 => format!("the last commit{its}"),
         n => format!("the last {n} commits{their}"),
     };
-    let phrase = if a.has(&["--hard"]) {
-        match (target, back) {
+    let mode = a
+        .flags
+        .iter()
+        .rev()
+        .find_map(|(f, _)| {
+            matches!(
+                f.as_str(),
+                "--hard" | "--soft" | "--mixed" | "--keep" | "--merge"
+            )
+            .then_some(f.as_str())
+        })
+        .unwrap_or("--mixed");
+    let phrase = match mode {
+        "--hard" => match (target, back) {
             (None, _) => "discard all uncommitted changes".to_string(),
             (_, Some(n)) => format!("drop {} and all uncommitted changes", last(n, "", "")),
             (Some(t), None) => {
                 format!("reset the current branch to {t}, discarding all uncommitted changes")
             }
-        }
-    } else if a.has(&["--soft"]) {
-        match (target, back) {
+        },
+        "--soft" => match (target, back) {
             (None, _) => "keep the current commit (nothing to reset)".to_string(),
             (_, Some(n)) => format!(
                 "undo {}",
@@ -2044,24 +2089,22 @@ fn reset(cx: &Cx) -> Operation {
             (Some(t), None) => {
                 format!("reset the current branch to {t}, keeping the changes staged")
             }
-        }
-    } else if a.has(&["--keep", "--merge"]) {
-        match (target, back) {
+        },
+        "--keep" | "--merge" => match (target, back) {
             (None, _) => "reset the merge state, keeping local changes".to_string(),
             (_, Some(n)) => format!("undo {}, keeping local changes", last(n, "", "")),
             (Some(t), None) => format!("reset the current branch to {t}, keeping local changes"),
-        }
-    } else {
-        match (target, back) {
+        },
+        _ => match (target, back) {
             (None, _) => "unstage all changes".to_string(),
             (_, Some(n)) => format!(
                 "undo {}",
                 last(n, ", keeping its changes", ", keeping their changes")
             ),
             (Some(t), None) => format!("reset the current branch to {t}, keeping the changes"),
-        }
+        },
     };
-    op(Category::Edit, &phrase, &s)
+    Some(op(Category::Edit, &phrase, &s).inputs(inputs))
 }
 
 fn stash(cx: &Cx) -> Option<Operation> {
@@ -2078,42 +2121,52 @@ fn stash(cx: &Cx) -> Option<Operation> {
     } else {
         short("stash")
     };
-    let which = |a: &Args| {
-        a.operands
-            .first()
+    let which = |ops: &[&Word]| {
+        ops.first()
             .map_or("the latest stash".to_string(), |w| w.text.clone())
     };
     Some(match action {
         "push" | "save" => {
-            let (a, after) = split(rest, &["-m", "--message", "--pathspec-from-file"]);
+            let table = if action == "save" {
+                tables::STASH_SAVE
+            } else {
+                tables::STASH_PUSH
+            };
+            let (a, after) = git_args!(rest, "stash", &[table], PARSE_OPT);
+            let mut inputs = Vec::new();
+            push_file(
+                cx,
+                &mut inputs,
+                a.value(&["--pathspec-from-file", "--no-pathspec-from-file"]),
+            );
             let (paths, msg): (Vec<&Word>, Option<String>) = if action == "save" {
-                let words: Vec<&str> = a.operands.iter().map(|w| w.text.as_str()).collect();
+                let words: Vec<&str> = all_operands(&a, after)
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect();
                 (Vec::new(), (!words.is_empty()).then(|| words.join(" ")))
             } else {
                 (
-                    a.operands
-                        .iter()
-                        .copied()
-                        .chain(after.unwrap_or_default())
-                        .collect(),
-                    a.value(&["-m", "--message"]).map(|w| w.text.clone()),
+                    all_operands(&a, after),
+                    a.value(&["--message", "--no-message"])
+                        .map(|w| w.text.clone()),
                 )
             };
-            let mut phrase = if a.has(&["-p", "--patch"]) {
+            let mut phrase = if a.on(&["--patch"], "--no-patch") {
                 "stash parts of changes interactively".to_string()
             } else if !paths.is_empty() {
                 format!("stash {}", changes_to(cx, &paths))
-            } else if a.has(&["-S", "--staged"]) {
+            } else if a.on(&["--staged"], "--no-staged") {
                 "stash staged changes".to_string()
             } else {
                 "stash uncommitted changes".to_string()
             };
-            if a.has(&["-a", "--all"]) {
+            if a.on(&["--all"], "--no-all") {
                 phrase.push_str(", including untracked and ignored files");
-            } else if a.has(&["-u", "--include-untracked"]) {
+            } else if a.on(&["--include-untracked"], "--no-include-untracked") {
                 phrase.push_str(", including untracked files");
             }
-            let notes: &[&str] = if a.has(&["-k", "--keep-index"]) {
+            let notes: &[&str] = if a.on(&["--keep-index"], "--no-keep-index") {
                 &["keeping them staged"]
             } else {
                 &[]
@@ -2122,47 +2175,68 @@ fn stash(cx: &Cx) -> Option<Operation> {
             if let Some(m) = msg {
                 phrase.push_str(&format!(": {}", message(&m)));
             }
-            op(Category::Edit, &phrase, &s)
+            op(Category::Edit, &phrase, &s).inputs(inputs)
         }
         "pop" | "apply" => {
-            let a = Args::parse(rest, &[]);
+            let (a, after) = git_args!(rest, "stash", &[tables::STASH_APPLY], PARSE_OPT);
+            let ops = all_operands(&a, after);
             let drop = if action == "pop" { " and drop it" } else { "" };
-            let notes: &[&str] = if a.has(&["--index"]) {
+            let notes: &[&str] = if a.on(&["--index"], "--no-index") {
                 &["restoring what was staged"]
             } else {
                 &[]
             };
             op(
                 Category::Edit,
-                &noted(format!("apply {}{drop}", which(&a)), notes),
+                &noted(format!("apply {}{drop}", which(&ops)), notes),
                 &s,
             )
         }
-        "list" => printed(Category::Read, "list stashes".into(), &s),
+        "list" => {
+            let _ = git_args!(
+                rest,
+                "stash",
+                &[tables::LOG_CMD, tables::REV, tables::DIFF],
+                REV_DIFF
+            );
+            printed(Category::Read, "list stashes".into(), &s)
+        }
         "show" => {
-            let a = Args::parse(rest, &[]);
+            let (a, after) =
+                git_args!(rest, "stash", &[tables::STASH_SHOW, tables::DIFF], REV_DIFF);
+            let ops = all_operands(&a, after);
             let phrase = if a.has(&["--name-only", "--name-status"]) {
-                format!("list the files changed in {}", which(&a))
+                format!("list the files changed in {}", which(&ops))
             } else {
-                format!("show the changes in {}", which(&a))
+                format!("show the changes in {}", which(&ops))
             };
             printed(Category::Read, phrase, &s)
         }
         "drop" => {
-            let a = Args::parse(rest, &[]);
-            op(Category::Delete, &format!("delete {}", which(&a)), &s)
+            let (a, after) = git_args!(rest, "stash", &[tables::STASH_DROP], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            op(Category::Delete, &format!("delete {}", which(&ops)), &s)
         }
-        "clear" => op(Category::Delete, "delete all stashes", &s),
-        "create" => printed(
-            Category::Print,
-            "create a stash commit of the uncommitted changes and print its hash".into(),
-            &s,
-        ),
+        "clear" => {
+            let (a, after) = git_args!(rest, "stash", &[], PARSE_OPT);
+            if !all_operands(&a, after).is_empty() {
+                return None;
+            }
+            op(Category::Delete, "delete all stashes", &s)
+        }
+        "create" => {
+            let _ = git_args!(rest, "stash", &[], PARSE_OPT);
+            printed(
+                Category::Print,
+                "create a stash commit of the uncommitted changes and print its hash".into(),
+                &s,
+            )
+        }
         "branch" => {
-            let a = Args::parse(rest, &[]);
-            let name = a.operands.first()?.text.clone();
-            let from = a
-                .operands
+            let (a, after) = git_args!(rest, "stash", &[], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let name = ops.first()?.text.clone();
+            let from = ops
                 .get(1)
                 .map_or("the latest stash".to_string(), |w| w.text.clone());
             op(
@@ -2175,47 +2249,33 @@ fn stash(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn tag(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-m",
-        "--message",
-        "-F",
-        "--file",
-        "-u",
-        "--local-user",
-        "--sort",
-        "--points-at",
-        "--contains",
-        "--no-contains",
-        "--merged",
-        "--no-merged",
-        "--format",
-        "--cleanup",
-    ]);
-    let ops = &a.operands;
+fn tag(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "tag", &[tables::TAG], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let s = short("tag");
-    if a.has(&["-d", "--delete"]) {
+    if a.has(&["--delete"]) {
         let noun = if ops.len() == 1 { "tag" } else { "tags" };
-        return op(
+        return Some(op(
             Category::Delete,
-            &format!("delete the {noun} {}", texts(ops)),
+            &format!("delete the {noun} {}", texts(&ops)),
             &s,
-        );
+        ));
     }
-    if a.has(&["-v", "--verify"]) {
-        return printed(
+    if a.has(&["--verify"]) {
+        return Some(printed(
             Category::Other,
-            format!("verify the tag {}", texts(ops)),
+            format!("verify the tag {}", texts(&ops)),
             &s,
-        );
+        ));
     }
     let listing = ops.is_empty()
         || a.has(&[
-            "-l",
             "--list",
             "--points-at",
             "--contains",
             "--no-contains",
+            "--with",
+            "--without",
             "--merged",
             "--no-merged",
         ]);
@@ -2227,52 +2287,48 @@ fn tag(cx: &Cx) -> Operation {
                 list(ops.iter().map(|w| q(&w.text)).collect())
             ));
         }
-        if let Some(p) = a.value(&["--points-at"]) {
+        if let Some(p) = a.value(&["--points-at", "--no-points-at"]) {
             phrase.push_str(&format!(" pointing at {}", p.text));
         }
-        if a.has(&["--contains"]) {
+        if a.has(&["--contains", "--with"]) {
             let c = a
-                .value(&["--contains"])
+                .value(&["--contains", "--with"])
                 .map_or("the current commit".to_string(), |w| w.text.clone());
             phrase.push_str(&format!(" containing {c}"));
         }
         if let Some(m) = a.value(&["--merged"]) {
             phrase.push_str(&format!(" merged into {}", m.text));
         }
-        return printed(Category::Read, phrase, &s);
+        return Some(printed(Category::Read, phrase, &s));
     }
-    let annotated = a.has(&[
-        "-a",
-        "--annotate",
-        "-s",
-        "--sign",
-        "-u",
-        "--local-user",
-        "-m",
-        "--message",
-        "-F",
-        "--file",
-    ]);
+    let annotated = a.on(&["--annotate"], "--no-annotate")
+        || a.on(&["--sign"], "--no-sign")
+        || a.value(&["--local-user", "--no-local-user"]).is_some()
+        || a.has(&["--message"])
+        || a.on(&["--file"], "--no-file");
     let kind = if annotated { "annotated tag" } else { "tag" };
     let mut phrase = format!("create the {kind} {}", ops[0].text);
     if let Some(at) = ops.get(1) {
         phrase.push_str(&format!(" at {}", at.text));
     }
-    if a.has(&["-f", "--force"]) {
+    if a.on(&["--force"], "--no-force") {
         phrase.push_str(" (replacing an existing one)");
     }
-    if let Some(m) = a.value(&["-m", "--message"]) {
+    let mut inputs = Vec::new();
+    if let Some(m) = a.value(&["--message"]) {
         phrase.push_str(&format!(": {}", message(&m.text)));
-    } else if let Some(f) = a.value(&["-F", "--file"]) {
+    } else if let Some(f) = a.value(&["--file", "--no-file"]) {
         phrase.push_str(&format!(" with the message in {}", cx.show(f)));
+        push_file(cx, &mut inputs, Some(f));
     }
-    op(Category::Edit, &phrase, &s)
+    Some(op(Category::Edit, &phrase, &s).inputs(inputs))
 }
 
 fn remote(cx: &Cx) -> Option<Operation> {
-    let Some(pos) = cx.args.iter().position(|w| !w.text.starts_with('-')) else {
-        let a = cx.parse(&[]);
-        let notes: &[&str] = if a.has(&["-v", "--verbose"]) {
+    let (pre, pre_after) = git_args!(cx.args, "remote", &[tables::REMOTE_LIST], STOP_AT_OPERAND);
+    let rest_words = all_operands(&pre, pre_after);
+    let Some((action_word, rest_slice)) = rest_words.split_first() else {
+        let notes: &[&str] = if pre.on(&["--verbose"], "--no-verbose") {
             &["with their URLs"]
         } else {
             &[]
@@ -2283,14 +2339,34 @@ fn remote(cx: &Cx) -> Option<Operation> {
             &short("remote"),
         ));
     };
-    let action = cx.args[pos].text.as_str();
-    let a = Args::parse(&cx.args[pos + 1..], &["-t", "-m"]);
-    let ops = &a.operands;
+    // Slice the original `cx.args` after `action_word` so `&[Word]` borrows directly.
+    let offset = cx.args.len() - rest_slice.len();
+    let rest = &cx.args[offset..];
+    let action = action_word.text.as_str();
     let s = format!("git remote {action}");
+    let (table, need_exact): (&[opts::Table], _) = match action {
+        "add" => (&[tables::REMOTE_ADD], true),
+        "remove" | "rm" => (&[], true),
+        "rename" => (&[tables::REMOTE_RENAME], true),
+        "set-url" => (&[tables::REMOTE_SET_URL], true),
+        "set-branches" => (&[tables::REMOTE_SET_BRANCHES], true),
+        "get-url" => (&[tables::REMOTE_GET_URL], true),
+        "show" => (&[tables::REMOTE_SHOW], true),
+        "prune" => (&[tables::REMOTE_PRUNE], true),
+        "set-head" => (&[tables::REMOTE_SET_HEAD], true),
+        "update" => (&[tables::REMOTE_UPDATE], false),
+        _ => return None,
+    };
+    let _ = need_exact;
+    let (a, after) = git_args!(rest, "remote", table, PARSE_OPT);
+    let ops = all_operands(&a, after);
     let name = |i: usize| ops.get(i).map_or(String::new(), |w| w.text.clone());
     Some(match action {
         "add" => {
-            let fetch = if a.has(&["-f", "--fetch"]) {
+            if ops.len() < 2 {
+                return None;
+            }
+            let fetch = if a.on(&["--fetch"], "--no-fetch") {
                 " and fetch from it"
             } else {
                 ""
@@ -2301,52 +2377,97 @@ fn remote(cx: &Cx) -> Option<Operation> {
                 &s,
             )
         }
-        "remove" | "rm" => op(
-            Category::Delete,
-            &format!("remove the remote {}", name(0)),
-            &s,
-        ),
-        "rename" => op(
-            Category::Edit,
-            &format!("rename the remote {} to {}", name(0), name(1)),
-            &s,
-        ),
+        "remove" | "rm" => {
+            if ops.is_empty() {
+                return None;
+            }
+            op(
+                Category::Delete,
+                &format!("remove the remote {}", name(0)),
+                &s,
+            )
+        }
+        "rename" => {
+            if ops.len() < 2 {
+                return None;
+            }
+            op(
+                Category::Edit,
+                &format!("rename the remote {} to {}", name(0), name(1)),
+                &s,
+            )
+        }
         "set-url" => {
-            let push = if a.has(&["--push"]) { "push " } else { "" };
-            let phrase = if a.has(&["--delete"]) {
+            if ops.len() < 2 {
+                return None;
+            }
+            let push = if a.on(&["--push"], "--no-push") {
+                "push "
+            } else {
+                ""
+            };
+            let phrase = if a.on(&["--delete"], "--no-delete") {
                 format!("remove the {push}URL {} from {}", name(1), name(0))
-            } else if a.has(&["--add"]) {
+            } else if a.on(&["--add"], "--no-add") {
                 format!("add the {push}URL {} to {}", name(1), name(0))
             } else {
                 format!("set the {push}URL of {} to {}", name(0), name(1))
             };
             op(Category::Edit, &phrase, &s)
         }
-        "set-branches" => op(
-            Category::Edit,
-            &format!("set the branches tracked from {}", name(0)),
-            &s,
-        ),
-        "get-url" => printed(Category::Print, format!("print the URL of {}", name(0)), &s),
-        "show" => printed(
-            Category::Read,
-            format!("show details of the remote {}", name(0)),
-            &s,
-        ),
-        "prune" if a.on(&["-n", "--dry-run"], "--no-dry-run") => printed(
-            Category::Read,
-            format!("list the branches of {} that would be pruned", texts(ops)),
-            &s,
-        ),
-        "prune" => op(
-            Category::Edit,
-            &format!("forget deleted branches of {}", texts(ops)),
-            &s,
-        ),
+        "set-branches" => {
+            if ops.is_empty() {
+                return None;
+            }
+            op(
+                Category::Edit,
+                &format!("set the branches tracked from {}", name(0)),
+                &s,
+            )
+        }
+        "get-url" => {
+            if ops.is_empty() {
+                return None;
+            }
+            printed(Category::Print, format!("print the URL of {}", name(0)), &s)
+        }
+        "show" => {
+            if ops.is_empty() {
+                return None;
+            }
+            printed(
+                Category::Read,
+                format!("show details of the remote {}", name(0)),
+                &s,
+            )
+        }
+        "prune" if a.on(&["--dry-run"], "--no-dry-run") => {
+            if ops.is_empty() {
+                return None;
+            }
+            printed(
+                Category::Read,
+                format!("list the branches of {} that would be pruned", texts(&ops)),
+                &s,
+            )
+        }
+        "prune" => {
+            if ops.is_empty() {
+                return None;
+            }
+            op(
+                Category::Edit,
+                &format!("forget deleted branches of {}", texts(&ops)),
+                &s,
+            )
+        }
         "set-head" => {
-            let phrase = if a.has(&["-d", "--delete"]) {
+            if ops.is_empty() {
+                return None;
+            }
+            let phrase = if a.on(&["--delete"], "--no-delete") {
                 format!("remove the default branch of {}", name(0))
-            } else if a.has(&["-a", "--auto"]) {
+            } else if a.on(&["--auto"], "--no-auto") {
                 format!("look up the default branch of {}", name(0))
             } else {
                 format!("set the default branch of {} to {}", name(0), name(1))
@@ -2357,9 +2478,9 @@ fn remote(cx: &Cx) -> Option<Operation> {
             let from = if ops.is_empty() {
                 "all remotes".to_string()
             } else {
-                texts(ops)
+                texts(&ops)
             };
-            let notes: &[&str] = if a.has(&["-p", "--prune"]) {
+            let notes: &[&str] = if a.on(&["--prune"], "--no-prune") {
                 &["pruning deleted branches"]
             } else {
                 &[]
@@ -2374,35 +2495,30 @@ fn remote(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn rm(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &["--pathspec-from-file"]);
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn rm(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "rm", &[tables::RM], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let files = shown(cx, &paths);
     let s = short("rm");
     let one = paths.len() == 1;
-    if a.has(&["--cached"]) {
+    if a.on(&["--cached"], "--no-cached") {
         let keeping = if one {
             "keeping the file"
         } else {
             "keeping the files"
         };
-        return op(
+        return Some(op(
             Category::Edit,
             &format!("stop tracking {files} ({keeping})"),
             &s,
-        );
+        ));
     }
-    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
-        return printed(
+    if a.on(&["--dry-run"], "--no-dry-run") {
+        return Some(printed(
             Category::Find,
             format!("list which of {files} would be deleted"),
             &s,
-        );
+        ));
     }
     let rec = if a.has(&["-r"]) {
         " (with everything inside)"
@@ -2411,25 +2527,22 @@ fn rm(cx: &Cx) -> Operation {
     };
     let it = if one { "it" } else { "them" };
     let kept: Vec<&Word> = paths.iter().filter(|w| is_file_path(w)).copied().collect();
-    op(
-        Category::Delete,
-        &format!("delete {files}{rec} and stop tracking {it}"),
-        &s,
+    Some(
+        op(
+            Category::Delete,
+            &format!("delete {files}{rec} and stop tracking {it}"),
+            &s,
+        )
+        .outputs(cx.deleted_targets(&kept)),
     )
-    .outputs(cx.deleted_targets(&kept))
 }
 
-fn mv(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &[]);
-    let words: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn mv(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "mv", &[tables::MV], PARSE_OPT);
+    let words = all_operands(&a, after);
     let s = short("mv");
     let Some((dest, sources)) = words.split_last() else {
-        return op(Category::Move, "move files", &s);
+        return Some(op(Category::Move, "move files", &s));
     };
     let parent = |p: &str| {
         p.trim_end_matches('/')
@@ -2440,9 +2553,9 @@ fn mv(cx: &Cx) -> Operation {
         && !dest.text.ends_with('/')
         && parent(&dest.text) == parent(&sources[0].text);
     let verb = if rename { "rename" } else { "move" };
-    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
+    if a.on(&["--dry-run"], "--no-dry-run") {
         let gerund = if rename { "renaming" } else { "moving" };
-        return printed(
+        return Some(printed(
             Category::Read,
             format!(
                 "check what {gerund} {} to {} would do",
@@ -2450,36 +2563,42 @@ fn mv(cx: &Cx) -> Operation {
                 cx.show(dest)
             ),
             &s,
-        );
+        ));
     }
     let inputs = cx.targets(sources);
     let mut outputs = vec![cx.target(dest)];
     outputs.extend(inputs.iter().cloned());
-    op(
-        Category::Move,
-        &format!("{verb} {} to {}", shown(cx, sources), cx.show(dest)),
-        &s,
+    Some(
+        op(
+            Category::Move,
+            &format!("{verb} {} to {}", shown(cx, sources), cx.show(dest)),
+            &s,
+        )
+        .inputs(inputs)
+        .outputs(outputs),
     )
-    .inputs(inputs)
-    .outputs(outputs)
 }
 
 fn worktree(cx: &Cx) -> Option<Operation> {
+    if matches!(cx.args, [w] if matches!(w.text.as_str(), "-h" | "--help")) {
+        return Some(help_for("worktree"));
+    }
     let action = cx.args.first()?.text.as_str();
     let rest = &cx.args[1..];
     let s = format!("git worktree {action}");
     Some(match action {
         "add" => {
-            let a = Args::parse(rest, &["-b", "-B", "--reason"]);
-            let dir = a.operands.first()?;
-            let commit = a.operands.get(1);
+            let (a, after) = git_args!(rest, "worktree", &[tables::WORKTREE_ADD], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let dir = ops.first()?;
+            let commit = ops.get(1);
             let mut phrase = format!("create a worktree at {}", cx.show(dir));
             if let Some(new) = a.value(&["-b", "-B"]) {
                 phrase.push_str(&format!(" on the new branch {}", new.text));
                 if let Some(c) = commit {
                     phrase.push_str(&format!(" from {}", c.text));
                 }
-            } else if a.has(&["-d", "--detach"]) {
+            } else if a.on(&["--detach"], "--no-detach") {
                 let at = commit.map_or("the current commit".to_string(), |c| c.text.clone());
                 phrase.push_str(&format!(" on {at} (detached)"));
             } else if let Some(c) = commit {
@@ -2488,9 +2607,10 @@ fn worktree(cx: &Cx) -> Option<Operation> {
             op(Category::Write, &phrase, &s).outputs(vec![cx.target(dir)])
         }
         "remove" => {
-            let a = Args::parse(rest, &[]);
-            let dir = a.operands.first()?;
-            let notes: &[&str] = if a.has(&["-f", "--force"]) {
+            let (a, after) = git_args!(rest, "worktree", &[tables::WORKTREE_REMOVE], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let dir = ops.first()?;
+            let notes: &[&str] = if a.on(&["--force"], "--no-force") {
                 &["even with changes"]
             } else {
                 &[]
@@ -2502,18 +2622,32 @@ fn worktree(cx: &Cx) -> Option<Operation> {
             )
             .outputs(vec![cx.target(dir)])
         }
-        "list" => printed(Category::Read, "list worktrees".into(), &s),
-        "prune" if Args::parse(rest, &["--expire"]).on(&["-n", "--dry-run"], "--no-dry-run") => {
-            printed(
-                Category::Read,
-                "list records of deleted worktrees that would be cleaned up".into(),
-                &s,
-            )
+        "list" => {
+            let (a, after) = git_args!(rest, "worktree", &[tables::WORKTREE_LIST], PARSE_OPT);
+            if !all_operands(&a, after).is_empty() {
+                return None;
+            }
+            printed(Category::Read, "list worktrees".into(), &s)
         }
-        "prune" => op(Category::Other, "clean up records of deleted worktrees", &s),
+        "prune" => {
+            let (a, after) = git_args!(rest, "worktree", &[tables::WORKTREE_PRUNE], PARSE_OPT);
+            if !all_operands(&a, after).is_empty() {
+                return None;
+            }
+            if a.on(&["--dry-run"], "--no-dry-run") {
+                printed(
+                    Category::Read,
+                    "list records of deleted worktrees that would be cleaned up".into(),
+                    &s,
+                )
+            } else {
+                op(Category::Other, "clean up records of deleted worktrees", &s)
+            }
+        }
         "move" => {
-            let a = Args::parse(rest, &[]);
-            let [from, to, ..] = a.operands.as_slice() else {
+            let (a, after) = git_args!(rest, "worktree", &[tables::WORKTREE_MOVE], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let [from, to, ..] = ops.as_slice() else {
                 return None;
             };
             op(
@@ -2525,34 +2659,40 @@ fn worktree(cx: &Cx) -> Option<Operation> {
             .outputs(vec![cx.target(to), cx.target(from)])
         }
         "lock" | "unlock" => {
-            let a = Args::parse(rest, &["--reason"]);
-            let dir = a.operands.first()?;
+            let table: &[opts::Table] = if action == "lock" {
+                &[tables::WORKTREE_LOCK]
+            } else {
+                &[]
+            };
+            let (a, after) = git_args!(rest, "worktree", table, PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let dir = ops.first()?;
             op(
                 Category::Other,
                 &format!("{action} the worktree {}", cx.show(dir)),
                 &s,
             )
         }
-        "repair" => op(Category::Other, "repair the worktree records", &s),
+        "repair" => {
+            let _ = git_args!(rest, "worktree", &[tables::WORKTREE_REPAIR], PARSE_OPT);
+            op(Category::Other, "repair the worktree records", &s)
+        }
         _ => return None,
     })
 }
 
 /// `cherry-pick` and `revert`.
-fn pick(cx: &Cx, sub: &str) -> Operation {
-    let a = cx.parse(&[
-        "-m",
-        "--mainline",
-        "--strategy",
-        "-X",
-        "--strategy-option",
-        "--cleanup",
-        "--empty",
-    ]);
+fn pick(cx: &Cx, sub: &str) -> Option<Operation> {
+    let table = if sub == "revert" {
+        tables::REVERT
+    } else {
+        tables::CHERRY_PICK
+    };
+    let (a, after) = git_args!(cx.args, sub, &[table], PARSE_OPT);
     if let Some(o) = in_progress(&a, sub, sub) {
-        return o;
+        return Some(o);
     }
-    let ops = &a.operands;
+    let ops = all_operands(&a, after);
     let commits = match ops.as_slice() {
         [] => "commits".to_string(),
         [r] => match range(&r.text) {
@@ -2561,7 +2701,7 @@ fn pick(cx: &Cx, sub: &str) -> Operation {
         },
         many => format!("commits {}", texts(many)),
     };
-    let no_commit = a.has(&["-n", "--no-commit"]);
+    let no_commit = a.on(&["--no-commit"], "--commit");
     let phrase = if sub == "revert" {
         if no_commit {
             format!("undo the changes of {commits} (without committing)")
@@ -2578,17 +2718,12 @@ fn pick(cx: &Cx, sub: &str) -> Operation {
         };
         noted(format!("apply {commits} to the current branch"), notes)
     };
-    op(Category::Edit, &phrase, &short(sub))
+    Some(op(Category::Edit, &phrase, &short(sub)))
 }
 
-fn clean(cx: &Cx) -> Operation {
-    let (a, after) = split(cx.args, &["-e", "--exclude"]);
-    let paths: Vec<&Word> = a
-        .operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect();
+fn clean(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "clean", &[tables::CLEAN], PARSE_OPT);
+    let paths = all_operands(&a, after);
     let dot = word(cx, ".");
     let places: Vec<&Word> = if paths.is_empty() { vec![&dot] } else { paths };
     let (what, condition) = if a.has(&["-X"]) {
@@ -2606,12 +2741,12 @@ fn clean(cx: &Cx) -> Operation {
     };
     let where_ = shown(cx, &places);
     let s = short("clean");
-    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
-        return printed(
+    if a.on(&["--dry-run"], "--no-dry-run") {
+        return Some(printed(
             Category::Find,
             format!("list {what} that would be deleted in {where_}"),
             &s,
-        );
+        ));
     }
     let outputs = places
         .iter()
@@ -2627,68 +2762,117 @@ fn clean(cx: &Cx) -> Operation {
             })
         })
         .collect();
-    let notes: &[&str] = if a.has(&["-i", "--interactive"]) {
+    let notes: &[&str] = if a.on(&["--interactive"], "--no-interactive") {
         &["interactively"]
     } else {
         &[]
     };
-    op(
-        Category::Delete,
-        &noted(format!("delete {what} in {where_}"), notes),
-        &s,
+    Some(
+        op(
+            Category::Delete,
+            &noted(format!("delete {what} in {where_}"), notes),
+            &s,
+        )
+        .outputs(outputs),
     )
-    .outputs(outputs)
 }
 
 fn config(cx: &Cx) -> Option<Operation> {
-    let a = cx.parse(&[
-        "-f",
-        "--file",
-        "--blob",
-        "--type",
-        "--default",
-        "--comment",
-        "--value",
-        "--url",
-    ]);
-    let mut ops: Vec<&Word> = a.operands.clone();
-    // `git config get|set|… NAME …` (git 2.46); a key has a dot, these words have none.
-    let action = match ops.first().map(|w| w.text.as_str()) {
-        Some(
-            t @ ("get" | "set" | "unset" | "list" | "edit" | "rename-section" | "remove-section"),
-        ) => {
-            ops.remove(0);
-            Some(t)
+    // `git config get|set|…` (git 2.46+): subcommand must come first.
+    let sub_action = cx.args.first().map(|w| w.text.as_str()).filter(|t| {
+        matches!(
+            *t,
+            "get" | "set" | "unset" | "list" | "edit" | "rename-section" | "remove-section"
+        )
+    });
+    let (a, after) = match sub_action {
+        Some("get") => git_args!(
+            &cx.args[1..],
+            "config",
+            &[
+                tables::CONFIG_LOC,
+                tables::CONFIG_TYPE,
+                tables::CONFIG_DISPLAY,
+                tables::CONFIG_GET
+            ],
+            PARSE_OPT
+        ),
+        Some("set") => git_args!(
+            &cx.args[1..],
+            "config",
+            &[tables::CONFIG_LOC, tables::CONFIG_TYPE, tables::CONFIG_SET],
+            PARSE_OPT
+        ),
+        Some("unset") => git_args!(
+            &cx.args[1..],
+            "config",
+            &[tables::CONFIG_LOC, tables::CONFIG_UNSET],
+            PARSE_OPT
+        ),
+        Some("list") => git_args!(
+            &cx.args[1..],
+            "config",
+            &[
+                tables::CONFIG_LOC,
+                tables::CONFIG_TYPE,
+                tables::CONFIG_DISPLAY
+            ],
+            PARSE_OPT
+        ),
+        Some("edit" | "rename-section" | "remove-section") => {
+            git_args!(&cx.args[1..], "config", &[tables::CONFIG_LOC], PARSE_OPT)
         }
-        _ => None,
+        _ => git_args!(
+            cx.args,
+            "config",
+            &[
+                tables::CONFIG_LOC,
+                tables::CONFIG_TYPE,
+                tables::CONFIG_DISPLAY,
+                tables::CONFIG_LEGACY
+            ],
+            PARSE_OPT
+        ),
     };
+    let ops = all_operands(&a, after);
     let mut scope = String::new();
-    let file = a.value(&["-f", "--file"]);
+    let file = a.value(&["--file", "--no-file"]);
     if let Some(f) = file {
         scope.push_str(&format!(" in {}", cx.show(f)));
     }
-    if a.has(&["--global"]) {
+    if a.on(&["--global"], "--no-global") {
         scope.push_str(" (global)");
-    } else if a.has(&["--system"]) {
+    } else if a.on(&["--system"], "--no-system") {
         scope.push_str(" (system)");
     }
     let s = short("config");
     let key = ops.first().map(|w| w.text.clone());
     let value = ops.get(1).map(|w| w.text.clone());
-    let action = match action {
-        Some("get") if a.has(&["--url"]) => "get-urlmatch",
-        Some("get") if a.has(&["--regexp"]) => "get-regexp",
+    let action = match sub_action {
+        Some("get") if a.value(&["--url", "--no-url"]).is_some() => "get-urlmatch",
+        Some("get") if a.on(&["--regexp"], "--no-regexp") => "get-regexp",
         Some(t) => t,
-        None if a.has(&["-l", "--list"]) => "list",
-        None if a.has(&["--unset", "--unset-all"]) => "unset",
-        None if a.has(&["--remove-section"]) => "remove-section",
-        None if a.has(&["--rename-section"]) => "rename-section",
-        None if a.has(&["--get-regexp"]) => "get-regexp",
-        None if a.has(&["--get-urlmatch"]) => "get-urlmatch",
-        None if a.has(&["--get-color", "--get-colorbool"]) => "get",
-        None if a.has(&["--add"]) => "add",
-        None if a.has(&["-e", "--edit"]) => "edit",
-        None if a.has(&["--get", "--get-all"]) || ops.len() == 1 => "get",
+        None if a.on(&["--list"], "--no-list") => "list",
+        None if a.on(&["--unset"], "--no-unset") || a.on(&["--unset-all"], "--no-unset-all") => {
+            "unset"
+        }
+        None if a.on(&["--remove-section"], "--no-remove-section") => "remove-section",
+        None if a.on(&["--rename-section"], "--no-rename-section") => "rename-section",
+        None if a.on(&["--get-regexp"], "--no-get-regexp") => "get-regexp",
+        None if a.on(&["--get-urlmatch"], "--no-get-urlmatch") => "get-urlmatch",
+        None if a.on(&["--get-color"], "--no-get-color")
+            || a.on(&["--get-colorbool"], "--no-get-colorbool") =>
+        {
+            "get"
+        }
+        None if a.on(&["--add"], "--no-add") => "add",
+        None if a.on(&["--edit"], "--no-edit") => "edit",
+        None if a.on(&["--get"], "--no-get")
+            || a.on(&["--get-all"], "--no-get-all")
+            || ops.len() == 1 =>
+        {
+            "get"
+        }
         None if ops.len() >= 2 => "set",
         None => return None,
     };
@@ -2709,7 +2893,10 @@ fn config(cx: &Cx) -> Option<Operation> {
             format!("print the config values matching {}{scope}", q(&key?)),
         ),
         "get-urlmatch" => {
-            let url = a.value(&["--url"]).map(|w| w.text.clone()).or(value);
+            let url = a
+                .value(&["--url", "--no-url"])
+                .map(|w| w.text.clone())
+                .or(value);
             reads(
                 Category::Print,
                 format!("print the config value {} for {}{scope}", key?, url?),
@@ -2739,37 +2926,38 @@ fn config(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn init(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-b",
-        "--initial-branch",
-        "--template",
-        "--separate-git-dir",
-        "--object-format",
-        "--ref-format",
-    ]);
-    let dir = a.operands.first().copied();
+fn init(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "init", &[tables::INIT], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let dir = ops.first().copied();
     let place = dir.map_or_else(|| cx.here(), |w| cx.show(w));
-    let bare = if a.has(&["--bare"]) { "bare " } else { "" };
+    let bare = if a.on(&["--bare"], "--no-bare") {
+        "bare "
+    } else {
+        ""
+    };
     let mut phrase = format!("create a {bare}git repository in {place}");
-    if let Some(b) = a.value(&["-b", "--initial-branch"]) {
+    if let Some(b) = a.value(&["--initial-branch", "--no-initial-branch"]) {
         phrase.push_str(&format!(" (first branch {})", b.text));
     }
-    op(Category::Write, &phrase, &short("init"))
-        .outputs(dir.map(|w| vec![cx.target(w)]).unwrap_or_default())
+    let mut inputs = Vec::new();
+    push_file(cx, &mut inputs, a.value(&["--template", "--no-template"]));
+    let mut outputs: Vec<Target> = dir.map(|w| vec![cx.target(w)]).unwrap_or_default();
+    push_file(
+        cx,
+        &mut outputs,
+        a.value(&["--separate-git-dir", "--no-separate-git-dir"]),
+    );
+    Some(
+        op(Category::Write, &phrase, &short("init"))
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
-fn apply(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-p",
-        "-C",
-        "--exclude",
-        "--include",
-        "--directory",
-        "--whitespace",
-        "--build-fake-ancestor",
-    ]);
-    let patches = &a.operands;
+fn apply(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "apply", &[tables::APPLY], PARSE_OPT);
+    let patches = all_operands(&a, after);
     let s = short("apply");
     let name = if patches.is_empty() {
         match &cx.io.stdin {
@@ -2778,7 +2966,7 @@ fn apply(cx: &Cx) -> Operation {
             _ => "the patch from the input".into(),
         }
     } else {
-        shown(cx, patches)
+        shown(cx, &patches)
     };
     let what = if patches.is_empty() && !matches!(cx.io.stdin, Stdin::File(_)) {
         name.clone()
@@ -2787,69 +2975,129 @@ fn apply(cx: &Cx) -> Operation {
     } else {
         format!("the patch {name}")
     };
-    let inputs = cx.inputs(patches);
-    let reverse = a.has(&["-R", "--reverse"]);
-    if a.has(&["--check"]) {
+    let inputs = cx.inputs(&patches);
+    let reverse = a.on(&["--reverse"], "--no-reverse");
+    if a.on(&["--check"], "--no-check") {
         let verb = if reverse {
             "can be reversed"
         } else {
             "applies"
         };
-        return op(Category::Other, &format!("check whether {name} {verb}"), &s).inputs(inputs);
+        return Some(
+            op(Category::Other, &format!("check whether {name} {verb}"), &s).inputs(inputs),
+        );
     }
-    if a.has(&["--stat", "--numstat", "--summary"]) && !a.has(&["--apply"]) {
-        return printed(Category::Read, format!("summarize {what}"), &s).inputs(inputs);
+    if (a.on(&["--stat"], "--no-stat")
+        || a.on(&["--numstat"], "--no-numstat")
+        || a.on(&["--summary"], "--no-summary"))
+        && !a.on(&["--apply"], "--no-apply")
+    {
+        return Some(printed(Category::Read, format!("summarize {what}"), &s).inputs(inputs));
     }
     let mut phrase = if reverse {
         format!("reverse {what}")
     } else {
         format!("apply {what}")
     };
-    if a.has(&["--cached"]) {
+    if a.on(&["--cached"], "--no-cached") {
         phrase.push_str(" to the staged changes only");
-    } else if a.has(&["--index"]) {
+    } else if a.on(&["--index"], "--no-index") {
         phrase.push_str(" to the files and the staged changes");
     }
-    let notes: &[&str] = if a.has(&["-3", "--3way"]) {
+    let notes: &[&str] = if a.on(&["--3way"], "--no-3way") {
         &["with a three-way merge"]
     } else {
         &[]
     };
-    op(Category::Edit, &noted(phrase, notes), &s).inputs(inputs)
+    Some(op(Category::Edit, &noted(phrase, notes), &s).inputs(inputs))
 }
 
 fn bisect(cx: &Cx) -> Option<Operation> {
+    if matches!(cx.args, [w] if matches!(w.text.as_str(), "-h" | "--help")) {
+        return Some(help_for("bisect"));
+    }
     let action = cx.args.first()?.text.as_str();
     let rest = &cx.args[1..];
     let s = format!("git bisect {action}");
-    let revs = || {
-        if rest.is_empty() {
+    let format_revs = |ops: &[&Word]| {
+        if ops.is_empty() {
             "the current commit".to_string()
         } else {
-            list(rest.iter().map(|w| w.text.clone()).collect())
+            list(ops.iter().map(|w| w.text.clone()).collect())
         }
     };
-    let phrase = match action {
-        "start" => "start a bisect".to_string(),
-        "good" | "bad" | "new" | "old" => format!("mark {} as {action}", revs()),
-        "skip" => format!("skip {} in the bisect", revs()),
-        "reset" => "end the bisect".into(),
-        "run" => {
-            let cmd: Vec<&str> = rest.iter().map(|w| w.text.as_str()).collect();
-            format!("find the first bad commit by running {}", q(&cmd.join(" ")))
+    Some(match action {
+        "start" => {
+            let _ = git_args!(rest, "bisect", &[tables::BISECT_START], PARSE_OPT);
+            op(Category::Other, "start a bisect", &s)
         }
-        "log" => return Some(printed(Category::Read, "show the bisect log".into(), &s)),
-        "visualize" | "view" => {
-            return Some(printed(
-                Category::Read,
-                "show the commits left to test".into(),
+        "good" | "bad" | "new" | "old" => {
+            let (a, after) = git_args!(rest, "bisect", &[], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            op(
+                Category::Other,
+                &format!("mark {} as {action}", format_revs(&ops)),
                 &s,
-            ));
+            )
         }
-        "replay" => format!("replay the bisect log {}", revs()),
+        "skip" => {
+            let (a, after) = git_args!(rest, "bisect", &[], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            op(
+                Category::Other,
+                &format!("skip {} in the bisect", format_revs(&ops)),
+                &s,
+            )
+        }
+        "reset" => {
+            let (a, after) = git_args!(rest, "bisect", &[], PARSE_OPT);
+            if all_operands(&a, after).len() > 1 {
+                return None;
+            }
+            op(Category::Other, "end the bisect", &s)
+        }
+        "run" => {
+            if rest.is_empty() {
+                return None;
+            }
+            let cmd: Vec<&str> = rest.iter().map(|w| w.text.as_str()).collect();
+            op(
+                Category::Other,
+                &format!("find the first bad commit by running {}", q(&cmd.join(" "))),
+                &s,
+            )
+        }
+        "log" => {
+            let (a, after) = git_args!(rest, "bisect", &[], PARSE_OPT);
+            if !all_operands(&a, after).is_empty() {
+                return None;
+            }
+            printed(Category::Read, "show the bisect log".into(), &s)
+        }
+        "visualize" | "view" => {
+            let _ = git_args!(
+                rest,
+                "bisect",
+                &[tables::LOG_CMD, tables::REV, tables::DIFF],
+                REV_DIFF
+            );
+            printed(Category::Read, "show the commits left to test".into(), &s)
+        }
+        "replay" => {
+            let (a, after) = git_args!(rest, "bisect", &[], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let [file] = ops.as_slice() else {
+                return None;
+            };
+            op(
+                Category::Other,
+                &format!("replay the bisect log {}", file.text),
+                &s,
+            )
+            .inputs(vec![cx.target(file)])
+        }
         _ => return None,
-    };
-    Some(op(Category::Other, &phrase, &s))
+    })
 }
 
 // ------------------------------------------------------------------ network
@@ -2873,29 +3121,23 @@ fn dry_run(phrase: &str, sub: &str) -> Operation {
     )
 }
 
-fn push(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "--repo",
-        "-o",
-        "--push-option",
-        "--receive-pack",
-        "--exec",
-        "--recurse-submodules",
-    ]);
-    let ops = &a.operands;
+fn push(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "push", &[tables::PUSH], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let remote = ops.first().copied();
     let refs = ops.get(1..).unwrap_or_default();
     let to = remote.map_or(String::new(), |r| format!(" to {}", r.text));
     let on = remote.map_or(" on the remote".to_string(), |r| format!(" on {}", r.text));
-    let lease = a.has(&["--force-with-lease"]);
-    let force = lease || a.has(&["-f", "--force"]) || refs.iter().any(|w| w.text.starts_with('+'));
+    let lease = a.on(&["--force-with-lease"], "--no-force-with-lease");
+    let force =
+        lease || a.on(&["--force"], "--no-force") || refs.iter().any(|w| w.text.starts_with('+'));
     let verb = if force { "force-push" } else { "push" };
     let deleted: Vec<&str> = refs
         .iter()
         .filter_map(|w| w.text.strip_prefix(':'))
         .filter(|d| !d.is_empty())
         .collect();
-    let phrase = if a.has(&["-d", "--delete"]) {
+    let phrase = if a.on(&["--delete"], "--no-delete") {
         format!("delete {}{on}", texts(refs))
     } else if !refs.is_empty() && deleted.len() == refs.len() {
         format!(
@@ -2908,9 +3150,11 @@ fn push(cx: &Cx) -> Operation {
             .map(|w| w.text.trim_start_matches('+'))
             .collect();
         match specs.as_slice() {
-            [] if a.has(&["--tags"]) => format!("{verb} all tags{to}"),
-            [] if a.has(&["--all", "--branches"]) => format!("{verb} all branches{to}"),
-            [] if a.has(&["--mirror"]) => format!("mirror all refs{to}"),
+            [] if a.on(&["--tags"], "--no-tags") => format!("{verb} all tags{to}"),
+            [] if a.on(&["--all"], "--no-all") || a.on(&["--branches"], "--no-branches") => {
+                format!("{verb} all branches{to}")
+            }
+            [] if a.on(&["--mirror"], "--no-mirror") => format!("mirror all refs{to}"),
             [] => format!("{verb} the current branch{to}"),
             [":"] => format!("{verb} matching branches{to}"),
             [one] => match one.split_once(':') {
@@ -2924,49 +3168,35 @@ fn push(cx: &Cx) -> Operation {
             ),
         }
     };
-    if a.on(&["-n", "--dry-run"], "--no-dry-run") {
-        return dry_run(&phrase, "push");
+    if a.on(&["--dry-run"], "--no-dry-run") {
+        return Some(dry_run(&phrase, "push"));
     }
     let mut notes = Vec::new();
     if lease {
         notes.push("only if unchanged there");
     }
-    if a.has(&["-u", "--set-upstream"]) {
+    if a.on(&["--set-upstream"], "--no-set-upstream") {
         notes.push("and track it");
     }
-    if a.has(&["--follow-tags"]) {
+    if a.on(&["--follow-tags"], "--no-follow-tags") {
         notes.push("with their tags");
     }
-    if a.has(&["--prune"]) {
+    if a.on(&["--prune"], "--no-prune") {
         notes.push("deleting remote branches gone here");
     }
-    if a.has(&["--no-verify"]) {
+    if a.on(&["--no-verify"], "--verify") {
         notes.push("skipping hooks");
     }
-    op(Category::Send, &noted(phrase, &notes), &short("push")).outputs(url_targets(remote))
+    Some(op(Category::Send, &noted(phrase, &notes), &short("push")).outputs(url_targets(remote)))
 }
 
-fn pull(cx: &Cx) -> Operation {
-    // `-j` is listed as `-j[=<n>]`, but pull hands it to fetch, which takes the next word.
-    let a = cx.parse(&[
-        "-s",
-        "--strategy",
-        "-X",
-        "--strategy-option",
-        "--cleanup",
-        "--depth",
-        "--deepen",
-        "--shallow-since",
-        "--shallow-exclude",
-        "--upload-pack",
-        "-j",
-        "--jobs",
-        "--negotiation-tip",
-        "--refmap",
-        "-o",
-        "--server-option",
-    ]);
-    let ops = &a.operands;
+fn pull(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "pull", &[tables::PULL], PARSE_OPT);
+    // `git pull` forwards detached `-j` / `--jobs` as `--jobs=` (empty), which fails in git.
+    if a.detached(&["--jobs"]) {
+        return None;
+    }
+    let ops = all_operands(&a, after);
     let remote = ops.first().copied();
     let phrase = match ops.as_slice() {
         [] => "pull changes into the current branch".to_string(),
@@ -2974,50 +3204,37 @@ fn pull(cx: &Cx) -> Operation {
         [r, refs @ ..] => format!("pull {} from {}", texts(refs), r.text),
     };
     let mut notes = Vec::new();
-    let rebase = a.has(&["-r", "--rebase"])
-        && a.value(&["--rebase"])
+    let rebase = a.on(&["--rebase"], "--no-rebase")
+        && a.value(&["--rebase", "--no-rebase"])
             .is_none_or(|v| v.text != "false" && v.text != "no");
     if rebase {
         notes.push("rebasing local commits");
     }
     if a.on(&["--dry-run"], "--no-dry-run") {
-        return dry_run(&phrase, "pull");
+        return Some(dry_run(&phrase, "pull"));
     }
     if a.has(&["--ff-only"]) {
         notes.push("fast-forward only");
     }
-    if a.has(&["--squash"]) {
+    if a.on(&["--squash"], "--no-squash") {
         notes.push("squashed, not committed");
-    } else if a.has(&["--no-commit"]) {
+    } else if a.on(&["--no-commit"], "--commit") {
         notes.push("without committing");
     }
-    if a.has(&["-p", "--prune"]) {
+    if a.on(&["--prune"], "--no-prune") {
         notes.push("pruning deleted branches");
     }
-    op(Category::Fetch, &noted(phrase, &notes), &short("pull")).inputs(url_targets(remote))
+    Some(op(Category::Fetch, &noted(phrase, &notes), &short("pull")).inputs(url_targets(remote)))
 }
 
-fn fetch(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "--depth",
-        "--deepen",
-        "--shallow-since",
-        "--shallow-exclude",
-        "-j",
-        "--jobs",
-        "--upload-pack",
-        "--negotiation-tip",
-        "--refmap",
-        "-o",
-        "--server-option",
-        "--filter",
-    ]);
-    let ops = &a.operands;
+fn fetch(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "fetch", &[tables::FETCH], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let remote = ops.first().copied();
-    let phrase = if a.has(&["--all"]) {
+    let phrase = if a.on(&["--all"], "--no-all") {
         "fetch changes from all remotes".to_string()
-    } else if a.has(&["-m", "--multiple"]) {
-        format!("fetch changes from {}", texts(ops))
+    } else if a.on(&["--multiple"], "--no-multiple") {
+        format!("fetch changes from {}", texts(&ops))
     } else {
         match ops.as_slice() {
             [] => "fetch changes from the remote".to_string(),
@@ -3026,22 +3243,22 @@ fn fetch(cx: &Cx) -> Operation {
         }
     };
     if a.on(&["--dry-run"], "--no-dry-run") {
-        return dry_run(&phrase, "fetch");
+        return Some(dry_run(&phrase, "fetch"));
     }
     let mut notes = Vec::new();
-    if a.has(&["-t", "--tags"]) {
+    if a.on(&["--tags"], "--no-tags") {
         notes.push("with tags");
     }
-    if a.has(&["-p", "--prune"]) {
+    if a.on(&["--prune"], "--no-prune") {
         notes.push("pruning deleted branches");
     }
-    if a.has(&["-P", "--prune-tags"]) {
+    if a.on(&["--prune-tags"], "--no-prune-tags") {
         notes.push("pruning deleted tags");
     }
     if a.has(&["--unshallow"]) {
         notes.push("with the full history");
     }
-    op(Category::Fetch, &noted(phrase, &notes), &short("fetch")).inputs(url_targets(remote))
+    Some(op(Category::Fetch, &noted(phrase, &notes), &short("fetch")).inputs(url_targets(remote)))
 }
 
 /// The folder `git clone URL` creates: the last part of the URL without `.git`.
@@ -3057,122 +3274,124 @@ pub(super) fn clone_dir(url: &Word) -> Option<String> {
     (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
 }
 
-fn clone(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-b",
-        "--branch",
-        "--depth",
-        "-o",
-        "--origin",
-        "-c",
-        "--config",
-        "--reference",
-        "--reference-if-able",
-        "-j",
-        "--jobs",
-        "-u",
-        "--upload-pack",
-        "--template",
-        "--separate-git-dir",
-        "--shallow-since",
-        "--shallow-exclude",
-        "--filter",
-        "--bundle-uri",
-        "--revision",
-        "--server-option",
-        "--ref-format",
-    ]);
+fn clone(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "clone", &[tables::CLONE], PARSE_OPT);
+    let ops = all_operands(&a, after);
     let s = short("clone");
-    let Some(url) = a.operands.first().copied() else {
-        return op(Category::Fetch, "clone a repository", &s);
+    let Some(url) = ops.first().copied() else {
+        return Some(op(Category::Fetch, "clone a repository", &s));
     };
     let derived = clone_dir(url).map(|d| word(cx, &d));
-    let dir = a.operands.get(1).copied().or(derived.as_ref());
+    let dir = ops.get(1).copied().or(derived.as_ref());
     let mut phrase = format!("clone {}", url.text);
     if let Some(d) = dir {
         phrase.push_str(&format!(" into {}", cx.show(d)));
     }
     let mut notes = Vec::new();
     let branch = a
-        .value(&["-b", "--branch"])
+        .value(&["--branch", "--no-branch"])
         .map(|b| format!("branch {}", b.text));
     if let Some(b) = &branch {
         notes.push(b.as_str());
     }
-    let depth = a.value(&["--depth"]).map(|d| match d.text.as_str() {
-        "1" => "only the last commit".to_string(),
-        n => format!("only the last {n} commits"),
-    });
+    let depth = a
+        .value(&["--depth", "--no-depth"])
+        .map(|d| match d.text.as_str() {
+            "1" => "only the last commit".to_string(),
+            n => format!("only the last {n} commits"),
+        });
     if let Some(d) = &depth {
         notes.push(d.as_str());
     }
-    if a.has(&["--mirror"]) {
+    if a.on(&["--mirror"], "--no-mirror") {
         notes.push("mirror");
-    } else if a.has(&["--bare"]) {
+    } else if a.on(&["--bare"], "--no-bare") {
         notes.push("bare");
-    } else if a.has(&["-n", "--no-checkout"]) {
+    } else if a.on(&["--no-checkout"], "--checkout") {
         notes.push("without checking out files");
     }
-    if a.has(&["--recursive", "--recurse-submodules"]) {
+    if a.on(&["--recursive"], "--no-recursive")
+        || a.on(&["--recurse-submodules"], "--no-recurse-submodules")
+    {
         notes.push("with submodules");
     }
-    let inputs = if is_url(&url.text) {
+    let mut inputs = if is_url(&url.text) {
         url_targets(Some(url))
     } else {
         vec![cx.target(url)]
     };
-    op(Category::Fetch, &noted(phrase, &notes), &s)
-        .inputs(inputs)
-        .outputs(dir.map(|d| vec![cx.target(d)]).unwrap_or_default())
+    push_file(cx, &mut inputs, a.value(&["--template", "--no-template"]));
+    for f in a.values(&["--reference", "--reference-if-able"]) {
+        push_file(cx, &mut inputs, Some(f));
+    }
+    let mut outputs: Vec<Target> = dir.map(|d| vec![cx.target(d)]).unwrap_or_default();
+    push_file(
+        cx,
+        &mut outputs,
+        a.value(&["--separate-git-dir", "--no-separate-git-dir"]),
+    );
+    Some(
+        op(Category::Fetch, &noted(phrase, &notes), &s)
+            .inputs(inputs)
+            .outputs(outputs),
+    )
 }
 
-fn ls_remote(cx: &Cx) -> Operation {
-    let a = cx.parse(&["--upload-pack", "--sort", "-o", "--server-option"]);
-    let remote = a.operands.first().copied();
+fn ls_remote(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "ls-remote", &[tables::LS_REMOTE], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    let remote = ops.first().copied();
     let name = remote.map_or("the remote".to_string(), |r| r.text.clone());
     let s = short("ls-remote");
-    if a.has(&["--get-url"]) {
-        return printed(Category::Print, format!("print the URL of {name}"), &s);
+    if a.on(&["--get-url"], "--no-get-url") {
+        return Some(printed(
+            Category::Print,
+            format!("print the URL of {name}"),
+            &s,
+        ));
     }
-    let noun = if a.has(&["-t", "--tags"]) {
+    let noun = if a.on(&["--tags"], "--no-tags") {
         "tags"
-    } else if a.has(&["-h", "--heads", "-b", "--branches"]) {
+    } else if a.on(&["--heads"], "--no-heads") || a.on(&["--branches"], "--no-branches") {
         "branches"
     } else {
         "refs"
     };
     let mut phrase = format!("list the {noun} of {name}");
-    let patterns = a.operands.get(1..).unwrap_or_default();
+    let patterns = ops.get(1..).unwrap_or_default();
     if !patterns.is_empty() {
         phrase.push_str(&format!(
             " matching {}",
             list(patterns.iter().map(|w| q(&w.text)).collect())
         ));
     }
-    printed(Category::Fetch, phrase, &s).inputs(url_targets(remote))
+    Some(printed(Category::Fetch, phrase, &s).inputs(url_targets(remote)))
 }
 
 fn submodule(cx: &Cx) -> Option<Operation> {
-    let pos = cx.args.iter().position(|w| !w.text.starts_with('-'));
-    let action = pos.map_or("status", |p| cx.args[p].text.as_str());
-    let rest = pos.map_or(cx.args, |p| &cx.args[p + 1..]);
-    let a = Args::parse(
-        rest,
-        &[
-            "--reference",
-            "--depth",
-            "-b",
-            "--branch",
-            "--name",
-            "-j",
-            "--jobs",
-        ],
+    let (pre, pre_after) = git_args!(
+        cx.args,
+        "submodule",
+        &[tables::SUBMODULE_PRE],
+        STOP_AT_OPERAND
     );
+    let rest_words = all_operands(&pre, pre_after);
+    let (action, rest) = match rest_words.split_first() {
+        None => ("status", &cx.args[cx.args.len()..]),
+        Some((w, tail)) => {
+            let offset = cx.args.len() - tail.len();
+            (w.text.as_str(), &cx.args[offset..])
+        }
+    };
     let s = format!("git submodule {action}");
     Some(match action {
-        "status" => printed(Category::Read, "show the submodule status".into(), &s),
+        "status" => {
+            let _ = git_args!(rest, "submodule", &[tables::SUBMODULE_STATUS], PARSE_OPT);
+            printed(Category::Read, "show the submodule status".into(), &s)
+        }
         "update" => {
-            let notes: &[&str] = if a.has(&["--init"]) {
+            let (a, _) = git_args!(rest, "submodule", &[tables::SUBMODULE_UPDATE], PARSE_OPT);
+            let notes: &[&str] = if a.on(&["--init"], "--no-init") {
                 &["initializing them"]
             } else {
                 &[]
@@ -3183,12 +3402,19 @@ fn submodule(cx: &Cx) -> Option<Operation> {
                 &s,
             )
         }
-        "init" => op(Category::Edit, "initialize the submodules", &s),
-        "sync" => op(Category::Edit, "update the submodule URLs", &s),
+        "init" => {
+            let _ = git_args!(rest, "submodule", &[tables::SUBMODULE_INIT], PARSE_OPT);
+            op(Category::Edit, "initialize the submodules", &s)
+        }
+        "sync" => {
+            let _ = git_args!(rest, "submodule", &[tables::SUBMODULE_SYNC], PARSE_OPT);
+            op(Category::Edit, "update the submodule URLs", &s)
+        }
         "add" => {
-            let url = a.operands.first()?;
-            let at = a
-                .operands
+            let (a, after) = git_args!(rest, "submodule", &[tables::SUBMODULE_ADD], PARSE_OPT);
+            let ops = all_operands(&a, after);
+            let url = ops.first()?;
+            let at = ops
                 .get(1)
                 .map(|p| format!(" at {}", cx.show(p)))
                 .unwrap_or_default();
@@ -3202,31 +3428,15 @@ fn submodule(cx: &Cx) -> Option<Operation> {
     })
 }
 
-fn format_patch(cx: &Cx) -> Operation {
-    // `--from[=<ident>]`, `--rfc`, `--attach`, `--thread` take a value only after `=`.
-    let a = cx.parse(&[
-        "-o",
-        "--output-directory",
-        "-v",
-        "--reroll-count",
-        "--subject-prefix",
-        "--to",
-        "--cc",
-        "--base",
-        "--in-reply-to",
-        "--suffix",
-        "--start-number",
-        "--filename-max-length",
-        "--cover-from-description",
-        "--description-file",
-        "--add-header",
-        "--signature",
-        "--signature-file",
-        "--interdiff",
-        "--range-diff",
-        "--creation-factor",
-    ]);
-    let commits = match (a.value(&["-#"]), a.operands.as_slice()) {
+fn format_patch(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(
+        cx.args,
+        "format-patch",
+        &[tables::FORMAT_PATCH_CMD, tables::REV, tables::DIFF],
+        REV_DIFF
+    );
+    let ops = all_operands(&a, after);
+    let commits = match (a.value(&["-#"]), ops.as_slice()) {
         (Some(n), _) if n.text == "1" => "the last commit".to_string(),
         (Some(n), _) => format!("the last {} commits", n.text),
         (None, [r]) => match range(&r.text) {
@@ -3236,86 +3446,71 @@ fn format_patch(cx: &Cx) -> Operation {
         (None, many) => format!("the commits of {}", texts(many)),
     };
     let s = short("format-patch");
-    if a.has(&["--stdout"]) {
-        return printed(Category::Print, format!("print {commits} as patches"), &s);
+    let mut inputs = Vec::new();
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--description-file", "--no-description-file"]),
+    );
+    push_file(
+        cx,
+        &mut inputs,
+        a.value(&["--signature-file", "--no-signature-file"]),
+    );
+    if a.on(&["--stdout"], "--no-stdout") {
+        return Some(
+            printed(Category::Print, format!("print {commits} as patches"), &s).inputs(inputs),
+        );
     }
-    let dir = a.value(&["-o", "--output-directory"]);
+    let dir = a.value(&["--output-directory"]);
     let into = dir
         .map(|d| format!(" in {}", cx.show(d)))
         .unwrap_or_default();
-    op(
-        Category::Write,
-        &format!("save {commits} as patch files{into}"),
-        &s,
+    Some(
+        op(
+            Category::Write,
+            &format!("save {commits} as patch files{into}"),
+            &s,
+        )
+        .inputs(inputs)
+        .outputs(dir.map(|d| vec![cx.target(d)]).unwrap_or_default()),
     )
-    .outputs(dir.map(|d| vec![cx.target(d)]).unwrap_or_default())
 }
 
-fn archive(cx: &Cx) -> Operation {
-    let a = cx.parse(&[
-        "-o",
-        "--output",
-        "--format",
-        "--prefix",
-        "--remote",
-        "--exec",
-        "--add-file",
-        "--add-virtual-file",
-        "--mtime",
-    ]);
-    if a.has(&["-l", "--list"]) {
-        return printed(
+fn archive(cx: &Cx) -> Option<Operation> {
+    let (a, after) = git_args!(cx.args, "archive", &[tables::ARCHIVE], PARSE_OPT);
+    let ops = all_operands(&a, after);
+    if a.on(&["--list"], "--no-list") {
+        return Some(printed(
             Category::Print,
             "list the archive formats".into(),
             &short("archive"),
-        );
+        ));
     }
-    let tree = a
-        .operands
-        .first()
-        .map_or("HEAD".to_string(), |w| w.text.clone());
+    let tree = ops.first().map_or("HEAD".to_string(), |w| w.text.clone());
     let s = short("archive");
-    match a.value(&["-o", "--output"]) {
+    let mut inputs = Vec::new();
+    for f in a.values(&["--add-file"]) {
+        push_file(cx, &mut inputs, Some(f));
+    }
+    Some(match a.value(&["--output", "--no-output"]) {
         Some(out) => op(
             Category::Archive,
             &format!("pack {tree} into {}", cx.show(out)),
             &s,
         )
+        .inputs(inputs)
         .outputs(vec![cx.target(out)]),
         None => printed(
             Category::Archive,
             format!("pack {tree} into an archive"),
             &s,
-        ),
-    }
+        )
+        .inputs(inputs),
+    })
 }
 
 // ------------------------------------------------------------------ plumbing
-
-/// The options and operands, when every option is in the tables (`git SUB -h`).
-fn known<'a>(
-    args: &'a [Word],
-    values: &[&str],
-    switches: &[&str],
-) -> Option<(Args<'a>, Option<&'a [Word]>)> {
-    let (a, after) = split(args, values);
-    a.flags
-        .iter()
-        .all(|(f, v)| {
-            values.contains(&f.as_str()) && v.is_some()
-                || switches.contains(&f.as_str()) && v.is_none()
-        })
-        .then_some((a, after))
-}
-
-/// The operands before and after `--`.
-fn all_operands<'a>(a: &Args<'a>, after: Option<&'a [Word]>) -> Vec<&'a Word> {
-    a.operands
-        .iter()
-        .copied()
-        .chain(after.unwrap_or_default())
-        .collect()
-}
 
 /// A file git reads or writes, `-` for the standard stream.
 fn file_target(cx: &Cx, w: &Word, output: bool) -> Target {
@@ -3328,24 +3523,15 @@ fn file_target(cx: &Cx, w: &Word, output: bool) -> Target {
 
 /// `git bundle create|verify|list-heads|unbundle FILE …`.
 fn bundle(cx: &Cx) -> Option<Operation> {
+    if matches!(cx.args, [w] if matches!(w.text.as_str(), "-h" | "--help")) {
+        return Some(help_for("bundle"));
+    }
     let action = cx.args.first()?.text.as_str();
     let rest = &cx.args[1..];
     let s = format!("git bundle {action}");
     match action {
         "create" => {
-            let (a, after) = known(
-                rest,
-                &["--version"],
-                &[
-                    "-q",
-                    "--quiet",
-                    "--progress",
-                    "--all",
-                    "--branches",
-                    "--tags",
-                    "--remotes",
-                ],
-            )?;
+            let (a, after) = git_args!(rest, "bundle", &[tables::BUNDLE_CREATE], EXACT_GIT);
             let ops = all_operands(&a, after);
             let (file, revs) = ops.split_first()?;
             let mut what: Vec<String> = Vec::new();
@@ -3380,12 +3566,12 @@ fn bundle(cx: &Cx) -> Option<Operation> {
             )
         }
         "verify" | "list-heads" | "unbundle" => {
-            let switches: &[&str] = match action {
-                "verify" => &["-q", "--quiet"],
-                "unbundle" => &["--progress"],
+            let table: &[opts::Table] = match action {
+                "verify" => &[tables::BUNDLE_VERIFY],
+                "unbundle" => &[tables::BUNDLE_UNBUNDLE],
                 _ => &[],
             };
-            let (a, after) = known(rest, &[], switches)?;
+            let (a, after) = git_args!(rest, "bundle", table, PARSE_OPT);
             let ops = all_operands(&a, after);
             let (file, refs) = ops.split_first()?;
             if action == "verify" && !refs.is_empty() {
@@ -3410,19 +3596,7 @@ fn bundle(cx: &Cx) -> Option<Operation> {
 /// `git merge-tree [--write-tree] A B`: a merge done in memory (the deprecated
 /// three-tree form stays unknown).
 fn merge_tree(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(
-        cx.args,
-        &["--merge-base", "-X", "--strategy-option"],
-        &[
-            "--write-tree",
-            "--messages",
-            "--no-messages",
-            "--quiet",
-            "-z",
-            "--name-only",
-            "--allow-unrelated-histories",
-        ],
-    )?;
+    let (a, after) = git_args!(cx.args, "merge-tree", &[tables::MERGE_TREE], PARSE_OPT);
     let [x, y] = all_operands(&a, after)[..] else {
         return None;
     };
@@ -3457,20 +3631,9 @@ fn merge_tree(cx: &Cx) -> Option<Operation> {
 
 /// `git hash-object [-w] FILE…`: the hash of a file, stored with `-w`.
 fn hash_object(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(
-        cx.args,
-        &["-t", "--path"],
-        &[
-            "-w",
-            "--stdin",
-            "--stdin-paths",
-            "--no-filters",
-            "--filters",
-            "--literally",
-        ],
-    )?;
+    let (a, after) = git_args!(cx.args, "hash-object", &[tables::HASH_OBJECT], PARSE_OPT);
     let files = all_operands(&a, after);
-    let (what, inputs) = if a.has(&["--stdin-paths"]) {
+    let (what, inputs) = if a.on(&["--stdin-paths"], "--no-stdin-paths") {
         if !files.is_empty() {
             return None;
         }
@@ -3481,7 +3644,7 @@ fn hash_object(cx: &Cx) -> Option<Operation> {
     } else {
         let mut inputs = cx.targets(&files);
         let mut names: Vec<String> = files.iter().map(|w| cx.show(w)).collect();
-        if a.has(&["--stdin"]) {
+        if a.on(&["--stdin"], "--no-stdin") {
             names.insert(0, "the input".into());
             inputs.insert(0, Target::Stdin);
         }
@@ -3500,11 +3663,11 @@ fn hash_object(cx: &Cx) -> Option<Operation> {
 
 /// `git write-tree`: the index as a tree object.
 fn write_tree(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(cx.args, &["--prefix"], &["--missing-ok", "--no-missing-ok"])?;
+    let (a, after) = git_args!(cx.args, "write-tree", &[tables::WRITE_TREE], PARSE_OPT);
     if !all_operands(&a, after).is_empty() {
         return None;
     }
-    let what = match a.value(&["--prefix"]) {
+    let what = match a.value(&["--prefix", "--no-prefix"]) {
         Some(p) => format!("the part of the index under {}", p.text),
         None => "the index".to_string(),
     };
@@ -3517,7 +3680,7 @@ fn write_tree(cx: &Cx) -> Option<Operation> {
 
 /// `git commit-tree TREE -p PARENT -m MSG`: a commit object, printed, no branch moves.
 fn commit_tree(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(cx.args, &["-p", "-m", "-F"], &[])?;
+    let (a, after) = git_args!(cx.args, "commit-tree", &[tables::COMMIT_TREE], PARSE_OPT);
     let [tree] = all_operands(&a, after)[..] else {
         return None;
     };
@@ -3544,34 +3707,7 @@ fn commit_tree(cx: &Cx) -> Option<Operation> {
 
 /// `git update-index`: index entries and their marks.
 fn update_index(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(
-        cx.args,
-        &["--cacheinfo", "--chmod"],
-        &[
-            "-q",
-            "--ignore-submodules",
-            "--add",
-            "--replace",
-            "--remove",
-            "--unmerged",
-            "--refresh",
-            "--really-refresh",
-            "--assume-unchanged",
-            "--no-assume-unchanged",
-            "--skip-worktree",
-            "--no-skip-worktree",
-            "--info-only",
-            "--force-remove",
-            "-z",
-            "--stdin",
-            "--index-info",
-            "--unresolve",
-            "-g",
-            "--again",
-            "--ignore-missing",
-            "--verbose",
-        ],
-    )?;
+    let (a, after) = git_args!(cx.args, "update-index", &[tables::UPDATE_INDEX], PARSE_OPT);
     let files = all_operands(&a, after);
     let names = || list(files.iter().map(|w| cx.show(w)).collect());
     let s = short("update-index");
@@ -3614,7 +3750,7 @@ fn update_index(cx: &Cx) -> Option<Operation> {
     }
     if files.is_empty() {
         return a
-            .has(&["--refresh", "--really-refresh", "-g", "--again"])
+            .has(&["--refresh", "--really-refresh", "--again"])
             .then(|| op(Category::Edit, "refresh the index", &s));
     }
     for (flag, phrase) in marks {
@@ -3630,7 +3766,7 @@ fn update_index(cx: &Cx) -> Option<Operation> {
         };
         return edit(format!("mark {} as {what} in the index", names()));
     }
-    if a.has(&["--force-remove"]) {
+    if a.on(&["--force-remove"], "--no-force-remove") {
         return edit(format!("remove {} from the index", names()));
     }
     if a.has(&["--unresolve"]) {
@@ -3649,22 +3785,10 @@ fn update_index(cx: &Cx) -> Option<Operation> {
 
 /// `git update-ref REF NEW [OLD]`, `-d REF`, `--stdin`.
 fn update_ref(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(
-        cx.args,
-        &["-m"],
-        &[
-            "-d",
-            "--no-deref",
-            "--deref",
-            "-z",
-            "--stdin",
-            "--create-reflog",
-            "--no-create-reflog",
-        ],
-    )?;
+    let (a, after) = git_args!(cx.args, "update-ref", &[tables::UPDATE_REF], PARSE_OPT);
     let ops = all_operands(&a, after);
     let s = short("update-ref");
-    Some(if a.has(&["--stdin"]) {
+    Some(if a.on(&["--stdin"], "--no-stdin") {
         if !ops.is_empty() {
             return None;
         }
@@ -3696,30 +3820,10 @@ fn update_ref(cx: &Cx) -> Option<Operation> {
 
 /// `git read-tree [-m] [-u] TREE…`: trees into the index.
 fn read_tree(cx: &Cx) -> Option<Operation> {
-    let (a, after) = known(
-        cx.args,
-        &["--prefix", "--exclude-per-directory"],
-        &[
-            "--empty",
-            "-v",
-            "--verbose",
-            "-m",
-            "--trivial",
-            "--aggressive",
-            "--reset",
-            "-u",
-            "-i",
-            "-n",
-            "--dry-run",
-            "--no-sparse-checkout",
-            "--sparse-checkout",
-            "-q",
-            "--quiet",
-        ],
-    )?;
+    let (a, after) = git_args!(cx.args, "read-tree", &[tables::READ_TREE], PARSE_OPT);
     let trees = all_operands(&a, after);
     let s = short("read-tree");
-    if a.has(&["--empty"]) {
+    if a.on(&["--empty"], "--no-empty") {
         return trees
             .is_empty()
             .then(|| op(Category::Edit, "empty the index", &s));
@@ -3736,7 +3840,7 @@ fn read_tree(cx: &Cx) -> Option<Operation> {
     if let Some(p) = a.value(&["--prefix"]) {
         phrase.push_str(&format!(" under {}", p.text));
     }
-    if a.has(&["-n", "--dry-run"]) {
+    if a.on(&["--dry-run"], "--no-dry-run") {
         let check = match phrase.strip_prefix("merge ") {
             Some(rest) => format!("check merging {rest}"),
             None => format!("check reading {}", phrase.trim_start_matches("read ")),
@@ -3751,21 +3855,19 @@ fn read_tree(cx: &Cx) -> Option<Operation> {
 
 /// `git sparse-checkout set|add|list|init|disable|reapply`.
 fn sparse_checkout(cx: &Cx) -> Option<Operation> {
+    if matches!(cx.args, [w] if matches!(w.text.as_str(), "-h" | "--help")) {
+        return Some(help_for("sparse-checkout"));
+    }
     let action = cx.args.first()?.text.as_str();
     let s = format!("git sparse-checkout {action}");
-    let cone: &[&str] = &["--cone", "--no-cone", "--sparse-index", "--no-sparse-index"];
-    let switches: Vec<&str> = match action {
-        "set" => cone
-            .iter()
-            .copied()
-            .chain(["--skip-checks", "--stdin"])
-            .collect(),
-        "add" => vec!["--skip-checks", "--stdin"],
-        "init" | "reapply" => cone.to_vec(),
-        "list" | "disable" => Vec::new(),
+    let table: &[opts::Table] = match action {
+        "set" => &[tables::SPARSE_SET],
+        "add" => &[tables::SPARSE_ADD],
+        "init" | "reapply" => &[tables::SPARSE_INIT],
+        "list" | "disable" => &[],
         _ => return None,
     };
-    let (a, after) = known(&cx.args[1..], &[], &switches)?;
+    let (a, after) = git_args!(&cx.args[1..], "sparse-checkout", table, PARSE_OPT);
     let patterns = all_operands(&a, after);
     let what = if a.has(&["--stdin"]) {
         if !patterns.is_empty() {
@@ -3809,37 +3911,23 @@ fn sparse_checkout(cx: &Cx) -> Option<Operation> {
 
 /// `git show-ref`: list refs, or check that one exists.
 fn show_ref(cx: &Cx) -> Option<Operation> {
-    let (a, after) = split(cx.args, &[]);
-    const SWITCHES: &[&str] = &[
-        "--tags",
-        "--branches",
-        "--heads",
-        "--exists",
-        "--verify",
-        "--head",
-        "-d",
-        "--dereference",
-        "-s",
-        "--hash",
-        "--abbrev",
-        "-q",
-        "--quiet",
-    ];
+    let (a, after) = git_args!(cx.args, "show-ref", &[tables::SHOW_REF], PARSE_OPT);
     // `--hash` and `--abbrev` take a digit count only as `=N`.
-    let ok = a.flags.iter().all(|(f, v)| {
-        SWITCHES.contains(&f.as_str())
-            && (v.is_none()
-                || matches!(f.as_str(), "--hash" | "--abbrev")
-                    && v.as_ref().is_some_and(|v| v.text.parse::<u8>().is_ok()))
-    });
-    if !ok {
-        return None;
+    for (f, v) in &a.flags {
+        if matches!(f.as_str(), "--hash" | "--abbrev")
+            && let Some(v) = v
+            && v.text.parse::<u8>().is_err()
+        {
+            return None;
+        }
     }
     let refs = all_operands(&a, after);
     let s = short("show-ref");
     let names = || texts(&refs);
-    if a.has(&["--exists"]) || a.has(&["--verify"]) && a.has(&["-q", "--quiet"]) {
-        if refs.is_empty() || a.has(&["--exists"]) && refs.len() != 1 {
+    let exists = a.on(&["--exists"], "--no-exists");
+    let verify = a.on(&["--verify"], "--no-verify");
+    if exists || verify && a.on(&["--quiet"], "--no-quiet") {
+        if refs.is_empty() || exists && refs.len() != 1 {
             return None;
         }
         let verb = if refs.len() == 1 { "exists" } else { "exist" };
@@ -3849,11 +3937,13 @@ fn show_ref(cx: &Cx) -> Option<Operation> {
             &s,
         ));
     }
-    if a.has(&["--verify"]) {
+    if verify {
         return (!refs.is_empty())
             .then(|| printed(Category::Read, format!("show {}", names()), &s));
     }
-    let what = match (a.has(&["--branches", "--heads"]), a.has(&["--tags"])) {
+    let branches = a.on(&["--branches"], "--no-branches") || a.on(&["--heads"], "--no-heads");
+    let tags = a.on(&["--tags"], "--no-tags");
+    let what = match (branches, tags) {
         (true, true) => "the branches and tags",
         (true, false) => "the branches",
         (false, true) => "the tags",
@@ -3873,29 +3963,7 @@ fn show_ref(cx: &Cx) -> Option<Operation> {
 
 /// `git fsck`: checks the repository; `--lost-found` writes the dangling objects out.
 fn fsck(cx: &Cx) -> Option<Operation> {
-    const CHECKS: &[&str] = &[
-        "unreachable",
-        "dangling",
-        "tags",
-        "root",
-        "cache",
-        "reflogs",
-        "full",
-        "connectivity-only",
-        "strict",
-        "lost-found",
-        "progress",
-        "name-objects",
-        "references",
-        "verbose",
-    ];
-    let switches: Vec<String> = CHECKS
-        .iter()
-        .flat_map(|c| [format!("--{c}"), format!("--no-{c}")])
-        .chain(["-v".to_string()])
-        .collect();
-    let switches: Vec<&str> = switches.iter().map(String::as_str).collect();
-    let (a, after) = known(cx.args, &[], &switches)?;
+    let (a, after) = git_args!(cx.args, "fsck", &[tables::FSCK], PARSE_OPT);
     let objects = all_operands(&a, after);
     let of = if objects.is_empty() {
         "the repository".to_string()
