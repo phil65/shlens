@@ -310,6 +310,8 @@ $ shlens explain -f summary '<cmd>'      # one line
 $ shlens explain -f json|steps|graph|files '<cmd>'
 $ shlens explain -f mermaid '<cmd>'      # Mermaid flowchart (--direction lr: left to right)
 $ echo '<cmd>' | shlens explain          # from stdin
+$ shlens hook                            # PreToolUse / BeforeTool hook (JSON on stdin)
+$ shlens hook --print-config             # settings.json snippet for Claude Code (or gemini, codex)
 $ shlens schema                          # JSON Schema
 ```
 

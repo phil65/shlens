@@ -1,8 +1,12 @@
 //! The `shlens` command line: a library so the Python package can run the same CLI.
 
+mod hook;
+
 use std::io::Read;
 
 use clap::{Parser, Subcommand, ValueEnum};
+
+use hook::{HookClient, HookFormat};
 
 #[derive(Parser)]
 #[command(
@@ -31,6 +35,24 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = Direction::Td)]
         direction: Direction,
     },
+    /// Run as a PreToolUse / BeforeTool hook for an agent CLI (reads hook JSON from stdin).
+    Hook {
+        /// What to put in the hook message.
+        #[arg(long, short, value_enum, default_value_t = HookFormat::Tree)]
+        format: HookFormat,
+        /// The layout of the Mermaid flowchart (with `-f mermaid`).
+        #[arg(long, value_enum, default_value_t = Direction::Td)]
+        direction: Direction,
+        /// Print a hook configuration snippet instead of reading stdin.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "CLIENT",
+            num_args = 0..=1,
+            default_missing_value = "claude"
+        )]
+        print_config: Option<HookClient>,
+    },
     /// Print the JSON Schema of the flow and its views.
     Schema,
 }
@@ -54,11 +76,20 @@ enum Format {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Direction {
+pub(crate) enum Direction {
     /// Top to bottom.
     Td,
     /// Left to right.
     Lr,
+}
+
+impl From<Direction> for shlens::Direction {
+    fn from(d: Direction) -> Self {
+        match d {
+            Direction::Td => Self::TopDown,
+            Direction::Lr => Self::LeftRight,
+        }
+    }
 }
 
 /// Runs the CLI with `args` (including the program name); returns the exit code.
@@ -79,6 +110,11 @@ where
             println!("{}", pretty(&shlens::schema()));
             0
         }
+        Cmd::Hook {
+            format,
+            direction,
+            print_config,
+        } => hook::run(format, direction, print_config),
         Cmd::Explain {
             command,
             format,
@@ -104,13 +140,7 @@ where
                 Format::Steps => pretty(&flow.steps()),
                 Format::Graph => pretty(&flow.graph()),
                 Format::Files => pretty(&flow.files()),
-                Format::Mermaid => {
-                    let direction = match direction {
-                        Direction::Td => shlens::Direction::TopDown,
-                        Direction::Lr => shlens::Direction::LeftRight,
-                    };
-                    flow.mermaid_with(direction).trim_end().to_string()
-                }
+                Format::Mermaid => flow.mermaid_with(direction.into()).trim_end().to_string(),
             };
             println!("{out}");
             0

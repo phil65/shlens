@@ -346,10 +346,10 @@ Done: `fzf` (probed against 0.67.0), `typos`, `taplo`, `dprint`, `git-cliff`, `h
 
 ### 5. Ideas
 
-- **`shlens hook`** (milestone 5 above): a ready-made hook for agent CLIs (Claude Code
-  PreToolUse first) that shows the described flow before a Bash call runs. It describes;
-  allow / deny rules stay with whoever uses the output (categories, file targets and,
-  from 0.4.0, variables are what such rules need).
+- **`shlens hook`** (done): ready-made `PreToolUse` / `BeforeTool` hook for agent CLIs
+  (Claude Code, Gemini CLI, Codex) that shows the described flow before a shell call runs
+  (`shlens hook --print-config`). It describes; allow / deny rules stay with whoever uses
+  the output (categories, file targets and, from 0.4.0, variables are what such rules need).
 - **Session view**: several commands of one session as one flow, with the directory and
   the variables carried from one call to the next.
 - **Coverage command** in the CLI: the share of known steps over a file of commands and
