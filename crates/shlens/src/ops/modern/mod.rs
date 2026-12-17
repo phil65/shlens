@@ -9,6 +9,7 @@
 //! assignment (or `env`) points the tool to, when it can add options or commands.
 
 mod data;
+mod extra;
 mod files;
 mod run;
 mod search;
@@ -51,6 +52,16 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "trash" | "trash-put" => trash::trash(cx),
         "rip" => trash::rip(cx),
         "ouch" => trash::ouch(cx),
+        "fzf" => extra::fzf(cx),
+        "typos" => extra::typos(cx),
+        "taplo" => extra::taplo(cx),
+        "dprint" => extra::dprint(cx),
+        "git-cliff" => extra::git_cliff(cx),
+        "htmlq" => extra::htmlq(cx),
+        "tldr" => extra::tldr(cx),
+        "glow" => extra::glow(cx),
+        "mdcat" => extra::mdcat(cx),
+        "btm" => extra::btm(cx),
         _ => None,
     }
 }
