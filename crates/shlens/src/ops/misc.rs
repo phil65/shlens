@@ -241,8 +241,14 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             .outputs(vec![Target::Stdout])
         }
         "read" => {
-            // `help read`: the options that take a value.
-            let a = cx.parse(&["-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"]);
+            // `help read` (bash 5.3): options stop at the first variable name.
+            const READ: &str = "-E -e -r -s -a= -d= -i= -n= -N= -p= -t= -u=";
+            const STOP: super::Syntax = super::Syntax {
+                abbreviate: false,
+                permute: false,
+                negate: false,
+            };
+            let a = cx.strict_words(cx.args, READ, STOP)?;
             let mut vars: Vec<String> = a
                 .value(&["-a"])
                 .map(|w| format!("the array {}", w.text))
@@ -291,7 +297,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "trap" => op(Category::Navigate, "set a signal handler", "trap"),
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
-        "kill" | "pkill" | "killall" => {
+        "kill" => {
             let names: Vec<String> = cx
                 .args
                 .iter()

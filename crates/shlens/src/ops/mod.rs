@@ -323,14 +323,6 @@ impl Cx<'_> {
         self.cmd.cwd.as_deref()
     }
 
-    fn parse(&self, value_flags: &[&str]) -> Args<'_> {
-        let mut a = Args::parse(self.args, value_flags);
-        if DASH_IS_STDIN.contains(&self.name) {
-            dash_files(&mut a.operands, 0);
-        }
-        a
-    }
-
     /// `words` (the command's arguments, or words made from them) read with the tool's
     /// complete option `table` ([`strict`]); `None` when one is not in it. With
     /// `POSIXLY_CORRECT` set for the command GNU getopt stops at the first operand,
@@ -568,73 +560,6 @@ pub(crate) struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    /// GNU-style parsing: `-abc` clusters, `-n5` / `-n 5`, `--long=v` / `--long v`, `--`.
-    /// `value_flags` lists the options that take a value (short `-n` and long `--lines`).
-    pub fn parse(words: &'a [Word], value_flags: &[&str]) -> Self {
-        Self::parse_optional(words, value_flags, &[])
-    }
-
-    /// Like [`Args::parse`]; the options in `optional` take a value only when one is
-    /// attached (`--cov=src`) or the next word is no option (`--cov src`, but `--cov -x`).
-    pub fn parse_optional(words: &'a [Word], value_flags: &[&str], optional: &[&str]) -> Self {
-        let takes_next = |i: usize| words.get(i).is_some_and(|w| !w.text.starts_with('-'));
-        let mut flags = Vec::new();
-        let mut operands = Vec::new();
-        let mut i = 0;
-        let mut only_operands = false;
-        while i < words.len() {
-            let w = &words[i];
-            let t = w.text.as_str();
-            i += 1;
-            if only_operands || t == "-" || !t.starts_with('-') {
-                operands.push(w);
-                continue;
-            }
-            if t == "--" {
-                only_operands = true;
-                continue;
-            }
-            if let Some(long) = t.strip_prefix("--") {
-                if let Some((k, v)) = long.split_once('=') {
-                    flags.push((format!("--{k}"), Some(sub_word(w, v))));
-                } else if value_flags.contains(&t) || (optional.contains(&t) && takes_next(i)) {
-                    flags.push((t.to_string(), words.get(i).cloned()));
-                    i += 1;
-                } else {
-                    flags.push((t.to_string(), None));
-                }
-                continue;
-            }
-            // Short cluster.
-            let chars: Vec<char> = t[1..].chars().collect();
-            if chars.first().is_some_and(|c| c.is_ascii_digit()) {
-                // `head -20`
-                flags.push(("-#".into(), Some(sub_word(w, &t[1..]))));
-                continue;
-            }
-            let mut j = 0;
-            while j < chars.len() {
-                let f = format!("-{}", chars[j]);
-                let optional_value = optional.contains(&f.as_str());
-                if value_flags.contains(&f.as_str()) || optional_value {
-                    let rest: String = chars[j + 1..].iter().collect();
-                    if !rest.is_empty() {
-                        flags.push((f, Some(sub_word(w, &rest))));
-                    } else if !optional_value || takes_next(i) {
-                        flags.push((f, words.get(i).cloned()));
-                        i += 1;
-                    } else {
-                        flags.push((f, None));
-                    }
-                    break;
-                }
-                flags.push((f, None));
-                j += 1;
-            }
-        }
-        Self { flags, operands }
-    }
-
     pub fn has(&self, names: &[&str]) -> bool {
         self.flags.iter().any(|(f, _)| names.contains(&f.as_str()))
     }

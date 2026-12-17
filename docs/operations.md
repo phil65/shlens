@@ -405,10 +405,22 @@ and `-z` ("also in compressed files"), and `-l`, `-L` (`--files-without-match` i
 ## git
 
 `git` is described per subcommand; an unknown subcommand (mostly plumbing such as
-`mktag` or `pack-objects`) stays unknown. Global options before the subcommand are
-skipped; `git -C DIR` resolves paths against DIR and adds "in DIR" to the phrase. `--help`
-right after an option that may take a value is that value (`git commit -m --help`
-commits): the command stays unknown.
+`mktag` or `pack-objects`) stays unknown. Every subcommand and the global options before
+it read only the options of git 2.53.0 (`ops/git/`): `parse-options` commands accept
+abbreviated long names and `--no-*` negations (the last flag wins), while global options
+and `setup_revisions` / `diff_opt_parse` commands (`log`, `diff`, `show`, `rev-list`,
+`shortlog`, `format-patch`, `reflog`, `rev-parse`) take exact long names only. An option
+not in a subcommand's table, an ambiguous abbreviation, a missing or unexpected value, a
+splittable option value (`-m {a,b}`), or an option omitted because it runs another program
+or touches unaccounted files (`--receive-pack`, `--upload-pack`, `archive --exec`, `grep
+-O`, `--pathspec-from-file` on `checkout` / `restore` / `rm`, `apply --build-fake-ancestor`,
+`clone --bundle-uri`, `read-tree --index-output`, `merge-tree --stdin`, `cat-file --batch`,
+`show-ref --exclude-existing`, `git --exec-path=DIR`, and `-c` overrides such as
+`core.fsmonitor`, `core.sshCommand`, `diff.external` or an arbitrary `core.pager`) leaves
+the command unknown. `git -C DIR` resolves paths against DIR and adds "in DIR" to the
+phrase. `--help` / `-h` is recognized as an option (not when consumed as another option's
+value: `git commit -m --help` commits with that message, and `git grep -h pat` uses
+`grep`'s `-h`).
 
 | Subcommands | Category | Example |
 |---|---|---|
@@ -416,7 +428,7 @@ commits): the command stays unknown.
 | diff | `compare` | `git diff --stat main..HEAD`: "summarize changes between main and HEAD" |
 | grep | `search` | `git grep -n foo -- src`: "search src for `foo`" |
 | ls-files, ls-tree, check-ignore, `clean -n` | `find` | `git ls-files '*.py'`: "list tracked files matching `*.py`" |
-| add, commit, merge, rebase, reset, cherry-pick, revert, stash, apply, restore and `checkout -- FILES`; creating branches and tags, config and remote changes | `edit` | `git checkout -- a.txt`: "discard changes to a.txt" |
+| add, commit, merge, rebase (`-x` / `--exec`: `run_code`), reset, cherry-pick, revert, stash, apply, restore and `checkout -- FILES`; creating branches and tags, config and remote changes | `edit` | `git checkout -- a.txt`: "discard changes to a.txt" |
 | checkout / switch to a branch | `navigate` | `git switch main`: "switch to main" |
 | pull, fetch, clone, ls-remote, `submodule update` | `fetch` | `git pull --rebase origin main`: "pull main from origin (rebasing local commits)" |
 | push (also `--delete`, `--tags`, `--force`) | `send` | `git push origin main`: "push main to origin" |
@@ -430,22 +442,25 @@ commits): the command stays unknown.
 | `bundle create` | `archive` | `git bundle create ../r.bundle --all`: "pack all refs into the bundle ../r.bundle" |
 | `bundle verify`, `show-ref --verify -q` / `--exists`, fsck, `merge-tree --quiet`, `read-tree -n`; `bundle list-heads`, show-ref, `sparse-checkout list` are `read` | `other` | `git fsck`: "check the integrity of the repository" |
 
-The plumbing commands take only the options of their `git SUB -h`; another option leaves
-them unknown. The objects they store are no change anyone sees (no ref moves), so they are
-`print`; `fsck --lost-found` writes the dangling objects into `.git/lost-found` (`write`).
+The objects the plumbing commands store are no change anyone sees (no ref moves), so they
+are `print`; `fsck --lost-found` writes the dangling objects into `.git/lost-found`
+(`write`).
 
 Whether an operand is a revision or a path is something git decides by looking into the
 repository; shlens goes by its shape (`main..HEAD`, `HEAD~2`, `origin/x`, a hash, `v1.2`
 are revisions; `./x`, `x/`, `a.txt`, globs are paths) and by position (revisions come
 first, everything after `--` is a path). A word that could be either (`main`, `src`) is
 named in the phrase but never becomes a target. Targets are only what is certain: the
-files `add`, `diff -- PATHS`, `log -- PATHS`, `blame`, `apply` and `commit -F` read, the
-files `checkout -- FILES` and `restore` write, the bundle file of `bundle` (written by
-`create`, read otherwise), the files `hash-object` and `update-index FILE` read,
-`commit-tree -F`, what `rm` deletes, what `mv` moves, the
-folder `clone` and `worktree add` create (and `worktree remove` deletes), the untracked
-entries `clean` deletes (as `matching` with the condition `untracked`), and the URL of a
-remote given as one.
+files `add`, `diff -- PATHS`, `log -- PATHS`, `blame` (`--contents`, `--ignore-revs-file`,
+`-S`), `grep -f`, `ls-files -X`, `apply`, `commit` (`-F`, `-t`), `tag -F`, `merge -F`,
+`diff`/`log`/`show -O`, `archive --add-file`, `format-patch` (`--description-file`,
+`--signature-file`), `bisect replay` and `--pathspec-from-file` read; the files
+`checkout -- FILES`, `restore`, `diff`/`log`/`show --output`, `archive -o` and
+`init`/`clone --separate-git-dir` write; the bundle file of `bundle` (written by
+`create`, read otherwise); the files `hash-object`, `update-index FILE` and `commit-tree -F`
+read; what `rm` deletes, what `mv` moves, the folder `clone` and `worktree add` create
+(and `worktree remove` deletes), the untracked entries `clean` deletes (as `matching` with
+the condition `untracked`), and the URL of a remote given as one.
 
 ## gh
 
@@ -509,8 +524,8 @@ to processes whose name matches `nginx`"). `systemctl --user` names the user ser
 Commands `ip netns exec`, `ip -batch`, `tmux -c`, `tmux run-shell` and several tmux
 commands joined with `\;` run other commands and stay unknown. The command a tmux pane
 runs and the keys sent to it are quoted, not parsed: their paths are no targets. Targets
-are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D` and `pgrep`/`pkill
--F`; the paths of `df`, `lsof` and `tmux new -c` are named, not read.
+are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D`, `pgrep`/`pkill
+-F` and `tmux -f`; the paths of `df`, `lsof` and `tmux new -c` are named, not read.
 
 ## docker
 

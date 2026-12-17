@@ -238,16 +238,15 @@ with its parser's rules, `jsargs.rs`) and the Rust tools (every cargo subcommand
 rustup, rustc, cargo plugins, make, task, mise, `cmake --build`, ninja). See the
 operations docs for what each reads.
 
-Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
-unknown option is a switch). In the order to do them:
+Since then also `ops/git/` (every subcommand and global options against git 2.53.0),
+`ops/system.rs` (`ss`, `netstat`, `pgrep`, `pkill`, `killall`, `top`, `uptime`, `free`,
+`nproc`, `uname`, `lscpu`, `lsblk`, `df`, `host`, `ping`, `journalctl`, `systemctl`,
+`tmux`) and `read` in `ops/misc.rs` are strict (2026-12-17), and lenient `Args::parse` /
+`Args::parse_optional` / `Cx::parse` have been removed from `ops/mod.rs`.
 
-1. `ops/git.rs` (40)
-2. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
-
-Also lenient, with readers of their own: `find` (`FindExpr` in `files.rs`), `awk` (its
-script is found by `parse::awk_script`), `echo`. `gh.rs`, `media.rs`, `tools.rs` and
-`browser.rs` have readers of their own that were not looked at for this yet. `install`
-(coreutils) has no handler.
+Still to look at for strictness, with readers of their own: `find` (`FindExpr` in
+`files.rs`), `awk` (its script is found by `parse::awk_script`), `echo`, and `gh.rs`,
+`media.rs`, `tools.rs` and `browser.rs`. `install` (coreutils) has no handler.
 
 Tools of the three stacks that are not done (unknown, or with the gaps named):
 
