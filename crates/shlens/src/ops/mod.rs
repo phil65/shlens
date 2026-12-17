@@ -19,7 +19,7 @@ macro_rules! args {
 mod browser;
 mod dev;
 mod docker;
-mod files;
+pub(crate) mod files;
 mod gh;
 mod git;
 mod media;
@@ -29,7 +29,7 @@ pub(crate) mod remote;
 mod rsync;
 mod search;
 mod system;
-mod text;
+pub(crate) mod text;
 mod tools;
 mod xan;
 
@@ -99,7 +99,7 @@ pub(crate) fn find_each(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
             args: &cmd.argv[1..],
         }));
     }
-    with_find(cmd, io, files::find_each)
+    with_find(cmd, io, files::find_each).flatten()
 }
 
 fn with_find<T>(cmd: &Command, io: &Io, f: impl FnOnce(&Cx) -> T) -> Option<T> {

@@ -4,8 +4,9 @@
 //! output). Pseudo-images (`xc:white`, `info:`), devices and generated sources are no
 //! files.
 
+use super::search::next_value;
 use super::system::{help_op, shown, version_op};
-use super::{Cx, OpExt, list, op, q};
+use super::{Cx, OpExt, list, may_split, op, q, shell_changes};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -144,8 +145,9 @@ enum FfItem<'a> {
 }
 
 /// Splits ffmpeg-style words: an option not in `switches` takes the next word, whatever
-/// it looks like (`-disposition:s:0 -default`, `-itsoffset -0.5`).
-fn ff_parse<'a>(words: &'a [Word], switches: &[&str]) -> Vec<FfItem<'a>> {
+/// it looks like (`-disposition:s:0 -default`, `-itsoffset -0.5`). Returns `None` on a
+/// dynamic/splittable option name, a missing option value, or a splittable option value.
+fn ff_parse<'a>(words: &'a [Word], switches: &[&str]) -> Option<Vec<FfItem<'a>>> {
     let is_switch = |name: &str| {
         switches.contains(&name)
             || name
@@ -161,20 +163,32 @@ fn ff_parse<'a>(words: &'a [Word], switches: &[&str]) -> Vec<FfItem<'a>> {
             items.push(FfItem::Operand(w));
             continue;
         };
+        if shell_changes(w, raw) || may_split(w) {
+            return None;
+        }
         let full = raw.trim_start_matches('-');
+        if full.is_empty() {
+            return None;
+        }
         let (name, spec) = match full.split_once(':') {
             Some((n, sp)) => (n, Some(sp)),
             None => (full, None),
         };
         let value = if is_switch(name) {
             None
+        } else if matches!(name, "h" | "help" | "?") {
+            // `-h` / `-help` / `-?` may stand alone or take a topic (`-h encoder=libx264`).
+            if words.get(i).is_some() {
+                Some(next_value(words, &mut i)?)
+            } else {
+                None
+            }
         } else {
-            i += 1;
-            words.get(i - 1)
+            Some(next_value(words, &mut i)?)
         };
         items.push(FfItem::Opt(FfOption { name, spec, value }));
     }
-    items
+    Some(items)
 }
 
 fn ff_options<'a, 'b>(items: &'b [FfItem<'a>]) -> Vec<&'b FfOption<'a>> {
@@ -215,14 +229,28 @@ enum FfOut {
 }
 
 fn ffmpeg(cx: &Cx) -> Option<Operation> {
-    let items = ff_parse(cx.args, FFMPEG_SWITCHES);
+    if cx.io.args_from_stdin {
+        return None;
+    }
+    let items = ff_parse(cx.args, FFMPEG_SWITCHES)?;
     let opts = ff_options(&items);
     if let Some(mode) = ff_mode("ffmpeg", &opts) {
         return Some(mode);
     }
+    // Options that write files whose names shlens can't predict (`-report` writes
+    // `ffmpeg-YYYYMMDD-HHMMSS.log`, `-vstats` writes `vstats_HHMMSS.log`, `-pass` /
+    // `-passlogfile` write 2-pass logs).
+    if opts
+        .iter()
+        .any(|o| matches!(o.name, "report" | "vstats" | "pass" | "passlogfile"))
+    {
+        return None;
+    }
     // A `-f` names the format of the next input (`-i`) or output.
     let mut inputs: Vec<(Target, String)> = Vec::new();
+    let mut extra_reads: Vec<Target> = Vec::new();
     let mut outputs: Vec<FfOut> = Vec::new();
+    let mut extra_writes: Vec<FfOut> = Vec::new();
     let mut format: Option<&str> = None;
     for item in &items {
         match item {
@@ -230,7 +258,13 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                 name: "f",
                 value: Some(v),
                 ..
-            }) => format = Some(&v.text),
+            }) => {
+                // The `tee` muxer embeds multiple output files in one operand string.
+                if v.text == "tee" && !v.dynamic {
+                    return None;
+                }
+                format = Some(&v.text);
+            }
             FfItem::Opt(FfOption {
                 name: "i",
                 value: Some(v),
@@ -247,6 +281,47 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                     inputs.push((cx.target(v), cx.show(v)));
                 }
                 format = None;
+            }
+            FfItem::Opt(FfOption {
+                name: "vstats_file" | "print_graphs_file" | "sdp_file" | "dump_attachment",
+                value: Some(v),
+                ..
+            }) => {
+                if v.text != "-" && v.text != "/dev/null" {
+                    extra_writes.push(FfOut::File(cx.target(v), cx.show(v)));
+                }
+            }
+            FfItem::Opt(FfOption {
+                name: "progress",
+                value: Some(v),
+                ..
+            }) => {
+                let t = v.text.as_str();
+                if t == "-" || t.starts_with("pipe:") || t == "/dev/null" {
+                    // stdout/stderr/discard
+                } else if t.contains("://") && !t.starts_with("file:") {
+                    extra_writes.push(FfOut::Remote(t.to_string()));
+                } else {
+                    extra_writes.push(FfOut::File(cx.target(v), cx.show(v)));
+                }
+            }
+            FfItem::Opt(FfOption {
+                name,
+                value: Some(v),
+                ..
+            }) if name.starts_with('/')
+                || matches!(
+                    *name,
+                    "filter_script"
+                        | "filter_complex_script"
+                        | "fpre"
+                        | "vpre"
+                        | "apre"
+                        | "spre"
+                        | "attach"
+                ) =>
+            {
+                extra_reads.push(cx.target(v));
             }
             FfItem::Opt(_) => {}
             FfItem::Operand(w) => {
@@ -271,13 +346,14 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
     if inputs.is_empty() {
         return None;
     }
-    let read: Vec<Target> = inputs
+    let mut read: Vec<Target> = inputs
         .iter()
         .map(|(t, _)| t.clone())
         .filter(|t| *t != Target::Stdin)
         .collect();
+    read.extend(extra_reads);
     let names = list(inputs.iter().map(|(_, n)| n.clone()).collect());
-    if outputs.is_empty() {
+    if outputs.is_empty() && extra_writes.is_empty() {
         return Some(
             shown(
                 Category::Read,
@@ -287,7 +363,7 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
             .inputs(read),
         );
     }
-    if outputs.iter().all(|o| matches!(o, FfOut::Discard)) {
+    if extra_writes.is_empty() && outputs.iter().all(|o| matches!(o, FfOut::Discard)) {
         return Some(
             op(
                 Category::Other,
@@ -300,7 +376,7 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
     let mut targets = Vec::new();
     let mut shown_outputs = Vec::new();
     let mut remote = false;
-    for o in &outputs {
+    for o in outputs.iter().chain(extra_writes.iter()) {
         match o {
             FfOut::File(t, name) => {
                 targets.push(t.clone());
@@ -333,6 +409,8 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
     let phrase = if one_frame {
         let at = seek.map(|s| format!(" at {}", q(&s))).unwrap_or_default();
         format!("extract a frame of {names}{at} to {}", shown_outputs[0])
+    } else if outputs.iter().all(|o| matches!(o, FfOut::Discard)) && !shown_outputs.is_empty() {
+        format!("decode {names} and write to {}", list(shown_outputs))
     } else {
         format!("convert {names} to {}", list(shown_outputs))
     };
@@ -399,10 +477,23 @@ const FFPROBE_SWITCHES: &[&str] = &[
 ];
 
 fn ffprobe(cx: &Cx) -> Option<Operation> {
-    let items = ff_parse(cx.args, FFPROBE_SWITCHES);
-    if let Some(mode) = ff_mode("ffprobe", &ff_options(&items)) {
+    if cx.io.args_from_stdin {
+        return None;
+    }
+    let items = ff_parse(cx.args, FFPROBE_SWITCHES)?;
+    let opts = ff_options(&items);
+    if let Some(mode) = ff_mode("ffprobe", &opts) {
         return Some(mode);
     }
+    // `-report` writes a timestamped log file.
+    if opts.iter().any(|o| o.name == "report") {
+        return None;
+    }
+    let out_file = opts
+        .iter()
+        .rev()
+        .find(|o| matches!(o.name, "o" | "output_filename"))
+        .and_then(|o| o.value);
     let given: Vec<&Word> = items
         .iter()
         .filter_map(|it| match it {
@@ -418,6 +509,9 @@ fn ffprobe(cx: &Cx) -> Option<Operation> {
     let [input] = given.as_slice() else {
         return None;
     };
+    if may_split(input) {
+        return None;
+    }
     let (target, name) = if input.text == "-" || input.text.starts_with("pipe:") {
         (Target::Stdin, "the input".to_string())
     } else if input.text.contains("://") {
@@ -430,6 +524,19 @@ fn ffprobe(cx: &Cx) -> Option<Operation> {
     } else {
         (cx.target(input), cx.show(input))
     };
+    if let Some(out) = out_file
+        && !(out.text == "-" && !out.dynamic)
+    {
+        return Some(
+            op(
+                Category::Write,
+                &format!("write the media information of {name} to {}", cx.show(out)),
+                "ffprobe",
+            )
+            .inputs(vec![target])
+            .outputs(vec![cx.target(out)]),
+        );
+    }
     Some(
         shown(
             Category::Read,
@@ -1011,7 +1118,8 @@ struct Im<'a> {
     writes: Vec<&'a Word>,
 }
 
-/// Parses with the option tables of one tool; `None` for an option not in them.
+/// Parses with the option tables of one tool; `None` for an option not in them, a missing
+/// or splittable option value, a dynamic/splittable option word, or `@file` arg lists.
 fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
     let mut im = Im {
         images: Vec::new(),
@@ -1022,7 +1130,7 @@ fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
     while let Some(w) = words.get(i) {
         i += 1;
         let t = w.text.as_str();
-        if matches!(t, "(" | ")" | "\\(" | "\\)") {
+        if matches!(t, "(" | ")" | "\\(" | "\\)") && !w.dynamic && !w.glob {
             continue;
         }
         let (plus, name) = match (t.strip_prefix('-'), t.strip_prefix('+')) {
@@ -1033,11 +1141,15 @@ fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
                 (true, n)
             }
             _ => {
+                // `@file` reads filenames / options from a file in ImageMagick.
+                if t.starts_with('@') {
+                    return None;
+                }
                 im.images.push(w);
                 continue;
             }
         };
-        if name == "script" {
+        if shell_changes(w, name) || may_split(w) || name == "script" {
             return None;
         }
         let arity = if tables[1].contains(&name) {
@@ -1055,12 +1167,17 @@ fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
             (true, _) => 0,
             (false, _) => arity,
         };
-        let value = if arity > 0 { words.get(i) } else { None };
-        if (name == "write") && arity == 1 {
-            im.writes.push(value?);
+        let mut first_value: Option<&'a Word> = None;
+        for k in 0..arity {
+            let v = next_value(words, &mut i)?;
+            if k == 0 {
+                first_value = Some(v);
+            }
         }
-        im.ops.push((name.to_string(), value));
-        i += arity;
+        if name == "write" && arity == 1 {
+            im.writes.push(first_value?);
+        }
+        im.ops.push((name.to_string(), first_value));
     }
     Some(im)
 }
@@ -1137,20 +1254,47 @@ fn magick(cx: &Cx, args: &[Word]) -> Option<Operation> {
     }
 }
 
+fn im_write_targets(cx: &Cx, writes: &[&Word]) -> (Vec<Target>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut names = Vec::new();
+    for w in writes {
+        match image(w) {
+            Image::File(f) => {
+                targets.push(cx.target(&f));
+                names.push(cx.show(w));
+            }
+            Image::Stream | Image::Info(None) => {
+                targets.push(Target::Stdout);
+                names.push("stdout".into());
+            }
+            Image::Info(Some(f)) => {
+                targets.push(cx.target(&f));
+                names.push(cx.show(&f));
+            }
+            Image::Pseudo(_) => {}
+        }
+    }
+    (targets, names)
+}
+
 fn convert(cx: &Cx, tool: &str, args: &[Word]) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let im = im_parse(args, [CONVERT_0, CONVERT_1, CONVERT_2])?;
     if let Some(mode) = im_mode(tool, &im) {
         return Some(mode);
     }
     let (last, rest) = im.images.split_last()?;
-    if rest.is_empty() {
+    // The last image is the output: one the shell may split would shift earlier parts
+    // into inputs and overwrite the last match.
+    if rest.is_empty() || may_split(last) {
         return None;
     }
     let (read, names) = im_inputs(cx, rest);
     let names = list(names);
     // `-write FILE` writes besides the last image, also when that is `info:` or `null:`.
-    let mut written: Vec<Target> = im.writes.iter().map(|w| cx.target(w)).collect();
-    let mut shown_out: Vec<String> = im.writes.iter().map(|w| cx.show(w)).collect();
+    let (mut written, mut shown_out) = im_write_targets(cx, &im.writes);
     let notes = im_notes(&im);
     let converted =
         |shown_out: Vec<String>| format!("convert {names} to {}{notes}", list(shown_out));
@@ -1231,12 +1375,15 @@ fn identify(cx: &Cx, args: &[Word]) -> Option<Operation> {
 }
 
 fn montage(cx: &Cx, args: &[Word]) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let im = im_parse(args, [MONTAGE_0, MONTAGE_1, MONTAGE_2])?;
     if let Some(mode) = im_mode("montage", &im) {
         return Some(mode);
     }
     let (last, rest) = im.images.split_last()?;
-    if rest.is_empty() {
+    if rest.is_empty() || may_split(last) {
         return None;
     }
     let (read, names) = im_inputs(cx, rest);
@@ -1265,7 +1412,7 @@ fn mogrify(cx: &Cx, args: &[Word]) -> Option<Operation> {
     let (read, names) = im_inputs(cx, &im.images);
     let names = list(names);
     // `-write FILE` writes besides the files changed.
-    let writes: Vec<Target> = im.writes.iter().map(|w| cx.target(w)).collect();
+    let (writes, _) = im_write_targets(cx, &im.writes);
     let value = |name: &str| im.ops.iter().find(|(n, _)| n == name).and_then(|(_, v)| *v);
     // New files next to the old ones (`-format webp`) or in another folder (`-path`).
     if let Some(dir) = value("path") {

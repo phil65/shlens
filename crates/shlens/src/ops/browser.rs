@@ -16,21 +16,25 @@
 //! dialog) is `other`; what can't be placed is `send`. File names are resolved against
 //! the working directory, as the tool does.
 
+use super::search::attached_value;
 use super::system::{help_op, version_op};
-use super::{Cx, OpExt, list, op, q};
+use super::{Cx, OpExt, list, may_split, op, q, shell_changes};
 use crate::ir::{Category, Details, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
-    if cx.name != "playwright-cli" {
+    if cx.name != "playwright-cli" || cx.io.args_from_stdin {
         return None;
     }
     let line = Line::parse(cx.args)?;
     if line.version {
         return Some(version_op("playwright-cli"));
     }
-    let command = line.positional.first().map(|w| w.text.as_str());
+    let command_word = line.positional.first().copied();
+    let command = command_word
+        .filter(|w| !w.dynamic && !may_split(w))
+        .map(|w| w.text.as_str());
     let spec = command.and_then(spec);
-    if line.help || command.is_none() {
+    if line.help || command_word.is_none() {
         let name = match (command, spec) {
             (Some(c), Some(_)) => format!("playwright-cli {c}"),
             _ => "playwright-cli".to_string(),
@@ -316,7 +320,10 @@ impl<'a> Line<'a> {
         };
         // Everything after the first `--` is an argument, also where an option would
         // take it as its value.
-        let (words, rest) = match words.iter().position(|w| w.text == "--") {
+        let (words, rest) = match words
+            .iter()
+            .position(|w| w.text == "--" && !w.dynamic && !w.glob)
+        {
             Some(end) => (&words[..end], &words[end + 1..]),
             None => (words, &[][..]),
         };
@@ -329,10 +336,14 @@ impl<'a> Line<'a> {
                     Some((k, v)) => (k, Some(v)),
                     None => match long.strip_prefix("no-") {
                         Some(k) => {
-                            if k.contains('$') {
+                            if shell_changes(w, k) || may_split(w) {
                                 return None;
                             }
-                            line.options.push((k.to_string(), Value::Off));
+                            match k {
+                                "help" => line.help = false,
+                                "version" => line.version = false,
+                                _ => line.options.push((k.to_string(), Value::Off)),
+                            }
                             continue;
                         }
                         None => (long, None),
@@ -350,19 +361,24 @@ impl<'a> Line<'a> {
                 line.positional.push(w);
                 continue;
             };
-            if key.contains('$') {
+            if shell_changes(w, key) || (inline.is_none() && may_split(w)) {
                 return None;
             }
             let boolean = BOOLEANS.contains(&key);
             let value = match inline {
                 Some(_) if boolean => return None,
-                Some(text) => Value::Text(super::sub_word(w, text)),
+                Some(text) => Value::Text(attached_value(w, text)?),
                 None => match words.get(i) {
                     Some(n) if !boolean && !option_like(n) => {
+                        if may_split(n) {
+                            return None;
+                        }
                         i += 1;
                         Value::Text(n.clone())
                     }
-                    Some(n) if matches!(n.text.as_str(), "true" | "false") => {
+                    Some(n)
+                        if !n.dynamic && !n.glob && matches!(n.text.as_str(), "true" | "false") =>
+                    {
                         i += 1;
                         if n.text == "true" {
                             Value::On
@@ -382,8 +398,8 @@ impl<'a> Line<'a> {
                 k => k,
             };
             match key {
-                "help" | "h" => line.help |= !matches!(value, Value::Off),
-                "version" | "v" => line.version |= !matches!(value, Value::Off),
+                "help" | "h" => line.help = !matches!(value, Value::Off),
+                "version" | "v" => line.version = !matches!(value, Value::Off),
                 _ => line.options.push((key.to_string(), value)),
             }
         }

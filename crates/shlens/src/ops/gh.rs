@@ -7,7 +7,8 @@
 //! like `git push`. Opening the browser (`--web`) is `other`.
 
 use super::git::{clone_dir, is_url, message, noted, printed};
-use super::{Args, Cx, OpExt, Stdin, list, op, q, trunc};
+use super::search::{attached_value, next_value};
+use super::{Args, Cx, OpExt, Stdin, list, may_split, op, q, shell_changes, trunc};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -15,17 +16,48 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         return None;
     }
     let args = cx.args;
-    let first = args.first()?.text.as_str();
+    let first_word = args.first()?;
+    if first_word.dynamic || may_split(first_word) {
+        return None;
+    }
+    let first = first_word.text.as_str();
     match first {
-        "--version" | "version" => {
+        "--version" => {
+            if args.len() != 1 {
+                return None;
+            }
             return Some(printed(
                 Category::Print,
                 "print the gh version".into(),
                 "gh version",
             ));
         }
-        "--help" | "-h" => return Some(help("")),
+        "version" => {
+            if args.len() == 1 {
+                return Some(printed(
+                    Category::Print,
+                    "print the gh version".into(),
+                    "gh version",
+                ));
+            }
+            if args.len() == 2 && matches!(args[1].text.as_str(), "--help" | "-h") {
+                return Some(help("version"));
+            }
+            return None;
+        }
+        "--help" | "-h" => {
+            if args.len() != 1 {
+                return None;
+            }
+            return Some(help(""));
+        }
         "help" => {
+            if args[1..]
+                .iter()
+                .any(|w| w.text.starts_with('-') && w.text != "--help" && w.text != "-h")
+            {
+                return None;
+            }
             let topic: Vec<&str> = args[1..]
                 .iter()
                 .map(|w| w.text.as_str())
@@ -43,19 +75,19 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let mut words = args[1..].to_vec();
     let mut sub = String::new();
     if !matches!(group, "api" | "browse" | "status") {
-        let Ok(name) = take_sub(&mut words) else {
+        let Ok(name) = take_sub(&mut words, group) else {
             return Some(help(group));
         };
         sub = canonical(group, &name?).to_string();
     }
     if (group, sub.as_str()) == ("repo", "deploy-key") {
-        let Ok(action) = take_sub(&mut words) else {
+        let Ok(action) = take_sub(&mut words, "repo") else {
             return Some(help("repo deploy-key"));
         };
         sub = format!("deploy-key {}", canonical(group, &action?));
     }
     let sub = sub.as_str();
-    let (table, handler) = lookup(group, sub)?;
+    let (spec, handler) = lookup(group, sub)?;
     let short = if sub.is_empty() {
         format!("gh {group}")
     } else {
@@ -67,8 +99,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         name: cx.name,
         args: &words,
     };
-    let (a, after) = read(&words, table);
-    if asks_help(&a, table) {
+    let (a, after) = read(&words, spec)?;
+    if asks_help(&a, spec) {
         return Some(help(short.trim_start_matches("gh ")));
     }
     let g = G {
@@ -76,77 +108,151 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         a,
         after,
         short,
-        repo_flag: table.contains(&"--repo"),
+        repo_flag: spec.values.contains(&"--repo"),
     };
     handler(&g)
 }
 
-/// Options and arguments as gh reads them (cobra/pflag): the one place that decides
-/// whether a word is an option, its value or an argument. `values` lists the options
-/// that take a value; any other option is a switch (`--web`, `-sd`) or takes a value
-/// only after `=` (`-c=SHA`, `--draft=false`).
-///
-/// - `--name=value`; `--name value` when it takes one (the next word, whatever it is:
-///   `--body --help` is a body).
-/// - `-abc`: switches `-a`, `-b`, `-c` until one takes a value: the rest of the word, or
-///   the next word; `-c=value` gives any option its value.
-/// - `-` is an argument; after `--` everything is.
-fn read<'a>(words: &'a [Word], values: &[&str]) -> (Args<'a>, &'a [Word]) {
+/// Complete option set of one `gh` subcommand (gh 2.97.0).
+#[derive(Clone, Copy)]
+struct Spec {
+    /// Options taking a mandatory value (`--repo OWNER/REPO`, `-R o/r`).
+    values: &'static [&'static str],
+    /// Boolean switches (`--web`, `-d`, `--draft=false`).
+    switches: &'static [&'static str],
+    /// Options with an optional attached value (`gh browse -c[=SHA]`).
+    optional: &'static [&'static str],
+}
+
+const fn spec(values: &'static [&'static str], switches: &'static [&'static str]) -> Spec {
+    Spec {
+        values,
+        switches,
+        optional: &[],
+    }
+}
+
+/// Options and arguments as gh reads them (cobra/pflag), strictly against `spec`:
+/// an option not in `spec` (other than `--help`, and `-h` when the subcommand doesn't use
+/// `-h`), a missing value, an invalid boolean value, an option word the shell may change,
+/// or a splittable option value returns `None`.
+fn read<'a>(words: &'a [Word], spec: Spec) -> Option<(Args<'a>, &'a [Word])> {
+    let is_val = |n: &str| spec.values.contains(&n);
+    let is_sw = |n: &str| {
+        n == "--help"
+            || (n == "-h" && !spec.values.contains(&"-h") && !spec.switches.contains(&"-h"))
+            || spec.switches.contains(&n)
+    };
+    let is_opt = |n: &str| spec.optional.contains(&n);
     let mut flags = Vec::new();
     let mut operands = Vec::new();
     let mut i = 0;
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         i += 1;
-        if t == "--" {
-            return (Args { flags, operands }, &words[i..]);
+        if t == "--" && !w.dynamic && !w.glob {
+            return Some((Args { flags, operands }, &words[i..]));
         }
         if t.len() < 2 || !t.starts_with('-') {
             operands.push(w);
             continue;
         }
         if let Some(long) = t.strip_prefix("--") {
-            match long.split_once('=') {
-                Some((k, v)) => flags.push((format!("--{k}"), Some(part(w, v)))),
-                None if values.contains(&t) => {
-                    flags.push((t.to_string(), words.get(i).cloned()));
-                    i += 1;
-                }
-                None => flags.push((t.to_string(), None)),
+            let (name, attached) = match long.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (long, None),
+            };
+            if shell_changes(w, name) {
+                return None;
+            }
+            let full = format!("--{name}");
+            if is_val(&full) {
+                let val = match attached {
+                    Some(v) => attached_value(w, v)?,
+                    None => next_value(words, &mut i)?.clone(),
+                };
+                flags.push((full, Some(val)));
+            } else if is_opt(&full) {
+                let val = match attached {
+                    Some(v) => Some(attached_value(w, v)?),
+                    None => None,
+                };
+                flags.push((full, val));
+            } else if is_sw(&full) {
+                let val = match attached {
+                    Some(v) => {
+                        let v = attached_value(w, v)?;
+                        if !v.dynamic && boolean(&v.text).is_none() {
+                            return None;
+                        }
+                        Some(v)
+                    }
+                    None => None,
+                };
+                flags.push((full, val));
+            } else {
+                return None;
             }
             continue;
         }
         let mut rest = &t[1..];
         while let Some(c) = rest.chars().next() {
+            if shell_changes(w, &c.to_string()) {
+                return None;
+            }
             let name = format!("-{c}");
             let after = &rest[c.len_utf8()..];
-            if after.len() > 1 && after.starts_with('=') {
-                flags.push((name, Some(part(w, &after[1..]))));
-                break;
-            }
-            if values.contains(&name.as_str()) {
-                if after.is_empty() {
-                    flags.push((name, words.get(i).cloned()));
-                    i += 1;
+            if is_val(&name) {
+                let val = if let Some(v) = after.strip_prefix('=') {
+                    attached_value(w, v)?
+                } else if after.is_empty() {
+                    next_value(words, &mut i)?.clone()
                 } else {
-                    flags.push((name, Some(part(w, after))));
-                }
+                    attached_value(w, after)?
+                };
+                flags.push((name, Some(val)));
                 break;
             }
-            flags.push((name, None));
-            rest = after;
+            if is_opt(&name) {
+                if let Some(v) = after.strip_prefix('=') {
+                    flags.push((name, Some(attached_value(w, v)?)));
+                    break;
+                }
+                if !after.is_empty() {
+                    flags.push((name, Some(attached_value(w, after)?)));
+                    break;
+                }
+                flags.push((name, None));
+                break;
+            }
+            if is_sw(&name) {
+                if let Some(v) = after.strip_prefix('=') {
+                    let v = attached_value(w, v)?;
+                    if !v.dynamic && boolean(&v.text).is_none() {
+                        return None;
+                    }
+                    flags.push((name, Some(v)));
+                    break;
+                }
+                flags.push((name, None));
+                rest = after;
+                continue;
+            }
+            return None;
         }
     }
-    (Args { flags, operands }, &words[words.len()..])
+    Some((Args { flags, operands }, &words[words.len()..]))
 }
 
-/// `--help` (not `--help=false`), or `-h` where the subcommand has no `-h` of its own
-/// (pflag answers an unknown `-h` with the help).
-fn asks_help(a: &Args, values: &[&str]) -> bool {
-    a.flags.iter().any(|(f, v)| {
-        (f == "--help" && v.as_ref().is_none_or(|v| boolean(&v.text) == Some(true)))
-            || (f == "-h" && !values.contains(&"-h"))
-    })
+/// `--help` (the last `--help` / `-h` is on, not `--help=false`), or `-h` where the
+/// subcommand has no `-h` of its own (pflag answers an unknown `-h` with the help).
+fn asks_help(a: &Args, spec: Spec) -> bool {
+    let sub_has_h = spec.values.contains(&"-h") || spec.switches.contains(&"-h");
+    a.flags
+        .iter()
+        .rev()
+        .find(|(f, _)| f == "--help" || (f == "-h" && !sub_has_h))
+        .is_some_and(|(_, v)| v.as_ref().is_none_or(|v| boolean(&v.text) == Some(true)))
 }
 
 /// A switch's value as pflag reads it (`strconv.ParseBool`); `None`: not a boolean (gh
@@ -159,17 +265,40 @@ fn boolean(t: &str) -> Option<bool> {
     }
 }
 
-/// Takes the subcommand out of `words`: the first argument, after the options of the
-/// command (`gh pr -R o/r view 12`). `Err`: a help request for the command (`gh pr
-/// --help`, `gh pr -h`); `Ok(None)`: no subcommand.
-fn take_sub(words: &mut Vec<Word>) -> Result<Option<String>, ()> {
+/// Takes the subcommand out of `words`: the first argument, after the persistent options
+/// of the command (`gh pr -R o/r view 12`). `Err`: a help request for the command (`gh pr
+/// --help`, `gh pr -h`); `Ok(None)`: no subcommand (or an unknown option before it).
+fn take_sub(words: &mut Vec<Word>, group: &str) -> Result<Option<String>, ()> {
+    let has_repo = matches!(
+        group,
+        "pr" | "issue"
+            | "run"
+            | "release"
+            | "workflow"
+            | "cache"
+            | "label"
+            | "secret"
+            | "variable"
+            | "repo"
+    );
     let mut i = 0;
     while let Some(w) = words.get(i) {
+        if w.dynamic || may_split(w) {
+            return Ok(None);
+        }
         match w.text.as_str() {
             "--" => return Ok(None),
             "--help" | "-h" => return Err(()),
-            "-R" | "--repo" => i += 2,
-            t if t.starts_with('-') && t.len() > 1 => i += 1,
+            "-R" | "--repo" if has_repo => {
+                if words.get(i + 1).is_none_or(may_split) {
+                    return Ok(None);
+                }
+                i += 2;
+            }
+            t if has_repo && (t.starts_with("--repo=") || (t.starts_with("-R") && t.len() > 2)) => {
+                i += 1;
+            }
+            t if t.starts_with('-') && t.len() > 1 => return Ok(None),
             _ => return Ok(Some(words.remove(i).text)),
         }
     }
@@ -190,119 +319,460 @@ fn canonical<'s>(group: &str, sub: &'s str) -> &'s str {
 
 type Handler = fn(&G) -> Option<Operation>;
 
-fn lookup(group: &str, sub: &str) -> Option<(&'static [&'static str], Handler)> {
+fn lookup(group: &str, sub: &str) -> Option<(Spec, Handler)> {
+    const WEB: &[&str] = &["-w", "--web"];
+    const YES: &[&str] = &["--yes"];
+    const Y_YES: &[&str] = &["-y", "--yes"];
+    const COMMENTS_WEB: &[&str] = &["-c", "--comments", "-w", "--web"];
+    const COMMENT_SW: &[&str] = &[
+        "--create-if-none",
+        "--delete-last",
+        "--edit-last",
+        "-e",
+        "--editor",
+        "-w",
+        "--web",
+        "--yes",
+    ];
+    const FORCE: &[&str] = &["-f", "--force"];
+    const ALL: &[&str] = &["-a", "--all"];
+    const USER_SW: &[&str] = &["-u", "--user"];
     Some(match (group, sub) {
-        ("api", _) => (API, api),
-        ("browse", _) => (BROWSE, browse),
-        ("status", _) => (STATUS, status),
-        ("pr", "view") => (PR_VIEW, pr_view),
-        ("pr", "list") => (PR_LIST, pr_list),
-        ("pr", "create") => (PR_CREATE, pr_create),
-        ("pr", "merge") => (PR_MERGE, pr_merge),
-        ("pr", "checks") => (PR_CHECKS, pr_checks),
-        ("pr", "diff") => (PR_DIFF, pr_diff),
-        ("pr", "checkout") => (PR_CHECKOUT, pr_checkout),
-        ("pr", "comment") => (PR_COMMENT, pr_comment),
-        ("pr", "review") => (PR_REVIEW, pr_review),
-        ("pr", "edit") => (PR_EDIT, pr_edit),
-        ("pr", "close") => (PR_CLOSE, pr_close),
-        ("pr", "reopen") => (PR_REOPEN, pr_reopen),
-        ("pr", "ready") => (PR_READY, pr_ready),
-        ("pr", "status") => (PR_STATUS, pr_status),
-        ("pr", "update-branch") => (PR_UPDATE_BRANCH, pr_update_branch),
-        ("pr", "revert") => (PR_REVERT, pr_revert),
-        ("pr", "lock") => (PR_LOCK, pr_lock),
-        ("pr", "unlock") => (REPO_ONLY, pr_lock),
-        ("run", "list") => (RUN_LIST, run_list),
-        ("run", "view") => (RUN_VIEW, run_view),
-        ("run", "watch") => (RUN_WATCH, run_watch),
-        ("run", "rerun") => (RUN_RERUN, run_rerun),
-        ("run", "cancel") => (REPO_ONLY, run_cancel),
-        ("run", "delete") => (REPO_ONLY, run_delete),
-        ("run", "download") => (RUN_DOWNLOAD, run_download),
-        ("issue", "view") => (ISSUE_VIEW, issue_view),
-        ("issue", "list") => (ISSUE_LIST, issue_list),
-        ("issue", "create") => (ISSUE_CREATE, issue_create),
-        ("issue", "comment") => (ISSUE_COMMENT, issue_comment),
-        ("issue", "close") => (ISSUE_CLOSE, issue_close),
-        ("issue", "reopen") => (ISSUE_REOPEN, issue_reopen),
-        ("issue", "edit") => (ISSUE_EDIT, issue_edit),
-        ("issue", "delete") => (REPO_ONLY, issue_delete),
-        ("issue", "transfer") => (REPO_ONLY, issue_transfer),
-        ("issue", "develop") => (ISSUE_DEVELOP, issue_develop),
-        ("issue", "status") => (ISSUE_STATUS, issue_status),
-        ("issue", "pin" | "unpin") => (REPO_ONLY, issue_pin),
-        ("issue", "lock") => (ISSUE_LOCK, issue_lock),
-        ("issue", "unlock") => (REPO_ONLY, issue_lock),
-        ("release", "view") => (RELEASE_VIEW, release_view),
-        ("release", "list") => (RELEASE_LIST, release_list),
-        ("release", "create") => (RELEASE_CREATE, release_create),
-        ("release", "download") => (RELEASE_DOWNLOAD, release_download),
-        ("release", "upload") => (REPO_ONLY, release_upload),
-        ("release", "delete") => (REPO_ONLY, release_delete),
-        ("release", "delete-asset") => (REPO_ONLY, release_delete_asset),
-        ("release", "edit") => (RELEASE_EDIT, release_edit),
-        ("release", "verify") => (RELEASE_VERIFY, release_verify),
-        ("release", "verify-asset") => (RELEASE_VERIFY, release_verify_asset),
-        ("repo", "view") => (REPO_VIEW, repo_view),
-        ("repo", "clone") => (REPO_CLONE, repo_clone),
-        ("repo", "create") => (REPO_CREATE, repo_create),
-        ("repo", "list") => (REPO_LIST, repo_list),
-        ("repo", "edit") => (REPO_EDIT, repo_edit),
-        ("repo", "fork") => (REPO_FORK, repo_fork),
-        ("repo", "set-default") => (&[], repo_set_default),
-        ("repo", "archive" | "unarchive" | "delete") => (&[], repo_archive),
-        ("repo", "rename") => (REPO_ONLY, repo_rename),
-        ("repo", "sync") => (REPO_SYNC, repo_sync),
-        ("repo", "read-file") => (REPO_READ_FILE, repo_read_file),
-        ("repo", "read-dir") => (REPO_READ_DIR, repo_read_dir),
-        ("repo", "deploy-key add") => (REPO_DEPLOY_KEY_ADD, deploy_key_add),
-        ("repo", "deploy-key list") => (REPO_DEPLOY_KEY_LIST, deploy_key_list),
-        ("repo", "deploy-key delete") => (REPO_ONLY, deploy_key_delete),
-        ("workflow", "list") => (WORKFLOW_LIST, workflow_list),
-        ("workflow", "view") => (WORKFLOW_VIEW, workflow_view),
-        ("workflow", "run") => (WORKFLOW_RUN, workflow_run),
-        ("workflow", "enable" | "disable") => (REPO_ONLY, workflow_enable),
-        ("auth", "status") => (AUTH_STATUS, auth_status),
-        ("auth", "token") => (AUTH_USER, auth_token),
-        ("auth", "login") => (AUTH_LOGIN, auth_login),
-        ("auth", "logout") => (AUTH_USER, auth_logout),
-        ("auth", "refresh") => (AUTH_REFRESH, auth_refresh),
-        ("auth", "switch") => (AUTH_USER, auth_switch),
-        ("auth", "setup-git") => (AUTH_HOST, auth_setup_git),
-        ("search", "issues") => (SEARCH_ISSUES, search),
-        ("search", "prs") => (SEARCH_PRS, search),
-        ("search", "code") => (SEARCH_CODE, search),
-        ("search", "repos") => (SEARCH_REPOS, search),
-        ("search", "commits") => (SEARCH_COMMITS, search),
-        ("secret", "list") => (SECRET_LIST, secret_list),
-        ("secret", "set") => (SECRET_SET, secret_set),
-        ("secret", "delete") => (SECRET_DELETE, secret_delete),
-        ("variable", "list") => (VARIABLE_LIST, variable_list),
-        ("variable", "get") => (VARIABLE_LIST, variable_get),
-        ("variable", "set") => (VARIABLE_SET, variable_set),
-        ("variable", "delete") => (VARIABLE_DELETE, variable_delete),
-        ("label", "list") => (LABEL_LIST, label_list),
-        ("label", "create") => (LABEL_CREATE, label_create),
-        ("label", "edit") => (LABEL_EDIT, label_edit),
-        ("label", "delete") => (REPO_ONLY, label_delete),
-        ("label", "clone") => (REPO_ONLY, label_clone),
-        ("gist", "list") => (GIST_LIST, gist_list),
-        ("gist", "view") => (GIST_VIEW, gist_view),
-        ("gist", "create") => (GIST_CREATE, gist_create),
-        ("gist", "edit") => (GIST_EDIT, gist_edit),
-        ("gist", "delete") => (&[], gist_delete),
-        ("gist", "clone") => (&[], gist_clone),
-        ("gist", "rename") => (&[], gist_rename),
-        ("cache", "list") => (CACHE_LIST, cache_list),
-        ("cache", "delete") => (CACHE_DELETE, cache_delete),
-        ("extension", "list") => (&[], extension_list),
-        ("extension", "install") => (EXTENSION_INSTALL, extension_install),
-        ("extension", "remove") => (&[], extension_remove),
-        ("extension", "upgrade") => (&[], extension_upgrade),
-        ("extension", "search") => (EXTENSION_SEARCH, extension_search),
-        ("extension", "browse") => (&[], extension_browse),
-        ("extension", "create") => (EXTENSION_CREATE, extension_create),
+        ("api", _) => (
+            spec(
+                API,
+                &[
+                    "--allow-escape-sequences",
+                    "-i",
+                    "--include",
+                    "--paginate",
+                    "--silent",
+                    "--slurp",
+                    "--verbose",
+                ],
+            ),
+            api,
+        ),
+        ("browse", _) => (
+            Spec {
+                values: BROWSE,
+                switches: &[
+                    "-a",
+                    "--actions",
+                    "--blame",
+                    "-n",
+                    "--no-browser",
+                    "-p",
+                    "--projects",
+                    "-r",
+                    "--releases",
+                    "-s",
+                    "--settings",
+                    "-w",
+                    "--wiki",
+                ],
+                optional: &["-c", "--commit"],
+            },
+            browse,
+        ),
+        ("status", _) => (spec(STATUS, &[]), status),
+        ("pr", "view") => (spec(PR_VIEW, COMMENTS_WEB), pr_view),
+        ("pr", "list") => (spec(PR_LIST, &["-d", "--draft", "-w", "--web"]), pr_list),
+        ("pr", "create") => (
+            spec(
+                PR_CREATE,
+                &[
+                    "-d",
+                    "--draft",
+                    "--dry-run",
+                    "-e",
+                    "--editor",
+                    "-f",
+                    "--fill",
+                    "--fill-first",
+                    "--fill-verbose",
+                    "--no-maintainer-edit",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            pr_create,
+        ),
+        ("pr", "merge") => (
+            spec(
+                PR_MERGE,
+                &[
+                    "--admin",
+                    "--auto",
+                    "-d",
+                    "--delete-branch",
+                    "--disable-auto",
+                    "-m",
+                    "--merge",
+                    "-r",
+                    "--rebase",
+                    "-s",
+                    "--squash",
+                ],
+            ),
+            pr_merge,
+        ),
+        ("pr", "checks") => (
+            spec(
+                PR_CHECKS,
+                &["--fail-fast", "--required", "--watch", "-w", "--web"],
+            ),
+            pr_checks,
+        ),
+        ("pr", "diff") => (
+            spec(
+                PR_DIFF,
+                &[
+                    "--allow-escape-sequences",
+                    "--name-only",
+                    "--patch",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            pr_diff,
+        ),
+        ("pr", "checkout") => (
+            spec(
+                PR_CHECKOUT,
+                &["--detach", "-f", "--force", "--recurse-submodules"],
+            ),
+            pr_checkout,
+        ),
+        ("pr", "comment") => (spec(PR_COMMENT, COMMENT_SW), pr_comment),
+        ("pr", "review") => (
+            spec(
+                PR_REVIEW,
+                &[
+                    "-a",
+                    "--approve",
+                    "-c",
+                    "--comment",
+                    "-r",
+                    "--request-changes",
+                ],
+            ),
+            pr_review,
+        ),
+        ("pr", "edit") => (spec(PR_EDIT, &["--remove-milestone"]), pr_edit),
+        ("pr", "close") => (spec(PR_CLOSE, &["-d", "--delete-branch"]), pr_close),
+        ("pr", "reopen") => (spec(PR_REOPEN, &[]), pr_reopen),
+        ("pr", "ready") => (spec(PR_READY, &["--undo"]), pr_ready),
+        ("pr", "status") => (spec(PR_STATUS, &["-c", "--conflict-status"]), pr_status),
+        ("pr", "update-branch") => (spec(PR_UPDATE_BRANCH, &["--rebase"]), pr_update_branch),
+        ("pr", "revert") => (spec(PR_REVERT, &["-d", "--draft"]), pr_revert),
+        ("pr", "lock") => (spec(PR_LOCK, &[]), pr_lock),
+        ("pr", "unlock") => (spec(REPO_ONLY, &[]), pr_lock),
+        ("run", "list") => (spec(RUN_LIST, ALL), run_list),
+        ("run", "view") => (
+            spec(
+                RUN_VIEW,
+                &[
+                    "--exit-status",
+                    "--log",
+                    "--log-failed",
+                    "-v",
+                    "--verbose",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            run_view,
+        ),
+        ("run", "watch") => (spec(RUN_WATCH, &["--compact", "--exit-status"]), run_watch),
+        ("run", "rerun") => (spec(RUN_RERUN, &["-d", "--debug", "--failed"]), run_rerun),
+        ("run", "cancel") => (spec(REPO_ONLY, &["--force"]), run_cancel),
+        ("run", "delete") => (spec(REPO_ONLY, &[]), run_delete),
+        ("run", "download") => (spec(RUN_DOWNLOAD, &[]), run_download),
+        ("issue", "view") => (spec(ISSUE_VIEW, COMMENTS_WEB), issue_view),
+        ("issue", "list") => (spec(ISSUE_LIST, WEB), issue_list),
+        ("issue", "create") => (
+            spec(ISSUE_CREATE, &["-e", "--editor", "-w", "--web"]),
+            issue_create,
+        ),
+        ("issue", "comment") => (spec(ISSUE_COMMENT, COMMENT_SW), issue_comment),
+        ("issue", "close") => (spec(ISSUE_CLOSE, &[]), issue_close),
+        ("issue", "reopen") => (spec(ISSUE_REOPEN, &[]), issue_reopen),
+        ("issue", "edit") => (
+            spec(
+                ISSUE_EDIT,
+                &["--remove-milestone", "--remove-parent", "--remove-type"],
+            ),
+            issue_edit,
+        ),
+        ("issue", "delete") => (spec(REPO_ONLY, YES), issue_delete),
+        ("issue", "transfer") => (spec(REPO_ONLY, &[]), issue_transfer),
+        ("issue", "develop") => (
+            spec(ISSUE_DEVELOP, &["-c", "--checkout", "-l", "--list"]),
+            issue_develop,
+        ),
+        ("issue", "status") => (spec(ISSUE_STATUS, &[]), issue_status),
+        ("issue", "pin" | "unpin") => (spec(REPO_ONLY, &[]), issue_pin),
+        ("issue", "lock") => (spec(ISSUE_LOCK, &[]), issue_lock),
+        ("issue", "unlock") => (spec(REPO_ONLY, &[]), issue_lock),
+        ("release", "view") => (spec(RELEASE_VIEW, WEB), release_view),
+        ("release", "list") => (
+            spec(
+                RELEASE_LIST,
+                &["--exclude-drafts", "--exclude-pre-releases"],
+            ),
+            release_list,
+        ),
+        ("release", "create") => (
+            spec(
+                RELEASE_CREATE,
+                &[
+                    "-d",
+                    "--draft",
+                    "--fail-on-no-commits",
+                    "--generate-notes",
+                    "--latest",
+                    "--notes-from-tag",
+                    "-p",
+                    "--prerelease",
+                    "--verify-tag",
+                ],
+            ),
+            release_create,
+        ),
+        ("release", "download") => (
+            spec(
+                RELEASE_DOWNLOAD,
+                &["--allow-escape-sequences", "--clobber", "--skip-existing"],
+            ),
+            release_download,
+        ),
+        ("release", "upload") => (spec(REPO_ONLY, &["--clobber"]), release_upload),
+        ("release", "delete") => (
+            spec(REPO_ONLY, &["--cleanup-tag", "-y", "--yes"]),
+            release_delete,
+        ),
+        ("release", "delete-asset") => (spec(REPO_ONLY, Y_YES), release_delete_asset),
+        ("release", "edit") => (
+            spec(
+                RELEASE_EDIT,
+                &["--draft", "--latest", "--prerelease", "--verify-tag"],
+            ),
+            release_edit,
+        ),
+        ("release", "verify") => (spec(RELEASE_VERIFY, &[]), release_verify),
+        ("release", "verify-asset") => (spec(RELEASE_VERIFY, &[]), release_verify_asset),
+        ("repo", "view") => (spec(REPO_VIEW, WEB), repo_view),
+        ("repo", "clone") => (spec(REPO_CLONE, &["--no-upstream"]), repo_clone),
+        ("repo", "create") => (
+            spec(
+                REPO_CREATE,
+                &[
+                    "--add-readme",
+                    "-c",
+                    "--clone",
+                    "--disable-issues",
+                    "--disable-wiki",
+                    "--include-all-branches",
+                    "--internal",
+                    "--private",
+                    "--public",
+                    "--push",
+                ],
+            ),
+            repo_create,
+        ),
+        ("repo", "list") => (
+            spec(
+                REPO_LIST,
+                &["--archived", "--fork", "--no-archived", "--source"],
+            ),
+            repo_list,
+        ),
+        ("repo", "edit") => (
+            spec(
+                REPO_EDIT,
+                &[
+                    "--accept-visibility-change-consequences",
+                    "--allow-forking",
+                    "--allow-update-branch",
+                    "--delete-branch-on-merge",
+                    "--enable-advanced-security",
+                    "--enable-auto-merge",
+                    "--enable-discussions",
+                    "--enable-issues",
+                    "--enable-merge-commit",
+                    "--enable-projects",
+                    "--enable-rebase-merge",
+                    "--enable-secret-scanning",
+                    "--enable-secret-scanning-push-protection",
+                    "--enable-squash-merge",
+                    "--enable-wiki",
+                    "--template",
+                ],
+            ),
+            repo_edit,
+        ),
+        ("repo", "fork") => (
+            spec(REPO_FORK, &["--clone", "--default-branch-only", "--remote"]),
+            repo_fork,
+        ),
+        ("repo", "set-default") => (
+            spec(&[], &["-u", "--unset", "-v", "--view"]),
+            repo_set_default,
+        ),
+        ("repo", "archive" | "unarchive") => (spec(&[], Y_YES), repo_archive),
+        ("repo", "delete") => (spec(&[], YES), repo_archive),
+        ("repo", "rename") => (spec(REPO_ONLY, Y_YES), repo_rename),
+        ("repo", "sync") => (spec(REPO_SYNC, &["--force"]), repo_sync),
+        ("repo", "read-file") => (
+            spec(REPO_READ_FILE, &["--allow-escape-sequences", "--clobber"]),
+            repo_read_file,
+        ),
+        ("repo", "read-dir") => (spec(REPO_READ_DIR, &[]), repo_read_dir),
+        ("repo", "deploy-key add") => (
+            spec(REPO_DEPLOY_KEY_ADD, &["-w", "--allow-write"]),
+            deploy_key_add,
+        ),
+        ("repo", "deploy-key list") => (spec(REPO_DEPLOY_KEY_LIST, &[]), deploy_key_list),
+        ("repo", "deploy-key delete") => (spec(REPO_ONLY, &[]), deploy_key_delete),
+        ("workflow", "list") => (spec(WORKFLOW_LIST, ALL), workflow_list),
+        ("workflow", "view") => (
+            spec(WORKFLOW_VIEW, &["-w", "--web", "-y", "--yaml"]),
+            workflow_view,
+        ),
+        ("workflow", "run") => (spec(WORKFLOW_RUN, &["--json"]), workflow_run),
+        ("workflow", "enable" | "disable") => (spec(REPO_ONLY, &[]), workflow_enable),
+        ("auth", "status") => (
+            spec(AUTH_STATUS, &["-a", "--active", "-t", "--show-token"]),
+            auth_status,
+        ),
+        ("auth", "token") => (spec(AUTH_USER, &[]), auth_token),
+        ("auth", "login") => (
+            spec(
+                AUTH_LOGIN,
+                &[
+                    "-c",
+                    "--clipboard",
+                    "--insecure-storage",
+                    "--skip-ssh-key",
+                    "-w",
+                    "--web",
+                    "--with-token",
+                ],
+            ),
+            auth_login,
+        ),
+        ("auth", "logout") => (spec(AUTH_USER, &[]), auth_logout),
+        ("auth", "refresh") => (
+            spec(
+                AUTH_REFRESH,
+                &["-c", "--clipboard", "--insecure-storage", "--reset-scopes"],
+            ),
+            auth_refresh,
+        ),
+        ("auth", "switch") => (spec(AUTH_USER, &[]), auth_switch),
+        ("auth", "setup-git") => (spec(AUTH_HOST, FORCE), auth_setup_git),
+        ("search", "issues") => (
+            spec(
+                SEARCH_ISSUES,
+                &[
+                    "--archived",
+                    "--include-prs",
+                    "--locked",
+                    "--no-assignee",
+                    "--no-label",
+                    "--no-milestone",
+                    "--no-project",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            search,
+        ),
+        ("search", "prs") => (
+            spec(
+                SEARCH_PRS,
+                &[
+                    "--archived",
+                    "--draft",
+                    "--locked",
+                    "--merged",
+                    "--no-assignee",
+                    "--no-label",
+                    "--no-milestone",
+                    "--no-project",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            search,
+        ),
+        ("search", "code") => (spec(SEARCH_CODE, WEB), search),
+        ("search", "repos") => (spec(SEARCH_REPOS, &["--archived", "-w", "--web"]), search),
+        ("search", "commits") => (spec(SEARCH_COMMITS, &["--merge", "-w", "--web"]), search),
+        ("secret", "list") => (spec(SECRET_LIST, USER_SW), secret_list),
+        ("secret", "set") => (
+            spec(
+                SECRET_SET,
+                &["--no-repos-selected", "--no-store", "-u", "--user"],
+            ),
+            secret_set,
+        ),
+        ("secret", "delete") => (spec(SECRET_DELETE, USER_SW), secret_delete),
+        ("variable", "list") => (spec(VARIABLE_LIST, &[]), variable_list),
+        ("variable", "get") => (spec(VARIABLE_LIST, &[]), variable_get),
+        ("variable", "set") => (spec(VARIABLE_SET, &[]), variable_set),
+        ("variable", "delete") => (spec(VARIABLE_DELETE, &[]), variable_delete),
+        ("label", "list") => (spec(LABEL_LIST, WEB), label_list),
+        ("label", "create") => (spec(LABEL_CREATE, FORCE), label_create),
+        ("label", "edit") => (spec(LABEL_EDIT, &[]), label_edit),
+        ("label", "delete") => (spec(REPO_ONLY, YES), label_delete),
+        ("label", "clone") => (spec(REPO_ONLY, FORCE), label_clone),
+        ("gist", "list") => (
+            spec(GIST_LIST, &["--include-content", "--public", "--secret"]),
+            gist_list,
+        ),
+        ("gist", "view") => (
+            spec(
+                GIST_VIEW,
+                &[
+                    "--allow-escape-sequences",
+                    "--files",
+                    "-r",
+                    "--raw",
+                    "-w",
+                    "--web",
+                ],
+            ),
+            gist_view,
+        ),
+        ("gist", "create") => (
+            spec(GIST_CREATE, &["-p", "--public", "-w", "--web"]),
+            gist_create,
+        ),
+        ("gist", "edit") => (spec(GIST_EDIT, &[]), gist_edit),
+        ("gist", "delete") => (spec(&[], YES), gist_delete),
+        ("gist", "clone") => (spec(&[], &[]), gist_clone),
+        ("gist", "rename") => (spec(&[], &[]), gist_rename),
+        ("cache", "list") => (spec(CACHE_LIST, &[]), cache_list),
+        ("cache", "delete") => (
+            spec(CACHE_DELETE, &["-a", "--all", "--succeed-on-no-caches"]),
+            cache_delete,
+        ),
+        ("extension", "list") => (spec(&[], &[]), extension_list),
+        ("extension", "install") => (spec(EXTENSION_INSTALL, &["--force"]), extension_install),
+        ("extension", "remove") => (spec(&[], &[]), extension_remove),
+        ("extension", "upgrade") => (
+            spec(&[], &["--all", "--dry-run", "--force"]),
+            extension_upgrade,
+        ),
+        ("extension", "search") => (spec(EXTENSION_SEARCH, WEB), extension_search),
+        ("extension", "browse") => (
+            spec(&[], &["--debug", "-s", "--single-column"]),
+            extension_browse,
+        ),
+        ("extension", "create") => (spec(EXTENSION_CREATE, &[]), extension_create),
         _ => return None,
     })
 }

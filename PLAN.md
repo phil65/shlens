@@ -241,12 +241,11 @@ operations docs for what each reads.
 Since then also `ops/git/` (every subcommand and global options against git 2.53.0),
 `ops/system.rs` (`ss`, `netstat`, `pgrep`, `pkill`, `killall`, `top`, `uptime`, `free`,
 `nproc`, `uname`, `lscpu`, `lsblk`, `df`, `host`, `ping`, `journalctl`, `systemctl`,
-`tmux`) and `read` in `ops/misc.rs` are strict (2026-12-17), and lenient `Args::parse` /
-`Args::parse_optional` / `Cx::parse` have been removed from `ops/mod.rs`.
-
-Still to look at for strictness, with readers of their own: `find` (`FindExpr` in
-`files.rs`), `awk` (its script is found by `parse::awk_script`), `echo`, and `gh.rs`,
-`media.rs`, `tools.rs` and `browser.rs`. `install` (coreutils) has no handler.
+`tmux`), `read` in `ops/misc.rs`, `install` (coreutils), and the remaining custom-parsed
+handlers (`find` / `FindExpr` and `find -exec`/`-execdir`/`-ok`/`-okdir`, `awk` / `gawk` /
+`mawk` / `nawk`, `echo`, `gh.rs`, `media.rs`, `browser.rs`, `tools.rs`) are strict
+(2026-12-17), and lenient `Args::parse` / `Args::parse_optional` / `Cx::parse` have been
+removed from `ops/mod.rs`.
 
 Tools of the three stacks that are not done (unknown, or with the gaps named):
 

@@ -17,7 +17,7 @@ use crate::ir::{Category, Details, Matching, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     match cx.name {
-        "find" => Some(find(cx)),
+        "find" => find(cx),
         "echo" => Some(echo(cx)),
         "pwd" => Some(
             op(
@@ -953,15 +953,59 @@ fn base64(cx: &Cx) -> Option<Operation> {
 }
 
 fn echo(cx: &Cx) -> Operation {
-    let words: Vec<&str> = cx
-        .args
+    // External `/bin/echo` (or `env echo`, `sudo echo`, …) answers a lone `--help` /
+    // `--version`; bash's builtin (`echo`, `builtin echo`, `command echo`) prints them.
+    let external = cx.cmd.argv.first().is_some_and(|w| w.text.contains('/'))
+        || cx
+            .cmd
+            .wrappers
+            .iter()
+            .any(|w| !matches!(w.name.as_str(), "builtin" | "command" | "time"));
+    if external
+        && let [w] = cx.args
+        && !w.dynamic
+        && !w.glob
+    {
+        if w.text == "--help" {
+            return super::system::help_op(cx.name);
+        }
+        if w.text == "--version" {
+            return super::system::version_op(cx.name);
+        }
+    }
+    let mut no_newline = false;
+    let mut i = 0;
+    while let Some(w) = cx.args.get(i) {
+        let Some(flags) = w.text.strip_prefix('-') else {
+            break;
+        };
+        if w.dynamic
+            || super::may_split(w)
+            || flags.is_empty()
+            || !flags.chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+        {
+            break;
+        }
+        if flags.contains('n') {
+            no_newline = true;
+        }
+        i += 1;
+    }
+    let words: Vec<String> = cx.args[i..]
         .iter()
-        .skip_while(|w| matches!(w.text.as_str(), "-n" | "-e" | "-E" | "-ne" | "-en"))
-        .map(|w| w.text.as_str())
+        .map(|w| {
+            if cx.holds_placeholder(w) {
+                cx.show(w)
+            } else {
+                w.text.clone()
+            }
+        })
         .collect();
     let text = words.join(" ");
     let phrase = if text.is_empty() && cx.io.args_from_stdin {
         "join the input into one line".to_string()
+    } else if text.is_empty() && no_newline {
+        "print nothing".to_string()
     } else if text.is_empty() {
         "print an empty line".to_string()
     } else {
@@ -970,9 +1014,17 @@ fn echo(cx: &Cx) -> Operation {
     op(Category::Print, &phrase, "print").outputs(vec![Target::Stdout])
 }
 
-/// A parsed `find` command line.
+/// One command run by `find -exec` / `-execdir` / `-ok` / `-okdir`.
+pub(crate) struct FindExec {
+    pub argv: Vec<Word>,
+    /// `-execdir` / `-okdir` run in each matched file's folder, not in `find`'s cwd.
+    pub in_match_dir: bool,
+}
+
+/// A parsed `find` command line (GNU findutils 4.10.0).
 struct FindExpr<'a> {
     paths: Vec<&'a Word>,
+    files0_from: Option<&'a Word>,
     names: Vec<String>,
     file_type: Option<String>,
     max_depth: Option<String>,
@@ -981,120 +1033,356 @@ struct FindExpr<'a> {
     /// Time, size, permission and emptiness conditions, as phrases.
     extra: Vec<String>,
     excluded: Vec<String>,
+    /// A filter shlens doesn't put in the phrase (so the command is still filtered).
+    other_filter: bool,
     delete: bool,
-    /// The output is the list of found paths (no `-exec`, `-printf`, `-ls`, …).
+    /// Files written by `-fprint`, `-fprint0`, `-fprintf`, `-fls`.
+    writes: Vec<&'a Word>,
+    /// Commands run by `-exec`, `-execdir`, `-ok`, `-okdir`.
+    execs: Vec<FindExec>,
+    /// Explicit stdout-printing action (`-print`, `-print0`, `-printf`, `-ls`).
+    explicit_stdout: bool,
+    /// The output is the list of found paths (no `-exec`, `-printf`, `-ls`, `-fprint*`, …).
     lists_paths: bool,
+    help: bool,
+    version: bool,
 }
 
 impl<'a> FindExpr<'a> {
-    fn parse(args: &'a [Word]) -> Self {
-        // Leading options (-L, -H, -P), then start paths, then the expression.
+    fn parse(args: &'a [Word]) -> Option<Self> {
+        Self::parse_inner(args).ok()
+    }
+
+    /// `Err(true)` when an `-exec`/`-execdir`/`-ok`/`-okdir` is missing its `;`/`+`
+    /// terminator; `Err(false)` for any other unknown or malformed predicate.
+    fn parse_inner(args: &'a [Word]) -> Result<Self, bool> {
+        use super::search::next_value;
+        let next = |args: &'a [Word], i: &mut usize| next_value(args, i).ok_or(false);
+        // Leading global options (`-H`, `-L`, `-P`, `-Olevel`, `-D debugopts`), up to `--`
+        // or the first non-global word.
         let mut i = 0;
-        while i < args.len()
-            && matches!(
-                args[i].text.as_str(),
-                "-L" | "-H" | "-P" | "-O0" | "-O1" | "-O2" | "-O3"
-            )
-        {
-            i += 1;
+        while let Some(w) = args.get(i) {
+            let t = w.text.as_str();
+            if t == "--" && !w.dynamic && !w.glob {
+                i += 1;
+                break;
+            }
+            if matches!(t, "-L" | "-H" | "-P")
+                || t.strip_prefix("-O")
+                    .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            {
+                if super::shell_changes(w, t) || super::may_split(w) {
+                    return Err(false);
+                }
+                i += 1;
+                continue;
+            }
+            if t == "-D" {
+                if super::shell_changes(w, t) || super::may_split(w) {
+                    return Err(false);
+                }
+                i += 1;
+                let _ = next(args, &mut i)?;
+                continue;
+            }
+            break;
         }
         let mut e = FindExpr {
             paths: Vec::new(),
+            files0_from: None,
             names: Vec::new(),
             file_type: None,
             max_depth: None,
             skips_start: false,
             extra: Vec::new(),
             excluded: Vec::new(),
+            other_filter: false,
             delete: false,
+            writes: Vec::new(),
+            execs: Vec::new(),
+            explicit_stdout: false,
             lists_paths: true,
+            help: false,
+            version: false,
         };
-        while i < args.len() && !is_find_expr(&args[i].text) {
-            e.paths.push(&args[i]);
+        while let Some(w) = args.get(i) {
+            if is_find_expr(&w.text) {
+                break;
+            }
+            // A dynamic or globbing start path could expand to `-delete` or `-exec`
+            // (e.g. `find . $EXPR`, `find *`, `find {.,-delete}`).
+            if find_path_could_start_expr(w) {
+                return Err(false);
+            }
+            e.paths.push(w);
             i += 1;
         }
+        let mut depth: usize = 0;
         let mut negate = false;
-        while i < args.len() {
-            let t = args[i].text.as_str();
-            let val = args.get(i + 1).map(|w| w.text.clone());
+        let mut negated_depths: Vec<usize> = Vec::new();
+        let mut branch_filtered = false;
+        let mut prev_was_prune = false;
+        let mut unfiltered_delete = false;
+        while let Some(w) = args.get(i) {
+            let t = w.text.as_str();
+            if super::shell_changes(w, t) || super::may_split(w) {
+                return Err(false);
+            }
+            i += 1;
+            let eff_neg = negate || !negated_depths.is_empty();
+            let was_prune = prev_was_prune;
+            prev_was_prune = false;
             match t {
-                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-regex" | "-iregex" => {
-                    if let Some(v) = val {
-                        if negate || t.ends_with("path") && is_prune_next(args, i + 2) {
-                            e.excluded.push(v);
-                        } else {
-                            e.names.push(v);
-                        }
+                "(" => {
+                    if negate {
+                        negated_depths.push(depth);
+                        negate = false;
                     }
-                    negate = false;
-                    i += 2;
+                    depth += 1;
                 }
-                "-type" => {
-                    e.file_type = val.map(|v| match v.as_str() {
-                        "f" => "file".to_string(),
-                        "d" => "dir".to_string(),
-                        "l" => "link".to_string(),
-                        o => o.to_string(),
-                    });
-                    i += 2;
+                ")" => {
+                    if depth == 0 || negate {
+                        return Err(false);
+                    }
+                    depth -= 1;
+                    if negated_depths.last() == Some(&depth) {
+                        negated_depths.pop();
+                    }
+                }
+                "!" | "-not" => {
+                    negate = !negate;
+                }
+                "-a" | "-and" => {
+                    if negate {
+                        return Err(false);
+                    }
+                }
+                "-o" | "-or" | "," => {
+                    if negate {
+                        return Err(false);
+                    }
+                    // After `-prune -o`, the rest is still filtered by the excluded
+                    // branch; after an ordinary `-o` at top level, a bare `-delete` on
+                    // the right runs on everything the left did not match.
+                    if depth == 0 && !was_prune {
+                        branch_filtered = false;
+                    }
+                }
+                "--help" | "-help" => {
+                    e.help = true;
+                    negate = false;
+                }
+                "--version" | "-version" => {
+                    e.version = true;
+                    negate = false;
+                }
+                "-daystart"
+                | "-follow"
+                | "-nowarn"
+                | "-warn"
+                | "-d"
+                | "-depth"
+                | "-mount"
+                | "-noleaf"
+                | "-xdev"
+                | "-ignore_readdir_race"
+                | "-noignore_readdir_race" => {
+                    negate = false;
+                }
+                "-regextype" => {
+                    let _ = next(args, &mut i)?;
+                    negate = false;
                 }
                 "-maxdepth" => {
-                    e.max_depth = val;
-                    i += 2;
+                    let v = next(args, &mut i)?;
+                    e.max_depth = Some(v.text.clone());
+                    negate = false;
                 }
                 "-mindepth" => {
-                    e.skips_start |= val.is_some_and(|v| v != "0");
-                    i += 2;
+                    let v = next(args, &mut i)?;
+                    e.skips_start |= !v.dynamic && v.text != "0";
+                    negate = false;
                 }
-                "-mtime" | "-mmin" | "-newer" | "-size" | "-user" | "-perm" | "-atime"
-                | "-ctime" | "-cmin" | "-amin" | "-links" | "-group" | "-printf" | "-fprint"
-                | "-newermt" => {
-                    if let Some(v) = &val {
+                "-files0-from" => {
+                    let f = next(args, &mut i)?;
+                    if !e.paths.is_empty() || e.files0_from.is_some() {
+                        return Err(false);
+                    }
+                    e.files0_from = Some(f);
+                    negate = false;
+                }
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                | "-regex" | "-iregex" => {
+                    let v = next(args, &mut i)?;
+                    if eff_neg
+                        || matches!(t, "-path" | "-ipath" | "-wholename" | "-iwholename")
+                            && is_prune_next(args, i)
+                    {
+                        e.excluded.push(v.text.clone());
+                    } else {
+                        e.names.push(v.text.clone());
+                    }
+                    branch_filtered = true;
+                    negate = false;
+                }
+                "-type" | "-xtype" => {
+                    let v = next(args, &mut i)?;
+                    if !eff_neg && e.file_type.is_none() && !v.dynamic && !v.text.contains(',') {
+                        e.file_type = Some(match v.text.as_str() {
+                            "f" => "file".to_string(),
+                            "d" => "dir".to_string(),
+                            "l" => "link".to_string(),
+                            o => o.to_string(),
+                        });
+                    } else {
+                        e.other_filter = true;
+                    }
+                    branch_filtered = true;
+                    negate = false;
+                }
+                "-mtime" | "-mmin" | "-newer" | "-newermt" | "-size" | "-perm" => {
+                    let v = next(args, &mut i)?;
+                    if !eff_neg {
                         let note = match t {
                             "-mtime" | "-mmin" | "-newer" | "-newermt" => {
-                                Some(format!("modified {}", find_time(t, v)))
+                                format!("modified {}", find_time(t, &v.text))
                             }
-                            "-size" => Some(format!("size {v}")),
-                            "-perm" => Some(format!("permissions {v}")),
-                            _ => None,
+                            "-size" => format!("size {}", v.text),
+                            "-perm" => format!("permissions {}", v.text),
+                            _ => unreachable!(),
                         };
-                        if let Some(n) = note {
-                            e.extra.push(n);
-                        }
+                        e.extra.push(note);
+                    } else {
+                        e.other_filter = true;
                     }
-                    if matches!(t, "-printf" | "-fprint") {
-                        e.lists_paths = false;
-                    }
-                    i += 2;
+                    branch_filtered = true;
+                    negate = false;
+                }
+                "-amin" | "-anewer" | "-atime" | "-cmin" | "-cnewer" | "-context" | "-ctime"
+                | "-fstype" | "-gid" | "-group" | "-ilname" | "-inum" | "-links" | "-lname"
+                | "-samefile" | "-uid" | "-used" | "-user" => {
+                    let _ = next(args, &mut i)?;
+                    e.other_filter = true;
+                    branch_filtered = true;
+                    negate = false;
+                }
+                t if is_newer_xy(t) => {
+                    let _ = next(args, &mut i)?;
+                    e.other_filter = true;
+                    branch_filtered = true;
+                    negate = false;
                 }
                 "-empty" => {
-                    e.extra.push("empty".into());
-                    i += 1;
+                    if !eff_neg {
+                        e.extra.push("empty".into());
+                    } else {
+                        e.other_filter = true;
+                    }
+                    branch_filtered = true;
+                    negate = false;
+                }
+                "-false" | "-true" | "-nogroup" | "-nouser" | "-readable" | "-writable"
+                | "-executable" => {
+                    e.other_filter = true;
+                    branch_filtered = true;
+                    negate = false;
+                }
+                "-print" | "-print0" => {
+                    e.explicit_stdout = true;
+                    negate = false;
+                }
+                "-ls" => {
+                    e.lists_paths = false;
+                    e.explicit_stdout = true;
+                    negate = false;
+                }
+                "-printf" => {
+                    let _ = next(args, &mut i)?;
+                    e.lists_paths = false;
+                    e.explicit_stdout = true;
+                    negate = false;
+                }
+                "-fprint" | "-fprint0" | "-fls" => {
+                    let f = next(args, &mut i)?;
+                    e.writes.push(f);
+                    e.lists_paths = false;
+                    negate = false;
+                }
+                "-fprintf" => {
+                    let f = next(args, &mut i)?;
+                    let _fmt = next(args, &mut i)?;
+                    e.writes.push(f);
+                    e.lists_paths = false;
+                    negate = false;
+                }
+                "-prune" => {
+                    prev_was_prune = true;
+                    negate = false;
+                }
+                "-quit" => {
+                    e.lists_paths = false;
+                    negate = false;
                 }
                 "-delete" => {
                     e.delete = true;
-                    i += 1;
+                    e.lists_paths = false;
+                    if !branch_filtered {
+                        unfiltered_delete = true;
+                    }
+                    negate = false;
                 }
                 "-exec" | "-execdir" | "-ok" | "-okdir" => {
                     e.lists_paths = false;
-                    i += 1;
-                    while i < args.len() && args[i].text != ";" && args[i].text != "+" {
+                    let allow_plus = matches!(t, "-exec" | "-execdir");
+                    let start = i;
+                    let mut term = None;
+                    while let Some(w) = args.get(i) {
+                        if !w.dynamic
+                            && !super::may_split(w)
+                            && (w.text == ";" || (allow_plus && w.text == "+"))
+                        {
+                            term = Some(w.text.as_str());
+                            i += 1;
+                            break;
+                        }
                         i += 1;
                     }
-                    i += 1;
+                    let Some(term) = term else {
+                        return Err(true);
+                    };
+                    let cmd_words = &args[start..i - 1];
+                    if cmd_words.is_empty() {
+                        return Err(false);
+                    }
+                    if term == "+"
+                        && cmd_words
+                            .last()
+                            .is_none_or(|w| w.text != "{}" || w.dynamic || w.glob)
+                    {
+                        return Err(false);
+                    }
+                    e.execs.push(FindExec {
+                        argv: cmd_words.to_vec(),
+                        in_match_dir: matches!(t, "-execdir" | "-okdir"),
+                    });
+                    negate = false;
                 }
-                "-ls" | "-fls" | "-quit" => {
-                    e.lists_paths = false;
-                    i += 1;
-                }
-                "!" | "-not" => {
-                    negate = true;
-                    i += 1;
-                }
-                _ => i += 1,
+                _ => return Err(false),
             }
         }
-        e
+        if depth != 0 || negate {
+            return Err(false);
+        }
+        // `find . -name '*.py' -o -delete` deletes everything that did NOT match the
+        // earlier branch: don't claim only the earlier branch is deleted.
+        if unfiltered_delete {
+            e.names.clear();
+            e.file_type = None;
+            e.extra.clear();
+            e.excluded.clear();
+            e.other_filter = false;
+        }
+        Ok(e)
     }
 
     /// Conditions besides names and type, as phrases. `one_level`: include "not in
@@ -1124,10 +1412,14 @@ impl<'a> FindExpr<'a> {
             || self.skips_start
             || !self.extra.is_empty()
             || !self.excluded.is_empty()
+            || self.other_filter
     }
 
     /// The start paths as words (`.` when none are given).
     fn start_paths(&self, cx: &Cx) -> Vec<Word> {
+        if self.files0_from.is_some() {
+            return Vec::new();
+        }
         if self.paths.is_empty() {
             return vec![Word {
                 text: ".".into(),
@@ -1165,20 +1457,85 @@ impl<'a> FindExpr<'a> {
     }
 }
 
+/// `-newerXY` where X is in `[aBcm]` and Y is in `[aBcmt]` (GNU findutils).
+fn is_newer_xy(t: &str) -> bool {
+    let Some(xy) = t.strip_prefix("-newer") else {
+        return false;
+    };
+    let mut chars = xy.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (
+            Some('a' | 'B' | 'c' | 'm'),
+            Some('a' | 'B' | 'c' | 'm' | 't'),
+            None
+        )
+    )
+}
+
+/// Whether a start path word of `find` could expand into a predicate or action (`-delete`,
+/// `-exec`, `(`, `!`).
+fn find_path_could_start_expr(w: &Word) -> bool {
+    if w.dynamic && w.text.starts_with(['$', '`']) {
+        return true;
+    }
+    if w.glob {
+        if w.text.starts_with(['*', '?', '[']) {
+            return true;
+        }
+        if w.text.starts_with('{') {
+            return w
+                .text
+                .split([',', '{'])
+                .any(|part| part.starts_with(['-', '!', '(', ')']));
+        }
+    }
+    false
+}
+
+/// The `-exec` / `-execdir` / `-ok` / `-okdir` actions of a `find` command line.
+pub(crate) enum FindExecs {
+    None,
+    Execs(Vec<FindExec>),
+    /// An `-exec` / `-execdir` / `-ok` / `-okdir` without its `;` or `+` terminator.
+    Unterminated,
+}
+
+/// The `-exec` / `-execdir` / `-ok` / `-okdir` commands of a `find` command line.
+pub(crate) fn find_execs(args: &[Word]) -> FindExecs {
+    match FindExpr::parse_inner(args) {
+        Ok(e) if !e.help && !e.version && !e.execs.is_empty() => FindExecs::Execs(e.execs),
+        Ok(_) => FindExecs::None,
+        Err(true) => FindExecs::Unterminated,
+        Err(false) => FindExecs::None,
+    }
+}
+
 /// What a `find` command lists on stdout, for the command that takes the list as
 /// arguments (`| xargs rm`); `None` when its output is not a list of paths.
 pub(super) fn find_listed(cx: &Cx) -> Option<Vec<Target>> {
-    let e = FindExpr::parse(cx.args);
-    (!e.delete && e.lists_paths).then(|| e.found(cx))
+    let e = FindExpr::parse(cx.args)?;
+    (!e.delete && e.lists_paths && !e.help && !e.version && e.writes.is_empty())
+        .then(|| e.found(cx))
 }
 
 /// What `{}` stands for in `find … -exec`.
-pub(super) fn find_each(cx: &Cx) -> Vec<Target> {
-    FindExpr::parse(cx.args).found(cx)
+pub(super) fn find_each(cx: &Cx) -> Option<Vec<Target>> {
+    let e = FindExpr::parse(cx.args)?;
+    Some(e.found(cx))
 }
 
-fn find(cx: &Cx) -> Operation {
-    let e = FindExpr::parse(cx.args);
+fn find(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
+    let e = FindExpr::parse(cx.args)?;
+    if e.help {
+        return Some(super::system::help_op("find"));
+    }
+    if e.version {
+        return Some(super::system::version_op("find"));
+    }
     let noun = match e.file_type.as_deref() {
         Some("dir") => "folders",
         Some("link") => "links",
@@ -1189,7 +1546,9 @@ fn find(cx: &Cx) -> Operation {
     } else {
         format!("{} {noun}", list(e.names.iter().map(|n| q(n)).collect()))
     };
-    let under = if e.paths.is_empty() {
+    let under = if let Some(f0) = e.files0_from {
+        listed_phrase(cx, f0)
+    } else if e.paths.is_empty() {
         cx.here()
     } else {
         list(e.paths.iter().map(|w| cx.show(w)).collect())
@@ -1204,14 +1563,26 @@ fn find(cx: &Cx) -> Operation {
         names: e.names.clone(),
         file_type: e.file_type.clone(),
     };
+    let inputs: Vec<Target> = match e.files0_from {
+        Some(f0) => vec![listed(cx, f0)],
+        None => e.start_paths(cx).iter().map(|w| cx.target(w)).collect(),
+    };
+    let write_targets: Vec<Target> = e.writes.iter().map(|w| cx.target(w)).collect();
+    let write_names = list(e.writes.iter().map(|w| cx.show(w)).collect());
     if e.delete {
+        // A single `Delete` step can't separate deleted targets from written files in
+        // `outputs`: leave `-delete` combined with `-fprint*` / `-fls` unknown.
+        if !write_targets.is_empty() {
+            return None;
+        }
         // Without a filter, `find DIR -delete` removes DIR with everything inside.
         let only_inside = e.skips_start
             && e.names.is_empty()
             && e.file_type.is_none()
             && e.max_depth.is_none()
             && e.extra.is_empty()
-            && e.excluded.is_empty();
+            && e.excluded.is_empty()
+            && !e.other_filter;
         let (phrase, short) = if only_inside {
             (
                 format!("delete everything inside {under}"),
@@ -1228,19 +1599,40 @@ fn find(cx: &Cx) -> Operation {
                 format!("delete {under}"),
             )
         };
-        return op(Category::Delete, &phrase, &short)
+        let mut o = op(Category::Delete, &phrase, &short)
             .details(details)
             .outputs(e.found(cx));
+        if e.files0_from.is_some() {
+            o = o.inputs(inputs);
+        }
+        return Some(o);
     }
-    let targets: Vec<Target> = e.start_paths(cx).iter().map(|w| cx.target(w)).collect();
-    op(
-        Category::Find,
-        &format!("find {named} under {under}{notes}"),
-        &format!("find {named}"),
+    if !write_targets.is_empty() {
+        let mut outputs = write_targets;
+        if e.explicit_stdout {
+            outputs.push(Target::Stdout);
+        }
+        return Some(
+            op(
+                Category::Write,
+                &format!("find {named} under {under}{notes} and write to {write_names}"),
+                &format!("find {named}"),
+            )
+            .details(details)
+            .inputs(inputs)
+            .outputs(outputs),
+        );
+    }
+    Some(
+        op(
+            Category::Find,
+            &format!("find {named} under {under}{notes}"),
+            &format!("find {named}"),
+        )
+        .details(details)
+        .inputs(inputs)
+        .outputs(vec![Target::Stdout]),
     )
-    .details(details)
-    .inputs(targets)
-    .outputs(vec![Target::Stdout])
 }
 
 fn is_find_expr(t: &str) -> bool {

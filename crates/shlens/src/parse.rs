@@ -4108,8 +4108,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     });
                 }
             }
-            "awk" | "gawk" | "mawk" => {
-                if let Some(script) = awk_script(&cmd.argv[1..]) {
+            "awk" | "gawk" | "mawk" | "nawk" => {
+                if let Some(script) = crate::ops::text::awk_script(&cmd.argv[1..]) {
                     cmd.embedded = Some(Embedded {
                         language: "awk".into(),
                         source: script.text.clone(),
@@ -4371,64 +4371,73 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.orig.get(start..end).unwrap_or("").to_string()
     }
 
-    /// `find … -exec cmd {} \;` → the exec'd command as a nested flow.
+    /// `find … -exec cmd {} \;` → the exec'd command(s) as a nested flow.
     fn find_exec(&mut self, cmd: &mut Command) {
-        let Some(pos) = cmd
-            .argv
-            .iter()
-            .position(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-        else {
+        if xargs_adds(cmd) {
             return;
+        }
+        let execs = match crate::ops::files::find_execs(&cmd.argv[1..]) {
+            crate::ops::files::FindExecs::Execs(execs) => execs,
+            crate::ops::files::FindExecs::Unterminated => {
+                self.counters.error = true;
+                return;
+            }
+            crate::ops::files::FindExecs::None => return,
         };
-        let rest: Vec<Word> = cmd.argv[pos + 1..]
-            .iter()
-            .take_while(|w| w.text != ";" && w.text != "+")
-            .cloned()
-            .collect();
-        if rest.is_empty() {
-            return;
+        let mut items = Vec::new();
+        for exec in execs {
+            // `find -exec find -exec …`: each a level deeper.
+            if self.depth + STATEMENT > MAX_DEPTH {
+                self.counters.error = true;
+                return;
+            }
+            // … and each copies the rest of the line: counted as `fd -x` and `ssh` count it.
+            let size: usize = exec.argv.iter().map(|w| w.text.len() + 1).sum();
+            if self.counters.remote + size > REMOTE_BUDGET {
+                self.counters.error = true;
+                return;
+            }
+            self.counters.remote += size;
+            let span = Span {
+                start: exec.argv[0].span.start,
+                end: exec
+                    .argv
+                    .last()
+                    .map_or(exec.argv[0].span.end, |w| w.span.end),
+            };
+            let id = self.next_id();
+            let group = self.next_group();
+            // `-execdir` / `-okdir` run in each matched file's directory, not `find`'s cwd.
+            let cwd = if exec.in_match_dir {
+                None
+            } else {
+                run_cwd(cmd)
+            };
+            let mut inner = Command {
+                id,
+                group,
+                argv: exec.argv,
+                wrappers: Vec::new(),
+                env: Vec::new(),
+                redirects: Vec::new(),
+                substitutions: Vec::new(),
+                embedded: None,
+                inner: None,
+                cwd,
+                op: None,
+                span,
+            };
+            unwrap_wrappers(&mut inner);
+            // `-exec ssh host cat {} \;`: the found names become part of the command text
+            // there, which is then not known.
+            let each_name_there = inner.name().map(base_name) == Some("ssh")
+                && inner.argv.iter().any(|w| w.text.contains("{}"));
+            if !each_name_there {
+                self.deeper(STATEMENT, |l| l.specials(&mut inner));
+            }
+            items.push(Node::Command(Box::new(inner)));
         }
-        // `find -exec find -exec …`: each a level deeper.
-        if self.depth + STATEMENT > MAX_DEPTH {
-            self.counters.error = true;
-            return;
-        }
-        // … and each copies the rest of the line: counted as `fd -x` and `ssh` count it.
-        let size: usize = rest.iter().map(|w| w.text.len() + 1).sum();
-        if self.counters.remote + size > REMOTE_BUDGET {
-            self.counters.error = true;
-            return;
-        }
-        self.counters.remote += size;
-        let span = Span {
-            start: rest[0].span.start,
-            end: rest.last().map_or(rest[0].span.end, |w| w.span.end),
-        };
-        let id = self.next_id();
-        let group = self.next_group();
-        let mut inner = Command {
-            id,
-            group,
-            argv: rest,
-            wrappers: Vec::new(),
-            env: Vec::new(),
-            redirects: Vec::new(),
-            substitutions: Vec::new(),
-            embedded: None,
-            inner: None,
-            cwd: run_cwd(cmd),
-            op: None,
-            span,
-        };
-        unwrap_wrappers(&mut inner);
-        // `-exec ssh host cat {} \;`: the found names become part of the command text
-        // there, which is then not known.
-        let each_name_there = inner.name().map(base_name) == Some("ssh")
-            && inner.argv.iter().any(|w| w.text.contains("{}"));
-        if !each_name_there {
-            self.deeper(STATEMENT, |l| l.specials(&mut inner));
-        }
-        cmd.inner = Some(Box::new(Node::Command(Box::new(inner))));
+        cmd.inner = seq(items).map(Box::new);
     }
 
     /// `fd … -x CMD… \;` / `-X`: each command runs directly (no shell) for each found
@@ -6530,34 +6539,6 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
             },
         }
     }
-}
-
-/// The awk program: the first operand that isn't an option or option value.
-pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "--" {
-            return args.get(i + 1);
-        }
-        if matches!(t, "-F" | "-v" | "-f") {
-            if t == "-f" {
-                return None;
-            }
-            i += 2;
-            continue;
-        }
-        if t.starts_with("-F") || t.starts_with("-v") {
-            i += 1;
-            continue;
-        }
-        if t.starts_with('-') && t.len() > 1 {
-            i += 1;
-            continue;
-        }
-        return Some(&args[i]);
-    }
-    None
 }
 
 /// Removes wrappers (`sudo`, `env`, `timeout`, `xargs`, … and the runners) from the front

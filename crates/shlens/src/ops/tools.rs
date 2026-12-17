@@ -6,8 +6,9 @@
 //! option not in the table, or a wrong number of operands, leaves the command unknown.
 
 use super::dev::{format, lint};
+use super::search::{attached_value, next_value};
 use super::system::{help_op, version_op};
-use super::{Cx, OpExt, list, op, q};
+use super::{Cx, OpExt, list, may_split, op, q, shell_changes};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -19,17 +20,19 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let first_is_help = cx
         .args
         .first()
-        .is_some_and(|w| help.contains(&w.text.as_str()));
+        .is_some_and(|w| !w.dynamic && !w.glob && help.contains(&w.text.as_str()));
     let esbuild_help = matches!(tool, Tool::Esbuild)
         && cx
             .args
             .iter()
-            .take_while(|w| w.text != "--")
-            .any(|w| help.contains(&w.text.as_str()));
+            .take_while(|w| w.text != "--" || w.dynamic || w.glob)
+            .any(|w| !w.dynamic && !w.glob && help.contains(&w.text.as_str()));
     if first_is_help || esbuild_help {
         return Some(help_op(cx.name));
     }
     if let [w] = cx.args
+        && !w.dynamic
+        && !w.glob
         && tool.version_flags().contains(&w.text.as_str())
     {
         return Some(version_op(cx.name));
@@ -169,7 +172,7 @@ impl<'a> Opts<'a> {
         while let Some(w) = words.get(i) {
             i += 1;
             let t = w.text.as_str();
-            if t == "--" {
+            if t == "--" && !w.dynamic && !w.glob {
                 o.operands.extend(&words[i..]);
                 break;
             }
@@ -177,7 +180,7 @@ impl<'a> Opts<'a> {
                 o.operands.push(w);
                 continue;
             }
-            if help.contains(&t) {
+            if !w.dynamic && !w.glob && help.contains(&t) {
                 o.help = true;
                 continue;
             }
@@ -186,13 +189,13 @@ impl<'a> Opts<'a> {
                     Some((n, v)) => (n, Some(v)),
                     None => (t, None),
                 };
+                if shell_changes(w, &name[2..]) || (inline.is_none() && may_split(w)) {
+                    return None;
+                }
                 if let Some(v) = find(name, values) {
                     let value = match inline {
-                        Some(text) => super::sub_word(w, text),
-                        None => {
-                            i += 1;
-                            words.get(i - 1)?.clone()
-                        }
+                        Some(text) => attached_value(w, text)?,
+                        None => next_value(words, &mut i)?.clone(),
                     };
                     o.flags.push((v, Some(value)));
                 } else {
@@ -205,10 +208,9 @@ impl<'a> Opts<'a> {
                 continue;
             }
             // A multi-letter short option as a whole (`-ddg`).
-            if t.len() > 2 {
+            if t.len() > 2 && !shell_changes(w, &t[1..]) && !may_split(w) {
                 if let Some(v) = find(t, values) {
-                    i += 1;
-                    o.flags.push((v, Some(words.get(i - 1)?.clone())));
+                    o.flags.push((v, Some(next_value(words, &mut i)?.clone())));
                     continue;
                 }
                 if let Some(s) = find(t, switches) {
@@ -218,6 +220,9 @@ impl<'a> Opts<'a> {
             }
             let chars: Vec<char> = t[1..].chars().collect();
             for (j, c) in chars.iter().enumerate() {
+                if shell_changes(w, &c.to_string()) {
+                    return None;
+                }
                 let flag = format!("-{c}");
                 if let Some(v) = find(&flag, values) {
                     let rest: String = chars[j + 1..].iter().collect();
@@ -227,13 +232,15 @@ impl<'a> Opts<'a> {
                         return None;
                     }
                     let value = if rest.is_empty() {
-                        i += 1;
-                        words.get(i - 1)?.clone()
+                        next_value(words, &mut i)?.clone()
                     } else {
-                        super::sub_word(w, &rest)
+                        attached_value(w, &rest)?
                     };
                     o.flags.push((v, Some(value)));
                     break;
+                }
+                if may_split(w) {
+                    return None;
                 }
                 o.flags.push((find(&flag, switches)?, None));
             }
@@ -312,6 +319,9 @@ fn is_remote(t: &str) -> bool {
 /// template into DEST. A trusted template (`--trust`) runs its own code (tasks,
 /// migrations, Jinja extensions); `--pretend` changes nothing.
 fn copier(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let sub = cx.args.first()?.text.as_str();
     let (values, switches): (Vec<&'static str>, Vec<&'static str>) = match sub {
         "copy" => (
@@ -360,6 +370,9 @@ fn copier(cx: &Cx, h: Help) -> Option<Operation> {
         .iter()
         .map(|w| cx.target(w))
         .collect();
+    if o.operands.iter().any(|w| may_split(w)) {
+        return None;
+    }
     let (phrase, dest) = match (sub, o.operands.as_slice()) {
         ("copy", [src, dest]) => {
             inputs.insert(
@@ -446,6 +459,9 @@ const MKDOCS_COMMON_SWITCHES: &[&str] = &[
 /// `mkdocs build|serve|gh-deploy|new` (`mkdocs SUB --help`). The site folder of `-d` is
 /// resolved against the folder of the config, so it is a target only without `-f`.
 fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let sub = cx.args.first()?.text.as_str();
     let rest = &cx.args[1..];
     let short = format!("mkdocs {sub}");
@@ -577,6 +593,9 @@ fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
                 return Some(help_of(cx));
             }
             let [dir] = o.operands[..] else { return None };
+            if may_split(dir) {
+                return None;
+            }
             op(
                 Category::Write,
                 &format!("create a MkDocs project in {}", cx.show(dir)),
@@ -591,6 +610,9 @@ fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
 /// `mknodes build|generate|serve` (also the former `mkdocs-mknodes`), from `mknodes SUB
 /// --help` (mknodes 4).
 fn mknodes(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let sub = cx.args.first()?.text.as_str();
     let short = format!("{} {sub}", cx.name);
     const VALUE: &[&str] = &[
@@ -696,6 +718,9 @@ fn mknodes(cx: &Cx, h: Help) -> Option<Operation> {
 
 /// `zensical build|serve|new` (`zensical SUB --help`).
 fn zensical(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let sub = cx.args.first()?.text.as_str();
     let short = format!("zensical {sub}");
     let rest = &cx.args[1..];
@@ -766,12 +791,17 @@ fn zensical(cx: &Cx, h: Help) -> Option<Operation> {
                 return Some(help_of(cx));
             }
             match o.operands[..] {
-                [dir] => op(
-                    Category::Write,
-                    &format!("create a Zensical project in {}", cx.show(dir)),
-                    &short,
-                )
-                .outputs(vec![cx.target(dir)]),
+                [dir] => {
+                    if may_split(dir) {
+                        return None;
+                    }
+                    op(
+                        Category::Write,
+                        &format!("create a Zensical project in {}", cx.show(dir)),
+                        &short,
+                    )
+                    .outputs(vec![cx.target(dir)])
+                }
                 [] => op(
                     Category::Write,
                     &format!("create a Zensical project in {}", cx.here()),
@@ -833,6 +863,9 @@ fn tombi(cx: &Cx, h: Help) -> Option<Operation> {
         );
     }
     let files: Vec<&Word> = o.operands.clone();
+    if files.iter().any(|w| w.text == "-" && !w.dynamic) {
+        return None;
+    }
     let mut result = if sub == "format" {
         let check = o.has(&["--check"]);
         if o.has(&["--diff"]) && !check {
@@ -922,6 +955,9 @@ fn deptry(cx: &Cx, h: Help) -> Option<Operation> {
 /// `knip`: unused files, dependencies and exports of a JavaScript project; `--fix`
 /// changes the code, `--allow-remove-files` also deletes files.
 fn knip(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let o = Opts::parse(
         h,
         cx.args,
@@ -1132,6 +1168,9 @@ const ESBUILD_VALUE: &[&str] = &[
 
 /// `esbuild ENTRY… [--bundle] [--outfile=F | --outdir=D]` (`esbuild --help`).
 fn esbuild(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let mut entries: Vec<&Word> = Vec::new();
     let mut opts: Vec<(&str, Option<Word>)> = Vec::new();
     for w in cx.args {
@@ -1146,8 +1185,11 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
         }
         let end = t.find(['=', ':']).unwrap_or(t.len());
         let name = &t[..end];
+        if shell_changes(w, &name[2..]) {
+            return None;
+        }
         if end == t.len() {
-            if !ESBUILD_SWITCHES.contains(&name) {
+            if may_split(w) || !ESBUILD_SWITCHES.contains(&name) {
                 return None;
             }
             opts.push((name, None));
@@ -1155,7 +1197,7 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
             if !ESBUILD_VALUE.contains(&name) {
                 return None;
             }
-            opts.push((name, Some(super::sub_word(w, &t[end + 1..]))));
+            opts.push((name, Some(attached_value(w, &t[end + 1..])?)));
         }
     }
     let value = |n: &str| {
@@ -1163,6 +1205,12 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
             .rev()
             .find(|(k, v)| *k == n && v.is_some())
             .and_then(|(_, v)| v.as_ref())
+    };
+    let values = |n: &str| -> Vec<&Word> {
+        opts.iter()
+            .filter(|(k, _)| *k == n)
+            .filter_map(|(_, v)| v.as_ref())
+            .collect()
     };
     let has = |n: &str| opts.iter().any(|(k, _)| *k == n);
     let bundle = has("--bundle");
@@ -1178,6 +1226,12 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
         cx.targets(&entries)
     };
     inputs.extend(value("--tsconfig").map(|w| cx.target(w)));
+    for f in values("--inject") {
+        inputs.push(cx.target(f));
+    }
+    for flag in ["--certfile", "--keyfile", "--serve-fallback"] {
+        inputs.extend(value(flag).map(|w| cx.target(w)));
+    }
     // The mangle cache is read and written again.
     let mangle_cache = value("--mangle-cache");
     inputs.extend(mangle_cache.map(|w| cx.target(w)));
@@ -1239,6 +1293,9 @@ fn esbuild(cx: &Cx) -> Option<Operation> {
 
 /// `dpkg-deb -b|-c|-I|-f|-W|-e|-x|-X|-R …` (`dpkg-deb --help`).
 fn dpkg_deb(cx: &Cx, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     const COMMANDS: &[&str] = &[
         "-b",
         "--build",
@@ -1305,6 +1362,9 @@ fn dpkg_deb(cx: &Cx, h: Help) -> Option<Operation> {
         return None;
     };
     let ops = &o.operands;
+    if ops.iter().any(|w| may_split(w)) {
+        return None;
+    }
     let deb = ops.first()?;
     let name = cx.show(deb);
     let short = format!("dpkg-deb {command}");
@@ -1381,14 +1441,19 @@ fn dpkg_deb(cx: &Cx, h: Help) -> Option<Operation> {
 /// `tsx [--tsconfig F] [--no-cache] SCRIPT ARGS…`, `tsx watch SCRIPT`, `tsx -e CODE`.
 /// Node's own options are left unknown.
 fn tsx(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     let mut words = cx.args;
     if words
         .first()
-        .is_some_and(|w| matches!(w.text.as_str(), "--help" | "-h"))
+        .is_some_and(|w| !w.dynamic && !w.glob && matches!(w.text.as_str(), "--help" | "-h"))
     {
         return Some(help_op("tsx"));
     }
-    let watch = words.first().is_some_and(|w| w.text == "watch");
+    let watch = words
+        .first()
+        .is_some_and(|w| !w.dynamic && !w.glob && w.text == "watch");
     if watch {
         words = &words[1..];
     }
@@ -1396,27 +1461,47 @@ fn tsx(cx: &Cx) -> Option<Operation> {
     // `tsx --test`: node's test runner (tsx passes node's options on).
     let mut test = false;
     let mut code: Option<&Word> = None;
+    let mut tsconfig: Option<Word> = None;
     while let Some(w) = words.get(i) {
-        match w.text.as_str() {
+        let t = w.text.as_str();
+        if t.starts_with('-') && (shell_changes(w, t) || (!t.contains('=') && may_split(w))) {
+            return None;
+        }
+        match t {
             "--no-cache" => i += 1,
             // `tsx -e CODE ARGS…`: the code, then its arguments.
             "-e" | "--eval" | "-p" | "--print" if code.is_none() && !watch => {
-                code = Some(words.get(i + 1)?);
-                i += 2;
+                i += 1;
+                code = Some(next_value(words, &mut i)?);
                 break;
             }
             "--test" => {
                 test = true;
                 i += 1;
             }
-            "--tsconfig" => i += 2,
-            t if t.starts_with("--tsconfig=") => i += 1,
+            "--tsconfig" => {
+                i += 1;
+                tsconfig = Some(next_value(words, &mut i)?.clone());
+            }
+            t if let Some(val) = t.strip_prefix("--tsconfig=") => {
+                tsconfig = Some(attached_value(w, val)?);
+                i += 1;
+            }
             t if t.starts_with('-') => return None,
             _ => break,
         }
     }
     if let Some(c) = code {
-        if test || c.dynamic {
+        if test || c.dynamic || may_split(c) {
+            return None;
+        }
+        // Node / tsx still parses flags after `-e CODE` (up to `--`), such as `-r` or
+        // another `-e`: leave those unknown.
+        if words[i..]
+            .iter()
+            .take_while(|w| w.text != "--" || w.dynamic || w.glob)
+            .any(|w| w.text.starts_with('-'))
+        {
             return None;
         }
         let lines = c.text.lines().count().max(1);
@@ -1430,12 +1515,15 @@ fn tsx(cx: &Cx) -> Option<Operation> {
             };
             format!("run TypeScript code ({n})")
         };
-        return Some(op(Category::RunCode, &phrase, "run TypeScript").details(
-            crate::ir::Details::Code {
+        let mut o =
+            op(Category::RunCode, &phrase, "run TypeScript").details(crate::ir::Details::Code {
                 language: "typescript".into(),
                 source: Some(c.text.clone()),
-            },
-        ));
+            });
+        if let Some(cfg) = tsconfig.as_ref() {
+            o = o.inputs(vec![cx.target(cfg)]);
+        }
+        return Some(o);
     }
     if test {
         let files = words.get(i..).unwrap_or_default();
@@ -1462,8 +1550,8 @@ fn tsx(cx: &Cx) -> Option<Operation> {
     };
     let mode = if watch { " in watch mode" } else { "" };
     let mut inputs = vec![cx.target(script)];
-    if let Some(pos) = words[..i].iter().position(|w| w.text == "--tsconfig") {
-        inputs.extend(words.get(pos + 1).map(|w| cx.target(w)));
+    if let Some(cfg) = tsconfig.as_ref() {
+        inputs.push(cx.target(cfg));
     }
     Some(
         op(
@@ -1482,7 +1570,8 @@ fn tsx(cx: &Cx) -> Option<Operation> {
 // ------------------------------------------------------------------ PDF (poppler)
 
 /// Poppler's options are whole words with one dash; a value option takes the next word
-/// (`-f 2`, not `-f2`). `None` for any other option.
+/// (`-f 2`, not `-f2`). `None` for any other option, dynamic/splittable option words, or
+/// missing/splittable option values.
 fn whole_words<'a>(
     help: Help,
     words: &'a [Word],
@@ -1500,11 +1589,12 @@ fn whole_words<'a>(
         let t = w.text.as_str();
         if t == "-" || !t.starts_with('-') {
             o.operands.push(w);
-        } else if help.contains(&t) {
+        } else if shell_changes(w, t) || may_split(w) {
+            return None;
+        } else if !w.dynamic && !w.glob && help.contains(&t) {
             o.help = true;
         } else if let Some(v) = values.iter().copied().find(|v| *v == t) {
-            i += 1;
-            o.flags.push((v, Some(words.get(i - 1)?.clone())));
+            o.flags.push((v, Some(next_value(words, &mut i)?.clone())));
         } else {
             o.flags
                 .push((switches.iter().copied().find(|s| *s == t)?, None));
@@ -1535,6 +1625,9 @@ fn sibling(input: &Word, ext: &str) -> Option<Word> {
 }
 
 fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
     const COMMON_VALUE: &[&str] = &["-f", "-l", "-opw", "-upw"];
     let short = cx.name.to_string();
     match tool {
@@ -1561,7 +1654,7 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                 return Some(help_of(cx));
             }
             let [pdf] = o.operands[..] else { return None };
-            if pdf.text == "-" {
+            if pdf.text == "-" || may_split(pdf) {
                 return None;
             }
             let what = if o.has(&["-meta"]) {
@@ -1633,7 +1726,7 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                 [pdf, out] => (pdf, Some(out)),
                 _ => return None,
             };
-            if pdf.text == "-" {
+            if pdf.text == "-" || may_split(pdf) || out.is_some_and(may_split) {
                 return None;
             }
             let mut n = Vec::new();
@@ -1753,7 +1846,7 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
             let [pdf, prefix] = o.operands[..] else {
                 return None;
             };
-            if pdf.text == "-" || prefix.text == "-" {
+            if pdf.text == "-" || prefix.text == "-" || may_split(pdf) || may_split(prefix) {
                 return None;
             }
             let (ext, kind) = if o.has(&["-png"]) {
@@ -1770,7 +1863,15 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                 ("ppm", "PPM")
             };
             let name = cx.show(pdf);
-            let input = vec![cx.target(pdf)];
+            let mut input = vec![cx.target(pdf)];
+            for flag in [
+                "-displayprofile",
+                "-defaultgrayprofile",
+                "-defaultrgbprofile",
+                "-defaultcmykprofile",
+            ] {
+                input.extend(o.value(&[flag]).map(|p| cx.target(p)));
+            }
             if o.has(&["-singlefile"]) {
                 let first = pages(&o).0.unwrap_or_else(|| "1".to_string());
                 let file = super::sub_word(prefix, &format!("{}.{ext}", prefix.text));
@@ -1842,7 +1943,11 @@ fn rustfmt(cx: &Cx, h: Help) -> Option<Operation> {
     let mut inputs = cx.targets(files);
     inputs.extend(o.value(&["--config-path"]).map(|c| cx.target(c)));
     let check = o.has(&["--check"]);
-    let emit = o.value(&["--emit"]).map(|e| e.text.as_str());
+    let emit_word = o.value(&["--emit"]);
+    if emit_word.is_some_and(|w| w.dynamic) {
+        return None;
+    }
+    let emit = emit_word.map(|e| e.text.as_str());
     if files.is_empty() {
         inputs.insert(0, cx.stdin_target());
     }
@@ -1865,7 +1970,17 @@ fn rustfmt(cx: &Cx, h: Help) -> Option<Operation> {
     } else if emit.is_some_and(|e| e != "files") {
         return None;
     } else {
-        format(cx, "rustfmt", files, false)
+        let mut r = format(cx, "rustfmt", files, false);
+        if o.has(&["--backup"]) {
+            r.phrase.push_str(", keeping backups");
+            for f in files {
+                if !f.dynamic && !f.glob {
+                    r.outputs
+                        .push(cx.target(&super::sub_word(f, &format!("{}.bk", f.text))));
+                }
+            }
+        }
+        r
     };
     result.inputs = inputs;
     Some(result)

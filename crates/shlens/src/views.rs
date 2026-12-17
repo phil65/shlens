@@ -566,10 +566,11 @@ fn command(
 pub(crate) fn runs_each(cmd: &Command) -> bool {
     let name = cmd.name().map(crate::parse::base_name);
     name == Some("find")
-        && cmd
-            .argv
-            .iter()
-            .any(|w| matches!(w.text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+        && cmd.inner.is_some()
+        && matches!(
+            crate::ops::files::find_execs(&cmd.argv[1..]),
+            crate::ops::files::FindExecs::Execs(_)
+        )
         // `fd -x` / `-X`, when its commands are its inner flow.
         || matches!(name, Some("fd" | "fdfind"))
             && cmd.inner.is_some()

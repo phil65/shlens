@@ -305,15 +305,16 @@ Each entry of `inputs` and `outputs` has a `kind`:
 
 ## Files and text
 
-The file and text tools (`ls`, `cp`, `mv`, `ln`, `rm`, `install`, `dd`, `truncate`,
-`shred`, `chmod`, `tar`, the compressors,
-`zip` / `unzip`, `cat`, `head`, `tail`, `sed`, `sort`, `uniq`, `cut`, `wc`, `diff`, `jq`,
+The file and text tools (`find`, `echo`, `ls`, `cp`, `mv`, `ln`, `rm`, `install`, `dd`,
+`truncate`, `shred`, `chmod`, `tar`, the compressors,
+`zip` / `unzip`, `cat`, `head`, `tail`, `sed`, `awk` / `gawk` / `mawk` / `nawk`, `sort`,
+`uniq`, `cut`, `wc`, `diff`, `jq`,
 `yq`, `sqlite3`, …) and `curl` / `wget` read their options from tables of the real
 tools: GNU coreutils 9.7 and uutils 0.10.0 (an option only one of them has counts where
 the other gives it no other meaning; one they read differently counts only with its value
-attached: `mkdir --context=X`), GNU tar 1.35 without what bsdtar reads otherwise
+attached: `mkdir --context=X`), GNU findutils 4.10.0 (`find`), GNU tar 1.35 without what bsdtar reads otherwise
 (`-s`, `-H`, `-L`, `-n`, `-W`), gzip 1.14, bzip2 1.0.8, xz 5.8, zstd 1.6, Info-ZIP zip 3.0
-and UnZip 6.0, GNU sed 4.9 (and BSD's `-i ''`), diffutils 3.12, util-linux 2.42, binutils
+and UnZip 6.0, GNU sed 4.9 (and BSD's `-i ''`), GNU awk 5.3.2 / mawk 1.3.4 / nawk, diffutils 3.12, util-linux 2.42, binutils
 2.46 (`strings`), less 668, xxd, jq 1.8.1, sqlite3 3.54, curl 8.23 and GNU Wget 1.25 (yq from
 the documentation of its Go and Python versions, where both mean the same). Long options
 are abbreviated where the tool allows it (`--recurs`), options may follow operands
@@ -326,7 +327,12 @@ switch of the table. An option not in a table, a missing value, an option word o
 at runtime (`-$FLAGS`) or one the shell may glob (an unquoted `-?`), or a value the shell
 may split leaves the command unknown.
 
-What options change is followed: `cp` / `mv` / `ln` with `-t DIR`, backups (`-b`, `-S`,
+What options change is followed: `find`'s `-fprint` / `-fprint0` / `-fprintf` / `-fls`
+(category `write`, targets listed), `-files0-from` (read), `-delete`, and all `-exec` /
+`-execdir` / `-ok` / `-okdir` actions (with `-execdir` / `-okdir` leaving the inner
+command's working directory unknown rather than `find`'s), `awk -f` (`run_code`, reading
+script and data files), `echo -n` alone ("print nothing"; bash builtin `echo --help` prints
+`--help`, external `/bin/echo --help` shows help), `cp` / `mv` / `ln` with `-t DIR`, backups (`-b`, `-S`,
 `--backup`: "…, keeping backups of replaced files"), `cp -l` / `-s` (links), `mv
 --exchange` ("swap a and b"), a symlink's text (read from the link's folder: not a file
 read here unless absolute or `-r`), `chmod --reference` and modes with a dash (`chmod
@@ -352,7 +358,13 @@ Left unknown on purpose: options that run programs (`tar --to-command`, `-I`,
 sed scripts with `r`, `R`, `w`, `W`, `e` or `s///w` / `s///e` and those sed's rules
 don't read to the end (the reader fails closed; an expansion may stand for an address or
 a number or be part of a pattern, replacement or text, not a command or flags: `sed
-"$CMD"` is unknown, `sed -n "${A},${B}p"` is not), sqlite3 dot-commands beyond those that
+"$CMD"` is unknown, `sed -n "${A},${B}p"` is not), awk options that load code, edit in
+place or write files (`-i` / `--include` incl. `-i inplace`, `-l` / `--load`, `-E` /
+`--exec`, `-o`, `-p`, `-d`, `-D`, `-W`) and inline awk programs that call `system()`, use
+`@` directives/indirect calls, pipe (`|`, `|&`), redirect output (`>` / `>>` in `print` /
+`printf`), read files (`getline <`), or expand at runtime, `find` predicates or actions not
+in GNU findutils 4.10.0, unterminated `-exec`, and dynamic or splittable start paths or
+predicate arguments that could inject `-delete` or `-exec`, sqlite3 dot-commands beyond those that
 show things (`.output`, `.import`, `.shell`, …), SQL that starts with an expansion (it may
 be a dot-command), `-init`, `tar --recursive-unlink`, options
 from the environment (`TAR_OPTIONS`, `GZIP`, `XZ_OPT`, `UNZIP`, `ZIPOPT`, `LESS`,
@@ -467,9 +479,11 @@ the condition `untracked`), and the URL of a remote given as one.
 
 ## gh
 
-`gh` (the GitHub CLI) is described per subcommand, with the options of each from
-`gh <command> <subcommand> --help`; an unknown command or subcommand (`gh codespace`,
-`gh project`, an extension) stays unknown. Options are read the way gh (pflag) reads
+`gh` (the GitHub CLI) is described per subcommand, with the complete option table (both
+value options and switches) of each from
+`gh <command> <subcommand> --help` (gh 2.97.0); an unknown command, subcommand (`gh
+codespace`, `gh project`, an extension), unknown option, missing value, invalid boolean, or
+dynamic/splittable option word stays unknown. Options are read the way gh (pflag) reads
 them: a value option takes the next word whatever it is (`--body --help` is a body),
 `-L5`, `-L=5`, `--limit=5` and clusters (`-sd`) work, and switches take pflag's booleans
 (`--draft=false`, `=0`, `=F` turn them off). `--help`, or `-h` where the subcommand has
@@ -685,7 +699,7 @@ absolute `--compare-dest`, `--copy-dest` and `--link-dest` read.
 | Tools | Category | Example |
 |---|---|---|
 | `ffmpeg` | `write`; `send` with a URL output; `other` for `-f null`; `read` without an output | `ffmpeg -i in.mp4 out.webm`: "convert in.mp4 to out.webm", `ffmpeg -ss 5 -i in.mp4 -frames:v 1 f.png`: "extract a frame of in.mp4 at `5` to f.png" |
-| `ffprobe`, `identify` / `magick identify`, `magick … info:` | `read` | `ffprobe -show_streams in.mp4`: "show the media information of in.mp4" |
+| `ffprobe`, `identify` / `magick identify`, `magick … info:` | `read`; `write` for `ffprobe -o` | `ffprobe -show_streams in.mp4`: "show the media information of in.mp4" |
 | `magick` / `convert`, `montage` | `write` | `magick in.png -resize 50% out.png`: "convert in.png to out.png (resize `50%`)" |
 | `mogrify` | `edit` (in place); `write` with `-path` / `-format` | `mogrify -resize 50% a.png`: "change a.png in place (resize `50%`)" |
 | `pdfinfo` | `read` | `pdfinfo a.pdf`: "show the information of a.pdf" |
@@ -695,9 +709,12 @@ absolute `--compare-dest`, `--copy-dest` and `--link-dest` read.
 ffmpeg's inputs are the values of `-i` (a device or generated source after `-f lavfi`,
 `-f x11grab`, … is no file; `-` is stdin) and its outputs the words that are no option or
 value; every option takes a value except ffmpeg's switches (`-y`, `-an`, `-shortest`,
-`-hide_banner`, `-noX`, …). ImageMagick options take as many values as `magick -help`
+`-hide_banner`, `-noX`, …). Side outputs (`-vstats_file`, `-print_graphs_file`, `-sdp_file`,
+`-dump_attachment`, `-progress` to a file, `ffprobe -o`) are tracked as written, while
+unpredictable file writers (`-report`, `-vstats`, `-pass`, `-passlogfile`, `-f tee`),
+missing or splittable option values, and dynamic option words stay unknown. ImageMagick options take as many values as `magick -help`
 lists (per tool: `montage` and `identify` have tables of their own); an option not in the
-table leaves the command unknown. The last image is the output, the others are inputs;
+table, a missing value, `@file` arg lists, or a splittable output image leaves the command unknown. The last image is the output, the others are inputs;
 `-write FILE` writes another one. Pseudo-images (`xc:white`, `label:Hi`, `info:`) are no
 files, `png:out.png` names out.png and `in.gif[0]` names in.gif.
 

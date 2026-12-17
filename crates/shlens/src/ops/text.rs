@@ -8,11 +8,10 @@
 //! commands).
 
 use super::{
-    Cx, EXACT, GNU, OpExt, Stdin, Syntax, dash_files, line_count, list, op, plural, q, sub_word,
-    suffix,
+    Cx, EXACT, GNU, OpExt, Stdin, Syntax, dash_files, line_count, list, op, plural, q, strict,
+    sub_word, suffix,
 };
 use crate::ir::{Category, Details, Operation, Target, Word};
-use crate::parse::awk_script;
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     match cx.name {
@@ -39,7 +38,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "zcat" => zcat(cx),
         "less" | "more" => pager(cx),
         "sed" => sed(cx),
-        "awk" | "gawk" | "mawk" => Some(awk(cx)),
+        "awk" | "gawk" | "mawk" | "nawk" => awk(cx),
         "sort" => sort(cx),
         "uniq" => uniq(cx),
         "cut" => cut(cx),
@@ -1478,32 +1477,143 @@ fn split_unescaped(s: &str, delim: char) -> Vec<String> {
     out
 }
 
-fn awk(cx: &Cx) -> Operation {
-    let script = awk_script(cx.args).map(|w| w.text.clone());
-    let script_pos =
-        awk_script(cx.args).and_then(|s| cx.args.iter().position(|w| std::ptr::eq(w, s)));
-    let mut operands: Vec<&Word> = match script_pos {
-        Some(p) => cx.args[p + 1..]
-            .iter()
-            .filter(|w| !w.text.contains('=') || w.text.starts_with('/'))
-            .collect(),
-        None => Vec::new(),
+/// POSIX awk, GNU awk 5.3.2, mawk 1.3.4 and nawk. Left out: `-i` / `--include` (loads
+/// library code, including `-i inplace` which edits files in place), `-l` / `--load`
+/// (loads dynamic extensions), `-E` / `--exec`, `-d` / `--dump-variables`,
+/// `-o` / `--pretty-print`, `-p` / `--profile` (write files), `-D` / `--debug`, and `-W`
+/// (mawk/gawk extension options such as `-W exec`).
+const AWK: &str = "-F|--field-separator= -v|--assign= -f|--file= -e|--source= \
+    -b|--characters-as-bytes -c|--traditional -C|--copyright -h|--help -I|--trace \
+    -k|--csv -L|--lint=? -M|--bignum -N|--use-lc-numeric -n|--non-decimal-data \
+    -O|--optimise|--optimize -P|--posix -r|--re-interval -s|--no-optimize -S|--sandbox \
+    -t|--lint-old -V|--version";
+
+/// Options stop at the first operand (the program, or the first file with `-f`/`-e`).
+const AWK_SYNTAX: Syntax = Syntax {
+    abbreviate: true,
+    permute: false,
+    negate: false,
+};
+
+/// The inline awk program (the first operand when neither `-f` nor `-e` is given), for
+/// `parse.rs` embedded code highlighting. `None` when options are unknown or the script
+/// comes from `-f` / `-e`.
+pub(crate) fn awk_script(args: &[Word]) -> Option<&Word> {
+    let a = strict(args, AWK, AWK_SYNTAX)?;
+    if a.has(&["--help", "--version", "--copyright", "--file", "--source"]) {
+        return None;
+    }
+    a.operands.first().copied()
+}
+
+/// Whether an awk operand is a variable assignment (`NAME=VALUE`), not a file name.
+fn is_awk_assign(w: &Word) -> bool {
+    let Some((name, _)) = w.text.split_once('=') else {
+        return false;
     };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn awk(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, AWK, AWK_SYNTAX);
+    if a.has(&["--copyright"]) {
+        return Some(
+            op(
+                Category::Print,
+                &format!("print the {} copyright", cx.name),
+                &format!("{} copyright", cx.name),
+            )
+            .outputs(vec![Target::Stdout]),
+        );
+    }
+    let script_files = a.values(&["--file"]);
+    let sources = a.values(&["--source"]);
+    let mut operands = a.operands.clone();
+    let mut positional_script: Option<&Word> = None;
+    if script_files.is_empty() && sources.is_empty() {
+        if operands.is_empty() {
+            return None;
+        }
+        positional_script = Some(operands.remove(0));
+    }
+    operands.retain(|w| !is_awk_assign(w));
     // `-` among the files is the standard input.
     dash_files(&mut operands, 0);
-    let sep = cx.args.iter().enumerate().find_map(|(i, w)| {
-        if w.text == "-F" {
-            cx.args.get(i + 1).map(|v| v.text.clone())
-        } else {
-            w.text.strip_prefix("-F").map(str::to_string)
-        }
-    });
+    let sep = a.value(&["--field-separator"]).map(|w| w.text.clone());
     let files = cx.files_phrase(&operands);
     let sep_note = sep
         .map(|s| format!(" (split on {})", q(&s)))
         .unwrap_or_default();
-    let (phrase, short) = match script.as_deref().map(str::trim) {
-        Some(s) if is_print_columns(s).is_some() => {
+
+    // `-f FILE`: script lives on disk and is not inspected, so it may run `system()` or
+    // write files — describe as running code.
+    if !script_files.is_empty() {
+        let mut inputs: Vec<Target> = script_files
+            .iter()
+            .map(|f| {
+                if f.text == "-" && !f.dynamic {
+                    cx.stdin_target()
+                } else {
+                    cx.target(f)
+                }
+            })
+            .collect();
+        inputs.extend(cx.inputs(&operands));
+        let f_names = list(
+            script_files
+                .iter()
+                .map(|w| {
+                    if w.text == "-" && !w.dynamic {
+                        "stdin".to_string()
+                    } else {
+                        cx.show(w)
+                    }
+                })
+                .collect(),
+        );
+        let on = files.map(|f| format!(" on {f}")).unwrap_or_default();
+        return Some(
+            op(
+                Category::RunCode,
+                &format!("run the awk script {f_names}{on}{sep_note}"),
+                "awk script",
+            )
+            .inputs(inputs)
+            .outputs(vec![Target::Stdout])
+            .details(Details::Code {
+                language: "awk".into(),
+                source: None,
+            }),
+        );
+    }
+
+    let script_words: Vec<&Word> = sources.iter().copied().chain(positional_script).collect();
+    if script_words.is_empty() {
+        return None;
+    }
+    // Dynamic or splittable script words could hide `system(...)` or file redirections.
+    if script_words
+        .iter()
+        .any(|w| w.dynamic || super::may_split(w) || cx.holds_placeholder(w))
+    {
+        return None;
+    }
+    let script = script_words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !awk_script_is_plain(&script) {
+        return None;
+    }
+
+    let (phrase, short) = match script.trim() {
+        s if is_print_columns(s).is_some() => {
             let cols = is_print_columns(s).unwrap();
             let what = if cols.len() == 1 {
                 format!("column {}", cols[0])
@@ -1515,9 +1625,8 @@ fn awk(cx: &Cx) -> Operation {
                 format!("extract {what}"),
             )
         }
-        Some(s)
-            if s.starts_with('/')
-                && (s.ends_with('/') || s.ends_with("/{print}") || s.ends_with("/ {print}")) =>
+        s if s.starts_with('/')
+            && (s.ends_with('/') || s.ends_with("/{print}") || s.ends_with("/ {print}")) =>
         {
             let re = s[1..].split('/').next().unwrap_or("");
             match files.clone() {
@@ -1531,7 +1640,7 @@ fn awk(cx: &Cx) -> Operation {
                 ),
             }
         }
-        Some(s) => (
+        s => (
             format!(
                 "process{} with awk: {}{sep_note}",
                 suffix("", files.clone()),
@@ -1539,11 +1648,308 @@ fn awk(cx: &Cx) -> Operation {
             ),
             "awk".into(),
         ),
-        None => ("process with an awk script".into(), "awk".into()),
     };
-    op(Category::Transform, &phrase, &short)
-        .inputs(cx.inputs(&operands))
-        .outputs(vec![Target::Stdout])
+    Some(
+        op(Category::Transform, &phrase, &short)
+            .inputs(cx.inputs(&operands))
+            .outputs(vec![Target::Stdout]),
+    )
+}
+
+/// Whether an inline awk program only transforms its input without running commands,
+/// loading modules, or reading/writing other files: rejects `system`, `@` directives or
+/// indirect calls (`@include`, `@load`, `@fn(...)`), pipes (`|`, `|&`), append redirects
+/// (`>>`), output redirects (`>` inside `print` / `printf` at statement paren depth),
+/// `getline < file`, and unclosed strings/regexes or unbalanced delimiters.
+fn awk_script_is_plain(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut in_print: Option<usize> = None;
+    let mut in_getline: Option<usize> = None;
+    let mut can_start_regex = true;
+
+    while let Some(&c) = chars.get(i) {
+        match c {
+            ' ' | '\t' | '\r' => i += 1,
+            '\\' => {
+                // Backslash-newline continues a statement (`print $1 \\\n > "f"`).
+                if chars.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                } else {
+                    return false;
+                }
+            }
+            '\n' | ';' => {
+                if in_print == Some(paren_depth) {
+                    in_print = None;
+                }
+                if in_getline == Some(paren_depth) {
+                    in_getline = None;
+                }
+                can_start_regex = true;
+                i += 1;
+            }
+            '#' => {
+                while chars.get(i).is_some_and(|&ch| ch != '\n') {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                let mut closed = false;
+                while let Some(&ch) = chars.get(i) {
+                    i += 1;
+                    match ch {
+                        '\\' => {
+                            if i >= chars.len() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        '\n' => return false,
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+                can_start_regex = false;
+            }
+            '/' if can_start_regex => {
+                // Regex literal `/.../` (with `[...]` classes).
+                i += 1;
+                let mut closed = false;
+                while let Some(&ch) = chars.get(i) {
+                    i += 1;
+                    match ch {
+                        '\\' => {
+                            if i >= chars.len() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        '\n' => return false,
+                        '[' => {
+                            if chars.get(i) == Some(&'^') {
+                                i += 1;
+                            }
+                            if chars.get(i) == Some(&']') {
+                                i += 1;
+                            }
+                            let mut class_closed = false;
+                            while let Some(&b) = chars.get(i) {
+                                i += 1;
+                                match b {
+                                    '\n' => return false,
+                                    '\\' => {
+                                        if i >= chars.len() {
+                                            return false;
+                                        }
+                                        i += 1;
+                                    }
+                                    ']' => {
+                                        class_closed = true;
+                                        break;
+                                    }
+                                    '[' if matches!(chars.get(i), Some(':' | '.' | '=')) => {
+                                        let kind = chars[i];
+                                        i += 1;
+                                        let mut sub_closed = false;
+                                        while let Some(&sc) = chars.get(i) {
+                                            i += 1;
+                                            if sc == '\n' {
+                                                return false;
+                                            }
+                                            if sc == kind && chars.get(i) == Some(&']') {
+                                                i += 1;
+                                                sub_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        if !sub_closed {
+                                            return false;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if !class_closed {
+                                return false;
+                            }
+                        }
+                        '/' => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+                can_start_regex = false;
+            }
+            '/' => {
+                i += 1;
+                if chars.get(i) == Some(&'=') {
+                    i += 1;
+                }
+                can_start_regex = true;
+            }
+            '@' => return false,
+            '|' => {
+                if chars.get(i + 1) == Some(&'|') {
+                    i += 2;
+                    can_start_regex = true;
+                } else {
+                    // Single `|` or `|&`: pipe to/from external command.
+                    return false;
+                }
+            }
+            '>' => {
+                if chars.get(i + 1) == Some(&'>') {
+                    // `>>`: file append redirection.
+                    return false;
+                }
+                if chars.get(i + 1) == Some(&'=') {
+                    i += 2;
+                    can_start_regex = true;
+                } else {
+                    if in_print == Some(paren_depth) {
+                        return false;
+                    }
+                    i += 1;
+                    can_start_regex = true;
+                }
+            }
+            '<' => {
+                if chars.get(i + 1) == Some(&'=') {
+                    i += 2;
+                    can_start_regex = true;
+                } else {
+                    if in_getline == Some(paren_depth) {
+                        return false;
+                    }
+                    i += 1;
+                    can_start_regex = true;
+                }
+            }
+            '(' => {
+                paren_depth += 1;
+                can_start_regex = true;
+                i += 1;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                if in_print == Some(paren_depth) {
+                    in_print = None;
+                }
+                if in_getline == Some(paren_depth) {
+                    in_getline = None;
+                }
+                paren_depth -= 1;
+                can_start_regex = false;
+                i += 1;
+            }
+            '{' => {
+                brace_depth += 1;
+                if in_print == Some(paren_depth) {
+                    in_print = None;
+                }
+                if in_getline == Some(paren_depth) {
+                    in_getline = None;
+                }
+                can_start_regex = true;
+                i += 1;
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return false;
+                }
+                brace_depth -= 1;
+                in_print = None;
+                in_getline = None;
+                can_start_regex = true;
+                i += 1;
+            }
+            '[' => {
+                bracket_depth += 1;
+                can_start_regex = true;
+                i += 1;
+            }
+            ']' => {
+                if bracket_depth == 0 {
+                    return false;
+                }
+                bracket_depth -= 1;
+                can_start_regex = false;
+                i += 1;
+            }
+            '+' | '-' if chars.get(i + 1) == Some(&c) => {
+                i += 2;
+                can_start_regex = false;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = i;
+                while chars
+                    .get(i)
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                match ident.as_str() {
+                    "system" => return false,
+                    "print" | "printf" => {
+                        in_print = Some(paren_depth);
+                        can_start_regex = true;
+                    }
+                    "getline" => {
+                        in_getline = Some(paren_depth);
+                        can_start_regex = false;
+                    }
+                    "else" => {
+                        if in_print == Some(paren_depth) {
+                            in_print = None;
+                        }
+                        if in_getline == Some(paren_depth) {
+                            in_getline = None;
+                        }
+                        can_start_regex = true;
+                    }
+                    "return" | "in" | "do" | "delete" | "exit" => {
+                        can_start_regex = true;
+                    }
+                    _ => {
+                        can_start_regex = false;
+                    }
+                }
+            }
+            c if c.is_ascii_digit() || c == '.' => {
+                while chars
+                    .get(i)
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '.')
+                {
+                    i += 1;
+                }
+                can_start_regex = false;
+            }
+            _ => {
+                can_start_regex = true;
+                i += 1;
+            }
+        }
+    }
+    paren_depth == 0 && brace_depth == 0 && bracket_depth == 0
 }
 
 /// `{print $1}`, `{print $1, $3}`, `{ print $NF }` → the column names.
