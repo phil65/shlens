@@ -8,14 +8,19 @@
 //! subcommand not in a table leaves the command unknown; so does a configuration a prefix
 //! assignment (or `env`) points the tool to, when it can add options or commands.
 
+mod csv;
 mod data;
 mod extra;
 mod files;
+mod fnm;
+mod nu;
 mod run;
 mod search;
+mod skim;
 mod trash;
 
 pub(crate) use files::{fd_each, fd_runs};
+pub(crate) use nu::nu_embedded;
 pub(crate) use run::{JustDir, RunShell, direct_words, hyperfine_runs, just_runs, watchexec_runs};
 pub(crate) use trash::{Jump, z_jump, zoxide_cmd};
 
@@ -62,6 +67,12 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         "glow" => extra::glow(cx),
         "mdcat" => extra::mdcat(cx),
         "btm" => extra::btm(cx),
+        "sk" => skim::sk(cx),
+        "jless" => skim::jless(cx),
+        "xsv" => csv::xsv(cx),
+        "qsv" => csv::qsv(cx),
+        "nu" => nu::nu(cx),
+        "fnm" => fnm::fnm(cx),
         _ => None,
     }
 }

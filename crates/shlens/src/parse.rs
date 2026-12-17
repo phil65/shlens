@@ -4124,6 +4124,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             "just" => self.just_command(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
+            "nu" => {
+                cmd.embedded = crate::ops::modern::nu_embedded(&cmd.argv[1..], heredoc);
+            }
             _ => {}
         }
     }

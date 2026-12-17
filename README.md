@@ -258,9 +258,9 @@ with `playwright-cli` ("click the element `e12` in the browser"; see
 [Operations](https://phil65.github.io/shlens/operations/#browser)).
 The modern replacements of the classic tools are described like them: fd, eza / exa,
 lsd, bat, dust, dua, duf, procs, tokei, sd, choose, jaq, hexyl, delta, difft, rga,
-ast-grep, xh, fzf, typos, taplo, dprint, git-cliff, htmlq, tldr, glow, mdcat, btm,
-hyperfine, watchexec, just, zoxide (`z`), trash, rip and ouch ("find
-`.rs` files under src", "replace `foo` with `bar` in src/main.rs"; see
+ast-grep, xh, fzf, sk, jless, qsv, xsv, nu, fnm, typos, taplo, dprint, git-cliff,
+htmlq, tldr, glow, mdcat, btm, hyperfine, watchexec, just, zoxide (`z`), trash, rip
+and ouch ("find `.rs` files under src", "replace `foo` with `bar` in src/main.rs"; see
 [Operations](https://phil65.github.io/shlens/operations/#modern-tools)).
 
 Wrappers like `xargs`, `timeout`, `env`, `sudo` and `time` are unwrapped and described by
@@ -270,7 +270,7 @@ options are read as the tools read them: one they don't know leaves the command 
 (see [Operations](https://phil65.github.io/shlens/operations/#wrappers)).
 Runners are wrappers too: `uv run`, `uvx`, `npx` / `npm exec`, `bunx`, `pnpm exec` /
 `dlx`, `yarn exec` / `dlx`, `deno x` / `dx`, `corepack pnpm`, `cross-env`, `dotenv`,
-`pipx run`, `poetry run`, `pixi exec`, `coverage run`,
+`fnm exec`, `pipx run`, `poetry run`, `pixi exec`, `coverage run`,
 `py-spy record`, `memray run`, `mise exec --`, `bundle exec`, `rustup run TOOLCHAIN` and
 `mbx` (`mbx test` is `cargo test`) ("search src for `foo`, via uv"; `hatch run`, `pdm run` and `pixi run` may run a script of the project and are described
 instead). Their own options are read (one they

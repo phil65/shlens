@@ -466,7 +466,7 @@ written: /usr/local/bin/
 
 ## Structured data
 
-`jq`, `yq`, `sqlite3`, `xan`, `jaq`.
+`jq`, `yq`, `sqlite3`, `xan`, `xsv`, `qsv`, `jaq`, `jless`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -476,6 +476,9 @@ written: /usr/local/bin/
 | `sqlite3 app.db 'select count(*) from users'` | query SQLite app.db: `select count(*) from users` | query |
 | `xan select name,email users.csv` | select columns `name,email` of users.csv | query |
 | `xan sort -s created users.csv \| xan head -l 10` | sort rows of users.csv by `created`; show the first 10 rows | query |
+| `xsv stats --everything users.csv` | compute column statistics of users.csv | query |
+| `qsv select 1-3 users.csv -o subset.csv` | select columns `1-3` from users.csv, save to subset.csv | write |
+| `jless package.json` | view JSON in package.json | read |
 
 ## Git
 
@@ -681,7 +684,7 @@ Processes and sockets (`ps`, `pgrep`, `pkill`, `kill`, `ss`, `lsof`), the machin
 
 ## Modern replacements
 
-The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, `hexyl`, `delta`, `difft`, `fzf`, `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, `zoxide`, `trash`, `rip`, `ouch`.
+The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, `hexyl`, `delta`, `difft`, `fzf`, `sk`, `jless`, `xsv`, `qsv`, `nu`, `fnm`, `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, `zoxide`, `trash`, `rip`, `ouch`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -693,6 +696,9 @@ The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `b
 | `tokei src` | count the lines of code in src | transform |
 | `delta old.txt new.txt` | compare old.txt and new.txt | compare |
 | `fzf --multi --preview 'bat {}'` | fuzzy-find files under the current folder interactively (multi-select), previewing with `bat {}` | run_code |
+| `sk --multi --preview 'bat {}'` | fuzzy-find files under the current folder interactively (multi-select), previewing with `bat {}` | run_code |
+| `nu -c 'ls \| where size > 1mb'` | run Nushell: `ls \| where size > 1mb` | run_code |
+| `fnm install --lts` | install the latest LTS Node.js version with fnm | fetch |
 | `typos -w src` | fix typos in src | edit |
 | `taplo fmt Cargo.toml` | format TOML in Cargo.toml | edit |
 | `dprint fmt` | format the current folder with `dprint` | edit |
@@ -708,7 +714,7 @@ The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `b
 
 ## Wrappers and runners
 
-A wrapper is taken off the front and the command behind it is described; one that changes how it runs adds a note. `sudo`, `env`, `timeout`, `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`, `mbx`, `rustup run`.
+A wrapper is taken off the front and the command behind it is described; one that changes how it runs adds a note. `sudo`, `env`, `timeout`, `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, `uvx`, `npx`, `bunx`, `pnpm exec`, `fnm exec`, `poetry run`, `mise exec`, `mbx`, `rustup run`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -721,6 +727,7 @@ A wrapper is taken off the front and the command behind it is described; one tha
 | `time cargo build` | build the project, timed | other |
 | `uv run --with httpx python fetch.py` | run the Python script fetch.py, via uv with `httpx` | run_code |
 | `npx prettier --check .` | check the formatting of the current folder with prettier, via npx | other |
+| `fnm exec --using=20 npm test` | run the package script `test`, via fnm with Node `20` | run_code |
 
 ## Media and the browser
 

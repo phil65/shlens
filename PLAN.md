@@ -264,7 +264,7 @@ Tools of the three stacks that are not done (unknown, or with the gaps named):
   storybook, cypress, mocha, ava, husky, lint-staged, commitlint, typedoc, publint,
   attw, size-limit, ncu / taze / syncpack, degit / giget, stylelint, markdownlint,
   cspell, tailwindcss, sass, postcss, openapi-typescript, graphql-codegen, zx, pm2, nvm
-  / fnm / volta, electron, tauri; wrangler beyond deploy / dev / pages deploy / d1
+  / volta, electron, tauri; wrangler beyond deploy / dev / pages deploy / d1
   execute / migrations apply / kv key put / secret put / tail / types / login; `npm
   team` / `org` / `profile` / `hook` / `access` / `token`; deno's `--unstable-*` feature
   flags; yarn plugin commands.
@@ -313,13 +313,14 @@ Handlers:
 Read from source or documentation only, never run against a binary: sudo and sudo-rs,
 OpenDoas, sshpass, su, runuser, pkexec, systemd-run; the options of npm, pnpm, poetry,
 mise and bundler; the config-folder refusals of rga and xh (by analogy with bat and
-delta); the pager of procs (its config format has one, the binary never started it).
+delta); the pager of procs (its config format has one, the binary never started it);
+the second set of modern tools beyond `fzf` (`typos`, `taplo`, `dprint`, `git-cliff`,
+`htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `sk`, `jless`, `qsv`, `xsv`, `nu`, `fnm`).
 
 ### 3. Modern tools, second set
 
 Done: `fzf` (probed against 0.67.0), `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`,
-`tldr`, `glow`, `mdcat`, `btm` (from their source).
-Remaining: `sk`, `jless`, `qsv` / `xsv`, `nu -c`, `fnm`.
+`tldr`, `glow`, `mdcat`, `btm`, `sk`, `jless`, `qsv`, `xsv`, `nu`, `fnm` (from their source).
 
 ### 4. Schema additions for 0.4.0
 

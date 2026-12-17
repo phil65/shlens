@@ -10,9 +10,9 @@ Some operations have `details`, told apart by `details.kind`:
 |---|---|---|
 | `search` | `pattern`, `fixed`, `ignore_case`, `invert` | grep, rg, git grep |
 | `replace` | `pattern`, `replacement`, `global` (of the first `s` command) | sed |
-| `query` | `language` (`jq`, `yq`, `xan`, `sql`), `expression` | jq, yq, xan, sqlite3 |
+| `query` | `language` (`jq`, `yq`, `xan`, `xsv`, `qsv`, `sql`), `expression` | jq, yq, xan, xsv, qsv, sqlite3 |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
-| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, xan (`run`, expressions from a file, preprocessing) |
+| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, nu, xan (`run`, expressions from a file, preprocessing) |
 | `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (curl's `-K`, wget's `--config`), a `-w` format from a file or known only at runtime and wget's `-e` settings beyond how it talks to the server leave it unknown) |
 
 ## Wrappers
@@ -828,6 +828,11 @@ commands, leave the command unknown.
 | `tldr` (tealdeer & tlrc, from their source) | `read`; `fetch` with `-u`; `delete` with `--clear-cache`; `search` with `-s` | `tldr rg`: "show the tldr page for `rg`" |
 | `glow`, `mdcat` (from their source) | `read`; `fetch` for `glow` URLs | `glow README.md`: "render markdown from README.md" |
 | `btm` (from its source) | `read` | `btm`: "monitor system resources with `btm`" |
+| `sk` (skim 5.9.0, from its source) | `find` / `transform`; `run_code` with `--preview`, `-c`/`--cmd`, `-i`/`--interactive`, or command-running `--bind` actions (`execute`, `reload`, `set-cmd`, …); `--history` / `--cmd-history` read and written, `--pre-select-file` read, `--log-file` written; `SKIM_*`, `SHELL`, `--listen`, `--remote`, `--info-command`, `--with-shell` stay unknown | `ls \| sk --preview 'bat {}'`: "fuzzy-filter input interactively, previewing with `bat {}`" |
+| `jless` (0.9.0, from its source) | `read` | `jless data.json`: "view JSON in data.json" |
+| `xsv` (0.13.0, from its source), `qsv` (30.0.0, from its source) | `query`; `write` (`-o`, `index`, `partition`, `split`, `schema`, `dedup -D`, `join --keys-output`, `searchset --unmatched-output`, `validate --sarif`); `edit` (`qsv edit -i`); `compare` (`qsv diff`); `read` (`qsv lens`); `delete` (`qsv clean`); `fetch` (`qsv sniff`/`sample` URLs); `qsv` code/API/sidecar forms (`foreach`, `luau`, `py`, `apply`, `sqlp`, `fetch`, `describegpt`, `geocode`, `prompt`, `clipboard`, `to`, `viz`, `extsort`, `split --filter`, `frequency --stats-filter`, `stats --stats-jsonl`, `QSV_AUTOINDEX_SIZE`, …) stay unknown | `qsv select 1-3 users.csv -o subset.csv`: "select columns `1-3` from users.csv, save to subset.csv" |
+| `nu` (Nushell 0.117.1, from its source) | `run_code` (`-c`/`--commands`, `-e`/`--execute`, scripts, heredocs, `--mcp`/`--lsp`/`--dap`; code recorded in `embedded` as `nushell`, not parsed as bash); `other`/`print` (`--ide-check`, `--ide-ast`, `--help`, `-v`); `--plugins` and `--plugin-config` stay unknown | `nu -c 'ls \| where size > 1mb'`: "run Nushell: `ls \| where size > 1mb`" |
+| `fnm` (1.39.0, from its source) | `fetch` (`install`, `ls-remote`, `use --install-if-missing`), `edit` (`use`, `alias`, `default VER`), `delete` (`uninstall`, `unalias`), `print` (`ls`, `env`, `completions`, `current`, `default`); `fnm exec` is unwrapped as a runner | `fnm exec --using=20 node --version`: "print the node version, via fnm with Node `20`" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /

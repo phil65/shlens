@@ -124,7 +124,7 @@ const TABLES: &[Table] = &[
     },
     Table {
         title: "Structured data",
-        intro: "`jq`, `yq`, `sqlite3`, `xan`, `jaq`.",
+        intro: "`jq`, `yq`, `sqlite3`, `xan`, `xsv`, `qsv`, `jaq`, `jless`.",
         known: true,
         commands: &[
             "jq '.dependencies | keys' package.json",
@@ -133,6 +133,9 @@ const TABLES: &[Table] = &[
             "sqlite3 app.db 'select count(*) from users'",
             "xan select name,email users.csv",
             "xan sort -s created users.csv | xan head -l 10",
+            "xsv stats --everything users.csv",
+            "qsv select 1-3 users.csv -o subset.csv",
+            "jless package.json",
         ],
     },
     Table {
@@ -360,9 +363,10 @@ const TABLES: &[Table] = &[
         title: "Modern replacements",
         intro: "The newer tools are described like the ones they replace: `fd`, `eza`, \
                 `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, \
-                `hexyl`, `delta`, `difft`, `fzf`, `typos`, `taplo`, `dprint`, `git-cliff`, \
-                `htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, \
-                `zoxide`, `trash`, `rip`, `ouch`.",
+                `hexyl`, `delta`, `difft`, `fzf`, `sk`, `jless`, `xsv`, `qsv`, `nu`, \
+                `fnm`, `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`, `tldr`, `glow`, \
+                `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, `zoxide`, `trash`, \
+                `rip`, `ouch`.",
         known: true,
         commands: &[
             "fd -e rs . src",
@@ -373,6 +377,9 @@ const TABLES: &[Table] = &[
             "tokei src",
             "delta old.txt new.txt",
             "fzf --multi --preview 'bat {}'",
+            "sk --multi --preview 'bat {}'",
+            "nu -c 'ls | where size > 1mb'",
+            "fnm install --lts",
             "typos -w src",
             "taplo fmt Cargo.toml",
             "dprint fmt",
@@ -392,8 +399,8 @@ const TABLES: &[Table] = &[
         intro: "A wrapper is taken off the front and the command behind it is described; \
                 one that changes how it runs adds a note. `sudo`, `env`, `timeout`, \
                 `time`, `nice`, `nohup`, `xargs`, `flock`, and the runners `uv run`, \
-                `uvx`, `npx`, `bunx`, `pnpm exec`, `poetry run`, `mise exec`, `mbx`, \
-                `rustup run`.",
+                `uvx`, `npx`, `bunx`, `pnpm exec`, `fnm exec`, `poetry run`, `mise exec`, \
+                `mbx`, `rustup run`.",
         known: true,
         commands: &[
             "sudo rm -rf /var/cache/app",
@@ -405,6 +412,7 @@ const TABLES: &[Table] = &[
             "time cargo build",
             "uv run --with httpx python fetch.py",
             "npx prettier --check .",
+            "fnm exec --using=20 npm test",
         ],
     },
     Table {

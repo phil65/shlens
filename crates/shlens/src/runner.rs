@@ -195,6 +195,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             Some(finish(args, &opts, &[])?.note("poetry", Vec::new(), Vec::new(), dir))
         }
         "mise" => mise(args),
+        "fnm" => fnm(args),
         // `py-spy record [options] [--] PROGRAM`: without `--pid` it starts the program.
         "py-spy" => {
             if word(args, 0)? != "record" {
@@ -367,6 +368,7 @@ pub(crate) fn is_runner(name: &str) -> bool {
             | "py-spy"
             | "memray"
             | "mise"
+            | "fnm"
             | "bundle"
             | "bundler"
             | "mbx"
@@ -508,6 +510,26 @@ fn mise(args: &[Word]) -> Option<Runner> {
     opts.end = dashdash + 1;
     let dir = opts.value(&["-C", "--cd"]);
     Some(finish(args, &opts, &[])?.note("mise", Vec::new(), tools, dir))
+}
+
+/// `fnm [global options] exec [options] [--] CMD…` (fnm 1.39.0).
+fn fnm(args: &[Word]) -> Option<Runner> {
+    let global = scan(args, 0, &FNM_GLOBAL)?;
+    if global.dashdash || word(args, global.end)? != "exec" {
+        return None;
+    }
+    let own = scan(args, global.end + 1, &FNM_EXEC)?;
+    let opts = global.merge(own);
+    if let Some(v) = opts.value(&["--resolve-engines"])
+        && !matches!(v.as_str(), "true" | "false")
+    {
+        return None;
+    }
+    let with = opts
+        .value(&["--using"])
+        .map(|v| vec![format!("Node {}", q(&v))])
+        .unwrap_or_default();
+    Some(finish(args, &opts, &[])?.note("fnm", Vec::new(), with, None))
 }
 
 /// The runner's part ends at `opts.end`; `None` when nothing is left to run.
@@ -1520,6 +1542,35 @@ const BUNDLE_EXEC: Options = Options {
     value: &["--gemfile"],
     switch: &[],
     attached: &[],
+};
+
+/// `fnm` global options (`Schniz/fnm` 1.39.0 `src/config.rs`).
+const FNM_GLOBAL: Options = Options {
+    value: &[
+        "--node-dist-mirror",
+        "--fnm-dir",
+        "--multishell-path",
+        "--log-level",
+        "--arch",
+        "--version-file-strategy",
+    ],
+    switch: &["--corepack-enabled"],
+    attached: &["--resolve-engines"],
+};
+
+/// `fnm exec` options (`Schniz/fnm` 1.39.0 `src/commands/exec.rs`) plus global options.
+const FNM_EXEC: Options = Options {
+    value: &[
+        "--using",
+        "--node-dist-mirror",
+        "--fnm-dir",
+        "--multishell-path",
+        "--log-level",
+        "--arch",
+        "--version-file-strategy",
+    ],
+    switch: &["--using-file", "--corepack-enabled"],
+    attached: &["--resolve-engines"],
 };
 
 const NONE: Options = Options {
