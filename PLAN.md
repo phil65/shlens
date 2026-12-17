@@ -202,7 +202,7 @@ Rich UIs (acptui, agentpool-rs, web) render the JSON themselves.
 
 ## Open work (2026-12-15)
 
-What is left after 0.3.4, most useful first. The short checklist is
+What is left after 0.3.5, most useful first. The short checklist is
 [issue #1](https://github.com/phil65/shlens/issues/1); this section has the detail.
 
 The rule behind all of it: a description may be vaguer than the command, never more
@@ -211,8 +211,11 @@ a handler does not know leaves the command unknown.
 
 How work is picked and measured: a private set of about 64,000 real agent commands
 (`cargo run --release -p shlens --example corpus -- <file>`; the set is not in the repo
-and nothing from it goes into tests, docs or commit messages). After 0.3.4: 99.2 % of
-the steps get a description, 13 blocks are left unparsed, no panics.
+and nothing from it goes into tests, docs or commit messages). After 0.3.5: 99.3 % of
+the steps get a description, 13 blocks are left unparsed, no panics. A second set, about
+12,600 commands of another agent (Antigravity's `run_command` calls), is at 98.7 %; it
+showed a misread the first set had too (a line end after `a | b | c` before a list),
+so a new source of commands is worth a run.
 
 ### 1. Strict options in the older handlers
 
@@ -226,62 +229,55 @@ grep / rg, the modern tools (`ops/modern/`), the wrappers and runners (`wrappers
 abbreviations, options after operands, `--no-NAME`; see the operations docs, "Files and
 text").
 
+Since 0.3.5 the dev tools of the three stacks are strict too (`ops/dev/`): the Python
+tools (uv, pytest, ruff, ty, mypy, pyright, prek, duty, hatch, maturin, poetry, pdm,
+pixi, tox, nox, coverage, the app servers and more; `pyopts.rs`), the JavaScript and
+TypeScript tools (the test runners, linters, formatters, tsc, npm, pnpm, yarn, bun,
+corepack, node, deno, vite, tsup, tsdown, turbo, drizzle-kit, changeset, wrangler; each
+with its parser's rules, `jsargs.rs`) and the Rust tools (every cargo subcommand, mbx,
+rustup, rustc, cargo plugins, make, task, mise, `cmake --build`, ninja). See the
+operations docs for what each reads.
+
 Still lenient are the handlers that read options with `Args::parse` / `cx.parse` (an
 unknown option is a switch). In the order to do them:
 
-1. `ops/dev/`: done for the three stacks (2026-12-16); what is left is the tail of
-   tools each list names.
-   The Python part is done (2026-12-16): uv, pytest, ruff, ty, mypy,
-   pyright, prek / pre-commit, duty, hatch, maturin and the rest of the stack (poetry,
-   pdm, pixi, tox, nox, coverage, twine, app servers, marimo, nbconvert, IPython, alembic,
-   profilers, checkers, builders) read strict tables (`pyopts.rs`; see the operations
-   docs, "Python tools"). Left there: `pip`, `pipx` (but `pipx run`), black, isort,
-   flake8, pylint, conda / mamba (not started); scalene, griffe, `jupyter lab` options,
-   the rest of pixi's subcommands (`update`, `upgrade`, `lock`, `global` but `install`,
-   `list`, `tree`, `clean`, `init`, `info`, `task`) and of poetry / pdm (`source`,
-   `debug`, `config`, `search`, `self` but `update`); pixi's tables come from its CLI
-   reference, not the binary. The runner tables of `uv run` / `uvx` (`runner.rs`) lack
-   the hidden switches found since (`--no-frozen`, `--compile`, …): such a command stays
-   unknown.
-   The JavaScript part is done (2026-12-16): vitest, jest, playwright, prettier,
-   biome, oxlint, eslint, oxfmt, tsc, next, npm, pnpm, yarn, bun, corepack, node and deno
-   read their options with the parser each uses (`ops/dev/jsargs.rs`); vite, tsup,
-   tsdown, turbo, drizzle-kit, changeset, wrangler, cross-env and dotenv were added.
-   Left of the JavaScript stack: `c8` / `nyc` (yargs arrays: the inner command's start
-   is unclear without a tested table), `concurrently` (shell code per argument),
-   `nodemon`, `npm-run-all` / `run-s` / `run-p`, `wait-on`, `env-cmd`, rollup / rolldown
-   / webpack / rspack / parcel / swc / unbuild / pkgroll, nx / lerna, prisma (its CLI
-   was rewritten as the Prisma Platform CLI), astro, svelte-kit, nuxt, remix, expo,
-   vercel / netlify, `ts-node`, storybook, cypress, mocha, ava, husky, lint-staged,
-   commitlint, typedoc, publint, attw, size-limit, ncu / taze / syncpack, degit / giget,
-   stylelint, markdownlint, cspell, tailwindcss, sass, postcss, openapi-typescript,
-   graphql-codegen, zx, pm2, nvm / fnm / volta, electron, tauri; wrangler beyond deploy /
-   dev / pages deploy / d1 execute / migrations apply / kv key put / secret put / tail /
-   types / login; `npm team` / `org` / `profile` / `hook` / `access` / `token`; deno's
-   `--unstable-*` feature flags; yarn plugin commands.
-   The Rust part is done (2026-12-16): every
-   built-in cargo subcommand reads its options with clap's rules from the table of
-   `cargo SUB --help` (cargo 1.100.1), and the new handlers are strict from the start:
-   mbx (its cargo commands as a runner), rustup, rustc, the cargo plugins binstall,
-   outdated, upgrade, set-version, install-update, about, llvm-cov, miri, nextest,
-   insta, audit, deny, udeps, expand, machete (the last eight read from their source,
-   not run), bacon, wasm-bindgen, wasm-opt, mdbook, tspin, and the task runners make,
-   task, mise (from its documentation), `cmake --build`, ninja. Left for later: rustdoc
-   and rust-analyzer alone; the cargo plugins watch (clap 2, its own command forms),
-   hack (passes unknown options on to cargo), semver-checks, release, dist, generate,
-   make, fuzz, zigbuild, tauri, deb, msrv, bloat, flamegraph, criterion, mutants,
-   public-api, doc2readme, readme, sort, sqlx, leptos, shuttle, workspaces,
-   smart-release, cyclonedx, vet, geiger, careful, ndk, component, pgrx; wasm-pack,
-   wasm-tools, trunk, cross, sccache, rust-gdb / rust-lldb, evcxr, sqlx, diesel,
-   sea-orm-cli, meson, `cmake` outside `--build`, `mise watch` / `set` / `settings` and
-   the `mise TASK` shorthand.
-2. `ops/git.rs` (40)
-3. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
+1. `ops/git.rs` (40)
+2. `ops/system.rs` (18): `systemctl`, `pgrep`, `ss`, …
 
 Also lenient, with readers of their own: `find` (`FindExpr` in `files.rs`), `awk` (its
 script is found by `parse::awk_script`), `echo`. `gh.rs`, `media.rs`, `tools.rs` and
 `browser.rs` have readers of their own that were not looked at for this yet. `install`
 (coreutils) has no handler.
+
+Tools of the three stacks that are not done (unknown, or with the gaps named):
+
+- Python: `pip`, `pipx` (but `pipx run`), black, isort, flake8, pylint, conda / mamba
+  (not started); scalene, griffe, `jupyter lab` options, the rest of pixi's subcommands
+  (`update`, `upgrade`, `lock`, `global` but `install`, `list`, `tree`, `clean`, `init`,
+  `info`, `task`) and of poetry / pdm (`source`, `debug`, `config`, `search`, `self` but
+  `update`); pixi's tables come from its CLI reference, not the binary. The runner
+  tables of `uv run` / `uvx` (`runner.rs`) lack the hidden switches found since
+  (`--no-frozen`, `--compile`, …): such a command stays unknown.
+- JavaScript: `c8` / `nyc` (yargs arrays: the inner command's start is unclear without a
+  tested table), `concurrently` (shell code per argument), `nodemon`, `npm-run-all` /
+  `run-s` / `run-p`, `wait-on`, `env-cmd`, rollup / rolldown / webpack / rspack / parcel
+  / swc / unbuild / pkgroll, nx / lerna, prisma (its CLI was rewritten as the Prisma
+  Platform CLI), astro, svelte-kit, nuxt, remix, expo, vercel / netlify, `ts-node`,
+  storybook, cypress, mocha, ava, husky, lint-staged, commitlint, typedoc, publint,
+  attw, size-limit, ncu / taze / syncpack, degit / giget, stylelint, markdownlint,
+  cspell, tailwindcss, sass, postcss, openapi-typescript, graphql-codegen, zx, pm2, nvm
+  / fnm / volta, electron, tauri; wrangler beyond deploy / dev / pages deploy / d1
+  execute / migrations apply / kv key put / secret put / tail / types / login; `npm
+  team` / `org` / `profile` / `hook` / `access` / `token`; deno's `--unstable-*` feature
+  flags; yarn plugin commands.
+- Rust and task runners: rustdoc and rust-analyzer alone; the cargo plugins watch (clap
+  2, its own command forms), hack (passes unknown options on to cargo), semver-checks,
+  release, dist, generate, make, fuzz, zigbuild, tauri, deb, msrv, bloat, flamegraph,
+  criterion, mutants, public-api, doc2readme, readme, sort, sqlx, leptos, shuttle,
+  workspaces, smart-release, cyclonedx, vet, geiger, careful, ndk, component, pgrx;
+  wasm-pack, wasm-tools, trunk, cross, sccache, rust-gdb / rust-lldb, evcxr, sqlx,
+  diesel, sea-orm-cli, meson, `cmake` outside `--build`, `mise watch` / `set` /
+  `settings` and the `mise TASK` shorthand.
 
 Per family: the full option set from the real tool (getopt string or `--help`, checked
 by running every option), one table, and a run over the real commands to see that valid
@@ -295,11 +291,22 @@ Parser and views:
   incomplete
 - An expansion tree-sitter-bash closes too late without an error (`{ cp a
   ${x#{}{b,c}; }` reads `; }` into the word) is not caught as a word it can't parse
+- A line end the grammar reads as a blank is put right for simple commands (after
+  `a | b | c` before a list); other node kinds are not checked for it
 - Heredocs: a `<<` in backticks with a backslash, `name[…<<` outside the start of a
   command, a delimiter with a substitution (all marked incomplete, not misread)
 
 Handlers:
 - `split big.txt part_` lists no written files
+- `tar -xzf a.tgz` without `-C` lists no written folder
+- `install`, `dd`, `truncate` and `shred` have no handler
+- `kill -9 PID` reads "stop the process" (the signal is not named)
+- A quoted `~` is a literal folder name and its target is right (`./~/notes.txt`), but
+  the phrase shows `~/notes.txt`
+- `Word.text` drops the escapes of a sed script (`parse.rs`): scripts with escaped
+  delimiters are refused rather than read
+- `cargo +nightly build` and `cargo llvm-cov --html` are vaguer than they could be (the
+  toolchain and the report folder are not named)
 - docker / podman `build`: `--secret src=`, `--ssh`, `--build-context`,
   `--cache-from/to type=local` are no file targets; `docker run $OPTS …` with a variable
   that may split is not refused
