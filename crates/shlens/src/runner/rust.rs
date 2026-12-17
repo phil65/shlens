@@ -32,6 +32,9 @@ const MBX_OWN: &[&str] = &[
 /// command. `None` for mbx's own commands and its flags.
 pub(super) fn mbx(args: &[Word]) -> Option<Runner> {
     let toolchain = args.first().is_some_and(|w| w.text.starts_with('+'));
+    if toolchain && args.first().is_some_and(|w| w.dynamic || w.glob) {
+        return None;
+    }
     let at = usize::from(toolchain);
     let sub = args.get(at)?;
     if sub.dynamic || sub.glob || sub.text.starts_with('-') {
@@ -95,8 +98,9 @@ fn options(args: &[Word], start: usize, value: &[&str]) -> Option<usize> {
             return None;
         }
         i += if t.contains('=') { 1 } else { 2 };
+        // A value the shell may split moves the command.
         let v = args.get(i - 1)?;
-        if v.glob {
+        if v.glob || v.dynamic {
             return None;
         }
     }
@@ -108,7 +112,7 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
     let mut i = 0;
     while let Some(w) = args.get(i) {
         match w.text.as_str() {
-            t if t.starts_with('+') && i == 0 => {}
+            t if t.starts_with('+') && i == 0 && !w.dynamic && !w.glob => {}
             "-v" | "--verbose" | "-q" | "--quiet" => {}
             _ => break,
         }
@@ -118,7 +122,8 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
         return None;
     }
     i += 1;
-    if args.get(i)?.text == "--install" {
+    let install = args.get(i)?.text == "--install";
+    if install {
         i += 1;
     }
     let toolchain = args.get(i)?;
@@ -136,8 +141,13 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
         prefix: &[],
         dir: None,
         note: format!(
-            "via rustup with the toolchain {}",
-            crate::ops::q(&toolchain.text)
+            "via rustup with the toolchain {}{}",
+            crate::ops::q(&toolchain.text),
+            if install {
+                ", installing it when missing"
+            } else {
+                ""
+            }
         ),
     })
 }

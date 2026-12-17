@@ -109,6 +109,19 @@ pub(super) fn nextest(cx: &Cx) -> Option<Operation> {
             .filter(|_| name != "archive")
             .map(|f| cx.target(f)),
     );
+    // Configuration and metadata files it reads, folders it maps paths to.
+    for read in [
+        "--config-file",
+        "--tool-config-file",
+        "--user-config-file",
+        "--cargo-metadata",
+        "--binaries-metadata",
+        "--workspace-remap",
+        "--target-dir-remap",
+        "--build-dir-remap",
+    ] {
+        inputs.extend(a.values(read).iter().map(|f| cx.target(f)));
+    }
     let mut outputs = build_outputs(cx, &a);
     outputs.extend(a.values("--extract-to").iter().map(|d| cx.target(d)));
     if name == "archive" {
@@ -202,7 +215,8 @@ macro_rules! insta_target {
 }
 
 const INSTA_GLOBAL: &str = "-h|--help -V|--version --color=";
-const INSTA_REVIEW: &str = concat!(insta_target!(), " --snapshot= -q|--quiet --diff-tool=");
+/// `cargo insta review`; left out: `--diff-tool` (runs a program).
+const INSTA_REVIEW: &str = concat!(insta_target!(), " --snapshot= -q|--quiet");
 const INSTA_PENDING: &str = concat!(insta_target!(), " --snapshot= -q|--quiet");
 const INSTA_LIST: &str = concat!(insta_target!(), " --as-json");
 const INSTA_SHOW: &str = insta_target!();
@@ -254,21 +268,59 @@ pub(super) fn insta(cx: &Cx) -> Option<Operation> {
     if uncertain(ops) || (name != "show" && !ops.is_empty()) {
         return None;
     }
-    let inputs: Vec<Target> = a
+    let mut inputs: Vec<Target> = a
         .values("--manifest-path")
         .iter()
         .map(|m| cx.target(m))
         .collect();
+    // The workspace whose snapshots it works on, and the snapshots named.
+    let root = a.value("--workspace-root");
+    let of_root = root
+        .map(|r| format!(" of the workspace at {}", cx.show(r)))
+        .unwrap_or_default();
+    let named = a.values("--snapshot");
+    let pending = match named.as_slice() {
+        [] => "the pending snapshots".to_string(),
+        many => format!(
+            "the pending snapshots {}",
+            list(many.iter().map(|w| cx.show(w)).collect())
+        ),
+    };
+    let mut changed: Vec<Target> = named.iter().map(|w| cx.target(w)).collect();
+    changed.extend(root.map(|r| cx.target(r)));
     let o = match name {
-        "test" => test_with_snapshots(cx, &a)?,
-        "review" => op(Category::Edit, "review the pending snapshots", "review"),
-        "accept" => op(Category::Edit, "accept the pending snapshots", "accept"),
-        "reject" => op(Category::Delete, "reject the pending snapshots", "reject"),
-        "pending-snapshots" => printed("list the pending snapshots".into()),
+        "test" => {
+            let mut o = test_with_snapshots(cx, &a, rest, &of_root)?;
+            o.outputs.extend(changed);
+            o
+        }
+        "review" => op(
+            Category::Edit,
+            &format!("review {pending}{of_root}"),
+            "review",
+        )
+        .outputs(changed),
+        "accept" => op(
+            Category::Edit,
+            &format!("accept {pending}{of_root}"),
+            "accept",
+        )
+        .outputs(changed),
+        "reject" => op(
+            Category::Delete,
+            &format!("reject {pending}{of_root}"),
+            "reject",
+        )
+        .outputs(changed),
+        "pending-snapshots" => {
+            inputs.extend(root.map(|r| cx.target(r)));
+            printed(format!("list the pending snapshots{of_root}"))
+        }
         _ => {
             let [path] = ops.as_slice() else {
                 return None;
             };
+            inputs.extend(root.map(|r| cx.target(r)));
             op(
                 Category::Read,
                 &format!("show the snapshot {}", cx.show(path)),
@@ -285,9 +337,24 @@ pub(super) fn insta(cx: &Cx) -> Option<Operation> {
 
 /// `cargo insta test`: runs the tests (cargo test or nextest), then accepts, reviews or
 /// checks the snapshots.
-fn test_with_snapshots(cx: &Cx, a: &Parsed) -> Option<Operation> {
+fn test_with_snapshots(cx: &Cx, a: &Parsed, rest: &[Word], of_root: &str) -> Option<Operation> {
     let scope = Scope::of(a);
     let of = scope.of_what(cx);
+    // The words after `--` go to the test harness (libtest, or nextest's runner).
+    let harness = if rest.is_empty() {
+        String::new()
+    } else {
+        with_args(rest)
+    };
+    let mut logs = Vec::new();
+    if !rest.is_empty() {
+        if rest.iter().any(|w| w.dynamic) {
+            return None;
+        }
+        if let Some(h) = crate::ops::strict(rest, super::rust::LIBTEST, crate::ops::EXACT) {
+            logs.extend(h.values(&["--logfile"]).into_iter().map(|f| cx.target(f)));
+        }
+    }
     let then = if a.has(&["--accept", "--accept-unseen"]) {
         " and accept the new snapshots"
     } else if a.has(&["--review"]) {
@@ -301,11 +368,15 @@ fn test_with_snapshots(cx: &Cx, a: &Parsed) -> Option<Operation> {
         Some("reject" | "warn" | "ignore" | "auto") | None => "",
         Some(_) => return None,
     };
-    Some(op(
-        Category::RunCode,
-        &format!("run the tests{of}{then}{unreferenced}"),
-        "run tests",
-    ))
+    Some(
+        op(
+            Category::RunCode,
+            &format!("run the tests{of}{harness}{then}{unreferenced}{of_root}"),
+            "run tests",
+        )
+        .inputs(scope.inputs(cx))
+        .outputs(logs),
+    )
 }
 
 /// cargo-audit 0.23.0: `cargo audit [OPTIONS] [fix|update-db|bin …]` (its options before
@@ -334,19 +405,35 @@ pub(super) fn audit(cx: &Cx) -> Option<Operation> {
         let file = a
             .value("--file")
             .map_or_else(|| "Cargo.lock".to_string(), |f| cx.show(f));
-        let category = if a.has(&["--no-fetch"]) {
-            Category::Other
-        } else {
+        let fetch = !a.has(&["--no-fetch"]);
+        let category = if fetch {
             Category::Fetch
+        } else {
+            Category::Other
         };
+        // `-d DIR`: the advisory database there (fetched into it); `-u URL`: from there.
+        let db = a.value("--db");
+        let mut inputs = lockfile;
+        let mut outputs = vec![Target::Stdout];
+        if let Some(d) = db {
+            if fetch {
+                outputs.push(cx.target(d));
+            } else {
+                inputs.push(cx.target(d));
+            }
+        }
+        let source = a
+            .value("--url")
+            .map(|u| format!(" (the advisory database from {})", u.text))
+            .unwrap_or_default();
         return Some(
             op(
                 category,
-                &format!("check {file} for crates with security advisories"),
+                &format!("check {file} for crates with security advisories{source}"),
                 "audit",
             )
-            .inputs(lockfile)
-            .outputs(vec![Target::Stdout]),
+            .inputs(inputs)
+            .outputs(outputs),
         );
     };
     let words = cx.args.get(i + 1..).unwrap_or_default();
@@ -356,13 +443,21 @@ pub(super) fn audit(cx: &Cx) -> Option<Operation> {
             if asks_help(&u) {
                 return Some(help_op("cargo audit update-db"));
             }
-            u.operands.is_empty().then(|| {
+            if !u.operands.is_empty() {
+                return None;
+            }
+            let source = u
+                .value("--url")
+                .map(|v| format!(" from {}", v.text))
+                .unwrap_or_default();
+            Some(
                 op(
                     Category::Fetch,
-                    "download the security advisory database",
+                    &format!("download the security advisory database{source}"),
                     "update db",
                 )
-            })
+                .outputs(u.values("--db").iter().map(|d| cx.target(d)).collect()),
+            )
         }
         "fix" => {
             let f = parse(words, "-h|--help -V|--version -f|--file= --dry-run")?;
@@ -376,7 +471,8 @@ pub(super) fn audit(cx: &Cx) -> Option<Operation> {
                 Category::Edit,
                 "update the crates with security advisories in Cargo.lock",
                 "audit fix",
-            );
+            )
+            .outputs(f.values("--file").iter().map(|l| cx.target(l)).collect());
             Some(if f.has(&["--dry-run"]) { dry(o) } else { o })
         }
         _ => None,
@@ -391,7 +487,8 @@ const DENY: &str = "-h|--help -V|--version -L|--log-level= -f|--format= -c|--col
 
 pub(super) fn deny(cx: &Cx) -> Option<Operation> {
     let i = first_operand(cx.args, DENY)?;
-    let a = parse(cx.args.get(..i)?, DENY)?;
+    // Its `--config` is deny's own file (not cargo's).
+    let a = crate::ops::modern::clap(cx.args.get(..i)?, DENY)?;
     for (f, _) in &a.flags {
         match *f {
             "--help" => return Some(help_op("cargo deny")),
@@ -404,9 +501,13 @@ pub(super) fn deny(cx: &Cx) -> Option<Operation> {
     let mut inputs: Vec<Target> = a
         .values("--manifest-path")
         .iter()
+        .chain(a.values("--metadata-path").iter())
         .map(|m| cx.target(m))
         .collect();
     let sub = cx.args.get(i)?.text.as_str();
+    if sub != "init" {
+        inputs.extend(config.map(|c| cx.target(c)));
+    }
     let words = cx.args.get(i + 1..).unwrap_or_default();
     let table = match sub {
         // Left out: `-g DIR` (rewrites the graphs in it).
@@ -441,7 +542,6 @@ pub(super) fn deny(cx: &Cx) -> Option<Operation> {
             } else {
                 format!(" ({})", list(quoted(ops)))
             };
-            inputs.extend(config.map(|c| cx.target(c)));
             op(
                 Category::Fetch,
                 &format!("check the dependencies against {config_name}{which}"),
@@ -449,11 +549,18 @@ pub(super) fn deny(cx: &Cx) -> Option<Operation> {
             )
             .inputs(inputs)
         }
-        "fetch" => op(
-            Category::Fetch,
-            "download the advisory databases and the crate index",
-            "deny fetch",
-        ),
+        "fetch"
+            if ops
+                .iter()
+                .all(|w| matches!(w.text.as_str(), "db" | "index" | "std-replacement" | "all")) =>
+        {
+            op(
+                Category::Fetch,
+                "download the advisory databases and the crate index",
+                "deny fetch",
+            )
+            .inputs(inputs)
+        }
         "init" if ops.is_empty() => {
             let file = config.cloned().unwrap_or_else(|| Word {
                 text: "deny.toml".into(),
@@ -532,7 +639,11 @@ pub(super) fn expand(cx: &Cx) -> Option<Operation> {
             "expand",
         )
         .inputs(scope.inputs(cx))
-        .outputs(vec![Target::Stdout]),
+        .outputs(
+            std::iter::once(Target::Stdout)
+                .chain(build_outputs(cx, &a))
+                .collect(),
+        ),
     )
 }
 
@@ -603,13 +714,13 @@ pub(super) fn machete(cx: &Cx) -> Option<Operation> {
 }
 
 /// bacon 3.27.0 (`bacon [JOB] [PROJECT] [-- ARGS]`; `--help` and `--version` are long
-/// only). Left out: `--send` (sends an action to a running bacon) and `--prefs` (creates
-/// the preferences file).
+/// only). Left out: `--send` (sends an action to a running bacon), `--prefs` (creates
+/// the preferences file) and `--config-toml` (configuration whose jobs run commands).
 const BACON: &str = "--help --version --headless -s|--summary -S|--no-summary -w|--wrap \
     -W|--no-wrap --reverse --no-reverse --help-line --no-help-line -l|--list-jobs \
     --completion-list-jobs --offline --init --listen --no-listen -j|--job= \
     --no-default-features --features= --all-features -e|--export-locations \
-    -E|--no-export-locations --watch= --project= --config-toml= --generate-config-schema";
+    -E|--no-export-locations --watch= --project= --generate-config-schema";
 
 pub(super) fn bacon(cx: &Cx) -> Option<Operation> {
     let (own, rest) = after_dashdash(cx.args);
@@ -647,6 +758,19 @@ pub(super) fn bacon(cx: &Cx) -> Option<Operation> {
             "print the schema of the bacon configuration".into(),
         ));
     }
+    // A file in the project's folder (here without one).
+    let in_project = |name: &str| -> Target {
+        let text = match project {
+            Some(p) => format!("{}/{name}", p.text.trim_end_matches('/')),
+            None => name.to_string(),
+        };
+        cx.target(&Word {
+            text,
+            dynamic: project.is_some_and(|p| p.dynamic),
+            glob: false,
+            span: cx.cmd.span,
+        })
+    };
     if a.has(&["--init"]) {
         return Some(
             op(
@@ -654,9 +778,15 @@ pub(super) fn bacon(cx: &Cx) -> Option<Operation> {
                 &format!("create the bacon configuration{of}"),
                 "bacon init",
             )
-            .inputs(inputs),
+            .outputs(vec![in_project("bacon.toml")]),
         );
     }
+    // `-e`: the locations of the problems are written to `.bacon-locations`.
+    let outputs = if a.last_on(&["--export-locations"], &["--no-export-locations"]) {
+        vec![in_project(".bacon-locations")]
+    } else {
+        Vec::new()
+    };
     let what = match job {
         Some(j) => format!("the bacon job {}", q(&j.text)),
         None => "the default bacon job".to_string(),
@@ -667,6 +797,7 @@ pub(super) fn bacon(cx: &Cx) -> Option<Operation> {
             &format!("run {what}{of}{} each time a file changes", with_args(rest)),
             "bacon",
         )
-        .inputs(inputs),
+        .inputs(inputs)
+        .outputs(outputs),
     )
 }

@@ -116,10 +116,12 @@ fn make(cx: &Cx) -> Option<Operation> {
     } else {
         format!(" with {}", list(with))
     };
+    // Reading the makefile runs its `$(shell …)`, and `+` / `$(MAKE)` lines run in every
+    // mode: `run_code`, and no phrase says that nothing runs.
     let mut o = if a.has(&["--touch"]) {
         op(
-            Category::Write,
-            &format!("mark {what}{of} as up to date without running it{with}"),
+            Category::RunCode,
+            &format!("mark {what}{of} as up to date{with}"),
             "touch targets",
         )
     } else if a.has(&["--question"]) {
@@ -131,7 +133,7 @@ fn make(cx: &Cx) -> Option<Operation> {
     } else if a.has(&["--just-print"]) {
         op(
             Category::RunCode,
-            &format!("show what {what}{of} would run{with}"),
+            &format!("show the commands of {what}{of}{with}"),
             "dry run",
         )
     } else {
@@ -157,43 +159,108 @@ fn make(cx: &Cx) -> Option<Operation> {
 }
 
 /// make's `-j` / `-l` (alone, or ending a cluster of switches) take the next word when
-/// it is a number: here it is attached (`-j 4` → `-j4`), so the table can say that they
-/// take a value only when attached.
+/// it is a number (`-j 4`, `-l 2.5`; not `-j .`): here it is attached (`-j4`), so the
+/// table can say that they take a value only when attached. The values of the other
+/// options (`-f -j`) and the words after `--` are left as they are.
 fn numbers_attached(words: &[Word]) -> Vec<Word> {
     let mut out: Vec<Word> = Vec::with_capacity(words.len());
     let mut i = 0;
     while let Some(w) = words.get(i) {
         i += 1;
         let t = w.text.as_str();
-        let takes = if let Some(long) = t.strip_prefix("--") {
-            ["jobs", "load-average", "max-load"].contains(&long)
-        } else {
-            t.starts_with('-')
-                && t.len() > 1
-                && t.ends_with(['j', 'l'])
-                && t[1..t.len() - 1].chars().all(|c| MAKE_SWITCHES.contains(c))
-        };
-        let number = words.get(i).filter(|n| {
-            !n.dynamic
-                && !n.text.is_empty()
-                && n.text.chars().all(|c| c.is_ascii_digit() || c == '.')
-        });
-        match number {
-            Some(n) if takes && !w.dynamic => {
-                let sep = if t.starts_with("--") { "=" } else { "" };
-                let mut joined = w.clone();
-                joined.text = format!("{t}{sep}{}", n.text);
-                out.push(joined);
-                i += 1;
+        out.push(w.clone());
+        if t == "--" {
+            out.extend(words.get(i..).unwrap_or_default().iter().cloned());
+            break;
+        }
+        if w.dynamic || !t.starts_with('-') || t == "-" {
+            continue;
+        }
+        // What the option word wants of the next word.
+        let wants = if let Some(long) = t.strip_prefix("--") {
+            if long.contains('=') {
+                Next::Nothing
+            } else if ["jobs", "load-average", "max-load"].contains(&long) {
+                Next::Number(long != "jobs")
+            } else if !long.is_empty() && MAKE_LONG_VALUES.iter().any(|n| n.starts_with(long)) {
+                Next::Value
+            } else {
+                Next::Nothing
             }
-            _ => out.push(w.clone()),
+        } else {
+            let mut wants = Next::Nothing;
+            for (pos, c) in t[1..].char_indices() {
+                let last = pos + c.len_utf8() == t.len() - 1;
+                match c {
+                    'j' | 'l' if last => wants = Next::Number(c == 'l'),
+                    'j' | 'l' | 'O' => break,
+                    c if MAKE_SHORT_VALUES.contains(c) => {
+                        if last {
+                            wants = Next::Value;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            wants
+        };
+        match wants {
+            Next::Nothing => {}
+            Next::Value => {
+                if let Some(v) = words.get(i) {
+                    out.push(v.clone());
+                    i += 1;
+                }
+            }
+            Next::Number(fraction) => {
+                let number = words.get(i).filter(|n| {
+                    !n.dynamic
+                        && n.text.starts_with(|c: char| c.is_ascii_digit())
+                        && n.text
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || (fraction && c == '.'))
+                });
+                if let Some(n) = number {
+                    let sep = if t.starts_with("--") { "=" } else { "" };
+                    if let Some(last) = out.last_mut() {
+                        last.text = format!("{t}{sep}{}", n.text);
+                    }
+                    i += 1;
+                }
+            }
         }
     }
     out
 }
 
-/// make's short switches (they may come before `j` / `l` in a cluster).
-const MAKE_SWITCHES: &str = "bmBdehikLnpqrRsStvw";
+/// What a make option wants of the word after it.
+enum Next {
+    Nothing,
+    Value,
+    /// A number, with a fraction (`-l 2.5`) or not.
+    Number(bool),
+}
+
+/// make's short options with a value (`make --help`).
+const MAKE_SHORT_VALUES: &str = "CEfIoW";
+
+/// make's long options with a value (an abbreviation of one takes the next word too).
+const MAKE_LONG_VALUES: &[&str] = &[
+    "directory",
+    "eval",
+    "file",
+    "makefile",
+    "include-dir",
+    "jobserver-style",
+    "jobserver-auth",
+    "jobserver-fds",
+    "old-file",
+    "assume-old",
+    "what-if",
+    "new-file",
+    "assume-new",
+];
 
 /// Task 3.55 (`task --help`; Go's pflag: exact names, a switch takes a value only after
 /// `=` (`--dry=false`), options after task names; the words after `--` are the tasks'
@@ -241,20 +308,31 @@ fn task(cx: &Cx) -> Option<Operation> {
         return Some(printed("list the task experiments"));
     }
     if has(&["--init"]) {
-        let file = Word {
-            text: "Taskfile.yml".into(),
-            dynamic: false,
-            glob: false,
-            span: cx.cmd.span,
-        };
-        return Some(
-            op(
+        // `task --init PATH`: a file of that name, or `Taskfile.yml` in a folder of that
+        // name; `-d` does not move it (task 3.55, tried).
+        return Some(match a.operands.as_slice() {
+            [] => {
+                let file = Word {
+                    text: "Taskfile.yml".into(),
+                    dynamic: false,
+                    glob: false,
+                    span: cx.cmd.span,
+                };
+                op(
+                    Category::Write,
+                    &format!("create a Taskfile in {}", cx.here()),
+                    "init",
+                )
+                .outputs(vec![cx.target(&file)])
+            }
+            [path] if !may_split(path) => op(
                 Category::Write,
-                &format!("create a Taskfile in {}", cx.here()),
+                &format!("create a Taskfile at {}", cx.show(path)),
                 "init",
             )
-            .outputs(vec![cx.target(&file)]),
-        );
+            .outputs(vec![cx.target(path)]),
+            _ => return None,
+        });
     }
     if has(&["--clear-cache"]) {
         return Some(op(
@@ -281,10 +359,17 @@ fn task(cx: &Cx) -> Option<Operation> {
         None if has(&["--global"]) => " of the global Taskfile".to_string(),
         None => String::new(),
     };
-    let inputs: Vec<Target> = file.iter().map(|f| cx.target(f)).collect();
-    if has(&["--list", "--list-all"]) {
-        return Some(printed(&format!("list the tasks{of}")).inputs(inputs));
+    let mut inputs: Vec<Target> = file.iter().map(|f| cx.target(f)).collect();
+    for cert in ["--cacert", "--cert", "--cert-key"] {
+        inputs.extend(a.values(cert).iter().map(|f| cx.target(f)));
     }
+    let outputs: Vec<Target> = ["--temp-dir", "--remote-cache-dir"]
+        .iter()
+        .flat_map(|o| a.values(o))
+        .map(|d| cx.target(d))
+        .collect();
+    // Listing and summaries read the Taskfile, whose `sh:` variables run: `run_code`.
+    let listed = |phrase: String| op(Category::RunCode, &phrase, "list tasks");
     let what = match tasks.as_slice() {
         [] => "the default task".to_string(),
         [one] => format!("the task {}", q(&one.text)),
@@ -300,12 +385,14 @@ fn task(cx: &Cx) -> Option<Operation> {
     } else {
         format!(" with {}", list(with))
     };
-    let mut o = if has(&["--summary"]) {
-        printed(&format!("show the summary of {what}{of}"))
+    let mut o = if has(&["--list", "--list-all"]) {
+        listed(format!("list the tasks{of}")).outputs(vec![Target::Stdout])
+    } else if has(&["--summary"]) {
+        listed(format!("show the summary of {what}{of}")).outputs(vec![Target::Stdout])
     } else if has(&["--dry"]) {
         op(
             Category::RunCode,
-            &format!("show what {what}{of} would run{with}"),
+            &format!("show the commands of {what}{of}{with}"),
             "dry run",
         )
     } else if has(&["--status"]) {
@@ -326,9 +413,13 @@ fn task(cx: &Cx) -> Option<Operation> {
             "task",
         )
     };
+    if has(&["--download"]) {
+        o.phrase.push_str(", downloading the remote Taskfiles");
+    }
     if let Some(d) = a.value("--dir") {
         o.phrase = format!("{}, in {}", o.phrase, cx.show(d));
     }
+    o.outputs.extend(outputs);
     Some(o.inputs(inputs))
 }
 
@@ -510,17 +601,18 @@ const MISE_GLOBAL: &str = mise_global!();
 
 /// `mise run`: its options before the task name (everything after it is the task's).
 /// Left out: `--at` / `--at-setup` (another checkout, a shell command), `--on` (runs
-/// over SSH), the sandbox options and the `--affected*` / `--matrix*` / `--task-cache*`
+/// over SSH), `-s` / `--shell` (another shell), `--all` (a picker), `--tag` (the tasks of
+/// a tag), the sandbox options and the `--affected*` / `--matrix*` / `--task-cache*`
 /// selections.
 const MISE_RUN: &str = concat!(
     mise_global!(),
-    " --all --global --no-global -c|--continue-on-error -f|--force -n|--dry-run \
-    -o|--output= -r|--raw --report-file= -s|--shell= -S|--silent -t|--tool= --no-cache \
-    --no-deps --no-timings --skip-deps --skip-tools --tag= --timeout= --retry="
+    " --global --no-global -c|--continue-on-error -f|--force -n|--dry-run -o|--output= \
+    -r|--raw --report-file= -S|--silent -t|--tool= --no-cache --no-deps --no-timings \
+    --skip-deps --skip-tools --timeout= --retry="
 );
 const MISE_INSTALL: &str = concat!(
     mise_global!(),
-    " -f|--force -n|--dry-run --include-task-tools --include-lazy --system"
+    " -f|--force -n|--dry-run --include-task-tools --include-lazy"
 );
 const MISE_USE: &str = concat!(
     mise_global!(),
@@ -545,15 +637,15 @@ const MISE_UPGRADE: &str = concat!(
 const MISE_PRUNE: &str = concat!(mise_global!(), " -n|--dry-run --configs --tools");
 
 fn mise(cx: &Cx) -> Option<Operation> {
-    let i = crate::ops::modern::first_operand(cx.args, MISE_GLOBAL)?;
-    let global = clap(cx.args.get(..i)?, MISE_GLOBAL)?;
-    if global.has(&["--help"]) {
-        return Some(help_op("mise"));
-    }
     if let [w] = cx.args
         && matches!(w.text.as_str(), "--version" | "-V" | "version")
     {
         return Some(version_op("mise"));
+    }
+    let i = crate::ops::modern::first_operand(cx.args, MISE_GLOBAL)?;
+    let global = clap(cx.args.get(..i)?, MISE_GLOBAL)?;
+    if global.has(&["--help"]) {
+        return Some(help_op("mise"));
     }
     let sub = cx.args.get(i)?;
     if sub.dynamic || may_split(sub) {
@@ -583,19 +675,36 @@ fn mise(cx: &Cx) -> Option<Operation> {
     if ops.iter().any(|w| may_split(w)) {
         return None;
     }
+    // `-C DIR`: mise works there, and paths resolve there.
     let dir = a.value("--cd").or(global.value("--cd"));
+    let moved;
+    let cx = match dir {
+        Some(d) if d.dynamic || d.text.is_empty() => return None,
+        Some(d) => {
+            moved = super::rust::in_dir(cx.cmd, crate::path::join(cx.cmd.cwd.as_deref(), &d.text));
+            &Cx { cmd: &moved, ..*cx }
+        }
+        None => cx,
+    };
     let dry = a.has(&["--dry-run"]);
     let printed = |phrase: &str| op(Category::Print, phrase, "print").outputs(vec![Target::Stdout]);
     let mut o = match name {
         "run" => {
+            let global_task = if a.has(&["--global"]) { "global " } else { "" };
             let what = match ops.first() {
-                None => "the default mise task".to_string(),
-                Some(t) => format!("the mise task {}", q(&t.text)),
+                None => format!("the default {global_task}mise task"),
+                Some(t) => format!("the {global_task}mise task {}", q(&t.text)),
             };
             let args: Vec<Word> = ops.iter().skip(1).map(|w| (*w).clone()).collect();
             if args.iter().any(|w| w.text == ":::") {
                 return None;
             }
+            let tools = a.values("--tool");
+            let with_tools = if tools.is_empty() {
+                String::new()
+            } else {
+                format!(" with {}", list(quoted(&tools)))
+            };
             let outputs: Vec<Target> = a
                 .values("--report-file")
                 .iter()
@@ -604,13 +713,13 @@ fn mise(cx: &Cx) -> Option<Operation> {
             if dry {
                 op(
                     Category::RunCode,
-                    &format!("show what {what} would run"),
+                    &format!("show the run order of {what}{with_tools}"),
                     "dry run",
                 )
             } else {
                 op(
                     Category::RunCode,
-                    &format!("run {what}{}", with_args(&args)),
+                    &format!("run {what}{}{with_tools}", with_args(&args)),
                     "run task",
                 )
                 .outputs(outputs)
@@ -625,30 +734,45 @@ fn mise(cx: &Cx) -> Option<Operation> {
             if dry { super::rust::dry(o) } else { o }
         }
         "use" => {
-            if ops.is_empty() {
-                return None;
-            }
-            let config = match a.value("--path") {
-                Some(p) => cx.show(p),
-                None if a.has(&["--global"]) => "the global mise config".to_string(),
-                None => "the mise config".to_string(),
+            let removed = a.values("--remove");
+            let config = match (a.value("--path"), a.value("--env")) {
+                (Some(p), _) => cx.show(p),
+                (None, Some(e)) => format!("mise.{}.toml", e.text),
+                (None, None) if a.has(&["--global"]) => "the global mise config".to_string(),
+                (None, None) => "the mise config".to_string(),
             };
-            let o = op(
-                Category::Edit,
-                &format!("use {} in {config}", list(quoted(ops))),
-                "use tool",
-            )
-            .outputs(a.values("--path").iter().map(|p| cx.target(p)).collect());
+            let phrase = match (ops.as_slice(), removed.as_slice()) {
+                ([], []) => return None,
+                ([], gone) => format!("remove {} from {config}", list(quoted(gone))),
+                (tools, []) => format!("use {} in {config}", list(quoted(tools))),
+                (tools, gone) => format!(
+                    "use {} and remove {} in {config}",
+                    list(quoted(tools)),
+                    list(quoted(gone))
+                ),
+            };
+            let o = op(Category::Edit, &phrase, "use tool")
+                .outputs(a.values("--path").iter().map(|p| cx.target(p)).collect());
             if dry { super::rust::dry(o) } else { o }
         }
         "ls" => printed("list the installed tools"),
         "tasks" if ops.is_empty() => printed("list the mise tasks"),
         "trust" if ops.len() <= 1 => {
             let what = match ops.first() {
+                Some(f) if a.has(&["--all"]) => {
+                    format!(
+                        "the mise configs in {} and every folder above it",
+                        cx.show(f)
+                    )
+                }
                 Some(f) => format!("the mise config {}", cx.show(f)),
+                None if a.has(&["--all"]) => format!(
+                    "the mise configs in {} and every folder above it",
+                    cx.here()
+                ),
                 None => format!("the mise config in {}", cx.here()),
             };
-            if a.has(&["--show"]) {
+            let o = if a.has(&["--show"]) {
                 printed("show which mise configs are trusted")
             } else if a.has(&["--untrust"]) {
                 op(Category::Edit, &format!("stop trusting {what}"), "untrust")
@@ -656,7 +780,8 @@ fn mise(cx: &Cx) -> Option<Operation> {
                 op(Category::Edit, &format!("ignore {what}"), "ignore config")
             } else {
                 op(Category::Edit, &format!("trust {what}"), "trust")
-            }
+            };
+            o.inputs(ops.iter().map(|f| cx.target(f)).collect())
         }
         "upgrade" => {
             let what = match ops.as_slice() {
@@ -685,7 +810,7 @@ fn mise(cx: &Cx) -> Option<Operation> {
         _ => return None,
     };
     if let Some(d) = dir {
-        o.phrase = format!("{}, in {}", o.phrase, cx.show(d));
+        o.phrase = format!("{}, in {}", o.phrase, d.text);
     }
     Some(o)
 }

@@ -590,12 +590,12 @@ fn make_targets() {
     // `-n` runs no recipe, but `$(shell …)` and `+` lines still run.
     says(
         "make -n deploy",
-        "show what the make target `deploy` would run",
+        "show the commands of the make target `deploy`",
         Category::RunCode,
     );
     says(
         "make --dry deploy",
-        "show what the make target `deploy` would run",
+        "show the commands of the make target `deploy`",
         Category::RunCode,
     );
     says(
@@ -605,8 +605,8 @@ fn make_targets() {
     );
     says(
         "make -t build",
-        "mark the make target `build` as up to date without running it",
-        Category::Write,
+        "mark the make target `build` as up to date",
+        Category::RunCode,
     );
     says(
         "make -B -k all",
@@ -668,11 +668,12 @@ fn task_tasks() {
         "run the task `backup` of the global Taskfile",
         Category::RunCode,
     );
-    says("task --list", "list the tasks", Category::Print);
-    says("task -a", "list the tasks", Category::Print);
+    // Listing reads the Taskfile, whose `sh:` variables run.
+    says("task --list", "list the tasks", Category::RunCode);
+    says("task -a", "list the tasks", Category::RunCode);
     says(
         "task --dry deploy",
-        "show what the task `deploy` would run",
+        "show the commands of the task `deploy`",
         Category::RunCode,
     );
     says(
@@ -1133,7 +1134,7 @@ fn mise_commands() {
     );
     says(
         "mise run -n deploy",
-        "show what the mise task `deploy` would run",
+        "show the run order of the mise task `deploy`",
         Category::RunCode,
     );
     says(

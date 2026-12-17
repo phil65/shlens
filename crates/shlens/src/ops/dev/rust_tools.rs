@@ -225,7 +225,9 @@ pub(super) fn mdbook(cx: &Cx) -> Option<Operation> {
     } else {
         ""
     };
-    let inputs: Vec<Target> = book.iter().map(|b| cx.target(b)).collect();
+    let mut inputs: Vec<Target> = book.iter().map(|b| cx.target(b)).collect();
+    // `mdbook test -L DIR`: crates are read from there.
+    inputs.extend(a.values("--library-path").iter().map(|l| cx.target(l)));
     let outputs: Vec<Target> = dest.iter().map(|(_, w)| cx.target(w)).collect();
     let o = match sub {
         "build" => op(

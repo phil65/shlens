@@ -53,6 +53,24 @@ fn table(name: &str) -> Option<&'static str> {
     })
 }
 
+/// What an install of one toolchain sets besides: " and make it the default", " and use
+/// it in the current folder" (`--default`, `--override`); `None` for these with several
+/// toolchains (which one is not checked).
+fn settings(a: &crate::ops::modern::Parsed, count: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if a.has(&["--default"]) {
+        parts.push("make it the default");
+    }
+    if a.has(&["--override"]) {
+        parts.push("use it in the current folder");
+    }
+    match (parts.is_empty(), count) {
+        (true, _) => Some(String::new()),
+        (false, 1) => Some(format!(" and {}", parts.join(" and "))),
+        _ => None,
+    }
+}
+
 /// The subcommands with subcommands of their own.
 const NESTED: &[&str] = &[
     "toolchain",
@@ -133,13 +151,15 @@ pub(super) fn rustup(cx: &Cx) -> Option<Operation> {
             };
             op(
                 Category::Fetch,
-                &format!("{verb} {}", names("toolchain")),
+                &format!("{verb} {}{}", names("toolchain"), settings(&a, ops.len())?),
                 verb,
             )
         }
-        ("install" | "toolchain install", []) => {
-            op(Category::Fetch, "install the active toolchain", "install")
-        }
+        ("install" | "toolchain install", []) => op(
+            Category::Fetch,
+            &format!("install the active toolchain{}", settings(&a, 1)?),
+            "install",
+        ),
         ("uninstall" | "toolchain uninstall", [_, ..]) => op(
             Category::Delete,
             &format!("uninstall {}", names("toolchain")),
@@ -223,6 +243,12 @@ pub(super) fn rustup(cx: &Cx) -> Option<Operation> {
         ("doc", [] | [_]) => {
             if a.has(&["--path"]) {
                 printed("print the path of the Rust documentation")
+            } else if a.has(&["--serve"]) {
+                op(
+                    Category::Other,
+                    "serve the Rust documentation",
+                    "serve docs",
+                )
             } else {
                 op(Category::Other, "open the Rust documentation", "open docs")
             }
@@ -275,6 +301,9 @@ pub(super) fn rustc(cx: &Cx) -> Option<Operation> {
             _ => {}
         }
     }
+    if !codegen_known(&a) {
+        return None;
+    }
     let printed =
         |phrase: String| op(Category::Print, &phrase, "print").outputs(vec![Target::Stdout]);
     if let Some(code) = a.value(&["--explain"]) {
@@ -284,16 +313,20 @@ pub(super) fn rustc(cx: &Cx) -> Option<Operation> {
         )));
     }
     let ops = &a.operands;
-    if ops.iter().any(|w| may_split(w) || w.text == "-") {
+    // `@FILE` reads more arguments from the file.
+    if ops
+        .iter()
+        .any(|w| may_split(w) || w.text == "-" || w.text.starts_with('@'))
+    {
         return None;
     }
     // `--print INFO` without a file prints to stdout; with `INFO=FILE` it writes there.
     let prints = a.values(&["--print"]);
+    if prints.iter().any(|p| p.dynamic || p.text.contains('=')) {
+        return None;
+    }
     if let ([], [info]) = (ops.as_slice(), prints.as_slice()) {
-        return match info.text.split_once('=') {
-            None => Some(printed(format!("print the compiler's {}", q(&info.text)))),
-            Some(_) => None,
-        };
+        return Some(printed(format!("print the compiler's {}", q(&info.text))));
     }
     let [input] = ops.as_slice() else {
         return None;
@@ -330,7 +363,8 @@ pub(super) fn rustc(cx: &Cx) -> Option<Operation> {
                         span: input.span,
                     })
                 }
-                _ => None,
+                // A library is named by its kind: the folder it goes to.
+                _ => a.value(&["--out-dir"]).cloned(),
             }
         }
     };
@@ -348,4 +382,102 @@ pub(super) fn rustc(cx: &Cx) -> Option<Operation> {
             .inputs(vec![cx.target(input)])
             .outputs(output.iter().map(|o| cx.target(o)).collect()),
     )
+}
+
+/// rustc's `-C` options whose effect is known: optimization, debug info, the target,
+/// checks and names. Left out: those that run a program (`linker`, `ar`), write files
+/// (`incremental`, `save-temps`, `profile-generate`, `remark`), read them
+/// (`profile-use`) or pass words on (`link-arg`, `link-args`, `llvm-args`, `passes`).
+const CODEGEN_KNOWN: &[&str] = &[
+    "opt-level",
+    "debuginfo",
+    "target-cpu",
+    "target-feature",
+    "codegen-units",
+    "lto",
+    "panic",
+    "strip",
+    "debug-assertions",
+    "overflow-checks",
+    "embed-bitcode",
+    "relocation-model",
+    "code-model",
+    "force-frame-pointers",
+    "force-unwind-tables",
+    "prefer-dynamic",
+    "metadata",
+    "extra-filename",
+    "symbol-mangling-version",
+    "split-debuginfo",
+    "link-dead-code",
+    "no-redzone",
+    "soft-float",
+    "rpath",
+    "inline-threshold",
+    "control-flow-guard",
+    "dwarf-version",
+    "jump-tables",
+    "relro-level",
+    "instrument-coverage",
+];
+
+/// Whether every `-C` of `a` is one of [`CODEGEN_KNOWN`] (or `-C help`).
+pub(super) fn codegen_known(a: &crate::ops::Args) -> bool {
+    a.values(&["--codegen"]).iter().all(|v| {
+        let name = v.text.split_once('=').map_or(v.text.as_str(), |(n, _)| n);
+        !v.dynamic && (v.text == "help" || CODEGEN_KNOWN.contains(&name))
+    })
+}
+
+/// The compiler flags after `cargo rustc --` / `cargo clippy --`: rustc's options whose
+/// effect is known, nothing that writes elsewhere (`-o`, `--out-dir`, `--emit`,
+/// `--print`), no operands, no `@FILE`, no word known only at runtime.
+pub(super) fn rustc_flags_known(words: &[Word]) -> bool {
+    if words.iter().any(|w| w.dynamic || w.text.starts_with('@')) {
+        return false;
+    }
+    let Some(a) = crate::ops::strict(words, RUSTC, EXACT) else {
+        return false;
+    };
+    a.operands.is_empty()
+        && !a.has(&[
+            "-o",
+            "--out-dir",
+            "--emit",
+            "--print",
+            "--help",
+            "--version",
+            "--explain",
+        ])
+        && codegen_known(&a)
+}
+
+/// rustdoc's options after `cargo rustdoc --` whose effect is known (rustdoc 1.100.1
+/// `--help`; the `--html-*` / `--markdown-*` files are read). Left out: `-o` /
+/// `--out-dir` / `--output` (another folder), `--test` and `--test-args` (run the doc
+/// tests), `-Z` and the codegen options.
+const RUSTDOC_FLAGS: &str = "--document-private-items --document-hidden-items --cfg= \
+    --check-cfg= -A|--allow= -W|--warn= -D|--deny= -F|--forbid= --cap-lints= \
+    --crate-version= --default-theme= --enable-index-page --generate-link-to-definition \
+    --extern-html-root-url= --extern-html-root-takes-precedence --show-type-layout \
+    --html-in-header= --html-before-content= --html-after-content= --markdown-css= \
+    --edition= --target= -v|--verbose";
+
+/// The rustdoc flags after `cargo rustdoc --`, when every one is known; the files they
+/// read.
+pub(super) fn rustdoc_flags(words: &[Word]) -> Option<Vec<Word>> {
+    if words.iter().any(|w| w.dynamic || w.text.starts_with('@')) {
+        return None;
+    }
+    let a = crate::ops::strict(words, RUSTDOC_FLAGS, EXACT)?;
+    if !a.operands.is_empty() {
+        return None;
+    }
+    let files = [
+        "--html-in-header",
+        "--html-before-content",
+        "--html-after-content",
+        "--markdown-css",
+    ];
+    Some(a.values(&files).into_iter().cloned().collect())
 }

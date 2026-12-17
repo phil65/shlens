@@ -613,7 +613,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 |---|---|---|
 | `make test` | run the make target `test` | run_code |
 | `make -C sub install PREFIX=/opt/app` | run the make target `install` with `PREFIX=/opt/app`, in sub | run_code |
-| `make -n deploy` | show what the make target `deploy` would run | run_code |
+| `make -n deploy` | show the commands of the make target `deploy` | run_code |
 | `task build` | run the task `build` | run_code |
 | `task -d web lint -- --fix` | run the task `lint` with `--fix`, in web | run_code |
 | `mise run test` | run the mise task `test` | run_code |

@@ -45,7 +45,7 @@ fn cargo(cx: &Cx) -> Option<Operation> {
             _ => {}
         }
     }
-    if global.has(&["--config"]) {
+    if !known_effects(&global) {
         return None;
     }
     if let Some(code) = global.value("--explain") {
@@ -85,13 +85,40 @@ fn cargo(cx: &Cx) -> Option<Operation> {
 /// A subcommand's words read with its `table`; `None` also for `--config` (it can set
 /// runners, compiler wrappers and aliases).
 pub(super) fn parse<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
-    clap(words, table).filter(|a| !a.has(&["--config"]))
+    clap(words, table).filter(known_effects)
 }
 
 /// [`parse`] for a subcommand whose first operand ends the options (`cargo run`).
 pub(super) fn parse_trailing<'a>(words: &'a [Word], table: &'static str) -> Option<Parsed<'a>> {
-    clap_with(words, table, true).filter(|a| !a.has(&["--config"]))
+    clap_with(words, table, true).filter(known_effects)
 }
+
+/// No `--config` (it can set runners, compiler wrappers and aliases), and only the
+/// unstable `-Z` flags whose effect is known.
+fn known_effects(a: &Parsed) -> bool {
+    !a.has(&["--config"])
+        && a.values("-Z").iter().all(|z| {
+            let name = z.text.split_once('=').map_or(z.text.as_str(), |(n, _)| n);
+            !z.dynamic && UNSTABLE_KNOWN.contains(&name)
+        })
+}
+
+/// cargo's `-Z` flags whose effect is known (`cargo -Z help`): how it builds and
+/// resolves. Others (`script`, `gc`, `sbom`, …) leave the command unknown.
+const UNSTABLE_KNOWN: &[&str] = &[
+    "build-std",
+    "build-std-features",
+    "unstable-options",
+    "minimal-versions",
+    "direct-minimal-versions",
+    "avoid-dev-deps",
+    "no-index-update",
+    "panic-abort-tests",
+    "public-dependency",
+    "msrv-policy",
+    "checksum-freshness",
+    "trim-paths",
+];
 
 /// A built-in subcommand (or its alias), else a plugin.
 fn command(cx: &Cx, sub: &str) -> Option<Operation> {
@@ -255,22 +282,27 @@ fn compile(cx: &Cx, sub: &str) -> Option<Operation> {
             "check",
         ),
         "rustc" => {
-            if let Some(p) = a.value("--print") {
-                return Some(printed(format!(
-                    "print the compiler's {} for {what}",
-                    q(&p.text)
-                )));
-            }
-            // Flags that make the compiler write files elsewhere.
-            if rest.iter().any(|w| {
-                let t = w.text.as_str();
-                w.dynamic
-                    || t.starts_with("-o")
-                    || t.starts_with("--out-dir")
-                    || t.starts_with("--emit")
-                    || t.starts_with("-Zdump")
-            }) {
+            // Flags that write elsewhere, run a program or are known only at runtime.
+            if !rest.is_empty() && !super::rustup::rustc_flags_known(rest) {
                 return None;
+            }
+            if let Some(p) = a.value("--print") {
+                // `KIND=PATH` writes the file; the dependencies are built first.
+                if p.dynamic || p.text.contains('=') {
+                    return None;
+                }
+                return Some(
+                    op(
+                        Category::Other,
+                        &format!(
+                            "build the dependencies of {what} and print the compiler's {}",
+                            q(&p.text)
+                        ),
+                        "print",
+                    )
+                    .inputs(scope.inputs(cx))
+                    .outputs(vec![Target::Stdout]),
+                );
             }
             op(
                 Category::Other,
@@ -279,13 +311,11 @@ fn compile(cx: &Cx, sub: &str) -> Option<Operation> {
             )
         }
         _ => {
-            // rustdoc's `-o` / `--out-dir` write elsewhere.
-            if rest
-                .iter()
-                .any(|w| w.dynamic || w.text.starts_with("-o") || w.text.starts_with("--out-dir"))
-            {
-                return None;
-            }
+            let read = if rest.is_empty() {
+                Vec::new()
+            } else {
+                super::rustup::rustdoc_flags(rest)?
+            };
             let open = if a.has(&["--open"]) {
                 " and open them"
             } else {
@@ -296,9 +326,12 @@ fn compile(cx: &Cx, sub: &str) -> Option<Operation> {
                 &format!("build the docs of {what}{}{open}", flags()),
                 "build docs",
             )
+            .inputs(read.iter().map(|w| cx.target(w)).collect())
         }
     };
-    Some(o.inputs(scope.inputs(cx)).outputs(build_outputs(cx, &a)))
+    let mut o = o;
+    o.inputs.extend(scope.inputs(cx));
+    Some(o.outputs(build_outputs(cx, &a)))
 }
 
 fn flag_kind(sub: &str) -> &'static str {
@@ -311,7 +344,7 @@ fn flag_kind(sub: &str) -> &'static str {
 
 /// libtest's options (the test harness of `cargo test -- …`, Rust 1.100): getopts, exact
 /// names, a value is the next word whatever it is.
-const LIBTEST: &str = "--include-ignored --ignored --force-run-in-process \
+pub(super) const LIBTEST: &str = "--include-ignored --ignored --force-run-in-process \
     --exclude-should-panic --test --bench --list --fail-fast -h|--help --logfile= \
     --no-capture --nocapture --test-threads= --skip= -q|--quiet --exact --color= \
     --format= --show-output -Z= --report-time --ensure-time --shuffle --shuffle-seed=";
@@ -441,7 +474,11 @@ pub(super) fn run(cx: &Cx) -> Option<Operation> {
 /// `cargo clippy [OPTIONS] [-- CLIPPY ARGS]`: clippy's own options, the rest goes to
 /// `cargo check` (`cargo fix` with `--fix`). After `--`: lint levels for clippy-driver.
 fn clippy(cx: &Cx) -> Option<Operation> {
-    let (own, _) = after_dashdash(cx.args);
+    let (own, rest) = after_dashdash(cx.args);
+    // clippy-driver's flags: lint levels; other compiler flags as for `cargo rustc`.
+    if !rest.is_empty() && !super::rustup::rustc_flags_known(rest) {
+        return None;
+    }
     let fix = own.iter().any(|w| w.text == "--fix");
     let a = parse(own, if fix { CARGO_CLIPPY_FIX } else { CARGO_CLIPPY })?;
     for (f, _) in &a.flags {
@@ -476,8 +513,8 @@ fn clippy(cx: &Cx) -> Option<Operation> {
 }
 
 /// rustfmt's options after `cargo fmt --` (rustfmt 1.9.0 `--help`, getopts: exact names).
-/// Left out: `--print-config` (writes a config file).
-const RUSTFMT_ARGS: &str = "--check --emit= --backup --config-path= --edition= --color= \
+/// Left out: `--print-config` (writes a config file), `--backup` (writes `.bk` files).
+const RUSTFMT_ARGS: &str = "--check --emit= --config-path= --edition= --color= \
     -l|--files-with-diff --config= --style-edition= -v|--verbose -q|--quiet";
 
 /// `cargo fmt [OPTIONS] [-- RUSTFMT OPTIONS]` (cargo-fmt, its own option set: `-p` takes
@@ -684,9 +721,17 @@ fn install(cx: &Cx, sub: &str) -> Option<Operation> {
         (ops, None, Some(g)) if !ops.is_empty() => {
             format!("install {} from {}", list(quoted(ops)), g.text)
         }
-        (ops, None, None) if !ops.is_empty() => format!("install {}{version}", list(quoted(ops))),
+        (ops, None, None) if !ops.is_empty() => {
+            let source = match a.value("--registry").or(a.value("--index")) {
+                Some(r) => format!(" from the registry {}", q(&r.text)),
+                None => String::new(),
+            };
+            format!("install {}{version}{source}", list(quoted(ops)))
+        }
         _ => return None,
     };
+    let mut outputs = outputs;
+    outputs.extend(build_outputs(cx, &a));
     let o = op(Category::Fetch, &format!("{what}{into}"), "install")
         .inputs(inputs)
         .outputs(outputs);
@@ -746,7 +791,9 @@ fn project(cx: &Cx, sub: &str) -> Option<Operation> {
     }
     let scope = Scope::of(&a);
     let what = scope.what(cx);
-    let inputs = scope.inputs(cx);
+    let mut inputs = scope.inputs(cx);
+    // `cargo vendor --sync TOML`: more manifests.
+    inputs.extend(a.values("--sync").iter().map(|m| cx.target(m)));
     if sub == "vendor" {
         let [dir] = a.operands.as_slice() else {
             if !a.operands.is_empty() {
@@ -852,30 +899,45 @@ fn registry(cx: &Cx, sub: &str) -> Option<Operation> {
                 .unwrap_or_else(|| "the project's crate".to_string());
             let added = a.values("--add");
             let removed = a.values("--remove");
-            if !added.is_empty() {
-                op(
-                    Category::Send,
-                    &format!("add {} to the owners of {krate}", list(quoted(&added))),
-                    "add owner",
-                )
-            } else if !removed.is_empty() {
-                op(
-                    Category::Send,
-                    &format!(
-                        "remove {} from the owners of {krate}",
-                        list(quoted(&removed))
-                    ),
-                    "remove owner",
-                )
-            } else if a.has(&["--list"]) {
-                op(
+            // cargo makes every change given, then lists.
+            let then_list = if a.has(&["--list"]) {
+                ", then list them"
+            } else {
+                ""
+            };
+            match (added.as_slice(), removed.as_slice()) {
+                ([], []) if a.has(&["--list"]) => op(
                     Category::Fetch,
                     &format!("list the owners of {krate}"),
                     "list owners",
                 )
-                .outputs(vec![Target::Stdout])
-            } else {
-                return None;
+                .outputs(vec![Target::Stdout]),
+                ([], []) => return None,
+                (add, []) => op(
+                    Category::Send,
+                    &format!(
+                        "add {} to the owners of {krate}{then_list}",
+                        list(quoted(add))
+                    ),
+                    "add owner",
+                ),
+                ([], remove) => op(
+                    Category::Send,
+                    &format!(
+                        "remove {} from the owners of {krate}{then_list}",
+                        list(quoted(remove))
+                    ),
+                    "remove owner",
+                ),
+                (add, remove) => op(
+                    Category::Send,
+                    &format!(
+                        "add {} to and remove {} from the owners of {krate}{then_list}",
+                        list(quoted(add)),
+                        list(quoted(remove))
+                    ),
+                    "change owners",
+                ),
             }
         }
         "yank" if ops.len() == 1 => {
@@ -1035,7 +1097,7 @@ fn info(cx: &Cx, sub: &str) -> Option<Operation> {
 
 /// The command as it runs after `cargo -C DIR`: paths resolve against DIR. Only what the
 /// operation needs is copied (no nested flows).
-fn in_dir(cmd: &crate::ir::Command, cwd: String) -> crate::ir::Command {
+pub(super) fn in_dir(cmd: &crate::ir::Command, cwd: String) -> crate::ir::Command {
     crate::ir::Command {
         id: cmd.id,
         group: cmd.group,

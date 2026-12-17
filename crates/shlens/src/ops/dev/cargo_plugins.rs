@@ -70,20 +70,33 @@ fn binstall(cx: &Cx) -> Option<Operation> {
         .unwrap_or_default();
     let mut outputs: Vec<Target> = Vec::new();
     let mut into = String::new();
-    for dir in ["--root", "--install-path"] {
+    for dir in ["--root", "--install-path", "--bin-dir"] {
         if let Some(d) = a.value(dir) {
             into = format!(", into {}", cx.show(d));
             outputs.push(cx.target(d));
         }
     }
+    // Where it comes from: a URL template, a git repository, another registry.
+    let source = match (a.value("--git"), a.value("--pkg-url")) {
+        (Some(_), Some(_)) => return None,
+        (Some(g), None) => format!(" from {}", g.text),
+        (None, Some(u)) => format!(" from a prebuilt binary at {}", u.text),
+        (None, None) => match a.value("--registry").or(a.value("--index")) {
+            Some(r) => format!(" from a prebuilt binary or the registry {}", q(&r.text)),
+            None => " from a prebuilt binary".to_string(),
+        },
+    };
+    let inputs: Vec<Target> = ["--manifest-path", "--root-certificates", "--settings"]
+        .iter()
+        .flat_map(|o| a.values(o))
+        .map(|f| cx.target(f))
+        .collect();
     let o = op(
         Category::Fetch,
-        &format!(
-            "install {}{version} from a prebuilt binary{into}",
-            list(quoted(ops))
-        ),
+        &format!("install {}{version}{source}{into}", list(quoted(ops))),
         "install",
     )
+    .inputs(inputs)
     .outputs(outputs);
     Some(if a.has(&["--dry-run"]) { dry(o) } else { o })
 }
@@ -211,20 +224,36 @@ fn install_update(cx: &Cx) -> Option<Operation> {
         [] => "the installed cargo binaries".to_string(),
         many => format!("the installed cargo binaries {}", list(quoted(many))),
     };
+    // `-c DIR`: the cargo home whose binaries it works on.
+    let home = a.value("--cargo-dir");
+    let in_home = home
+        .map(|h| format!(", in {}", cx.show(h)))
+        .unwrap_or_default();
+    let homes: Vec<Target> = home.iter().map(|h| cx.target(h)).collect();
     if a.has(&["--list"]) {
         return Some(
             op(
                 Category::Fetch,
-                &format!("list {which} and their updates"),
+                &format!("list {which} and their updates{in_home}"),
                 "list updates",
             )
+            .inputs(homes)
             .outputs(vec![Target::Stdout]),
         );
     }
     if names.is_empty() && !a.has(&["--all"]) {
         return None;
     }
-    Some(op(Category::Fetch, &format!("update {which}"), "update"))
+    let mut outputs = homes;
+    outputs.extend(a.values("--temp-dir").iter().map(|t| cx.target(t)));
+    Some(
+        op(
+            Category::Fetch,
+            &format!("update {which}{in_home}"),
+            "update",
+        )
+        .outputs(outputs),
+    )
 }
 
 /// cargo-about 0.8.4, `cargo about generate --help` (the global options before it).
@@ -242,7 +271,8 @@ fn about(cx: &Cx) -> Option<Operation> {
     if cx.args.get(i)?.text != "generate" {
         return None;
     }
-    let a = parse(cx.args.get(i + 1..)?, ABOUT_GENERATE)?;
+    // Its `--config` is cargo-about's own file (not cargo's).
+    let a = crate::ops::modern::clap(cx.args.get(i + 1..)?, ABOUT_GENERATE)?;
     if asks_help(&a) {
         return Some(help_op("cargo about generate"));
     }
@@ -430,10 +460,16 @@ fn llvm_cov(cx: &Cx) -> Option<Operation> {
             _ => return None,
         }
         .inputs(
-            a.values(&["--manifest-path"])
-                .iter()
-                .map(|m| cx.target(m))
-                .collect(),
+            // The manifest, archives of an earlier build, more binaries for the report.
+            a.values(&[
+                "--manifest-path",
+                "--archive-file",
+                "--nextest-archive-file",
+                "--object",
+            ])
+            .iter()
+            .map(|m| cx.target(m))
+            .collect(),
         )
         .outputs(outputs),
     )
