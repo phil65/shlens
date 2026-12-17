@@ -1576,8 +1576,24 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
     if let Some(o) = jsargs::special(&global, "bun", "bun") {
         return Some(o);
     }
-    if global.has(&["--eval", "--print", "--revision"]) {
+    if global.has(&["--revision"]) {
         return None;
+    }
+    if global.has(&["--eval", "--print"]) {
+        // `misc` describes the code; what bun loads before it and the files it reads
+        // its environment from are named here.
+        let preload = global.values(&["--preload", "--require", "--import"]);
+        let env_files = global.values(&["--env-file"]);
+        if (preload.is_empty() && env_files.is_empty())
+            || cx.cmd.embedded.is_none()
+            || !runtime_args_ok("bun", cx.args)
+        {
+            return None;
+        }
+        let mut o = misc::run_code(cx);
+        loading(&mut o, &preload);
+        o.inputs.extend(env_files.iter().map(|w| cx.target(w)));
+        return Some(o);
     }
     let i = at?;
     let word = cx.args.get(i)?;

@@ -6229,6 +6229,7 @@ fn interpreter_options(name: &str) -> InterpreterOptions {
             attached: "",
             value_long: &[
                 "--require",
+                "--preload",
                 "--import",
                 "--loader",
                 "--experimental-loader",

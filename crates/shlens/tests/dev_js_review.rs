@@ -636,3 +636,29 @@ fn string_literals(src: &str) -> Vec<String> {
     }
     out
 }
+
+/// `bun --preload ./setup.ts -e CODE`: the code, and what bun loads before it.
+#[test]
+fn bun_code_with_a_preload() {
+    for cmd in [
+        "bun --preload ./setup.ts -e 'console.log(1)'",
+        "bun -r ./setup.ts -e 'console.log(1)'",
+        "bun --preload=./setup.ts --eval 'console.log(1)'",
+    ] {
+        assert_eq!(
+            phrase(cmd),
+            "run JavaScript: `console.log(1)`, loading `./setup.ts` first",
+            "{cmd}"
+        );
+        assert_eq!(category(cmd), Some(Category::RunCode), "{cmd}");
+    }
+    assert_eq!(
+        phrase("bun --env-file .env.test -p '1 + 1'"),
+        "run JavaScript: `1 + 1`"
+    );
+    assert_eq!(read("bun --env-file .env.test -p '1 + 1'"), [".env.test"]);
+    assert_eq!(
+        phrase("bun -e 'console.log(1)'"),
+        "run JavaScript: `console.log(1)`"
+    );
+}
