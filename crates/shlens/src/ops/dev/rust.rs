@@ -26,6 +26,16 @@ pub(super) fn describe(cx: &Cx) -> Option<Option<Operation>> {
         "mdbook" => super::rust_tools::mdbook(cx),
         "tspin" => super::rust_tools::tspin(cx),
         "bacon" => super::cargo_plugins_src::bacon(cx),
+        "rustdoc"
+        | "flamegraph"
+        | "wasm-pack"
+        | "cross"
+        | "cargo-semver-checks"
+        | "cargo-msrv"
+        | "cargo-bloat"
+        | "cargo-release"
+        | "cargo-mutants"
+        | "cargo-flamegraph" => super::rust_extra::describe(cx),
         _ => return None,
     })
 }
@@ -121,6 +131,11 @@ const UNSTABLE_KNOWN: &[&str] = &[
 ];
 
 /// A built-in subcommand (or its alias), else a plugin.
+pub(super) fn cargo_subcommand(cx: &Cx, sub: &str) -> Option<Operation> {
+    command(cx, sub)
+}
+
+/// A built-in subcommand (or its alias), else a plugin.
 fn command(cx: &Cx, sub: &str) -> Option<Operation> {
     let sub = match sub {
         "b" => "build",
@@ -148,7 +163,8 @@ fn command(cx: &Cx, sub: &str) -> Option<Operation> {
         "new" | "init" => new(cx, sub),
         "help" | "version" | "metadata" | "tree" | "locate-project" | "pkgid"
         | "verify-project" | "read-manifest" | "config" | "report" => info(cx, sub),
-        _ => super::cargo_plugins::plugin(cx, sub),
+        _ => super::cargo_plugins::plugin(cx, sub)
+            .or_else(|| super::rust_extra::cargo_plugin(cx, sub)),
     }
 }
 
@@ -1117,7 +1133,7 @@ pub(super) fn in_dir(cmd: &crate::ir::Command, cwd: String) -> crate::ir::Comman
 // ------------------------------------------------------------------ option tables
 
 /// cargo's own options, before the subcommand (`cargo --help`).
-const CARGO_GLOBAL: &str = "-V|--version --list --explain= -v|--verbose -q|--quiet --color= \
+pub(super) const CARGO_GLOBAL: &str = "-V|--version --list --explain= -v|--verbose -q|--quiet --color= \
     -C= --locked --offline --frozen --config= -Z= -h|--help";
 
 /// What every built-in subcommand takes (cargo's global options).
@@ -1125,7 +1141,7 @@ const CARGO_COMMON: &str = "-v|--verbose -q|--quiet --color= --config= -Z= -h|--
     --locked --offline --frozen";
 
 /// `cargo build --help`, and `--compile-time-deps` (hidden).
-const CARGO_BUILD: &str = "--future-incompat-report --message-format= -v|--verbose -q|--quiet \
+pub(super) const CARGO_BUILD: &str = "--future-incompat-report --message-format= -v|--verbose -q|--quiet \
     --color= --config= -Z= -h|--help -p|--package=* --workspace --exclude= --all --lib \
     --bins --bin=* --examples --example=* --tests --test=* --benches --bench=* \
     --all-targets -F|--features= --all-features --no-default-features -r|--release \
@@ -1167,7 +1183,7 @@ const CARGO_FIX: &str = cargo_fix!();
 const CARGO_CLIPPY: &str = concat!(cargo_check!(), " --no-deps --explain=* -V|--version");
 const CARGO_CLIPPY_FIX: &str = concat!(cargo_fix!(), " --fix --no-deps --explain=* -V|--version");
 
-const CARGO_TEST: &str = "--no-run --no-fail-fast --future-incompat-report --message-format= \
+pub(super) const CARGO_TEST: &str = "--no-run --no-fail-fast --future-incompat-report --message-format= \
     -q|--quiet -v|--verbose --color= --config= -Z= -h|--help -p|--package=* --workspace \
     --exclude= --all --lib --bins --bin=* --examples --example=* --tests --test=* \
     --benches --bench=* --all-targets --doc -F|--features= --all-features \
