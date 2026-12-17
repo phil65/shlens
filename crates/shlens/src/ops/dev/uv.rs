@@ -68,7 +68,7 @@ pub(super) fn uv(cx: &Cx) -> Option<Operation> {
         .filter(|d| !d.text.is_empty());
     let moved;
     let cx = match directory {
-        Some(d) if d.dynamic || d.glob => return None,
+        Some(d) if d.dynamic || d.may_split() => return None,
         Some(d) => {
             let mut c = cx.cmd.clone();
             c.cwd = Some(crate::path::join(cx.cmd.cwd.as_deref(), &d.text));

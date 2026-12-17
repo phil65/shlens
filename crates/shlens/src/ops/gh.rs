@@ -150,7 +150,7 @@ fn read<'a>(words: &'a [Word], spec: Spec) -> Option<(Args<'a>, &'a [Word])> {
     while let Some(w) = words.get(i) {
         let t = w.text.as_str();
         i += 1;
-        if t == "--" && !w.dynamic && !w.glob {
+        if t == "--" && !w.dynamic && !may_split(w) {
             return Some((Args { flags, operands }, &words[i..]));
         }
         if t.len() < 2 || !t.starts_with('-') {
@@ -1827,6 +1827,8 @@ fn part(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: w.glob,
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     }
 }

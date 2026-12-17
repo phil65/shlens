@@ -291,7 +291,7 @@ pub(crate) fn nu_embedded(args: &[Word], heredoc: Option<Word>) -> Option<Embedd
         (None, None, None) => heredoc,
         _ => None,
     }?;
-    if code.glob {
+    if may_split(&code) {
         return None;
     }
     Some(Embedded {

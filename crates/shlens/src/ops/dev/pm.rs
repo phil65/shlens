@@ -386,6 +386,8 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
                 text: "npm-shrinkwrap.json".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             };
             op(
@@ -613,6 +615,8 @@ fn package_json(cx: &Cx, here: &str) -> Operation {
         text: "package.json".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     };
     let o = op(
@@ -715,6 +719,8 @@ fn npm_pkg(cx: &Cx, rest: &[&Word], here: &str) -> Option<Operation> {
         text: "package.json".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     };
     // In another folder or the workspaces, package.json is theirs.
@@ -953,6 +959,8 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
                 text: "pnpm-lock.yaml".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             };
             op(

@@ -214,11 +214,26 @@ pub struct Command {
     pub embedded: Option<Embedded>,
     /// A nested flow the command runs: `sh -c '…'`, `bash <<EOF`, `find -exec …`.
     pub inner: Option<Box<Node>>,
+    /// Present when the command calls (or may call) a function defined in this flow.
+    pub function_call: Option<FunctionCall>,
     /// Where the command runs.
     pub cwd: Option<String>,
     /// What it does; `None` for unknown commands.
     pub op: Option<Operation>,
     pub span: Span,
+}
+
+/// Marker on a command that calls (or may call) a function defined in this flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct FunctionCall {
+    /// Function name when known; `None` when a dynamic command word may match any
+    /// function defined so far.
+    pub name: Option<String>,
+    /// True when the function's body was lowered as this command's `inner` flow.
+    pub followed: bool,
+    /// Span of the [`Node::FunctionDef`] being called, when a single definition is known.
+    pub definition: Option<Span>,
 }
 
 impl Command {
@@ -261,12 +276,23 @@ pub struct Word {
     pub text: String,
     /// True when the value is only known at runtime (contains an expansion).
     pub dynamic: bool,
-    /// True when it is an unquoted glob pattern (`*.py`).
+    /// True when it contains an unquoted glob pattern (`*.py`, `?`, `[a-z]`).
     pub glob: bool,
+    /// True when bash's brace expansion splits it into several words (`{a,b}`, `{1..3}`).
+    pub braces: bool,
+    /// True when any part of the word was quoted (`'…'`, `"…"`, `$'…'`, `\x`).
+    pub quoted: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+impl Word {
+    /// Whether pathname or brace expansion may turn this word into several words.
+    pub(crate) fn may_split(&self) -> bool {
+        self.glob || self.braces
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[non_exhaustive]
 pub struct Assignment {
     pub name: String,

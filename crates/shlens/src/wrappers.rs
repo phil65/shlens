@@ -24,7 +24,7 @@
 //! `sudo -i`, `su -c`, `runuser -c`, `flock FILE -c`, `script -c`) stay in `argv`: their
 //! code is parsed as a nested flow ([`shell_code`]).
 
-use crate::ir::{Span, Word};
+use crate::ir::{Assignment, Span, Word};
 
 // ------------------------------------------------------------------ option tables
 
@@ -248,7 +248,7 @@ impl Opts {
 
 /// Whether the shell may make several words of `w` (an unquoted glob or brace list).
 fn may_split(w: &Word) -> bool {
-    w.glob
+    w.may_split()
 }
 
 fn sub_word(w: &Word, text: &str) -> Word {
@@ -256,6 +256,8 @@ fn sub_word(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: w.glob,
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     }
 }
@@ -290,7 +292,7 @@ fn read(table: &'static str, style: Style, words: &[Word], start: usize) -> Opti
             }
             break;
         }
-        if w.dynamic || w.glob {
+        if w.dynamic || may_split(w) {
             return None;
         }
         i += 1;
@@ -469,7 +471,7 @@ pub(crate) fn parse(name: &str, args: &[Word], cx: &Context) -> Option<Parsed> {
             let mut p = Parsed::new(read(TASKSET, Style::Getopt, args, 0)?);
             // The mask (or CPU list) comes first.
             let mask = args.get(p.start)?;
-            if mask.dynamic || mask.glob {
+            if mask.dynamic || may_split(mask) {
                 return None;
             }
             p.own.push(p.start);
@@ -480,7 +482,7 @@ pub(crate) fn parse(name: &str, args: &[Word], cx: &Context) -> Option<Parsed> {
             let mut p = Parsed::new(read(CHRT, Style::Getopt, args, 0)?);
             // A number first is the priority (it may be left out for some policies).
             let first = args.get(p.start)?;
-            if first.dynamic || first.glob {
+            if first.dynamic || may_split(first) {
                 return None;
             }
             if !first.text.is_empty() && first.text.bytes().all(|b| b.is_ascii_digit()) {
@@ -574,7 +576,7 @@ fn sudo_assignment(w: &Word) -> Option<bool> {
         return Some(false);
     };
     // `{A=1,rm}`: an assignment and a command.
-    if w.glob {
+    if may_split(w) {
         return None;
     }
     if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -599,7 +601,7 @@ fn env(args: &[Word]) -> Option<Parsed> {
         if !last || opts.count("--split-string") > 1 {
             return None;
         }
-        if s.dynamic || s.glob || s.text.contains(['\'', '"', '\\', '$', '#']) {
+        if s.dynamic || may_split(s) || s.text.contains(['\'', '"', '\\', '$', '#']) {
             return None;
         }
         for part in s.text.split([' ', '\t', '\n', '\x0b', '\x0c', '\r']) {
@@ -614,6 +616,8 @@ fn env(args: &[Word]) -> Option<Parsed> {
                 text: part.to_string(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: s.span,
             });
         }
@@ -633,7 +637,7 @@ fn env(args: &[Word]) -> Option<Parsed> {
                 break;
             }
             // `{A=1,rm}` is two words: an assignment and the command.
-            if w.glob {
+            if may_split(w) {
                 return None;
             }
             env.push(i);
@@ -656,7 +660,7 @@ fn env(args: &[Word]) -> Option<Parsed> {
 fn timeout(args: &[Word]) -> Option<Parsed> {
     let mut p = Parsed::new(read(TIMEOUT, Style::Getopt, args, 0)?);
     let duration = args.get(p.start)?;
-    if duration.glob || (!duration.dynamic && !is_duration(&duration.text)) {
+    if may_split(duration) || (!duration.dynamic && !is_duration(&duration.text)) {
         return None;
     }
     if let Some(k) = p.opts.value("--kill-after")
@@ -733,7 +737,7 @@ fn nice(args: &[Word]) -> Option<Parsed> {
         if !t.starts_with('-') || t == "-" {
             break;
         }
-        if w.dynamic || w.glob {
+        if w.dynamic || may_split(w) {
             return None;
         }
         let (value, at) = if legacy {
@@ -806,7 +810,7 @@ fn adjustment(t: &str) -> Option<i64> {
 fn flock(args: &[Word]) -> Option<Parsed> {
     let mut p = Parsed::new(read(FLOCK, Style::Getopt, args, 0)?);
     let file = args.get(p.start)?;
-    if file.glob {
+    if may_split(file) {
         return None;
     }
     if args
@@ -925,6 +929,8 @@ fn own(name: &str, args: &[Word]) -> Option<(Parsed, Vec<Word>)> {
         text: "cmd".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: Span { start: 0, end: 0 },
     });
     let cx = Context {
@@ -937,6 +943,30 @@ fn own(name: &str, args: &[Word]) -> Option<(Parsed, Vec<Word>)> {
         parse(name, &words, &cx)?
     };
     Some((p, words))
+}
+
+/// Environment variables a wrapper sets for its command that stay in `Wrapper.args`
+/// (`cross-env FOO=1`; `env` and `sudo` assignments are already in `Command.env`).
+pub(crate) fn env_assignments(name: &str, args: &[Word]) -> Vec<Assignment> {
+    if name != "cross-env" {
+        return Vec::new();
+    }
+    args.iter()
+        .filter_map(|w| {
+            let (var, val) = w.text.split_once('=')?;
+            Some(Assignment {
+                name: var.to_string(),
+                value: Some(Word {
+                    text: val.to_string(),
+                    dynamic: w.dynamic,
+                    glob: w.glob,
+                    braces: w.braces,
+                    quoted: w.quoted,
+                    span: w.span,
+                }),
+            })
+        })
+        .collect()
 }
 
 /// The directory a wrapper runs its command in, as written (`env -C DIR`, `sudo -D DIR`;
@@ -1157,7 +1187,7 @@ pub(crate) struct ShellCode {
 pub(crate) fn shell_code(name: &str, args: &[Word]) -> Option<ShellCode> {
     // Code the shell makes several words of (`flock lk -c *`, `-c echo\ {a,b}`) is not
     // the code that runs.
-    shell_code_of(name, args).filter(|sc| !sc.code.glob)
+    shell_code_of(name, args).filter(|sc| !may_split(&sc.code))
 }
 
 fn shell_code_of(name: &str, args: &[Word]) -> Option<ShellCode> {
@@ -1175,7 +1205,7 @@ fn shell_code_of(name: &str, args: &[Word]) -> Option<ShellCode> {
             let opts = read(FLOCK, Style::Getopt, args, 0)?;
             let file = args.get(opts.end)?;
             let flag = args.get(opts.end + 1)?;
-            if !(flag.text == "-c" || flag.text == "--command") || file.glob {
+            if !(flag.text == "-c" || flag.text == "--command") || may_split(file) {
                 return None;
             }
             // Exactly one word of code.
@@ -1218,6 +1248,8 @@ fn shell_code_of(name: &str, args: &[Word]) -> Option<ShellCode> {
                             text: "typescript".into(),
                             dynamic: false,
                             glob: false,
+                            braces: false,
+                            quoted: false,
                             span,
                         },
                         append,
@@ -1225,7 +1257,7 @@ fn shell_code_of(name: &str, args: &[Word]) -> Option<ShellCode> {
                 }
                 None => {}
             }
-            if written.iter().any(|(w, _)| w.glob) {
+            if written.iter().any(|(w, _)| may_split(w)) {
                 return None;
             }
             let files: Vec<&str> = written
@@ -1277,6 +1309,8 @@ fn sudo_shell(args: &[Word]) -> Option<ShellCode> {
     }
     let dynamic = words.iter().any(|w| w.dynamic);
     let glob = words.iter().any(|w| w.glob);
+    let braces = words.iter().any(|w| w.braces);
+    let quoted = words.iter().any(|w| w.quoted);
     // An empty word disappears, a line break is a line continuation.
     if words
         .iter()
@@ -1307,6 +1341,8 @@ fn sudo_shell(args: &[Word]) -> Option<ShellCode> {
             text,
             dynamic,
             glob,
+            braces,
+            quoted,
             span,
         },
         words,
@@ -1344,7 +1380,7 @@ fn su(args: &[Word], table: &'static str) -> Option<ShellCode> {
         user = operands.next();
     }
     // Words after the user are the shell's `$0`, `$1`, …: not read.
-    if operands.next().is_some() || user.is_some_and(|u| u.dynamic || u.glob) {
+    if operands.next().is_some() || user.is_some_and(|u| u.dynamic || may_split(u)) {
         return None;
     }
     let user = user.map_or("root", |u| u.text.as_str());
@@ -1383,7 +1419,7 @@ pub(crate) fn sudoedit<'a>(name: &str, args: &'a [Word]) -> Option<(Vec<&'a Word
         o
     };
     let files: Vec<&Word> = args.get(opts.end..)?.iter().collect();
-    if files.is_empty() || files.iter().any(|f| f.glob) {
+    if files.is_empty() || files.iter().any(|f| may_split(f)) {
         return None;
     }
     // Environment assignments are refused in edit mode; with `--` they are file names.
@@ -1415,7 +1451,7 @@ pub(crate) fn env_prints(args: &[Word]) -> bool {
     }
     args[i.min(args.len())..]
         .iter()
-        .all(|w| w.text.contains('=') && !w.glob)
+        .all(|w| w.text.contains('=') && !may_split(w))
 }
 
 /// `command -v NAME…` / `-V`: the names looked up; `None` for other forms.
@@ -1437,6 +1473,8 @@ mod tests {
                 text: t.into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: Span { start: 0, end: 0 },
             })
             .collect()

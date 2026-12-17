@@ -9,8 +9,8 @@ use tree_sitter::Node as TsNode;
 
 use crate::heredoc::{self, Cut, ExpansionKind, Heredoc};
 use crate::ir::{
-    Assignment, CaseArm, Command, Embedded, IfBranch, LoopKind, Node, Redirect, RedirectKind, Span,
-    Word, Wrapper,
+    Assignment, CaseArm, Command, Embedded, FunctionCall, IfBranch, LoopKind, Node, Redirect,
+    RedirectKind, Span, Word, Wrapper,
 };
 use crate::path;
 use crate::vars::{self, Arg, Defined, Function, Mark, Param, Params, VarFlags, Vars};
@@ -32,8 +32,8 @@ pub(crate) struct Counters {
     /// followed (see [`CALL_BUDGET`]).
     pub called: usize,
     pub calls_followed: usize,
-    /// The commands that call a function of the flow, by id.
-    pub calls: std::collections::HashMap<usize, Call>,
+    /// Commands whose words could not be read reliably (syntax error or unknown `~`), by id.
+    pub unread: std::collections::HashSet<usize>,
     /// The names `zoxide init --cmd NAME` gives `z` (and `NAMEi` to `zi`) in the flow.
     pub jump_names: Vec<String>,
     /// The arguments of each command (by id, as positions in its `argv`) that start
@@ -119,19 +119,6 @@ fn word_tilde(text: &str, raw: &str) -> Option<Tilde> {
         }
     }
     text.starts_with('~').then(|| tilde_of(raw))
-}
-
-/// How a command calls a function the flow defines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Call {
-    /// The body runs as the command's inner flow.
-    Followed,
-    /// Maybe that function, maybe something else, or beyond a limit: not followed.
-    Uncertain,
-    /// No call: a command whose words are not known (a word tree-sitter-bash can't
-    /// parse, see [`Unread`]; code the shell may make several words of): no
-    /// description.
-    Unread,
 }
 
 /// Bytes of function definitions parsed again for calls in one parse, and the number of
@@ -650,6 +637,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 .unwrap_or_default();
             let f = Function {
                 text: self.text(n).to_string(),
+                span,
                 offset: self.offset + self.start(n),
                 fixed_span: self.fixed_span,
                 defines: changes.direct,
@@ -747,14 +735,14 @@ impl<'a, 'c> Lower<'a, 'c> {
                             )
                         });
                     let mut name = words.next();
-                    while let Some((t, false, _)) = &name
+                    while let Some((t, false, _, _)) = &name
                         && matches!(t.as_str(), "command" | "builtin")
                     {
                         name = words.by_ref().find(|w| w.1 || !w.0.starts_with('-'));
                     }
                     match name {
-                        Some((_, true, _)) => out.direct = true,
-                        Some((t, false, _))
+                        Some((_, true, _, _)) => out.direct = true,
+                        Some((t, false, _, _))
                             if matches!(
                                 base_name(&t),
                                 "eval" | "source" | "." | "coproc" | "unset"
@@ -762,7 +750,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                         {
                             out.direct = true;
                         }
-                        Some((t, false, _)) => out.calls.push(t),
+                        Some((t, false, _, _)) => out.calls.push(t),
                         None => {}
                     }
                 }
@@ -1210,8 +1198,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             // The redirects (a heredoc among them) arrived after the command was built.
             if let Some(Node::Command(cmd)) = rightmost_command_mut(&mut node) {
                 cmd.substitutions.extend(substitutions);
-                if self.counters.calls.contains_key(&cmd.id) {
-                    // A function call: no program of that name runs.
+                if cmd.function_call.is_some() || self.counters.unread.contains(&cmd.id) {
+                    // A function call or unread command: no program of that name runs.
                 } else if cmd.inner.is_none() && cmd.embedded.is_none() {
                     self.specials(cmd);
                 } else {
@@ -1452,6 +1440,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                     text: "\"$@\"".into(),
                     dynamic: true,
                     glob: false,
+                    braces: false,
+                    quoted: true,
                     span,
                 }])
             }
@@ -1870,6 +1860,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             text: "-".into(),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span: self.fixed_span.unwrap_or(Span {
                 start,
                 end: start + 1,
@@ -1935,6 +1927,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             substitutions,
             embedded: None,
             inner: None,
+            function_call: None,
             cwd: self.cwd.clone(),
             op: None,
             span,
@@ -1973,7 +1966,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // A word tree-sitter-bash can't read: what the command is, does and changes
             // is not known (a `cd`, an assignment, a function call alike).
             self.unknown_call();
-            self.counters.calls.insert(cmd.id, Call::Unread);
+            self.counters.unread.insert(cmd.id);
             return Node::Command(Box::new(cmd));
         }
         match self.called(&cmd).filter(|_| !declaration) {
@@ -1991,7 +1984,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 // the command does there (`cd` knows: the directory is unknown).
                 let unknown = tildes.iter().skip(1).any(|t| *t == Some(Tilde::Unknown));
                 if unknown && !matches!(cmd.name(), Some("cd" | "pushd")) {
-                    self.counters.calls.insert(cmd.id, Call::Unread);
+                    self.counters.unread.insert(cmd.id);
                 }
                 if !declaration {
                     self.effects(&cmd);
@@ -2001,18 +1994,19 @@ impl<'a, 'c> Lower<'a, 'c> {
                     self.returning(certain);
                 }
             }
-            Some(defined) => {
-                let followed = match defined {
-                    Defined::Known(f) => self.call(&mut cmd, &f),
-                    Defined::Uncertain => false,
+            Some((name, defined)) => {
+                let (followed, definition) = match defined {
+                    Defined::Known(f) => (self.call(&mut cmd, &f), Some(f.span)),
+                    Defined::Uncertain => (false, None),
                 };
-                let call = if followed {
-                    Call::Followed
-                } else {
+                if !followed {
                     self.unknown_call();
-                    Call::Uncertain
-                };
-                self.counters.calls.insert(cmd.id, call);
+                }
+                cmd.function_call = Some(FunctionCall {
+                    name,
+                    followed,
+                    definition,
+                });
             }
         }
         Node::Command(Box::new(cmd))
@@ -2022,12 +2016,17 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// name: `f`, `time f`, `! f` call it; `command f`, `builtin f` and the other
     /// wrappers (`sudo`, `env`, `xargs`, `exec`, …) run a program of that name. A name
     /// only known at runtime may be any function.
-    fn called(&self, cmd: &Command) -> Option<Defined> {
+    fn called(&self, cmd: &Command) -> Option<(Option<String>, Defined)> {
         let first = cmd.argv.first()?;
         let name = if first.dynamic {
             match self.split_name(first) {
                 Some(name) => name,
-                None => return self.vars.has_functions().then_some(Defined::Uncertain),
+                None => {
+                    return self
+                        .vars
+                        .has_functions()
+                        .then_some((None, Defined::Uncertain));
+                }
             }
         } else {
             first.text.clone()
@@ -2041,7 +2040,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             defined
         };
         if cmd.wrappers.is_empty() {
-            return Some(defined.clone());
+            return Some((Some(name), defined.clone()));
         }
         // `time` is a keyword only at the start of the command (`X=1 time f` runs the
         // program `time`) and as written (not `/usr/bin/time`).
@@ -2056,9 +2055,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             return None;
         }
         match self.time_keyword(cmd) {
-            Some(true) => Some(defined.clone()),
+            Some(true) => Some((Some(name), defined.clone())),
             Some(false) => None,
-            None => Some(Defined::Uncertain),
+            None => Some((Some(name), Defined::Uncertain)),
         }
     }
 
@@ -2216,8 +2215,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.counters.next_group,
                 self.counters.error,
             ) = before;
-            // The calls in the body are undone with it: their ids go to later commands.
-            self.counters.calls.retain(|id, _| *id <= before.0);
+            // The unread entries in the body are undone with it: their ids go to later commands.
+            self.counters.unread.retain(|&id| id <= before.0);
             self.vars.restore(&snapshot);
             self.vflags = vflags;
             (self.cwd, self.dir_stack, self.oldpwd) = dirs;
@@ -2262,7 +2261,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 Some(r) => unquoted_expansion(r, false),
                 None => w.text.contains('{'),
             };
-            if w.glob || expands {
+            if w.may_split() || expands {
                 return (args, false);
             }
             if w.dynamic {
@@ -2364,7 +2363,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         };
         let one_word = match args {
             [] => true,
-            [w] => !w.glob && (!w.dynamic || self.raw(w.span).is_some_and(one_field)),
+            [w] => !w.may_split() && (!w.dynamic || self.raw(w.span).is_some_and(one_field)),
             _ => false,
         };
         let safe = |r: &Redirect| {
@@ -2592,7 +2591,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     if let Some(v) = a.value.as_mut() {
                         let mut braces = v.clone();
                         self.mark_braces(&mut braces);
-                        v.dynamic |= braces.glob;
+                        v.dynamic |= braces.braces;
                     }
                     effects.push(DeclArg::Assign(child, a.clone()));
                     env.push(a);
@@ -2696,9 +2695,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                         .map_or("", |k| self.text(k));
                     let mut w = self.word_from_text(&format!("{name}="), self.span(child));
                     if let Some(v) = child.child_by_field_name("value") {
-                        let (dynamic, glob) = self.word_into(v, &mut w.text);
+                        let (dynamic, glob, quoted) = self.word_into(v, &mut w.text);
                         w.dynamic = dynamic;
                         w.glob = glob;
+                        w.quoted = quoted;
                     }
                     w
                 }
@@ -2752,11 +2752,13 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     pub(crate) fn word(&self, n: TsNode) -> Word {
         let span = self.span(n);
-        let (text, dynamic, glob) = self.word_parts(n);
+        let (text, dynamic, glob, quoted) = self.word_parts(n);
         Word {
             text,
             dynamic,
             glob,
+            braces: false,
+            quoted,
             span,
         }
     }
@@ -2800,14 +2802,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
     }
 
-    /// Marks a word that bash's brace expansion makes several (`{a,b}`, `{1..3}`) as a
-    /// glob: it expands to several words at runtime. Read from the source as written; in
-    /// nested code that doesn't map onto it, from the text (a `{…}` with `,` or `..`).
+    /// Marks a word that bash's brace expansion makes several (`{a,b}`, `{1..3}`). Read
+    /// from the source as written; in nested code that doesn't map onto it, from the text
+    /// (a `{…}` with `,` or `..`).
     fn mark_braces(&self, w: &mut Word) {
-        if w.glob {
-            return;
-        }
-        w.glob = match self.raw(w.span) {
+        w.braces = match self.raw(w.span) {
             Some(raw) => brace_expands(raw),
             None => may_hold_brace_list(&w.text),
         };
@@ -2818,31 +2817,34 @@ impl<'a, 'c> Lower<'a, 'c> {
             text: text.to_string(),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span,
         }
     }
 
-    fn word_parts(&self, n: TsNode) -> (String, bool, bool) {
+    fn word_parts(&self, n: TsNode) -> (String, bool, bool, bool) {
         let mut text = String::new();
-        let (dynamic, glob) = self.word_into(n, &mut text);
-        (text, dynamic, glob)
+        let (dynamic, glob, quoted) = self.word_into(n, &mut text);
+        (text, dynamic, glob, quoted)
     }
 
-    /// Appends the text of a word to `out`; returns whether it is dynamic and a glob.
-    fn word_into(&self, n: TsNode, out: &mut String) -> (bool, bool) {
+    /// Appends the text of a word to `out`; returns whether it is dynamic, a glob, and
+    /// whether any part was quoted.
+    fn word_into(&self, n: TsNode, out: &mut String) -> (bool, bool, bool) {
         let raw = self.text(n);
         match n.kind() {
             "word" | "number" | "test_operator" | "extglob_pattern" | "variable_name" => {
                 out.push_str(&unescape(raw));
-                (false, has_unescaped_glob(raw))
+                (false, has_unescaped_glob(raw), has_backslash_quote(raw))
             }
             "raw_string" => {
                 out.push_str(strip(raw, "'", "'"));
-                (false, false)
+                (false, false, true)
             }
             "ansi_c_string" => {
                 out.push_str(strip(raw, "$'", "'"));
-                (false, false)
+                (false, false, true)
             }
             "string" | "translated_string" => {
                 let mut dynamic = false;
@@ -2871,29 +2873,30 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
                 // An unfinished string has no closing quote.
                 out.push_str(&unescape_dq(self.between(pos, n.end_byte())));
-                (dynamic, false)
+                (dynamic, false, true)
             }
             "concatenation" => {
-                let (mut dynamic, mut glob) = (false, false);
+                let (mut dynamic, mut glob, mut quoted) = (false, false, false);
                 let mut c = n.walk();
                 for child in n.children(&mut c) {
-                    let (d, g) = self.word_into(child, out);
+                    let (d, g, q) = self.word_into(child, out);
                     dynamic |= d;
                     glob |= g;
+                    quoted |= q;
                 }
-                (dynamic, glob)
+                (dynamic, glob, quoted)
             }
             "simple_expansion" | "expansion" => match self.value_of(n, false, out.is_empty()) {
                 Some(v) => {
                     out.push_str(&v);
-                    (false, false)
+                    (false, false, false)
                 }
                 None => {
                     match self.stand_in(n) {
                         Some(s) => out.push_str(&s),
                         None => out.push_str(raw),
                     }
-                    (true, false)
+                    (true, false, false)
                 }
             },
             "command_substitution"
@@ -2901,15 +2904,15 @@ impl<'a, 'c> Lower<'a, 'c> {
             | "arithmetic_expansion"
             | "brace_expression" => {
                 out.push_str(raw);
-                (true, false)
+                (true, false, false)
             }
             _ if n.child_count() == 0 => {
                 out.push_str(raw);
-                (false, has_unescaped_glob(raw))
+                (false, has_unescaped_glob(raw), has_backslash_quote(raw))
             }
             _ => {
                 out.push_str(raw);
-                (true, false)
+                (true, false, false)
             }
         }
     }
@@ -3019,7 +3022,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 break;
             }
             if after {
-                let (dynamic, glob) = self.word_into(k, &mut text);
+                let (dynamic, glob, _) = self.word_into(k, &mut text);
                 if dynamic || glob {
                     return None;
                 }
@@ -3084,6 +3087,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                         text: v.to_string(),
                         dynamic: false,
                         glob: false,
+                        braces: false,
+                        quoted,
                         span,
                     }
                 }
@@ -3093,6 +3098,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                         .map_or_else(|| format!("${{{}}}", i + 1), str::to_string),
                     dynamic: true,
                     glob: false,
+                    braces: false,
+                    quoted: true,
                     span,
                 },
                 _ => return None,
@@ -3234,6 +3241,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 text: h.text().into_owned(),
                 dynamic: !h.expansions.is_empty(),
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: at(h.body_start, h.body_start + h.body.len()),
             }),
             span: at(self.start(n), h.end.max(self.end(n))),
@@ -3341,9 +3350,10 @@ impl<'a, 'c> Lower<'a, 'c> {
             .named_child(0)
             .filter(|_| k.kind() == "command_name")
             .unwrap_or(k);
-        let (_, glob) = self.word_into(k, &mut w.text);
+        let (_, glob, quoted) = self.word_into(k, &mut w.text);
         w.dynamic = true;
         w.glob |= glob;
+        w.quoted |= quoted;
         w.span.end = w.span.end.max(self.span(k).end);
     }
 
@@ -3700,7 +3710,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     if args[i + 1..]
                         .iter()
                         .take(names)
-                        .any(|w| w.dynamic || w.glob)
+                        .any(|w| w.dynamic || w.may_split())
                     {
                         self.vars.forget_params();
                         return;
@@ -3953,7 +3963,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// `read`, `unset`, `printf -v`, `let`, … with a name or option known only at
     /// runtime.
     fn assigns_unknown_name(&self, n: TsNode) -> bool {
-        let words: Vec<(String, bool, bool)> = all_children(n)
+        let words: Vec<(String, bool, bool, bool)> = all_children(n)
             .into_iter()
             .filter(|k| {
                 k.is_named()
@@ -3969,7 +3979,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 )
             })
             .collect();
-        let Some((name, false, _)) = words.first() else {
+        let Some((name, false, _, _)) = words.first() else {
             return false;
         };
         let args = &words[1..];
@@ -4007,7 +4017,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
             name = next;
         }
-        let (name, dynamic, _) = name;
+        let (name, dynamic, _, _) = name;
         dynamic
             || matches!(
                 base_name(&name),
@@ -4053,13 +4063,13 @@ impl<'a, 'c> Lower<'a, 'c> {
                 };
                 // `sh -c *.sh`: the code is the first word the glob makes, the others are
                 // its parameters (as for `flock lk -c *.sh`, `wrappers::shell_code`).
-                if args.code.is_some_and(|c| c.glob) {
-                    self.counters.calls.insert(cmd.id, Call::Unread);
+                if args.code.is_some_and(Word::may_split) {
+                    self.counters.unread.insert(cmd.id);
                     return;
                 }
                 if let Some(code) = code
                     && !code.dynamic
-                    && !code.glob
+                    && !code.may_split()
                 {
                     let params = self.shell_params(cmd, &args);
                     let cwd = run_cwd(cmd);
@@ -4078,8 +4088,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let args = interpreter_args(&name, &cmd.argv[1..]);
                 // `python -c *.py`: the code is the first word the glob makes, the others
                 // are the program's arguments.
-                if args.code.as_ref().is_some_and(|c| c.glob) {
-                    self.counters.calls.insert(cmd.id, Call::Unread);
+                if args.code.as_ref().is_some_and(Word::may_split) {
+                    self.counters.unread.insert(cmd.id);
                     return;
                 }
                 let code = match args {
@@ -4249,7 +4259,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             return None;
         }
         for w in words {
-            if w.dynamic || w.glob {
+            if w.dynamic || w.may_split() {
                 return None;
             }
             if fixed {
@@ -4279,6 +4289,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             text: crate::ops::remote::joined(words),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span: Span {
                 start: first.span.start,
                 end: last.span.end.max(first.span.start),
@@ -4426,6 +4438,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 substitutions: Vec::new(),
                 embedded: None,
                 inner: None,
+                function_call: None,
                 cwd,
                 op: None,
                 span,
@@ -4551,7 +4564,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             crate::ops::modern::RunShell::Direct => {
                 // One word is the program's name, blanks and all.
-                if words.iter().any(|w| w.glob)
+                if words.iter().any(Word::may_split)
                     || words[0]
                         .text
                         .contains(|c: char| c.is_whitespace() || "'\"".contains(c))
@@ -4613,7 +4626,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             return None;
         }
         let first = words.first()?;
-        if first.dynamic || words.iter().any(|w| w.glob) {
+        if first.dynamic || words.iter().any(Word::may_split) {
             return None;
         }
         // `fd -x fd -x …` copies the rest of the line at each level, as `ssh` parses it.
@@ -4642,6 +4655,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             substitutions: Vec::new(),
             embedded: None,
             inner: None,
+            function_call: None,
             cwd,
             op: None,
             span,
@@ -4706,7 +4720,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 if w.text.starts_with('~')
                     && self.tilde(tildes, word_index(cmd, w), w) != Tilde::Home =>
             {
-                self.counters.calls.insert(cmd.id, Call::Unread);
+                self.counters.unread.insert(cmd.id);
                 self.dirs_unknown();
             }
             crate::ops::modern::Jump::To(w) => {
@@ -6027,6 +6041,18 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Whether `s` contains a backslash that quotes the next character (not a `\`-newline
+/// line continuation).
+fn has_backslash_quote(s: &str) -> bool {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !matches!(chars.next(), Some('\n') | None) {
+            return true;
+        }
+    }
+    false
+}
+
 fn unescape_dq(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -6359,6 +6385,8 @@ pub(crate) fn interpreter_args<'a>(name: &str, args: &'a [Word]) -> InterpreterA
             code.text.push_str(&w.text);
             code.dynamic |= w.dynamic;
             code.glob |= w.glob;
+            code.braces |= w.braces;
+            code.quoted |= w.quoted;
         }
         None => out.code = Some(w),
     };
@@ -6471,6 +6499,8 @@ fn part_of(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: false,
+        braces: false,
+        quoted: w.quoted,
         span: w.span,
     }
 }
@@ -6604,6 +6634,8 @@ pub(crate) fn unwrap_wrappers_until(
                 text: "echo".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span,
             }];
         }
@@ -6622,6 +6654,8 @@ pub(crate) fn unwrap_wrappers_until(
                         text: v.to_string(),
                         dynamic: w.dynamic,
                         glob: false,
+                        braces: false,
+                        quoted: w.quoted,
                         span: w.span,
                     }),
                 });
@@ -6660,6 +6694,8 @@ fn unwrap_runner(cmd: &mut Command, name: String, r: crate::runner::Runner) {
         text: (*text).to_string(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span,
     });
     cmd.argv.splice(0..0, prefix);

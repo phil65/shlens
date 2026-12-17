@@ -20,19 +20,19 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let first_is_help = cx
         .args
         .first()
-        .is_some_and(|w| !w.dynamic && !w.glob && help.contains(&w.text.as_str()));
+        .is_some_and(|w| !w.dynamic && !may_split(w) && help.contains(&w.text.as_str()));
     let esbuild_help = matches!(tool, Tool::Esbuild)
         && cx
             .args
             .iter()
-            .take_while(|w| w.text != "--" || w.dynamic || w.glob)
-            .any(|w| !w.dynamic && !w.glob && help.contains(&w.text.as_str()));
+            .take_while(|w| w.text != "--" || w.dynamic || may_split(w))
+            .any(|w| !w.dynamic && !may_split(w) && help.contains(&w.text.as_str()));
     if first_is_help || esbuild_help {
         return Some(help_op(cx.name));
     }
     if let [w] = cx.args
         && !w.dynamic
-        && !w.glob
+        && !may_split(w)
         && tool.version_flags().contains(&w.text.as_str())
     {
         return Some(version_op(cx.name));
@@ -172,7 +172,7 @@ impl<'a> Opts<'a> {
         while let Some(w) = words.get(i) {
             i += 1;
             let t = w.text.as_str();
-            if t == "--" && !w.dynamic && !w.glob {
+            if t == "--" && !w.dynamic && !may_split(w) {
                 o.operands.extend(&words[i..]);
                 break;
             }
@@ -180,7 +180,7 @@ impl<'a> Opts<'a> {
                 o.operands.push(w);
                 continue;
             }
-            if !w.dynamic && !w.glob && help.contains(&t) {
+            if !w.dynamic && !may_split(w) && help.contains(&t) {
                 o.help = true;
                 continue;
             }
@@ -1447,13 +1447,13 @@ fn tsx(cx: &Cx) -> Option<Operation> {
     let mut words = cx.args;
     if words
         .first()
-        .is_some_and(|w| !w.dynamic && !w.glob && matches!(w.text.as_str(), "--help" | "-h"))
+        .is_some_and(|w| !w.dynamic && !may_split(w) && matches!(w.text.as_str(), "--help" | "-h"))
     {
         return Some(help_op("tsx"));
     }
     let watch = words
         .first()
-        .is_some_and(|w| !w.dynamic && !w.glob && w.text == "watch");
+        .is_some_and(|w| !w.dynamic && !may_split(w) && w.text == "watch");
     if watch {
         words = &words[1..];
     }
@@ -1499,7 +1499,7 @@ fn tsx(cx: &Cx) -> Option<Operation> {
         // another `-e`: leave those unknown.
         if words[i..]
             .iter()
-            .take_while(|w| w.text != "--" || w.dynamic || w.glob)
+            .take_while(|w| w.text != "--" || w.dynamic || may_split(w))
             .any(|w| w.text.starts_with('-'))
         {
             return None;
@@ -1591,7 +1591,7 @@ fn whole_words<'a>(
             o.operands.push(w);
         } else if shell_changes(w, t) || may_split(w) {
             return None;
-        } else if !w.dynamic && !w.glob && help.contains(&t) {
+        } else if !w.dynamic && !may_split(w) && help.contains(&t) {
             o.help = true;
         } else if let Some(v) = values.iter().copied().find(|v| *v == t) {
             o.flags.push((v, Some(next_value(words, &mut i)?.clone())));
@@ -1974,7 +1974,7 @@ fn rustfmt(cx: &Cx, h: Help) -> Option<Operation> {
         if o.has(&["--backup"]) {
             r.phrase.push_str(", keeping backups");
             for f in files {
-                if !f.dynamic && !f.glob {
+                if !f.dynamic && !may_split(f) {
                     r.outputs
                         .push(cx.target(&super::sub_word(f, &format!("{}.bk", f.text))));
                 }

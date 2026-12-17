@@ -108,6 +108,8 @@ fn part(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: w.glob,
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     }
 }
@@ -237,6 +239,8 @@ fn assign<'a>(
         text: EXTRA.into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span,
     };
     let mut splits: Vec<(usize, bool)> = operands
@@ -629,11 +633,13 @@ fn describe_common(c: &C, sub: &str) -> Option<D> {
                 vec![c.read(input)],
             );
             d.stdout = false;
-            if c.value(&["-o", "--output"]).is_none() && !input.dynamic && !input.glob {
+            if c.value(&["-o", "--output"]).is_none() && !input.dynamic && !may_split(input) {
                 let idx = Word {
                     text: format!("{}.idx", input.text),
                     dynamic: false,
                     glob: false,
+                    braces: false,
+                    quoted: false,
                     span: input.span,
                 };
                 d.outputs.push(c.cx.target(&idx));
@@ -1295,11 +1301,13 @@ fn describe_qsv(c: &C, sub: &str) -> Option<D> {
                     ".schema.json"
                 };
                 match input {
-                    Some(w) if !w.dynamic && !w.glob && !is_dash(w) => {
+                    Some(w) if !w.dynamic && !may_split(w) && !is_dash(w) => {
                         let out = Word {
                             text: format!("{}{ext}", w.text),
                             dynamic: false,
                             glob: false,
+                            braces: false,
+                            quoted: false,
                             span: w.span,
                         };
                         d.phrase.push_str(&format!(", save to {}", out.text));
@@ -1310,6 +1318,8 @@ fn describe_qsv(c: &C, sub: &str) -> Option<D> {
                             text: format!("stdin.csv{ext}"),
                             dynamic: false,
                             glob: false,
+                            braces: false,
+                            quoted: false,
                             span: c.cx.cmd.span,
                         };
                         d.phrase.push_str(&format!(", save to {}", out.text));

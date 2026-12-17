@@ -15,6 +15,8 @@ pub(super) fn implied(cx: &Cx, path: &str) -> Target {
         text: path.into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     })
 }
@@ -608,6 +610,8 @@ fn biome_command(cx: &Cx, sub: &str, a: &Args, write: bool) -> Option<Operation>
                 text: name.into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             };
             op(
@@ -756,6 +760,8 @@ pub(super) fn oxfmt(cx: &Cx) -> Option<Operation> {
             text: ".oxfmtrc.json".into(),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span: cx.cmd.span,
         };
         return Some(
@@ -804,6 +810,8 @@ pub(super) fn tsc(cx: &Cx) -> Option<Operation> {
             text: "tsconfig.json".into(),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span: cx.cmd.span,
         };
         return Some(

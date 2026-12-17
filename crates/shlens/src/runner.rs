@@ -68,7 +68,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             let first = args.first()?;
             let name = first.text.split('@').next().unwrap_or_default();
             if first.dynamic
-                || first.glob
+                || first.may_split()
                 || !matches!(name, "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "yarnpkg")
             {
                 return None;
@@ -85,7 +85,7 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             let n = args
                 .iter()
                 .take_while(|w| {
-                    !w.glob
+                    !w.may_split()
                         && w.text.split_once('=').is_some_and(|(k, _)| {
                             !k.is_empty()
                                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -292,6 +292,8 @@ pub(crate) fn read(name: &str, args: &[Word]) -> Vec<Word> {
         text: ".env".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: args
             .first()
             .map_or(crate::ir::Span { start: 0, end: 0 }, |w| w.span),
@@ -340,6 +342,8 @@ pub(crate) fn dir(name: &str, args: &[Word]) -> Option<String> {
         text: "cmd".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: crate::ir::Span { start: 0, end: 0 },
     });
     runner(name, &words, false)?.dir.filter(|d| !d.is_empty())
@@ -694,12 +698,16 @@ fn option(
     opts: &mut Vec<(String, Option<String>)>,
 ) -> Option<usize> {
     let w = args.get(i)?;
-    if w.dynamic || w.glob {
+    if w.dynamic || w.may_split() {
         return None;
     }
     let t = w.text.as_str();
     let mut next = i + 1;
-    let value_word = |at: usize| args.get(at).filter(|v| !v.glob).map(|v| v.text.clone());
+    let value_word = |at: usize| {
+        args.get(at)
+            .filter(|v| !v.may_split())
+            .map(|v| v.text.clone())
+    };
     if t.starts_with("--") {
         let (k, v) = match t.split_once('=') {
             Some((k, v)) => (k, Some(v)),

@@ -448,7 +448,7 @@ fn rmdir(cx: &Cx) -> Option<Operation> {
     if a.has(&["--parents"]) {
         phrase.push_str(" and its empty parents");
         for w in &a.operands {
-            if w.glob || w.dynamic {
+            if w.may_split() || w.dynamic {
                 continue;
             }
             let mut p = w.text.trim_end_matches('/');
@@ -492,7 +492,7 @@ fn chmod(cx: &Cx) -> Option<Operation> {
             cx.args
                 .iter()
                 .take_while(|w| w.text != "--" || w.dynamic)
-                .position(|w| !w.dynamic && !w.glob && dash_mode(&w.text))
+                .position(|w| !w.dynamic && !w.may_split() && dash_mode(&w.text))
         })
         .flatten();
     let words: Vec<Word> = cx
@@ -659,10 +659,10 @@ fn dd(cx: &Cx) -> Option<Operation> {
     let mut count: Option<Word> = None;
     let mut has_conv = false;
     for w in cx.args {
-        if w.text == "--help" && !w.dynamic && !w.glob {
+        if w.text == "--help" && !w.dynamic && !w.may_split() {
             return Some(super::system::help_op(cx.name));
         }
-        if w.text == "--version" && !w.dynamic && !w.glob {
+        if w.text == "--version" && !w.dynamic && !w.may_split() {
             return Some(super::system::version_op(cx.name));
         }
         if super::may_split(w) {
@@ -909,12 +909,16 @@ fn split(cx: &Cx) -> Option<Operation> {
                 text: format!("{}*{suffix}", p.text),
                 dynamic: p.dynamic || extra.is_some_and(|w| w.dynamic),
                 glob: true,
+                braces: false,
+                quoted: false,
                 span: p.span,
             },
             None => Word {
                 text: format!("x*{suffix}"),
                 dynamic: extra.is_some_and(|w| w.dynamic),
                 glob: true,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             },
         };
@@ -964,7 +968,7 @@ fn echo(cx: &Cx) -> Operation {
     if external
         && let [w] = cx.args
         && !w.dynamic
-        && !w.glob
+        && !w.may_split()
     {
         if w.text == "--help" {
             return super::system::help_op(cx.name);
@@ -1063,7 +1067,7 @@ impl<'a> FindExpr<'a> {
         let mut i = 0;
         while let Some(w) = args.get(i) {
             let t = w.text.as_str();
-            if t == "--" && !w.dynamic && !w.glob {
+            if t == "--" && !w.dynamic && !w.may_split() {
                 i += 1;
                 break;
             }
@@ -1357,7 +1361,7 @@ impl<'a> FindExpr<'a> {
                     if term == "+"
                         && cmd_words
                             .last()
-                            .is_none_or(|w| w.text != "{}" || w.dynamic || w.glob)
+                            .is_none_or(|w| w.text != "{}" || w.dynamic || w.may_split())
                     {
                         return Err(false);
                     }
@@ -1425,6 +1429,8 @@ impl<'a> FindExpr<'a> {
                 text: ".".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             }];
         }
@@ -1479,16 +1485,14 @@ fn find_path_could_start_expr(w: &Word) -> bool {
     if w.dynamic && w.text.starts_with(['$', '`']) {
         return true;
     }
-    if w.glob {
-        if w.text.starts_with(['*', '?', '[']) {
-            return true;
-        }
-        if w.text.starts_with('{') {
-            return w
-                .text
-                .split([',', '{'])
-                .any(|part| part.starts_with(['-', '!', '(', ')']));
-        }
+    if w.glob && w.text.starts_with(['*', '?', '[']) {
+        return true;
+    }
+    if w.braces && w.text.starts_with('{') {
+        return w
+            .text
+            .split([',', '{'])
+            .any(|part| part.starts_with(['-', '!', '(', ')']));
     }
     false
 }
@@ -1905,6 +1909,7 @@ fn tar(cx: &Cx) -> Option<Operation> {
         .iter()
         .map(|w| Word {
             glob: false,
+            braces: false,
             ..w.clone()
         })
         .collect();
@@ -1912,7 +1917,7 @@ fn tar(cx: &Cx) -> Option<Operation> {
         Some(a) => (a, None),
         None => {
             let a = cx.strict_words(&unglobbed, TAR, GNU)?;
-            let glob_at = |w: &Word| words.iter().any(|o| o.span == w.span && o.glob);
+            let glob_at = |w: &Word| words.iter().any(|o| o.span == w.span && o.may_split());
             // Only the archive may be such a word among the values.
             let archive = a.value(&["--file"]).filter(|w| glob_at(w))?.clone();
             let others = a
@@ -2001,7 +2006,7 @@ fn tar(cx: &Cx) -> Option<Operation> {
                 Target::Path {
                     path: w.text.clone(),
                     resolved: crate::path::join(Some(&base), &w.text),
-                    glob: w.glob,
+                    glob: w.may_split(),
                     dynamic: w.dynamic || d.dynamic,
                 }
             }
@@ -2313,13 +2318,17 @@ fn compress(cx: &Cx) -> Option<Operation> {
     let uncertain = recursive
         || a.has(&["--format"])
         || stored_name
-        || suffix.is_some_and(|s| s.dynamic || s.glob);
+        || suffix.is_some_and(|s| s.dynamic || s.may_split());
 
     let names: Vec<Option<Word>> = a
         .operands
         .iter()
         .map(|w| {
-            if uncertain || w.glob || (w.text == "-" && !w.dynamic) || cx.holds_placeholder(w) {
+            if uncertain
+                || w.may_split()
+                || (w.text == "-" && !w.dynamic)
+                || cx.holds_placeholder(w)
+            {
                 return None;
             }
             let name = compressed_name(tool, decompress, &w.text, suffix.map(|s| s.text.as_str()))?;
@@ -2328,7 +2337,7 @@ fn compress(cx: &Cx) -> Option<Operation> {
         .collect();
     let certain = names.iter().all(Option::is_some);
     let outputs: Vec<Target> = names.iter().flatten().map(|n| cx.target(n)).collect();
-    let several = a.operands.len() > 1 || a.operands.iter().any(|w| w.glob) || recursive;
+    let several = a.operands.len() > 1 || a.operands.iter().any(|w| w.may_split()) || recursive;
     let into = match names.as_slice() {
         [Some(n)] => format!(" into {}", cx.show(n)),
         _ => String::new(),
@@ -2438,7 +2447,12 @@ fn zstd_words(args: &[Word]) -> Option<Vec<Word>> {
         if t == "--" {
             options = false;
         }
-        if !options || !t.starts_with('-') || t.starts_with("--") || t == "-" || w.dynamic || w.glob
+        if !options
+            || !t.starts_with('-')
+            || t.starts_with("--")
+            || t == "-"
+            || w.dynamic
+            || w.may_split()
         {
             words.push(w.clone());
             continue;

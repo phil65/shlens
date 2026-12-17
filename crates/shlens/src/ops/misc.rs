@@ -668,6 +668,8 @@ fn fetch(cx: &Cx) -> Option<Operation> {
                     text: name.to_string(),
                     dynamic: urls.first().is_some_and(|w| w.dynamic),
                     glob: false,
+                    braces: false,
+                    quoted: false,
                     span: cx.cmd.span,
                 });
                 outputs.push(cx.target(&file));

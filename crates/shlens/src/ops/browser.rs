@@ -322,7 +322,7 @@ impl<'a> Line<'a> {
         // take it as its value.
         let (words, rest) = match words
             .iter()
-            .position(|w| w.text == "--" && !w.dynamic && !w.glob)
+            .position(|w| w.text == "--" && !w.dynamic && !w.may_split())
         {
             Some(end) => (&words[..end], &words[end + 1..]),
             None => (words, &[][..]),
@@ -377,7 +377,9 @@ impl<'a> Line<'a> {
                         Value::Text(n.clone())
                     }
                     Some(n)
-                        if !n.dynamic && !n.glob && matches!(n.text.as_str(), "true" | "false") =>
+                        if !n.dynamic
+                            && !n.may_split()
+                            && matches!(n.text.as_str(), "true" | "false") =>
                     {
                         i += 1;
                         if n.text == "true" {

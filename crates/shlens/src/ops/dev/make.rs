@@ -92,7 +92,7 @@ fn make(cx: &Cx) -> Option<Operation> {
         Target::Path {
             path: w.text.clone(),
             resolved,
-            glob: w.glob,
+            glob: w.may_split(),
             dynamic: w.dynamic,
         }
     };
@@ -316,6 +316,8 @@ fn task(cx: &Cx) -> Option<Operation> {
                     text: "Taskfile.yml".into(),
                     dynamic: false,
                     glob: false,
+                    braces: false,
+                    quoted: false,
                     span: cx.cmd.span,
                 };
                 op(
@@ -581,7 +583,7 @@ fn ninja(cx: &Cx) -> Option<Operation> {
                 Some(&crate::path::join(base, dir.as_deref().unwrap_or("."))),
                 &f.text,
             ),
-            glob: f.glob,
+            glob: f.may_split(),
             dynamic: f.dynamic,
         })
         .collect();

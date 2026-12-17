@@ -738,6 +738,8 @@ pub(crate) fn direct_words(code: &Word) -> Option<Vec<Word>> {
                 text,
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: code.span,
             })
             .collect(),

@@ -3,7 +3,6 @@
 
 use crate::ir::{Category, Command, Node, Operation, RedirectKind, Span, Target, Word};
 use crate::ops::{self, Io, Stdin};
-use crate::parse::Call;
 use crate::path;
 
 /// `literal`: the arguments of each command (by id) that start with a `~` bash does not
@@ -283,6 +282,8 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
                     text: "/dev/null".into(),
                     dynamic: false,
                     glob: false,
+                    braces: false,
+                    quoted: false,
                     span: cmd.span,
                 })
             };
@@ -295,9 +296,8 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         shell_cwd.clone()
     };
     // A command with a word that doesn't parse: unknown (only its redirects are known).
-    let unread = matches!(io.calls.get(&cmd.id), Some(Call::Unread));
-    let call = io.calls.get(&cmd.id).copied().filter(|_| !unread);
-    let ssh = call.is_none()
+    let unread = io.unread.contains(&cmd.id);
+    let ssh = cmd.function_call.is_none()
         && !unread
         && cmd
             .argv
@@ -306,11 +306,11 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     if ssh {
         drop_stale_stdin_code(cmd);
     }
-    let mut op = match call {
+    let mut op = match cmd.function_call.as_ref() {
         // A function of the flow: its steps follow.
-        Some(Call::Followed) => Some(ops::misc::function_call(cmd)),
-        // Maybe a function, maybe the command of that name.
-        Some(Call::Uncertain | Call::Unread) => ops::unknown(cmd, &io),
+        Some(fc) if fc.followed => Some(ops::misc::function_call(cmd)),
+        // Maybe a function, maybe the command of that name (or past a call limit).
+        Some(_) => ops::unknown(cmd, &io),
         None if unread => ops::unknown(cmd, &io),
         None => {
             let mut described = ops::describe(cmd, &io);
@@ -356,7 +356,8 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     }
     if let Some(op) = op.as_mut() {
         // "run on `web1`:" is followed by the steps there: what is added comes first.
-        let colon = (ssh || call.is_some() || cmd.inner.is_some()) && op.phrase.ends_with(':');
+        let colon =
+            (ssh || cmd.function_call.is_some() || cmd.inner.is_some()) && op.phrase.ends_with(':');
         if colon {
             op.phrase.pop();
         }
@@ -414,7 +415,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     let each_found = cmd
         .inner
         .as_ref()
-        .filter(|_| call.is_none())
+        .filter(|_| cmd.function_call.is_none())
         .and_then(|_| ops::find_each(cmd, &io));
     let ssh_io = (ssh && cmd.inner.is_some()).then(|| remote_io(cmd, &io));
     // `fd -x`: as `find -exec`.
@@ -422,7 +423,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
     if let Some(inner) = cmd.inner.as_mut() {
         let name = cmd.argv.first().map_or("", |w| w.text.as_str());
         let mut shares_io = true;
-        let inner_io = if call.is_some() {
+        let inner_io = if cmd.function_call.is_some() {
             // The body runs in this shell, with the call's input and output.
             Io {
                 stdin: io.stdin.clone(),
@@ -625,7 +626,7 @@ fn brace_targets(cmd: &Command, op: &mut Operation) {
     let expands = |path: &str| {
         cmd.argv
             .iter()
-            .any(|w| w.glob && w.text.starts_with(path) && w.text.contains('{'))
+            .any(|w| w.braces && w.text.starts_with(path))
     };
     for t in op.inputs.iter_mut().chain(op.outputs.iter_mut()) {
         let (path, resolved) = match t {
@@ -634,7 +635,7 @@ fn brace_targets(cmd: &Command, op: &mut Operation) {
                 resolved,
                 glob: true,
                 ..
-            } => (path.as_str(), resolved),
+            } if expands(path) => (path.as_str(), resolved),
             Target::Matching(m) if expands(&m.path) => (m.path.as_str(), &mut m.resolved),
             _ => continue,
         };
@@ -703,7 +704,7 @@ fn leading_brace_list(path: &str) -> Option<(Vec<&str>, &str)> {
 fn fresh(io: &Io) -> Io {
     Io {
         base_cwd: io.base_cwd.clone(),
-        calls: std::rc::Rc::clone(&io.calls),
+        unread: std::rc::Rc::clone(&io.unread),
         ..Io::default()
     }
 }
@@ -732,6 +733,8 @@ fn wrapper_files(cmd: &Command, shell_cwd: Option<&str>, io: &Io) -> (Vec<Target
                     text: "nohup.out".into(),
                     dynamic: false,
                     glob: false,
+                    braces: false,
+                    quoted: false,
                     span: cmd.span,
                 },
                 true,
@@ -744,7 +747,7 @@ fn wrapper_files(cmd: &Command, shell_cwd: Option<&str>, io: &Io) -> (Vec<Target
         let target = |w: &Word| Target::Path {
             path: w.text.clone(),
             resolved: path::join(cwd.as_deref(), &w.text),
-            glob: w.glob,
+            glob: w.may_split(),
             dynamic: w.dynamic,
         };
         let file = |w: &&Word| !ops::is_device(w);

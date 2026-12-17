@@ -224,6 +224,7 @@ fn in_dir(cmd: &Command, cwd: String) -> Command {
         substitutions: Vec::new(),
         embedded: None,
         inner: None,
+        function_call: None,
         cwd: Some(cwd),
         op: None,
         span: cmd.span,
@@ -392,7 +393,7 @@ fn kind(w: &Word) -> Kind {
             .iter()
             .any(|p| t.starts_with(p))
         || t.ends_with('/')
-        || w.glob
+        || w.may_split()
         || t.contains(['*', '?', '[']);
     if is_path {
         return Kind::Path;
@@ -550,6 +551,8 @@ fn word(cx: &Cx, text: &str) -> Word {
         text: text.to_string(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     }
 }

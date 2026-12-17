@@ -63,7 +63,7 @@ pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
         &mut root,
         &ops::Io {
             base_cwd: cwd_owned.clone(),
-            calls: std::rc::Rc::new(std::mem::take(&mut counters.calls)),
+            unread: std::rc::Rc::new(std::mem::take(&mut counters.unread)),
             ..ops::Io::default()
         },
         &counters.literal_tildes,

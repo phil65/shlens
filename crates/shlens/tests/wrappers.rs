@@ -1331,3 +1331,60 @@ fn nohup_writes_nohup_out_when_stdout_is_not_redirected() {
     assert_eq!(f.written, ["/work/out.log"]);
     assert_eq!(f.deleted, ["/work/nohup.out"]);
 }
+
+#[test]
+fn step_env_includes_prefix_and_wrapper_assignments() {
+    let pairs = |cmd: &str| -> Vec<(String, Option<String>)> {
+        shlens::parse(cmd).steps()[0]
+            .env
+            .iter()
+            .map(|a| (a.name.clone(), a.value.as_ref().map(|w| w.text.clone())))
+            .collect()
+    };
+
+    // Plain shell prefix assignment
+    assert_eq!(
+        pairs("NODE_ENV=production npm run build"),
+        vec![("NODE_ENV".into(), Some("production".into()))]
+    );
+    // `env` wrapper assignments
+    assert_eq!(
+        pairs("env FOO=1 BAR=two echo hi"),
+        vec![
+            ("FOO".into(), Some("1".into())),
+            ("BAR".into(), Some("two".into())),
+        ]
+    );
+    // `sudo` wrapper assignments
+    assert_eq!(
+        pairs("sudo -u www FOO=1 make"),
+        vec![("FOO".into(), Some("1".into()))]
+    );
+    // `cross-env` runner assignments
+    assert_eq!(
+        pairs("cross-env NODE_ENV=production DEBUG=app vite build"),
+        vec![
+            ("NODE_ENV".into(), Some("production".into())),
+            ("DEBUG".into(), Some("app".into())),
+        ]
+    );
+    // Combined prefix + wrappers preserve outermost-to-innermost order.
+    assert_eq!(
+        pairs("A=1 env B=2 sudo C=3 cross-env D=4 echo hi"),
+        vec![
+            ("A".into(), Some("1".into())),
+            ("B".into(), Some("2".into())),
+            ("C".into(), Some("3".into())),
+            ("D".into(), Some("4".into())),
+        ]
+    );
+    // Dynamic and quoted flags are preserved on values.
+    let step = &shlens::parse("TOKEN=\"$SECRET\" echo hi").steps()[0];
+    assert_eq!(step.env.len(), 1);
+    let val = step.env[0].value.as_ref().unwrap();
+    assert_eq!(val.text, "$SECRET");
+    assert!(val.dynamic && val.quoted);
+
+    // Ordinary commands have empty env.
+    assert!(pairs("echo hi").is_empty());
+}

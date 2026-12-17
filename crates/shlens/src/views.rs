@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    Category, Command, Flow, LoopKind, Matching, Node, Operation, Redirect, RedirectKind, Span,
-    Target, Wrapper,
+    Assignment, Category, Command, Flow, FunctionCall, LoopKind, Matching, Node, Operation,
+    Redirect, RedirectKind, Span, Target, Wrapper,
 };
 use crate::ops::{self, trunc};
 
@@ -27,6 +27,9 @@ pub struct Step {
     pub argv: Vec<String>,
     /// Wrappers removed from the front (`xargs`, `timeout`, …).
     pub wrappers: Vec<Wrapper>,
+    /// Environment variables set for this command (`NODE_ENV=production cmd`, `env FOO=1`,
+    /// `sudo FOO=1`, `cross-env FOO=1`).
+    pub env: Vec<Assignment>,
     /// Working directory, relative to where the command starts (`None`: unchanged).
     pub cwd: Option<String>,
     /// What it does; `None` for unknown commands and unparsed parts.
@@ -37,6 +40,8 @@ pub struct Step {
     pub short: String,
     /// Embedded code (heredoc, `python -c`).
     pub embedded: Option<crate::ir::Embedded>,
+    /// Present when this step calls (or may call) a function defined in the flow.
+    pub function_call: Option<FunctionCall>,
     /// True for a part shlens could not parse.
     pub opaque: bool,
     /// `! cmd`: the exit status of this step (the last of its pipeline) is inverted.
@@ -466,11 +471,13 @@ fn opaque_step(text: &str, span: Span, cond: Condition, blocks: &[Block], out: &
             blocks: blocks.to_vec(),
             argv: Vec::new(),
             wrappers: Vec::new(),
+            env: Vec::new(),
             cwd: None,
             op: None,
             phrase: String::new(),
             short: String::new(),
             embedded: None,
+            function_call: None,
             opaque: true,
             negated: false,
             text: text.to_string(),
@@ -508,6 +515,10 @@ fn command(
     blocks: &mut Vec<Block>,
     out: &mut Vec<Step>,
 ) {
+    let mut env = cmd.env.clone();
+    for w in &cmd.wrappers {
+        env.extend(crate::wrappers::env_assignments(&w.name, &w.args));
+    }
     out.push(
         Step {
             id: cmd.id,
@@ -516,11 +527,13 @@ fn command(
             blocks: blocks.clone(),
             argv: cmd.argv.iter().map(|w| w.text.clone()).collect(),
             wrappers: cmd.wrappers.clone(),
+            env,
             cwd: cmd.cwd.clone(),
             op: cmd.op.clone(),
             phrase: String::new(),
             short: String::new(),
             embedded: cmd.embedded.clone(),
+            function_call: cmd.function_call.clone(),
             opaque: false,
             negated: false,
             text: src
@@ -564,6 +577,9 @@ fn command(
 /// `find … -exec`, `fd -x`: the inner command runs once per found file (not the body of
 /// a function named `find`).
 pub(crate) fn runs_each(cmd: &Command) -> bool {
+    if cmd.function_call.is_some() {
+        return false;
+    }
     let name = cmd.name().map(crate::parse::base_name);
     name == Some("find")
         && cmd.inner.is_some()

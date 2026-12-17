@@ -377,6 +377,8 @@ pub(super) fn joined(words: &[Word]) -> Option<Word> {
     let mut w = sub_word(first, &text);
     w.dynamic = words.iter().any(|w| w.dynamic);
     w.glob = words.iter().any(|w| w.glob);
+    w.braces = words.iter().any(|w| w.braces);
+    w.quoted = words.iter().any(|w| w.quoted);
     Some(w)
 }
 

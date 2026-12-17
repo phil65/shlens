@@ -1378,6 +1378,8 @@ pub(crate) fn python_module(cx: &Cx, module: &Word, rest: &[Word]) -> Option<Ope
         text: (*tool).to_string(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: module.span,
     })
     .chain(rest.iter().cloned())
@@ -1405,7 +1407,7 @@ pub(super) fn in_dir(
     let Some(d) = dir.filter(|d| !d.text.is_empty()) else {
         return f(cx);
     };
-    if d.dynamic || d.glob {
+    if d.dynamic || d.may_split() {
         return None;
     }
     let mut cmd = cx.cmd.clone();

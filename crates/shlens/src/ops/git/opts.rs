@@ -104,7 +104,7 @@ pub(super) fn parse<'a>(
     syntax: GitSyntax,
 ) -> Option<Parsed<'a>> {
     // `git SUB -h` alone always prints usage, even when `-h` is a real flag (`grep`, `ls-remote`).
-    if matches!(words, [w] if w.text == "-h" && !w.dynamic && !w.glob) {
+    if matches!(words, [w] if w.text == "-h" && !w.dynamic && !may_split(w)) {
         return Some(Parsed::Help);
     }
 

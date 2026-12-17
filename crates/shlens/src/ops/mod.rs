@@ -63,8 +63,8 @@ pub(crate) struct Io {
     /// Where the shell is when it runs the command: its redirects are opened there, also
     /// when a wrapper runs the command elsewhere (`env -C DIR cmd > out`).
     pub shell_cwd: Option<String>,
-    /// The commands that call a function of the flow, by id.
-    pub calls: std::rc::Rc<std::collections::HashMap<usize, crate::parse::Call>>,
+    /// Commands whose words could not be read reliably (syntax error or unknown `~`), by id.
+    pub unread: std::rc::Rc<std::collections::HashSet<usize>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,16 +226,15 @@ fn program_name<'a>(cmd: &Command, text: &'a str) -> &'a str {
 }
 
 /// Whether the shell may make several words of `w`: an unquoted glob or brace list
-/// (`Word.glob`). A variable is one word, as everywhere in shlens.
+/// (`Word.glob || Word.braces`). A variable is one word, as everywhere in shlens.
 pub(crate) fn may_split(w: &Word) -> bool {
-    w.glob
+    w.may_split()
 }
 
-/// Whether the shell may expand a brace list in `w` (`-e{a,b}`, `--include=*.{md,js}`):
-/// a word it expands with a `{` in it. An unquoted `*` alone in an option word only
-/// matches files named like the option.
+/// Whether the shell may expand a brace list in `w` (`-e{a,b}`, `--include=*.{md,js}`).
+/// An unquoted `*` alone in an option word only matches files named like the option.
 pub(crate) fn may_expand_braces(w: &Word) -> bool {
-    w.glob && w.text.contains('{')
+    w.braces
 }
 
 /// The file of a redirect as shown in a phrase (one line, also when the name is not).
@@ -466,7 +465,7 @@ impl Cx<'_> {
         Target::Path {
             path: w.text.clone(),
             resolved: path::join(self.cwd(), &w.text),
-            glob: w.glob,
+            glob: w.may_split(),
             dynamic: w.dynamic,
         }
     }
@@ -476,7 +475,7 @@ impl Cx<'_> {
         Target::Path {
             path: w.text.clone(),
             resolved: path::join(self.io.shell_cwd.as_deref(), &w.text),
-            glob: w.glob,
+            glob: w.may_split(),
             dynamic: w.dynamic,
         }
     }
@@ -804,6 +803,8 @@ fn sub_word(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: w.glob,
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     }
 }

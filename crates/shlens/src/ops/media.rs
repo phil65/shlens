@@ -1087,6 +1087,8 @@ fn image(w: &Word) -> Image {
                 text: rest.to_string(),
                 dynamic: w.dynamic,
                 glob: false,
+                braces: false,
+                quoted: w.quoted,
                 span: w.span,
             }));
         }
@@ -1106,6 +1108,8 @@ fn image(w: &Word) -> Image {
         text: name.to_string(),
         dynamic: w.dynamic,
         glob: w.glob && name.contains(['*', '?']),
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     })
 }
@@ -1130,7 +1134,7 @@ fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
     while let Some(w) = words.get(i) {
         i += 1;
         let t = w.text.as_str();
-        if matches!(t, "(" | ")" | "\\(" | "\\)") && !w.dynamic && !w.glob {
+        if matches!(t, "(" | ")" | "\\(" | "\\)") && !w.dynamic && !w.may_split() {
             continue;
         }
         let (plus, name) = match (t.strip_prefix('-'), t.strip_prefix('+')) {

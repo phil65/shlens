@@ -27,6 +27,8 @@ pub(crate) const SUBSTITUTION_BUDGET: usize = 256 << 10;
 pub(crate) struct Function {
     /// The whole definition (`name() { …; } > f`).
     pub text: String,
+    /// Span of the [`Node::FunctionDef`] in the outer source.
+    pub span: Span,
     /// Where `text` starts in the outer source.
     pub offset: usize,
     /// The span every node of nested code gets when its text doesn't map onto the

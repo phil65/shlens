@@ -104,7 +104,7 @@ pub(super) fn fd(cx: &Cx) -> Option<Operation> {
             Some(b) => Target::Path {
                 path: w.text.clone(),
                 resolved: path::join(Some(&path::join(cx.cmd.cwd.as_deref(), &b.text)), &w.text),
-                glob: w.glob,
+                glob: w.may_split(),
                 dynamic: w.dynamic || b.dynamic,
             },
             None => cx.target(w),
@@ -225,6 +225,8 @@ pub(crate) fn fd_runs(args: &[Word]) -> Option<FdRuns> {
                 text: "{}".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: crate::ir::Span {
                     start: last.end,
                     end: last.end,
@@ -1440,6 +1442,8 @@ fn sub_word_of(cx: &Cx, text: &str) -> Word {
         text: text.to_string(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     }
 }

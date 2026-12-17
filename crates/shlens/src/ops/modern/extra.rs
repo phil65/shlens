@@ -20,6 +20,8 @@ fn sub_word_of(cx: &Cx, text: &str) -> Word {
         text: text.into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     }
 }

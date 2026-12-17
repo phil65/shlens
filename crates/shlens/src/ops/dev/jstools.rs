@@ -140,6 +140,8 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
             text: "dist".into(),
             dynamic: false,
             glob: false,
+            braces: false,
+            quoted: false,
             span: cx.cmd.span,
         });
         o.outputs = vec![cx.target(&dir)];
@@ -374,6 +376,8 @@ pub(super) fn changeset(cx: &Cx) -> Option<Operation> {
         text: ".changeset".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     };
     Some(match (sub.unwrap_or("add"), a.operands.as_slice()) {
@@ -573,6 +577,8 @@ pub(super) fn wrangler(cx: &Cx) -> Option<Operation> {
                 text: "worker-configuration.d.ts".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             });
             if a.has(&["--check"]) {

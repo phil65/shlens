@@ -360,6 +360,8 @@ pub(super) fn rustc(cx: &Cx) -> Option<Operation> {
                         text,
                         dynamic,
                         glob: false,
+                        braces: false,
+                        quoted: false,
                         span: input.span,
                     })
                 }

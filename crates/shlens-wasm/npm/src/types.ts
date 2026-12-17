@@ -295,6 +295,10 @@ export interface Command {
    */
   env: Assignment[];
   /**
+   * Present when the command calls (or may call) a function defined in this flow.
+   */
+  function_call?: FunctionCall | null;
+  /**
    * The numbered step this command belongs to (all stages of a pipeline share it).
    */
   group: number;
@@ -329,13 +333,21 @@ export interface Command {
  */
 export interface Word {
   /**
+   * True when bash's brace expansion splits it into several words (`{a,b}`, `{1..3}`).
+   */
+  braces: boolean;
+  /**
    * True when the value is only known at runtime (contains an expansion).
    */
   dynamic: boolean;
   /**
-   * True when it is an unquoted glob pattern (`*.py`).
+   * True when it contains an unquoted glob pattern (`*.py`, `?`, `[a-z]`).
    */
   glob: boolean;
+  /**
+   * True when any part of the word was quoted (`'…'`, `"…"`, `$'…'`, `\x`).
+   */
+  quoted: boolean;
   span: Span;
   /**
    * The word with quotes removed; expansions (`$x`, `$(…)`) stay as written.
@@ -361,6 +373,27 @@ export interface Embedded {
 export interface Assignment {
   name: string;
   value?: Word | null;
+}
+/**
+ * Marker on a command that calls (or may call) a function defined in this flow.
+ *
+ * This interface was referenced by `Analysis`'s JSON-Schema
+ * via the `definition` "FunctionCall".
+ */
+export interface FunctionCall {
+  /**
+   * Span of the [`Node::FunctionDef`] being called, when a single definition is known.
+   */
+  definition?: Span | null;
+  /**
+   * True when the function's body was lowered as this command's `inner` flow.
+   */
+  followed: boolean;
+  /**
+   * Function name when known; `None` when a dynamic command word may match any
+   * function defined so far.
+   */
+  name?: string | null;
 }
 /**
  * What a command does, in plain terms.
@@ -638,6 +671,15 @@ export interface Step {
    * Embedded code (heredoc, `python -c`).
    */
   embedded?: Embedded | null;
+  /**
+   * Environment variables set for this command (`NODE_ENV=production cmd`, `env FOO=1`,
+   * `sudo FOO=1`, `cross-env FOO=1`).
+   */
+  env: Assignment[];
+  /**
+   * Present when this step calls (or may call) a function defined in the flow.
+   */
+  function_call?: FunctionCall | null;
   /**
    * The numbered step it belongs to (pipeline stages share it).
    */

@@ -835,6 +835,8 @@ pub(super) fn here_word(cx: &Cx) -> Word {
         text: ".".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     }
 }

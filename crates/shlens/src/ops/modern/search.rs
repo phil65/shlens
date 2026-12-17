@@ -689,6 +689,8 @@ pub(super) fn xh(cx: &Cx) -> Option<Operation> {
             text: format!("~/.config/xh/sessions/{session_host}/{}.json", s.text),
             dynamic: url.dynamic,
             glob: false,
+            braces: false,
+            quoted: false,
             span: s.span,
         })
     };

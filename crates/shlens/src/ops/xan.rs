@@ -713,6 +713,8 @@ fn part(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: w.glob,
+        braces: w.braces,
+        quoted: w.quoted,
         span: w.span,
     }
 }
@@ -793,6 +795,8 @@ fn assign<'a>(
         text: EXTRA.into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span,
     };
     // (where the extra words go, whether they stay files of the `[<x>...]`)
@@ -1585,6 +1589,8 @@ fn scrape(x: &X) -> Option<D> {
                         text: format!("{}/{}", d.text.trim_end_matches('/'), w.text),
                         dynamic: w.dynamic || d.dynamic,
                         glob: w.glob,
+                        braces: w.braces,
+                        quoted: w.quoted,
                         span: w.span,
                     },
                     _ => (*w).clone(),
@@ -1639,6 +1645,8 @@ fn folder(x: &X) -> Option<(String, Target)> {
         text: ".".into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: x.cx.cmd.span,
     });
     Some((x.cx.show(&dir), x.cx.target(&dir)))
@@ -1745,7 +1753,7 @@ fn parallel(x: &X) -> Option<D> {
 fn mapped(x: &X, template: &Word, inputs: &[&Word]) -> Vec<Target> {
     inputs
         .iter()
-        .filter(|w| !w.dynamic && !w.glob && !is_dash(w))
+        .filter(|w| !w.dynamic && !w.may_split() && !is_dash(w))
         .map(|w| {
             let (dir, file) = match w.text.rsplit_once('/') {
                 Some(("", f)) => (Some("/"), f),
@@ -1763,6 +1771,8 @@ fn mapped(x: &X, template: &Word, inputs: &[&Word]) -> Vec<Target> {
                 text,
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: template.span,
             })
         })

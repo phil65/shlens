@@ -566,6 +566,8 @@ pub(super) fn deny(cx: &Cx) -> Option<Operation> {
                 text: "deny.toml".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             });
             op(
@@ -768,6 +770,8 @@ pub(super) fn bacon(cx: &Cx) -> Option<Operation> {
             text,
             dynamic: project.is_some_and(|p| p.dynamic),
             glob: false,
+            braces: false,
+            quoted: false,
             span: cx.cmd.span,
         })
     };

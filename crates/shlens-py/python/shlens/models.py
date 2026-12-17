@@ -307,13 +307,21 @@ class Word(BaseModel):
     A shell word.
     """
 
+    braces: bool
+    """
+    True when bash's brace expansion splits it into several words (`{a,b}`, `{1..3}`).
+    """
     dynamic: bool
     """
     True when the value is only known at runtime (contains an expansion).
     """
     glob: bool
     """
-    True when it is an unquoted glob pattern (`*.py`).
+    True when it contains an unquoted glob pattern (`*.py`, `?`, `[a-z]`).
+    """
+    quoted: bool
+    """
+    True when any part of the word was quoted (`'…'`, `"…"`, `$'…'`, `\\x`).
     """
     span: Span
     text: str
@@ -501,6 +509,26 @@ class Files(BaseModel):
     written: list[str]
 
 
+class FunctionCall(BaseModel):
+    """
+    Marker on a command that calls (or may call) a function defined in this flow.
+    """
+
+    definition: Span | None = None
+    """
+    Span of the [`Node::FunctionDef`] being called, when a single definition is known.
+    """
+    followed: bool
+    """
+    True when the function's body was lowered as this command's `inner` flow.
+    """
+    name: str | None = None
+    """
+    Function name when known; `None` when a dynamic command word may match any
+    function defined so far.
+    """
+
+
 class Graph(BaseModel):
     """
     Data flow between steps.
@@ -617,6 +645,15 @@ class Step(BaseModel):
     """
     Embedded code (heredoc, `python -c`).
     """
+    env: list[Assignment]
+    """
+    Environment variables set for this command (`NODE_ENV=production cmd`, `env FOO=1`,
+    `sudo FOO=1`, `cross-env FOO=1`).
+    """
+    function_call: FunctionCall | None = None
+    """
+    Present when this step calls (or may call) a function defined in the flow.
+    """
     group: int
     """
     The numbered step it belongs to (pipeline stages share it).
@@ -703,6 +740,10 @@ class Command(BaseModel):
     env: list[Assignment]
     """
     `VAR=value` assignments in front of the command (or a bare assignment).
+    """
+    function_call: FunctionCall | None = None
+    """
+    Present when the command calls (or may call) a function defined in this flow.
     """
     group: int
     """

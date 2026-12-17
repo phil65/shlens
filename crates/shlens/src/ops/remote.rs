@@ -367,7 +367,7 @@ pub(crate) fn ssh_args(args: &[Word]) -> Option<SshArgs<'_>> {
 /// A word that is one word with this text when the local shell expands it: not only
 /// known at runtime, no glob or brace list, no `$'…'` escapes (text with a backslash).
 pub(super) fn plain(w: &Word) -> bool {
-    !w.dynamic && !w.glob && !w.text.contains(['\\', '{'])
+    !w.dynamic && !w.may_split() && !w.text.contains(['\\', '{'])
 }
 
 /// Words a runner adds at runtime: `xargs` appends its input, `find -exec` and

@@ -80,6 +80,8 @@ fn literal_word(cx: &Cx, text: &str) -> Word {
         text: text.into(),
         dynamic: false,
         glob: false,
+        braces: false,
+        quoted: false,
         span: cx.cmd.span,
     }
 }
@@ -91,6 +93,8 @@ fn relative_to(base: Option<&Word>, rel: &Word) -> Word {
             text: format!("{}/{}", b.text.trim_end_matches('/'), rel.text),
             dynamic: b.dynamic || rel.dynamic,
             glob: b.glob || rel.glob,
+            braces: b.braces || rel.braces,
+            quoted: b.quoted || rel.quoted,
             span: rel.span,
         },
         _ => rel.clone(),

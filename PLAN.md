@@ -326,19 +326,19 @@ Done: `fzf` (probed against 0.67.0), `typos`, `taplo`, `dprint`, `git-cliff`, `h
 
 0.3.x made no change to the IR or the JSON schema. Collected for one 0.4.0:
 
-- **Function calls**: a marker on commands that call a function of the flow (followed
-  or not) and a link to the definition, so views don't depend on the phrase or on
-  repeated spans
+- **Function calls** (done): `Command.function_call` and `Step.function_call`
+  (`FunctionCall { name, followed, definition }`) mark commands that call a function of
+  the flow and link to its `FunctionDef` span.
 - **Directory unknown**: a real state instead of the `$PWD` text (after a call that is
   not followed, `sudo -i`, `z`)
-- **Words**: a "was quoted" mark; "expands by braces" apart from "glob" (both are
-  `Word.glob` today, and its doc comment still says "unquoted glob pattern")
+- **Words** (done): `Word.quoted` ("was quoted") and `Word.braces` ("expands by braces")
+  apart from `Word.glob`.
 - **Remote**: a `remote` field on commands and steps instead of the synthetic `ssh`
   wrapper; the host on path targets
 - `substitutions` on groups and loops
 - **Variables** of a command, for UIs and permission rules:
-  - `env` on steps: what the command sets for itself (`NODE_ENV=production npm run
-    build`, `env FOO=1 cmd`, `sudo FOO=1 cmd`); the flow tree has it, the steps view not
+  - `env` on steps (done): `Step.env` carries prefix assignments (`NODE_ENV=production
+    npm run build`) and wrapper assignments (`env FOO=1`, `sudo FOO=1`, `cross-env FOO=1`).
   - the variables a command reads (`$API_TOKEN`, `${HOME}`), each marked as set earlier
     in the flow (value known) or coming from the outside environment
   - with it, a "resolved from a variable" mark on words (`X=build; rm -rf $X` shows

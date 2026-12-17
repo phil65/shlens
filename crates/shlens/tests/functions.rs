@@ -853,3 +853,82 @@ fn an_unknown_argument_reads_as_the_callers_word() {
     let s = run("f() { rm \"$1\"; }; for d in a b; do f \"$d\"; done");
     assert_eq!(s.last().unwrap().argv, v(&["rm", "$d"]));
 }
+
+#[test]
+fn function_call_marker_and_definition_link() {
+    // Followed call points to the FunctionDef span on both Command and Step.
+    let src = "deploy() { echo hi; }; deploy prod";
+    let flow = shlens::parse(src);
+    let steps = flow.steps();
+    let call_step = steps.iter().find(|s| s.argv == ["deploy", "prod"]).unwrap();
+    let fc = call_step.function_call.as_ref().expect("function_call set");
+    assert_eq!(fc.name.as_deref(), Some("deploy"));
+    assert!(fc.followed);
+    let def_span = fc.definition.expect("definition span");
+    assert_eq!(def_span.slice(src), "deploy() { echo hi; }");
+    // Ordinary commands inside and outside the function are not marked.
+    let echo_step = steps.iter().find(|s| s.argv == ["echo", "hi"]).unwrap();
+    assert!(echo_step.function_call.is_none());
+
+    // Redefinition links to the newer FunctionDef.
+    let src = "f() { echo one; }; f() { echo two; }; f";
+    let steps = shlens::parse(src).steps();
+    let call_step = steps.iter().find(|s| s.argv == ["f"]).unwrap();
+    let fc = call_step.function_call.as_ref().unwrap();
+    assert!(fc.followed);
+    assert_eq!(fc.definition.unwrap().slice(src), "f() { echo two; }");
+
+    // Unfollowed recursive cutoff still marks the call and links to its definition.
+    let src = "f() { f; }; f";
+    let steps = shlens::parse(src).steps();
+    let cutoff = steps
+        .iter()
+        .find(|s| {
+            s.function_call
+                .as_ref()
+                .is_some_and(|fc| !fc.followed && fc.definition.is_some())
+        })
+        .expect("recursive cutoff step");
+    let fc = cutoff.function_call.as_ref().unwrap();
+    assert_eq!(fc.name.as_deref(), Some("f"));
+    assert_eq!(fc.definition.unwrap().slice(src), "f() { f; }");
+
+    // Conditional (uncertain) definition: marked as function_call, not followed, no single definition.
+    let steps = shlens::parse("if c; then f() { rm x; }; fi; f").steps();
+    let call_step = steps.last().unwrap();
+    let fc = call_step.function_call.as_ref().unwrap();
+    assert_eq!(fc.name.as_deref(), Some("f"));
+    assert!(!fc.followed);
+    assert!(fc.definition.is_none());
+
+    // Dynamic command name when functions exist: marked uncertain with name: None.
+    let steps = shlens::parse("f() { rm x; }; $CMD").steps();
+    let dyn_step = steps.last().unwrap();
+    let fc = dyn_step.function_call.as_ref().unwrap();
+    assert!(fc.name.is_none());
+    assert!(!fc.followed);
+    assert!(fc.definition.is_none());
+
+    // Unset function is no longer marked as a function call.
+    let steps = shlens::parse("f() { echo hi; }; unset -f f; f").steps();
+    assert!(steps.last().unwrap().function_call.is_none());
+
+    // `analyze_json` converts `definition` span offsets for UTF-8 chars / UTF-16.
+    let src = "echo '🎉'; f() { echo ok; }; f";
+    let json: serde_json::Value =
+        serde_json::from_str(&shlens::analyze_json(src, None, shlens::Offsets::Chars)).unwrap();
+    let call_json = json["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["argv"][0] == "f")
+        .unwrap();
+    let start = call_json["function_call"]["definition"]["start"]
+        .as_u64()
+        .unwrap() as usize;
+    let end = call_json["function_call"]["definition"]["end"]
+        .as_u64()
+        .unwrap() as usize;
+    let chars: String = src.chars().skip(start).take(end - start).collect();
+    assert_eq!(chars, "f() { echo ok; }");
+}

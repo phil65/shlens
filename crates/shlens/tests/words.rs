@@ -95,7 +95,7 @@ fn unquoted_brace_lists_expand_to_several_words() {
         "-e{a,b}",
     ] {
         let words = args(&format!("echo {w}"));
-        assert!(words[0].glob, "{w}: {:?}", words[0]);
+        assert!(words[0].braces, "{w}: {:?}", words[0]);
     }
     for w in [
         "'{ name, content }'",
@@ -122,6 +122,7 @@ fn unquoted_brace_lists_expand_to_several_words() {
         "x'{1..3}'",
     ] {
         let words = args(&format!("echo {w}"));
+        assert!(!words[0].braces, "{w}: {:?}", words[0]);
         assert!(!words[0].glob, "{w}: {:?}", words[0]);
     }
 }
@@ -136,9 +137,10 @@ fn brace_lists_where_bash_expands_them() {
     else {
         panic!("{:?}", flow.root)
     };
-    assert!(items[0].glob);
-    assert!(args("[ x = {a,b} ]")[2].glob);
-    assert!(!args("[[ x == {a,b} ]]")[2].glob);
+    assert!(items[0].braces);
+    assert!(!items[0].glob);
+    assert!(args("[ x = {a,b} ]")[2].braces);
+    assert!(!args("[[ x == {a,b} ]]")[2].braces);
     // `export E={a,b}` is `export E=a E=b`: E is not `{a,b}`.
     let steps = shlens::parse("export E={a,b}; rm $E").steps();
     assert_eq!(steps[1].argv, ["rm", "$E"]);
@@ -162,9 +164,53 @@ fn brace_lists_after_quoted_expansions() {
         "${x:-}}{b,c}",
         "<(echo x){c,d}",
     ] {
-        assert!(args(&format!("echo {w}"))[0].glob, "{w}");
+        assert!(args(&format!("echo {w}"))[0].braces, "{w}");
     }
     for w in ["\"${x:-\"'\"}\"{b,c}", "${a:-{}{b,c}", "<(echo {a,b})"] {
-        assert!(!args(&format!("echo {w}"))[0].glob, "{w}");
+        assert!(!args(&format!("echo {w}"))[0].braces, "{w}");
     }
+}
+
+#[test]
+fn word_quoted_glob_and_braces_are_distinct() {
+    // Plain unquoted word
+    let w = &args("echo plain")[0];
+    assert!(!w.quoted && !w.glob && !w.braces && !w.dynamic);
+
+    // Pure glob
+    let w = &args("echo *.rs")[0];
+    assert!(w.glob && !w.braces && !w.quoted);
+
+    // Pure brace list
+    let w = &args("echo {a,b}.rs")[0];
+    assert!(!w.glob && w.braces && !w.quoted);
+
+    // Both glob and brace list
+    let w = &args("echo *.{md,js}")[0];
+    assert!(w.glob && w.braces && !w.quoted);
+
+    // Quoted forms: single, double, ANSI-C, backslash, partial concatenation
+    for raw in [
+        "'*.rs'",
+        "\"*.rs\"",
+        "$'a\\nb'",
+        "foo\\ bar",
+        "\\*",
+        "a'b'",
+        "'q'{a,b}",
+        "\"$HOME\"",
+    ] {
+        let w = &args(&format!("echo {raw}"))[0];
+        assert!(w.quoted, "{raw}: {w:?}");
+    }
+    // `'q'{a,b}` is both partially quoted and brace-expanding.
+    let w = &args("echo 'q'{a,b}")[0];
+    assert!(w.quoted && w.braces && !w.glob);
+
+    // Unquoted expansion is not quoted; backslash-newline line continuation is not a quote.
+    let w = &args("echo $HOME")[0];
+    assert!(w.dynamic && !w.quoted);
+    let w = &args("echo foo \\\nbar")[0];
+    assert_eq!(w.text, "foo");
+    assert!(!w.quoted);
 }

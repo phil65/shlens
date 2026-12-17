@@ -824,6 +824,8 @@ fn project(cx: &Cx, sub: &str) -> Option<Operation> {
                 text: "vendor".into(),
                 dynamic: false,
                 glob: false,
+                braces: false,
+                quoted: false,
                 span: cx.cmd.span,
             };
             return Some(o.inputs(inputs).outputs(vec![cx.target(&vendor)]));
@@ -1124,6 +1126,7 @@ pub(super) fn in_dir(cmd: &crate::ir::Command, cwd: String) -> crate::ir::Comman
         substitutions: Vec::new(),
         embedded: None,
         inner: None,
+        function_call: None,
         cwd: Some(cwd),
         op: None,
         span: cmd.span,

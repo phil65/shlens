@@ -32,12 +32,12 @@ const MBX_OWN: &[&str] = &[
 /// command. `None` for mbx's own commands and its flags.
 pub(super) fn mbx(args: &[Word]) -> Option<Runner> {
     let toolchain = args.first().is_some_and(|w| w.text.starts_with('+'));
-    if toolchain && args.first().is_some_and(|w| w.dynamic || w.glob) {
+    if toolchain && args.first().is_some_and(|w| w.dynamic || w.may_split()) {
         return None;
     }
     let at = usize::from(toolchain);
     let sub = args.get(at)?;
-    if sub.dynamic || sub.glob || sub.text.starts_with('-') {
+    if sub.dynamic || sub.may_split() || sub.text.starts_with('-') {
         return None;
     }
     let runner = |skip: usize, prefix: &'static [&'static str], note: &str| {
@@ -62,7 +62,7 @@ pub(super) fn mbx(args: &[Word]) -> Option<Runner> {
         // `mbx explain --last` reads the last build; `mbx explain build …` runs it.
         "explain" if !toolchain => {
             let next = args.get(1)?;
-            if next.dynamic || next.glob || next.text.starts_with('-') {
+            if next.dynamic || next.may_split() || next.text.starts_with('-') {
                 return None;
             }
             runner(1, &["cargo"], "via mbx explaining its cache misses")
@@ -84,7 +84,7 @@ fn options(args: &[Word], start: usize, value: &[&str]) -> Option<usize> {
     let mut i = start;
     while let Some(w) = args.get(i) {
         let t = w.text.as_str();
-        if w.dynamic || w.glob {
+        if w.dynamic || w.may_split() {
             return None;
         }
         if t == "--" {
@@ -100,7 +100,7 @@ fn options(args: &[Word], start: usize, value: &[&str]) -> Option<usize> {
         i += if t.contains('=') { 1 } else { 2 };
         // A value the shell may split moves the command.
         let v = args.get(i - 1)?;
-        if v.glob || v.dynamic {
+        if v.may_split() || v.dynamic {
             return None;
         }
     }
@@ -112,7 +112,7 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
     let mut i = 0;
     while let Some(w) = args.get(i) {
         match w.text.as_str() {
-            t if t.starts_with('+') && i == 0 && !w.dynamic && !w.glob => {}
+            t if t.starts_with('+') && i == 0 && !w.dynamic && !w.may_split() => {}
             "-v" | "--verbose" | "-q" | "--quiet" => {}
             _ => break,
         }
@@ -127,7 +127,7 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
         i += 1;
     }
     let toolchain = args.get(i)?;
-    if toolchain.dynamic || toolchain.glob || toolchain.text.starts_with('-') {
+    if toolchain.dynamic || toolchain.may_split() || toolchain.text.starts_with('-') {
         return None;
     }
     let first = args.get(i + 1)?;

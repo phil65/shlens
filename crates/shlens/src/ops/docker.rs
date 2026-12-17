@@ -713,6 +713,8 @@ fn part(w: &Word, text: &str) -> Word {
         text: text.to_string(),
         dynamic: w.dynamic,
         glob: false,
+        braces: false,
+        quoted: w.quoted,
         span: w.span,
     }
 }
