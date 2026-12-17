@@ -76,3 +76,77 @@ fn a_block_as_a_stage_before_a_list() {
         }
     );
 }
+
+fn commands(src: &str) -> Vec<String> {
+    let flow = shlens::parse(src);
+    assert!(flow.complete, "incomplete: {src:?}");
+    flow.steps().iter().map(|s| s.argv.join(" ")).collect()
+}
+
+/// tree-sitter-bash reads the newline after `a | b | c` as a blank when the next line
+/// is a list: `c` then takes the next command's words as its arguments.
+#[test]
+fn a_newline_after_three_stages_ends_the_command() {
+    assert_eq!(
+        commands("ls | sort | head\nrm -rf x || echo failed"),
+        ["ls", "sort", "head", "rm -rf x", "echo failed"]
+    );
+    assert_eq!(
+        commands("ls | sort | head -n 4\nrm x && echo ok"),
+        ["ls", "sort", "head -n 4", "rm x", "echo ok"]
+    );
+    assert_eq!(
+        commands("ls | sort | head -n 4   \n\n  rm x && echo ok\nls | sort | uniq\nrm y || true"),
+        [
+            "ls",
+            "sort",
+            "head -n 4",
+            "rm x",
+            "echo ok",
+            "ls",
+            "sort",
+            "uniq",
+            "rm y",
+            "true"
+        ]
+    );
+    // The same inside a block, a function body and nested code.
+    assert_eq!(
+        commands("{ ls | sort | head\nrm x && echo ok; }"),
+        ["ls", "sort", "head", "rm x", "echo ok"]
+    );
+    assert_eq!(
+        commands("sh -c 'ls | sort | head\nrm x && echo ok'")[1..],
+        ["ls", "sort", "head", "rm x", "echo ok"]
+    );
+    let flow = shlens::parse("ls | sort | head -n 4\nrm x && echo ok");
+    assert_eq!(flow.steps()[3].phrase, "delete x");
+    assert_eq!(flow.steps()[2].phrase, "keep the first 4 lines");
+}
+
+#[test]
+fn a_continued_line_stays_one_command() {
+    assert_eq!(
+        commands("ls | sort | head \\\n  -n 4 && echo ok"),
+        ["ls", "sort", "head -n 4", "echo ok"]
+    );
+    assert_eq!(
+        commands("ls | sort | grep 'a\nb' && echo ok"),
+        ["ls", "sort", "grep a\nb", "echo ok"]
+    );
+}
+
+/// A comment before the misread newline: `;` in its line would not end it.
+#[test]
+fn a_comment_before_the_misread_newline() {
+    assert_eq!(
+        commands("ls | sort | head # first lines; ünïcode\nrm x && echo ok"),
+        ["ls", "sort", "head", "rm x", "echo ok"]
+    );
+    assert_eq!(
+        commands("ls | sort | head -n 4 # one\n# two\nrm x && echo ok"),
+        ["ls", "sort", "head -n 4", "rm x", "echo ok"]
+    );
+    let flow = shlens::parse("ls | sort | head # first lines\nrm x && echo ok");
+    assert_eq!(flow.steps()[2].span.slice(&flow.source), "head");
+}

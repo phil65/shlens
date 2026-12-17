@@ -242,12 +242,103 @@ const BRANCH: usize = 2;
 /// (its node and its `items`).
 const SUBSTITUTION: usize = 3;
 
+/// How often a tree whose commands run over a line end is parsed again.
+const NEWLINE_REPAIRS: usize = 4;
+
+/// The tree of `src`. Its byte offsets are those of `src`, also where a line end was
+/// read as `;` (see [`misread_newlines`]).
 pub(crate) fn parse_tree(src: &str) -> Option<tree_sitter::Tree> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .expect("tree-sitter-bash grammar is compatible");
-    parser.parse(src, None)
+    let tree = parser.parse(src, None)?;
+    if !src.contains('\n') {
+        return Some(tree);
+    }
+    let mut ends = misread_newlines(&tree, src)?;
+    if ends.is_empty() {
+        return Some(tree);
+    }
+    // A line end between two commands means what `;` means, and a comment what blanks
+    // mean; both replacements keep the length, so the offsets stay those of `src`.
+    let mut patched = src.as_bytes().to_vec();
+    for _ in 0..NEWLINE_REPAIRS {
+        for (comment, at) in ends {
+            patched[comment].fill(b' ');
+            patched[at] = b';';
+        }
+        let text = std::str::from_utf8(&patched).ok()?;
+        let tree = parser.parse(text, None)?;
+        ends = misread_newlines(&tree, text)?;
+        if ends.is_empty() {
+            return Some(tree);
+        }
+    }
+    None
+}
+
+/// The line ends tree-sitter-bash read as blanks inside a simple command: after
+/// `a | b | c` with a list on the next line (`c␤d && e`), `c` takes the words of `d` as
+/// its arguments. In bash a line end outside a word ends the command unless a backslash
+/// stands before it. With each line end comes the comment before it (an empty range
+/// without one), which a `;` in its line would not end. `None` when something else
+/// stands before the line end: the tree cannot be trusted there.
+fn misread_newlines(
+    tree: &tree_sitter::Tree,
+    src: &str,
+) -> Option<Vec<(std::ops::Range<usize>, usize)>> {
+    let bytes = src.as_bytes();
+    let mut found = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let n = cursor.node();
+        // A command of assignments and redirects only swallows lines too: those
+        // [`assignment_parts`] splits, from this tree.
+        let mut kids = n.walk();
+        let children: Vec<TsNode> =
+            if n.kind() == "command" && n.start_position().row != n.end_position().row {
+                n.children(&mut kids).collect()
+            } else {
+                Vec::new()
+            };
+        if assignment_parts(&children, src).is_none() {
+            let mut before: Option<TsNode> = None;
+            // The first one ends the command: what follows is read anew.
+            'command: for k in children {
+                // A here-document's lines belong to its redirect.
+                let here = |k: &TsNode| k.kind() == "heredoc_redirect";
+                if let Some(b) = before.filter(|b| !here(b) && !here(&k)) {
+                    let (start, end) = (b.end_byte(), k.start_byte());
+                    let gap = bytes.get(start..end).unwrap_or_default();
+                    for (i, c) in gap.iter().enumerate() {
+                        if *c != b'\n' || (i > 0 && gap[i - 1] == b'\\') {
+                            continue;
+                        }
+                        if !gap[..i].iter().all(u8::is_ascii_whitespace) {
+                            return None;
+                        }
+                        let comment = if b.kind() == "comment" {
+                            b.start_byte()..b.end_byte()
+                        } else {
+                            start..start
+                        };
+                        found.push((comment, start + i));
+                        break 'command;
+                    }
+                }
+                before = Some(k);
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(found);
+            }
+        }
+    }
 }
 
 impl<'a, 'c> Lower<'a, 'c> {
