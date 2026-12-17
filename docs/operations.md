@@ -249,6 +249,7 @@ cargo …` runs cargo's (missing) `cargo` subcommand: unknown.
 | `rustup show`, `toolchain` / `target` / `component list`, `which`, `man`, `completions`; `doc` (`other`) | `print` | "list the installed targets", "print the path of `cargo`" |
 | `rustup run [--install] TC CMD…` | (the command's) | a runner: "build the project in release mode, via rustup with the toolchain `nightly`" (", installing it when missing") |
 | `rustc FILE` (rustc 1.100.1) | `other` | "compile src/main.rs into build/app" (`-o`, else the crate name in `--out-dir` or here, a library the `--out-dir`); `--explain`, `--print INFO`: `print`; `--emit`, `--print KIND=PATH`, `@FILE` and the `-C` options that run or write something: unknown |
+| `rustdoc FILE` (rustdoc 1.100.1) | `write`; `--test`: `run_code`; `--check-theme`: `other` | "build the docs of src/lib.rs into target/doc" (`-o`/`--out-dir`, else `doc`); "run the doc tests of src/lib.rs" (`-Z`, `--test-runtool`, `--test-builder`, `@FILE` stay unknown) |
 | `cargo binstall` (1.17.5) | `fetch` | "install `ripgrep` from a prebuilt binary" (`--root` / `--install-path` / `--bin-dir` written; `--pkg-url`, `--git` and another registry named) |
 | `cargo outdated` (0.17.0), `cargo install-update` (cargo-update 18.0.0) | `fetch` | "check the dependencies of the workspace for newer versions", "update the installed cargo binaries" |
 | `cargo upgrade` / `set-version` (cargo-edit 0.13.8) | `edit`; with `--dry-run` `other` | "upgrade `serde` in Cargo.toml, to incompatible versions too", "bump the version of the crate `parser` (minor)" |
@@ -258,12 +259,13 @@ cargo …` runs cargo's (missing) `cargo` subcommand: unknown.
 | `cargo nextest run` / `list` / `archive` (0.9.154, read from its source) | `run_code`; `other`; `archive` | "run the ignored tests matching `tokens` with nextest", "run the tests matching the filter `test(lexer)` with nextest" |
 | `cargo insta test` / `review` / `accept` / `reject` / `pending-snapshots` / `show` (1.49.0, from its source; `review --diff-tool` runs a program: unknown) | `run_code`; `edit`; `delete`; `print` / `read` | "run the tests and accept the new snapshots", "accept the pending snapshots of the workspace at ../other" |
 | `cargo audit` (`fix`: `edit`), `cargo deny check` / `fetch` (`init`: `write`), `cargo udeps`, `cargo expand`, `cargo machete` (`--fix`: `edit`), `bacon [JOB]` (from their source) | `fetch`, `other`, `run_code` | "check Cargo.lock for crates with security advisories", "show the macro-expanded code of `parser::span`", "run the bacon job `test` each time a file changes" |
-| `wasm-bindgen` (0.2.129) | `write` | "generate the JavaScript bindings of app.wasm into pkg" |
-| `wasm-opt IN -o OUT` (Binaryen 116; the passes stay unknown) | `write` | "optimize in.wasm into out.wasm" |
+| `cargo semver-checks` (0.52.0), `cargo bloat` (0.12.1), `cargo release` (1.1.7; dry run by default, `send` with `--execute` / `-x`, `hook` is `run_code`), `cargo msrv` (0.20), `cargo mutants` (27.1.0; `--list`: `find`, writes `mutants.out`), `cargo flamegraph` / `flamegraph` (0.6.15; writes `flamegraph.svg`) (from their source) | `fetch`, `other`, `send`, `edit`, `run_code`, `find`, `write` | "check the project for semver violations", "check what releasing the project (`patch`) would do", "run mutation tests", "profile the project and write the flamegraph to flamegraph.svg" |
+| `wasm-bindgen` (0.2.129), `wasm-opt IN -o OUT` (Binaryen 116), `wasm-pack` (0.15.2, from its source: `build`, `test`, `pack`, `publish`, `new`, `login`) | `write`, `run_code`, `archive`, `send` | "generate the JavaScript bindings of app.wasm into pkg", "optimize in.wasm into out.wasm", "build the WebAssembly package of the project into pkg" |
+| `cross` (0.2.5, from its source: delegates cargo subcommands) | (cargo's) | "run the tests, via cross" |
 | `mdbook build` / `watch` / `init`, `serve`, `test`, `clean` (0.5.4) | `write`, `other`, `run_code`, `delete` | "build the book in guide into ../site" (`-d` is relative to the book) |
 | `tspin FILE` (5.5.0; `--exec` and `--pager` run commands: unknown) | `read` | "follow app.log with log highlighting" |
 
-A cargo plugin without a table (`cargo watch`, `cargo hack`, `cargo release`, …) and an
+A cargo plugin without a table (`cargo watch`, `cargo hack`, …) and an
 alias from the configuration (`cargo xtask`) are unknown.
 
 ## Task runners
@@ -800,6 +802,15 @@ commands, leave the command unknown.
 | `zoxide` (0.9.7), `z` / `zi` | `navigate` (`z`, `zi`: later commands run in a folder not known); `find` (`query`); `write` (`add`, `remove`, `import`, `edit`: the database); `print` (`init`) | `z proj`: "go to the folder zoxide finds for `proj`"; `z ..`: "go to .." |
 | `trash` / `trash-put`, `rip` | `delete` (the files moved to the trash); `rip -d`: `delete`; `rip -u`: `write` | `trash old.log`: "move old.log to the trash" |
 | `ouch` (0.8.3) | `archive`; `delete` with `decompress -r` (the archive) | `ouch c src out.zip`: "pack src into out.zip"; `ouch d a.zip`: "unpack a.zip into the current folder" |
+| `fzf` (0.67.0) | `find` / `transform`; `run_code` with `--preview`, `--info-command`, or command-running `--bind` actions (`execute`, `become`, `reload`, `transform*`, …); `--history` is read and written; `FZF_DEFAULT_OPTS*`, `FZF_DEFAULT_COMMAND`, `SHELL` and `--listen` stay unknown | `fzf --multi --preview 'bat {}'`: "fuzzy-find files under the current folder interactively (multi-select), previewing with `bat {}`" |
+| `typos` (from its source) | `other`; `edit` with `-w` / `--write-changes`; `write` with `--dump-config FILE` | `typos -w src`: "fix typos in src" |
+| `taplo` (from its source) | `fmt`: `edit` (`--check`: `other`, `-`: `transform`); `lint` / `check`: `other`; `get`: `query` | `taplo fmt Cargo.toml`: "format TOML in Cargo.toml" |
+| `dprint` (from its source; `--plugins` stays unknown) | `fmt`: `edit` (`--stdin`: `transform`); `check`: `other`; `init`: `write`; `output-*`: `print` | `dprint fmt`: "format the current folder with `dprint`" |
+| `git-cliff` (from its source) | `print`; `write` with `-o` / `--init`; `edit` with `-p` / `--prepend` | `git-cliff -o CHANGELOG.md`: "generate a changelog and write it to CHANGELOG.md" |
+| `htmlq` (from its source) | `query`; `write` with `-o` | `htmlq -f index.html 'a'`: "query HTML in index.html: `a`" |
+| `tldr` (tealdeer & tlrc, from their source) | `read`; `fetch` with `-u`; `delete` with `--clear-cache`; `search` with `-s` | `tldr rg`: "show the tldr page for `rg`" |
+| `glow`, `mdcat` (from their source) | `read`; `fetch` for `glow` URLs | `glow README.md`: "render markdown from README.md" |
+| `btm` (from its source) | `read` | `btm`: "monitor system resources with `btm`" |
 
 The files a tool reads through options are inputs (`fd --ignore-file`, `lsd
 --config-file`, `dust --config` / `-I` / `--files-from`, `dua --ignore-from` /

@@ -241,8 +241,8 @@ datamodel-codegen, cookiecutter) and `python -m` of these tools and of `venv`,
 `lint`", "serve the app `main:app` with uvicorn"; see
 [Operations](https://phil65.github.io/shlens/operations/#python-tools)),
 the Rust toolchain: cargo with every built-in
-subcommand, mbx, rustup, rustc, cargo plugins (nextest, insta, binstall, llvm-cov,
-miri, upgrade, …), wasm-bindgen, wasm-opt and mdbook ("run the tests of `parser`, via mbx"; see
+subcommand, mbx, cross, rustup, rustc, rustdoc, cargo plugins (nextest, insta, binstall, llvm-cov,
+miri, upgrade, semver-checks, bloat, release, msrv, mutants, flamegraph, …), wasm-bindgen, wasm-opt, wasm-pack and mdbook ("run the tests of `parser`, via mbx"; see
 [Operations](https://phil65.github.io/shlens/operations/#rust)), the task runners make,
 task, mise, cmake and ninja ("run the make target `install`, in sub"), and
 system tools: sockets and processes (ss, netstat, lsof, ps, pgrep, pkill, killall, top),
@@ -258,7 +258,8 @@ with `playwright-cli` ("click the element `e12` in the browser"; see
 [Operations](https://phil65.github.io/shlens/operations/#browser)).
 The modern replacements of the classic tools are described like them: fd, eza / exa,
 lsd, bat, dust, dua, duf, procs, tokei, sd, choose, jaq, hexyl, delta, difft, rga,
-ast-grep, xh, hyperfine, watchexec, just, zoxide (`z`), trash, rip and ouch ("find
+ast-grep, xh, fzf, typos, taplo, dprint, git-cliff, htmlq, tldr, glow, mdcat, btm,
+hyperfine, watchexec, just, zoxide (`z`), trash, rip and ouch ("find
 `.rs` files under src", "replace `foo` with `bar` in src/main.rs"; see
 [Operations](https://phil65.github.io/shlens/operations/#modern-tools)).
 

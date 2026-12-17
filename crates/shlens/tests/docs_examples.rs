@@ -249,9 +249,10 @@ const TABLES: &[Table] = &[
     Table {
         title: "Rust",
         intro: "`cargo` with its build, test, lint, dependency and publish commands (every \
-                option read as cargo reads it), `mbx` in front of cargo, `rustup`, \
-                `rustc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, \
-                `llvm-cov`, `upgrade`, `miri` and others, `wasm-bindgen`, `wasm-opt` and \
+                option read as cargo reads it), `mbx` and `cross` in front of cargo, `rustup`, \
+                `rustc`, `rustdoc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, \
+                `llvm-cov`, `upgrade`, `miri`, `semver-checks`, `bloat`, `release`, `msrv`, \
+                `mutants`, `flamegraph` and others, `wasm-bindgen`, `wasm-opt`, `wasm-pack` and \
                 `mdbook`.",
         known: true,
         commands: &[
@@ -272,11 +273,18 @@ const TABLES: &[Table] = &[
             "rustup target add wasm32-unknown-unknown",
             "rustup run nightly cargo build",
             "rustc -o build/app src/main.rs",
+            "rustdoc --test src/lib.rs",
             "cargo binstall -y ripgrep",
             "cargo llvm-cov --lcov --output-path lcov.info",
             "cargo nextest run -p parser",
             "cargo insta test --accept",
+            "cargo semver-checks",
+            "cargo release patch",
+            "cargo mutants",
+            "cargo flamegraph",
             "wasm-bindgen --target web --out-dir pkg app.wasm",
+            "wasm-pack build",
+            "cross test",
             "mdbook build guide",
         ],
     },
@@ -352,8 +360,9 @@ const TABLES: &[Table] = &[
         title: "Modern replacements",
         intro: "The newer tools are described like the ones they replace: `fd`, `eza`, \
                 `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, \
-                `hexyl`, `delta`, `difft`, `hyperfine`, `watchexec`, `just`, `zoxide`, \
-                `trash`, `rip`, `ouch`.",
+                `hexyl`, `delta`, `difft`, `fzf`, `typos`, `taplo`, `dprint`, `git-cliff`, \
+                `htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, \
+                `zoxide`, `trash`, `rip`, `ouch`.",
         known: true,
         commands: &[
             "fd -e rs . src",
@@ -363,6 +372,14 @@ const TABLES: &[Table] = &[
             "dust -d 2",
             "tokei src",
             "delta old.txt new.txt",
+            "fzf --multi --preview 'bat {}'",
+            "typos -w src",
+            "taplo fmt Cargo.toml",
+            "dprint fmt",
+            "git-cliff -o CHANGELOG.md",
+            "htmlq -f index.html 'a'",
+            "tldr rg",
+            "glow README.md",
             "hyperfine 'cargo build'",
             "watchexec -e rs cargo test",
             "z projects",

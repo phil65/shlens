@@ -581,7 +581,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 
 ## Rust
 
-`cargo` with its build, test, lint, dependency and publish commands (every option read as cargo reads it), `mbx` in front of cargo, `rustup`, `rustc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, `llvm-cov`, `upgrade`, `miri` and others, `wasm-bindgen`, `wasm-opt` and `mdbook`.
+`cargo` with its build, test, lint, dependency and publish commands (every option read as cargo reads it), `mbx` and `cross` in front of cargo, `rustup`, `rustc`, `rustdoc`, `rustfmt`, the cargo plugins `nextest`, `insta`, `binstall`, `llvm-cov`, `upgrade`, `miri`, `semver-checks`, `bloat`, `release`, `msrv`, `mutants`, `flamegraph` and others, `wasm-bindgen`, `wasm-opt`, `wasm-pack` and `mdbook`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -602,11 +602,18 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `rustup target add wasm32-unknown-unknown` | install the target `wasm32-unknown-unknown` | fetch |
 | `rustup run nightly cargo build` | build the project, via rustup with the toolchain `nightly` | other |
 | `rustc -o build/app src/main.rs` | compile src/main.rs into build/app | other |
+| `rustdoc --test src/lib.rs` | run the doc tests of src/lib.rs | run_code |
 | `cargo binstall -y ripgrep` | install `ripgrep` from a prebuilt binary | fetch |
 | `cargo llvm-cov --lcov --output-path lcov.info` | run the tests and measure their code coverage, writing the report to lcov.info | run_code |
 | `cargo nextest run -p parser` | run the tests of `parser` with nextest | run_code |
 | `cargo insta test --accept` | run the tests and accept the new snapshots | run_code |
+| `cargo semver-checks` | check the project for semver violations | fetch |
+| `cargo release patch` | check what releasing the project (`patch`) would do | other |
+| `cargo mutants` | run mutation tests | run_code |
+| `cargo flamegraph` | profile the project and write the flamegraph to flamegraph.svg | run_code |
 | `wasm-bindgen --target web --out-dir pkg app.wasm` | generate the JavaScript bindings of app.wasm into pkg | write |
+| `wasm-pack build` | build the WebAssembly package of the project into pkg | write |
+| `cross test` | run the tests, via cross | run_code |
 | `mdbook build guide` | build the book in guide | write |
 
 ## Task runners
@@ -674,7 +681,7 @@ Processes and sockets (`ps`, `pgrep`, `pkill`, `kill`, `ss`, `lsof`), the machin
 
 ## Modern replacements
 
-The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, `hexyl`, `delta`, `difft`, `hyperfine`, `watchexec`, `just`, `zoxide`, `trash`, `rip`, `ouch`.
+The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `bat`, `dust`, `dua`, `duf`, `procs`, `tokei`, `sd`, `choose`, `hexyl`, `delta`, `difft`, `fzf`, `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`, `tldr`, `glow`, `mdcat`, `btm`, `hyperfine`, `watchexec`, `just`, `zoxide`, `trash`, `rip`, `ouch`.
 
 | Command | What shlens says | Category |
 |---|---|---|
@@ -685,6 +692,14 @@ The newer tools are described like the ones they replace: `fd`, `eza`, `lsd`, `b
 | `dust -d 2` | show the disk usage of the current folder (2 levels deep) | find |
 | `tokei src` | count the lines of code in src | transform |
 | `delta old.txt new.txt` | compare old.txt and new.txt | compare |
+| `fzf --multi --preview 'bat {}'` | fuzzy-find files under the current folder interactively (multi-select), previewing with `bat {}` | run_code |
+| `typos -w src` | fix typos in src | edit |
+| `taplo fmt Cargo.toml` | format TOML in Cargo.toml | edit |
+| `dprint fmt` | format the current folder with `dprint` | edit |
+| `git-cliff -o CHANGELOG.md` | generate a changelog and write it to CHANGELOG.md | write |
+| `htmlq -f index.html 'a'` | query HTML in index.html: `a` | query |
+| `tldr rg` | show the tldr page for `rg` | read |
+| `glow README.md` | render markdown from README.md | read |
 | `hyperfine 'cargo build'` | benchmark `cargo build`; build the project | run_code, other |
 | `watchexec -e rs cargo test` | run `cargo test` each time a `.rs` file under the current folder changes; run the tests | run_code |
 | `z projects` | go to the folder zoxide finds for `projects` | navigate |

@@ -269,12 +269,12 @@ Tools of the three stacks that are not done (unknown, or with the gaps named):
   execute / migrations apply / kv key put / secret put / tail / types / login; `npm
   team` / `org` / `profile` / `hook` / `access` / `token`; deno's `--unstable-*` feature
   flags; yarn plugin commands.
-- Rust and task runners: rustdoc and rust-analyzer alone; the cargo plugins watch (clap
-  2, its own command forms), hack (passes unknown options on to cargo), semver-checks,
-  release, dist, generate, make, fuzz, zigbuild, tauri, deb, msrv, bloat, flamegraph,
-  criterion, mutants, public-api, doc2readme, readme, sort, sqlx, leptos, shuttle,
+- Rust and task runners: rust-analyzer alone; the cargo plugins watch (clap
+  2, its own command forms), hack (passes unknown options on to cargo),
+  dist, generate, make, fuzz, zigbuild, tauri, deb,
+  criterion, public-api, doc2readme, readme, sort, sqlx, leptos, shuttle,
   workspaces, smart-release, cyclonedx, vet, geiger, careful, ndk, component, pgrx;
-  wasm-pack, wasm-tools, trunk, cross, sccache, rust-gdb / rust-lldb, evcxr, sqlx,
+  wasm-tools, trunk, sccache, rust-gdb / rust-lldb, evcxr, sqlx,
   diesel, sea-orm-cli, meson, `cmake` outside `--build`, `mise watch` / `set` /
   `settings` and the `mise TASK` shorthand.
 
@@ -318,10 +318,9 @@ delta); the pager of procs (its config format has one, the binary never started 
 
 ### 3. Modern tools, second set
 
-Unknown today: `fzf` / `sk` (`--preview` and `--bind …execute(…)` run commands), `tldr`,
-`glow` / `mdcat`, `jless`, `htmlq`, `qsv` / `xsv`, `typos -w`, `taplo fmt`, `dprint fmt`,
-`nu -c`, `mise` / `fnm`, `git-cliff`, `btm`. Same way as the first set: binaries in a
-sandbox, every option probed, edits and written files as targets.
+Done: `fzf` (probed against 0.67.0), `typos`, `taplo`, `dprint`, `git-cliff`, `htmlq`,
+`tldr`, `glow`, `mdcat`, `btm` (from their source).
+Remaining: `sk`, `jless`, `qsv` / `xsv`, `nu -c`, `fnm`.
 
 ### 4. Schema additions for 0.4.0
 
