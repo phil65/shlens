@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import PrivateAttr
 
 from . import _shlens, models
-from .models import Files, Graph, Step
+from .models import ChangeTarget, Files, Graph, Step
 
 
 class Flow(models.Flow):
@@ -27,6 +27,10 @@ class Flow(models.Flow):
     def files(self) -> Files:
         """Files and folders read, written and deleted."""
         return Files.model_validate(self._views["files"])
+
+    def change_targets(self) -> list[ChangeTarget]:
+        """Local paths steps may change, keyed by step ID; not observed changes."""
+        return [ChangeTarget.model_validate(t) for t in self._views["change_targets"]]
 
     def summary(self) -> str:
         """One line: "search for `x`, replace `a`, query JSON `.items`"."""
