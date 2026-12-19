@@ -1,6 +1,13 @@
 /** Types of the shlens flow (generated from the Rust JSON Schema by scripts/build.ts: do not edit). */
 
 /**
+ * The entries inside a folder that match a filter (`find DIR -name '*.png'`,
+ * `rm DIR/*.log`); the folder itself is not one of them.
+ */
+export type MatchingTarget = Matching & {
+  kind: "matching";
+};
+/**
  * One node of the flow tree.
  *
  * This interface was referenced by `Analysis`'s JSON-Schema
@@ -76,13 +83,6 @@ export type Details =
  */
 export type Target = PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget;
 /**
- * The entries inside a folder that match a filter (`find DIR -name '*.png'`,
- * `rm DIR/*.log`); the folder itself is not one of them.
- */
-export type MatchingTarget = Matching & {
-  kind: "matching";
-};
-/**
  * - `read`: `<`
  * - `write`: `>`, `>|`
  * - `append`: `>>`
@@ -139,29 +139,52 @@ export type Condition =
   StartCondition | NextCondition | OnSuccessCondition | OnFailureCondition | PipeCondition;
 
 export interface Analysis {
+  change_targets: ChangeTarget[];
   files: Files;
   flow: Flow;
   graph: Graph;
   steps: Step[];
 }
 /**
- * Paths touched by the flow, resolved against each command's working directory.
+ * A local path that a step may change. This is a candidate for before/after capture,
+ * not an observed file change. The same target may appear for several steps.
  *
  * This interface was referenced by `Analysis`'s JSON-Schema
- * via the `definition` "Files".
+ * via the `definition` "ChangeTarget".
  */
-export interface Files {
+export interface ChangeTarget {
   /**
-   * Files and folders deleted as a whole (a folder with everything inside).
+   * The id of the step that names this target.
    */
-  deleted: string[];
+  step_id: number;
   /**
-   * Entries deleted inside a folder that stays: `find DIR -name '*.png' -delete`,
-   * `find … -exec rm {} +`, `find … | xargs rm`, `rm DIR/*.log`.
+   * Something an operation reads or writes.
    */
-  deleted_matching: Matching[];
-  read: string[];
-  written: string[];
+  target: PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget;
+}
+/**
+ * A file or directory path (possibly a glob or dynamic), resolved against the
+ * command's working directory when that is known.
+ */
+export interface PathTarget {
+  dynamic: boolean;
+  glob: boolean;
+  kind: "path";
+  path: string;
+  resolved: string;
+}
+/**
+ * Data from the previous pipeline stage, a heredoc or the terminal.
+ */
+export interface StdinTarget {
+  kind: "stdin";
+}
+export interface StdoutTarget {
+  kind: "stdout";
+}
+export interface UrlTarget {
+  kind: "url";
+  url: string;
 }
 /**
  * Entries inside a folder, selected by name, type or other conditions.
@@ -200,6 +223,25 @@ export interface Matching {
    * The folder, resolved against the command's working directory when that is known.
    */
   resolved: string;
+}
+/**
+ * Paths touched by the flow, resolved against each command's working directory.
+ *
+ * This interface was referenced by `Analysis`'s JSON-Schema
+ * via the `definition` "Files".
+ */
+export interface Files {
+  /**
+   * Files and folders deleted as a whole (a folder with everything inside).
+   */
+  deleted: string[];
+  /**
+   * Entries deleted inside a folder that stays: `find DIR -name '*.png' -delete`,
+   * `find … -exec rm {} +`, `find … | xargs rm`, `rm DIR/*.log`.
+   */
+  deleted_matching: Matching[];
+  read: string[];
+  written: string[];
 }
 /**
  * The result of [`crate::parse`].
@@ -452,30 +494,6 @@ export interface CodeDetails {
 export interface FetchDetails {
   kind: "fetch";
   method: string;
-  url: string;
-}
-/**
- * A file or directory path (possibly a glob or dynamic), resolved against the
- * command's working directory when that is known.
- */
-export interface PathTarget {
-  dynamic: boolean;
-  glob: boolean;
-  kind: "path";
-  path: string;
-  resolved: string;
-}
-/**
- * Data from the previous pipeline stage, a heredoc or the terminal.
- */
-export interface StdinTarget {
-  kind: "stdin";
-}
-export interface StdoutTarget {
-  kind: "stdout";
-}
-export interface UrlTarget {
-  kind: "url";
   url: string;
 }
 /**

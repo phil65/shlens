@@ -44,6 +44,11 @@ test("files and graph resolve against cwd", () => {
     deleted_matching: [],
   });
   expect(flow.graph().edges.map((e) => [e.kind, e.label])).toEqual([["file", "/repo/a.txt"]]);
+  expect(flow.changeTargets().map((t) => [t.step_id, t.target.kind])).toEqual([
+    [flow.steps()[0].id, "path"],
+    [flow.steps()[1].id, "path"],
+    [flow.steps()[2].id, "path"],
+  ]);
 });
 
 test("entries deleted inside a folder", () => {

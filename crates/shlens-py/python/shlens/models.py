@@ -472,6 +472,26 @@ class InnerBlock(BaseModel):
     span: Span
 
 
+class ChangeTarget(BaseModel):
+    """
+    A local path that a step may change. This is a candidate for before/after capture,
+    not an observed file change. The same target may appear for several steps.
+    """
+
+    step_id: int
+    """
+    The id of the step that names this target.
+    """
+    target: Annotated[
+        PathTarget | StdinTarget | StdoutTarget | UrlTarget | MatchingTarget,
+        Field(discriminator="kind"),
+    ]
+    """
+    A path or matching entries inside a folder. Dynamic targets need resolution at
+    execution time; an unknown command may change paths not listed here.
+    """
+
+
 class Edge(BaseModel):
     from_: Annotated[int, Field(alias="from")]
     kind: EdgeKind
@@ -694,6 +714,7 @@ class Step(BaseModel):
 
 
 class Analysis(BaseModel):
+    change_targets: list[ChangeTarget]
     files: Files
     flow: Flow
     graph: Graph
