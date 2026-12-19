@@ -59,6 +59,13 @@ def test_files_and_graph() -> None:
     assert files.deleted == ["/repo/a.txt"]
     edges = flow.graph().edges
     assert [(e.kind, e.label) for e in edges] == [("file", "/repo/a.txt")]
+    targets = flow.change_targets()
+    assert [t.step_id for t in targets] == [s.id for s in flow.steps()]
+    assert [t.target.resolved for t in targets if isinstance(t.target, models.PathTarget)] == [
+        "/repo/a.txt",
+        "/repo/b.txt",
+        "/repo/a.txt",
+    ]
 
 
 def test_deleted_matching() -> None:

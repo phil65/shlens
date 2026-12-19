@@ -37,6 +37,7 @@ every command. Everything else is derived from it:
 | `steps()` | flat list of commands, each with its operation, its condition ("then", "if ① fails", "reads the output of …") and the blocks around it (loop, branch, subshell, `$(…)`) | chat UIs: one row per step |
 | `graph()` | data flow: steps as nodes, edges for pipes, files (written by one step, read by a later one), `$(…)` and `find -exec` | visualising where data goes |
 | `files()` | files and folders of this machine read / written / deleted, resolved against each step's working directory; entries deleted inside a folder that stays (`find out -name '*.png' -delete`, `rm build/*.log`) as the folder with its filter; nothing of what runs on another machine (`ssh host '…'`) | ACP `locations`, "touched files" lists |
+| `change_targets()` / `changeTargets()` | local paths a step may change, with its step ID; includes both ends of a move and matching entries for patterned deletes | choose files to capture before a Bash call, then associate observed diffs with possible steps |
 | `summary()` | one line: "find `*.py` files, search for `TODO`, first 5 lines" | collapsed tool-call headers |
 | `render()` | the text tree shown above | CLI, logs, hooks |
 | `mermaid()` | a Mermaid flowchart: control flow (`;`, "then", "if it fails", branches), pipes and `$(…)` as thick arrows, files handed between steps as dotted arrows, loops and subshells as subgraphs; top to bottom, or left to right on request (`mermaid(direction="LR")` in Python, `mermaid("LR")` in TypeScript, `mermaid_with(Direction::LeftRight)` in Rust, `--direction lr` on the command line) | Markdown, docs, chat UIs that render Mermaid |
@@ -58,6 +59,11 @@ flowchart TD
 
 Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
 unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
+
+`change_targets()` lists **candidates**, not actual changes. An app can save these paths
+before running a Bash call, compare them afterward, and show the observed diff on the
+whole call. A target may belong to several steps; an unknown command or embedded script
+may change a path that is not listed. In TypeScript the method is `changeTargets()`.
 
 <!-- --8<-- [end:views] -->
 
