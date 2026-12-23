@@ -52,7 +52,7 @@ async function buildWasm(): Promise<string> {
   return wasm;
 }
 
-/** Same rewrites as crates/shlens-py/scripts/generate_models.py. */
+/** Rewrite schemars shapes that json-schema-to-typescript handles badly. */
 function normalize(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(normalize);
   if (!node || typeof node !== "object") return node;

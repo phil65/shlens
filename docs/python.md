@@ -23,5 +23,6 @@ pip install shlens
 [The views](views.md) describes the fields.
 
 Names that would clash in Python have a trailing underscore (`edge.from_`,
-`details.global_`, `Category.find_`); the JSON uses the plain name. Use
-`flow.model_dump_json(by_alias=True)` to write JSON that matches the schema.
+`details.global_`); the JSON uses the plain name, and `flow.model_dump_json()` writes JSON that
+matches the schema. `Category` and the kinds of edges, loops and redirects are `Literal` types: compare with
+the plain string (`step.op.category == "edit"`).

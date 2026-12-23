@@ -33,7 +33,7 @@ Repository = "https://github.com/phil65/shlens"
 Issues = "https://github.com/phil65/shlens/issues"
 
 [dependency-groups]
-dev = ["pytest>=9.2", "datamodel-code-generator==0.110.0", "ruff==0.17.6"]
+dev = ["pytest>=9.2", "oxmodel>=0.3.0"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

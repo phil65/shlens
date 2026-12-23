@@ -27,7 +27,7 @@ def test_parse_returns_flow_with_views() -> None:
     assert [w.name for w in steps[2].wrappers] == ["xargs"]
     op = steps[2].op
     assert op is not None
-    assert op.category == shlens.Category.edit
+    assert op.category == "edit"
     assert isinstance(op.details, models.ReplaceDetails)
     assert (op.details.pattern, op.details.replacement) == ("old_name", "new_name")
 
@@ -58,7 +58,7 @@ def test_files_and_graph() -> None:
     assert files.written == ["/repo/a.txt", "/repo/b.txt"]
     assert files.deleted == ["/repo/a.txt"]
     edges = flow.graph().edges
-    assert [(e.kind, e.label) for e in edges] == [(models.EdgeKind.file, "/repo/a.txt")]
+    assert [(e.kind, e.label) for e in edges] == [("file", "/repo/a.txt")]
 
 
 def test_deleted_matching() -> None:
@@ -109,7 +109,7 @@ def test_deep_input_is_cut_off(command: str) -> None:
     assert flow.render()
     # Shallow enough for pydantic, which validates and serializes 255 nested levels,
     # but only 99 on Windows and PyPy.
-    dumped = flow.model_dump_json(by_alias=True)
+    dumped = flow.model_dump_json()
     assert _nesting(json.loads(dumped)) < 99
     again = models.Flow.model_validate_json(dumped)
     assert again.root == flow.root
@@ -176,7 +176,7 @@ def test_cli_mermaid_direction() -> None:
 
 def test_flow_json_round_trip() -> None:
     flow = shlens.parse('for f in *.md; do wc -l "$f"; done')
-    again = models.Flow.model_validate_json(flow.model_dump_json(by_alias=True))
+    again = models.Flow.model_validate_json(flow.model_dump_json())
     assert again.root == flow.root
 
 
