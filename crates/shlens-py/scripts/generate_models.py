@@ -57,7 +57,7 @@ def main() -> int:
     args = parser.parse_args()
     new = generate()
     if args.check:
-        old = OUTPUT.read_text() if OUTPUT.exists() else ""
+        old = OUTPUT.read_text(encoding="utf-8") if OUTPUT.exists() else ""
         if old != new:
             diff = difflib.unified_diff(
                 old.splitlines(keepends=True),
@@ -69,7 +69,7 @@ def main() -> int:
             print("\nmodels.py is out of date: run scripts/generate_models.py", file=sys.stderr)
             return 1
         return 0
-    OUTPUT.write_text(new)
+    OUTPUT.write_text(new, encoding="utf-8")
     print(f"wrote {OUTPUT}")
     return 0
 
