@@ -142,6 +142,27 @@ fn arms_that_go_on_say_so() {
 }
 
 #[test]
+fn the_diagram_of_a_long_case_stays_small() {
+    let command = |arms: usize| {
+        let arms: String = (1..=arms).map(|i| format!("p{i}) a{i} ;;& ")).collect();
+        format!("case $x in {arms}*) z;; esac")
+    };
+    let edges = |chart: &str| chart.lines().filter(|l| l.contains("-->")).count();
+    // A short one has every way: to each arm (4), and from each to the ones below it.
+    let chart = shlens::parse(&command(3)).mermaid();
+    for edge in ["s1 -->|\"if p3\"| s3", "s1 --> s4", "s3 --> s4"] {
+        assert!(chart.contains(edge), "{chart}");
+    }
+    assert_eq!(edges(&chart), 4 + 3 + 2 + 1, "{chart}");
+    // A long one only those to the next arm, and to `*`, where all of them go on.
+    let chart = shlens::parse(&command(100)).mermaid();
+    for edge in ["s1 -->|\"if p2\"| s2", "s1 --> s101", "s100 --> s101"] {
+        assert!(chart.contains(edge), "{chart}");
+    }
+    assert_eq!(edges(&chart), 101 + 99 + 100, "{chart}");
+}
+
+#[test]
 fn the_json_has_how_an_arm_ends() {
     let flow = shlens::parse("case x in x) a;& y) b;;& z) c;; esac");
     let v = serde_json::to_value(&flow).unwrap();

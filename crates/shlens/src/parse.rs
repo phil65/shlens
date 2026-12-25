@@ -128,7 +128,10 @@ const CALL_BUDGET: usize = 64 << 10;
 const MAX_CALLS: usize = 256;
 
 /// The working directory and what `cd -` and `popd` go back to.
-type Dirs = (Option<String>, Vec<Option<String>>, Option<Option<String>>);
+type Dirs = (Option<String>, DirStack, Option<Option<String>>);
+
+/// Shared: every branch keeps the one it starts with.
+type DirStack = std::rc::Rc<Vec<Option<String>>>;
 
 /// The directories after a statement when it succeeded and when it failed; `None`: the
 /// shell doesn't go on there (`exit`).
@@ -211,7 +214,7 @@ fn either_dirs(a: Option<Dirs>, b: Option<Dirs>) -> Option<Dirs> {
 fn unknown_dirs() -> Dirs {
     (
         Some("$PWD".into()),
-        Vec::new(),
+        DirStack::default(),
         Some(Some("$OLDPWD".into())),
     )
 }
@@ -266,7 +269,7 @@ pub(crate) struct Lower<'a, 'c> {
     fixed_span: Option<Span>,
     counters: &'c mut Counters,
     cwd: Option<String>,
-    dir_stack: Vec<Option<String>>,
+    dir_stack: DirStack,
     /// The directory before the last `cd` (for `cd -`).
     oldpwd: Option<Option<String>>,
     depth: usize,
@@ -436,7 +439,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fixed_span: None,
             counters,
             cwd,
-            dir_stack: Vec::new(),
+            dir_stack: DirStack::default(),
             oldpwd: None,
             depth: 0,
             vars: Vars::default(),
@@ -4633,7 +4636,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fixed_span,
             counters,
             cwd,
-            dir_stack: Vec::new(),
+            dir_stack: DirStack::default(),
             oldpwd: None,
             depth: self.depth + 1,
             // Another shell: it sees exported variables only. Simple and safe: none.
@@ -5112,13 +5115,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             "pushd" => {
                 if let Some(w) = operand {
-                    self.dir_stack.push(self.cwd.clone());
+                    std::rc::Rc::make_mut(&mut self.dir_stack).push(self.cwd.clone());
                     self.oldpwd = Some(self.cwd.clone());
                     self.cwd = self.directory(w, word_index(cmd, w), tildes);
                 }
             }
             "popd" => {
-                if let Some(prev) = self.dir_stack.pop() {
+                if let Some(prev) = std::rc::Rc::make_mut(&mut self.dir_stack).pop() {
                     self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
                 }
             }
