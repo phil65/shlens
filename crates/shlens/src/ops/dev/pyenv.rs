@@ -429,15 +429,30 @@ fn pdm(cx: &Cx) -> Option<Operation> {
                 op(Category::Fetch, &phrase, "upgrade")
             }
         }
-        "build" if none => match a.value(&["--dest"]) {
-            Some(out) => op(
-                Category::Write,
-                &format!("build the package with pdm into {}", cx.show(out)),
-                "build",
-            )
-            .outputs(vec![cx.target(out)]),
-            None => op(Category::Other, "build the package with pdm", "build"),
-        },
+        // pdm removes the folder first (`do_build`: `shutil.rmtree(dest)`).
+        "build" if none => {
+            let clean = !a.has(&["--no-clean"]);
+            let emptied = if clean { " (emptied first)" } else { "" };
+            match a.value(&["--dest"]) {
+                Some(out) => {
+                    let mut outputs = vec![cx.target(out)];
+                    if clean {
+                        outputs.push(cx.emptied(out));
+                    }
+                    op(
+                        Category::Write,
+                        &format!("build the package with pdm into {}{emptied}", cx.show(out)),
+                        "build",
+                    )
+                    .outputs(outputs)
+                }
+                None => op(
+                    Category::Other,
+                    &format!("build the package with pdm{emptied}"),
+                    "build",
+                ),
+            }
+        }
         "publish" if none => {
             let what = if a.has(&["--no-build"]) {
                 "publish the package"

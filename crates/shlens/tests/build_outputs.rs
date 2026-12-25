@@ -188,3 +188,95 @@ fn knip_and_tsup_config_files_are_listed_as_read() {
         ["/w/conf/tsdown.config.ts"]
     );
 }
+
+// ------------------------------------------------------------------ review
+
+#[test]
+fn the_last_of_clean_and_dirty_counts() {
+    let cmd = "mkdocs build --dirty --clean -d out";
+    assert_eq!(
+        phrase(cmd),
+        "build the MkDocs site into out (emptied first)"
+    );
+    assert_eq!(deleted_matching_paths(cmd), ["/w/out"]);
+    assert!(deleted_matching_paths("mkdocs build --clean --dirty -d out").is_empty());
+    let cmd = "vite build --no-emptyOutDir --emptyOutDir --outDir ../out";
+    assert_eq!(deleted_matching_paths(cmd), ["/out"]);
+    let cmd = "vite build --emptyOutDir --no-emptyOutDir --outDir out";
+    assert!(deleted_matching_paths(cmd).is_empty());
+    assert_eq!(
+        deleted_matching_paths("tsdown a.ts --no-clean --clean -d out"),
+        ["/w/out"]
+    );
+}
+
+/// They empty the folder as well.
+#[test]
+fn gh_deploy_pdm_and_no_write() {
+    let cmd = "mkdocs gh-deploy -d out";
+    assert_eq!(
+        phrase(cmd),
+        "build the MkDocs site into out (emptied first) and push it to GitHub Pages"
+    );
+    assert_eq!(category(cmd), Some(Category::Send));
+    assert_eq!(deleted_matching_paths(cmd), ["/w/out"]);
+    assert!(deleted_matching_paths("mkdocs gh-deploy --dirty -d out").is_empty());
+
+    let cmd = "pdm build -d out";
+    assert_eq!(
+        phrase(cmd),
+        "build the package with pdm into out (emptied first)"
+    );
+    assert_eq!(deleted_matching_paths(cmd), ["/w/out"]);
+    assert!(deleted_matching_paths("pdm build --no-clean -d out").is_empty());
+
+    let cmd = "tsdown a.ts --no-write -d out";
+    assert_eq!(
+        phrase(cmd),
+        "bundle a.ts with tsdown without writing files, emptying out first"
+    );
+    assert_eq!(deleted_matching_paths(cmd), ["/w/out"]);
+    assert!(files(cmd).written.is_empty());
+}
+
+/// vite reads `--outDir` relative to the project's folder, and empties it when it is
+/// below that folder.
+#[test]
+fn which_folder_vite_empties() {
+    let cmd = "vite build web --outDir out";
+    assert_eq!(files(cmd).written, ["/w/web/out"]);
+    assert_eq!(deleted_matching_paths(cmd), ["/w/web/out"]);
+    let cmd = "vite build web --outDir ../out";
+    assert_eq!(files(cmd).written, ["/w/out"]);
+    assert!(deleted_matching_paths(cmd).is_empty());
+    assert_eq!(
+        deleted_matching_paths("vite build --outDir /w/dist"),
+        ["/w/dist"]
+    );
+    for cmd in [
+        "vite build --outDir .",
+        "vite build --outDir ./",
+        "vite build --outDir a/../../out",
+        "vite build --outDir /srv/out",
+        "vite build --outDir /w",
+    ] {
+        assert!(deleted_matching_paths(cmd).is_empty(), "{cmd}");
+        assert!(!phrase(cmd).contains("emptied"), "{cmd}: {}", phrase(cmd));
+    }
+    // Not known where that is.
+    for cmd in ["vite build --outDir \"$OUT\"", "vite build --outDir ~/out"] {
+        assert!(deleted_matching_paths(cmd).is_empty(), "{cmd}");
+        assert!(
+            phrase(cmd).ends_with("(emptied first when it is inside the project)"),
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn knip_reads_its_configuration_in_the_folder_of_directory() {
+    assert_eq!(
+        files("knip -D web -c knip.json -t tsconfig.json").read,
+        ["/w/web/knip.json", "/w/web/tsconfig.json"]
+    );
+}
