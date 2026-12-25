@@ -579,7 +579,9 @@ The command a container runs (`docker run IMAGE CMD…`, `docker exec C CMD…`,
 run`/`exec`) is quoted in one step, not parsed: its paths are inside the container and
 never targets. Options of `run`, `create` and `exec` end at the image or container (`docker
 run alpine ls --help` runs `ls --help`); a variable or expansion where an option could
-stand (`docker run $OPTS …`) leaves the command unknown. Targets are the files of this machine: the build
+stand (`docker run $OPTS …`) leaves the command unknown. Options that open the host are
+named: `--privileged`, `--pid` / `--ipc` / `--uts` / `--userns=host`, `--device`, `--cap-add`
+and a `--security-opt` that turns a protection off. Targets are the files of this machine: the build
 context, `-f Dockerfile`, `--secret src=…`, `--ssh id=…`, `--build-context name=…` and
 `--cache-from type=local,src=…` (`-o DIR`, `--cache-to type=local,dest=…`, `--iidfile` and
 `--metadata-file` are written; a URL context is a `url`), the host side of bind mounts (`-v ./src:/src`, `--mount

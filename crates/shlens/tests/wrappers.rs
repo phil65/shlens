@@ -623,7 +623,7 @@ fn xargs_kill_stops_each_listed_process() {
     );
     assert_eq!(
         phrase("xargs kill -9 < pids.txt"),
-        "stop each process listed in pids.txt"
+        "kill each process listed in pids.txt"
     );
     assert_eq!(phrase("kill 123"), "stop the process 123");
 }
