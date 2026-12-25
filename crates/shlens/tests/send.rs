@@ -353,9 +353,13 @@ fn curl_options_that_bring_a_body_back_or_hide_the_request() {
             "curl https://example.com/a --next https://example.com/b",
             Fetch,
         ),
-        // Options per transfer are not followed: with data and `--next` it is `send`.
         (
             "curl -G -d q=x https://example.com/a -: -I https://example.com/b",
+            Fetch,
+        ),
+        // The options of a request do not reach the next one.
+        (
+            "curl -G https://example.com/a -: -d q=x https://example.com/b",
             Send,
         ),
     ]);

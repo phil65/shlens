@@ -1050,6 +1050,57 @@ struct FindExpr<'a> {
     lists_paths: bool,
     help: bool,
     version: bool,
+    shape: FindShape,
+}
+
+/// What the flat lists of tests in [`FindExpr`] leave out.
+#[derive(Default)]
+struct FindShape {
+    /// The words between the `-o` outside parentheses.
+    branches: Vec<std::ops::Range<usize>>,
+    /// The lists can't say which entries the action gets: it stands under a `!` or next
+    /// to an `-o` in parentheses, tests other than names are joined by one, or a `,`.
+    unclear: bool,
+    /// The only test is one name (or a list of them, `\( -name a -o -name b \)`).
+    one_name: bool,
+    /// The same, with any `-type`.
+    one_name_typed: bool,
+    prunes: bool,
+    quits: bool,
+    /// `-name '*.py' -o -delete`: everything the branch in front does not match.
+    unfiltered: bool,
+}
+
+/// Parentheses of a `find` expression, or the whole of it.
+#[derive(Default)]
+struct FindGroup {
+    negated: bool,
+    or: bool,
+    /// An action other than `-prune`.
+    action: bool,
+    /// Tests joined by "and" since the last `-o`, and the most of them.
+    tests: usize,
+    most: usize,
+    /// Tests that are no name (or a negated one), `-type` left out; and those.
+    others: usize,
+    types: usize,
+}
+
+impl FindGroup {
+    fn test(&mut self) {
+        self.tests += 1;
+        self.most = self.most.max(self.tests);
+    }
+
+    /// Only names, each on its own.
+    fn names(&self) -> bool {
+        self.most == 1 && self.others == 0 && self.types == 0
+    }
+
+    fn unclear(&self) -> bool {
+        self.or && (self.action || self.most > 1 || self.others + self.types > 0)
+            || self.negated && (self.action || self.most > 1)
+    }
 }
 
 impl<'a> FindExpr<'a> {
@@ -1057,9 +1108,108 @@ impl<'a> FindExpr<'a> {
         Self::parse_inner(args).ok()
     }
 
+    /// The command line, with the tests that hold for what its action gets (see
+    /// [`FindExpr::parse_flat`] for the errors).
+    fn parse_inner(args: &'a [Word]) -> Result<Self, bool> {
+        let mut e = Self::parse_flat(args)?;
+        if e.shape.unfiltered {
+            return Ok(e);
+        }
+        if e.shape.branches.len() < 2 {
+            if e.shape.unclear {
+                e.unfilter();
+            }
+            return Ok(e);
+        }
+        let branches = e
+            .shape
+            .branches
+            .iter()
+            .map(|r| Self::parse_flat(&args[r.clone()]))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The branches whose entries are described: with the action, without one (find
+        // then prints what matches) all that do not prune.
+        let acts = |f: &dyn Fn(&Self) -> bool| branches.iter().any(f);
+        let deletes = |b: &Self| b.delete;
+        let runs = |b: &Self| b.delete || !b.execs.is_empty();
+        let any = |b: &Self| runs(b) || !b.writes.is_empty() || b.explicit_stdout || b.shape.quits;
+        let none = |b: &Self| !b.shape.prunes;
+        let of: &dyn Fn(&Self) -> bool = if e.execs.is_empty() && acts(&deletes) {
+            &deletes
+        } else if acts(&runs) {
+            &runs
+        } else if acts(&any) {
+            &any
+        } else {
+            &none
+        };
+        // `-prune` does nothing with `-depth`.
+        let depth = args
+            .iter()
+            .any(|w| matches!(w.text.as_str(), "-depth" | "-d"));
+        let chosen: Vec<usize> = (0..branches.len()).filter(|i| of(&branches[*i])).collect();
+        e.unfilter();
+        match chosen.as_slice() {
+            [] => {}
+            [at] => {
+                let mut unclear = branches[*at].shape.unclear;
+                // It gets what no branch in front of it matched.
+                let mut skipped = Vec::new();
+                for b in &branches[..*at] {
+                    let clear = if b.shape.prunes {
+                        b.shape.one_name_typed && !depth
+                    } else {
+                        b.shape.one_name && !any(b)
+                    };
+                    if clear {
+                        skipped.extend(b.names.iter().cloned());
+                    } else {
+                        unclear = true;
+                    }
+                }
+                let b = &branches[*at];
+                e.excluded = skipped;
+                if !b.shape.unclear {
+                    e.names = b.names.clone();
+                    e.file_type = b.file_type.clone();
+                    e.extra = b.extra.clone();
+                    e.excluded.extend(b.excluded.iter().cloned());
+                    e.other_filter = b.other_filter || unclear;
+                }
+            }
+            several => {
+                // Names only: any of them.
+                let skips = branches[..several[0]]
+                    .iter()
+                    .all(|b| b.shape.prunes && b.shape.one_name_typed && !depth);
+                if skips && several.iter().all(|i| branches[*i].shape.one_name) {
+                    for b in &branches[..several[0]] {
+                        e.excluded.extend(b.names.iter().cloned());
+                    }
+                    for i in several {
+                        e.names.extend(branches[*i].names.iter().cloned());
+                    }
+                    e.other_filter = false;
+                }
+            }
+        }
+        Ok(e)
+    }
+
+    /// Forgets the tests: some entries match, not known which.
+    fn unfilter(&mut self) {
+        self.names.clear();
+        self.file_type = None;
+        self.extra.clear();
+        self.excluded.clear();
+        self.other_filter = true;
+    }
+
     /// `Err(true)` when an `-exec`/`-execdir`/`-ok`/`-okdir` is missing its `;`/`+`
     /// terminator; `Err(false)` for any other unknown or malformed predicate.
-    fn parse_inner(args: &'a [Word]) -> Result<Self, bool> {
+    ///
+    /// The tests are collected in flat lists, also of several `-o` branches.
+    fn parse_flat(args: &'a [Word]) -> Result<Self, bool> {
         use super::search::next_value;
         let next = |args: &'a [Word], i: &mut usize| next_value(args, i).ok_or(false);
         // Leading global options (`-H`, `-L`, `-P`, `-Olevel`, `-D debugopts`), up to `--`
@@ -1108,6 +1258,7 @@ impl<'a> FindExpr<'a> {
             lists_paths: true,
             help: false,
             version: false,
+            shape: FindShape::default(),
         };
         while let Some(w) = args.get(i) {
             if is_find_expr(&w.text) {
@@ -1127,6 +1278,8 @@ impl<'a> FindExpr<'a> {
         let mut branch_filtered = false;
         let mut prev_was_prune = false;
         let mut unfiltered_delete = false;
+        let mut branch = i;
+        let mut groups = vec![FindGroup::default()];
         while let Some(w) = args.get(i) {
             let t = w.text.as_str();
             if super::shell_changes(w, t) || super::may_split(w) {
@@ -1136,6 +1289,65 @@ impl<'a> FindExpr<'a> {
             let eff_neg = negate || !negated_depths.is_empty();
             let was_prune = prev_was_prune;
             prev_was_prune = false;
+            let nested = groups.len() > 1;
+            let group = groups.last_mut().ok_or(false)?;
+            match t {
+                "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                | "-regex" | "-iregex" => {
+                    group.test();
+                    group.others += usize::from(negate);
+                }
+                "-type" | "-xtype" => {
+                    group.types += 1;
+                    group.others += usize::from(negate);
+                }
+                "-mtime" | "-mmin" | "-newer" | "-newermt" | "-size" | "-perm" | "-amin"
+                | "-anewer" | "-atime" | "-cmin" | "-cnewer" | "-context" | "-ctime"
+                | "-fstype" | "-gid" | "-group" | "-ilname" | "-inum" | "-links" | "-lname"
+                | "-samefile" | "-uid" | "-used" | "-user" | "-empty" | "-false" | "-true"
+                | "-nogroup" | "-nouser" | "-readable" | "-writable" | "-executable" => {
+                    group.test();
+                    group.others += 1;
+                }
+                t if is_newer_xy(t) => {
+                    group.test();
+                    group.others += 1;
+                }
+                "-print" | "-print0" | "-ls" | "-printf" | "-fprint" | "-fprint0" | "-fls"
+                | "-fprintf" | "-quit" | "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                    group.action = true;
+                    e.shape.quits |= t == "-quit";
+                }
+                "-prune" => {
+                    e.shape.prunes = true;
+                    // `! -prune`, `! \( … -prune \)`: what it skips is not what is named.
+                    e.shape.unclear |= eff_neg;
+                }
+                "(" => groups.push(FindGroup {
+                    negated: negate,
+                    ..FindGroup::default()
+                }),
+                ")" if nested => {
+                    let inner = groups.pop().unwrap_or_default();
+                    e.shape.unclear |= inner.unclear();
+                    let group = groups.last_mut().ok_or(false)?;
+                    group.action |= inner.action;
+                    if inner.most > 0 || inner.types > 0 {
+                        group.test();
+                        group.others += usize::from(!inner.names() || inner.negated);
+                    }
+                }
+                "-o" | "-or" => {
+                    group.or = true;
+                    group.tests = 0;
+                    if depth == 0 {
+                        e.shape.branches.push(branch..i - 1);
+                        branch = i;
+                    }
+                }
+                "," => e.shape.unclear = true,
+                _ => {}
+            }
             match t {
                 "(" => {
                     if negate {
@@ -1218,10 +1430,7 @@ impl<'a> FindExpr<'a> {
                 "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
                 | "-regex" | "-iregex" => {
                     let v = next(args, &mut i)?;
-                    if eff_neg
-                        || matches!(t, "-path" | "-ipath" | "-wholename" | "-iwholename")
-                            && is_prune_next(args, i)
-                    {
+                    if eff_neg {
                         e.excluded.push(v.text.clone());
                     } else {
                         e.names.push(v.text.clone());
@@ -1385,6 +1594,14 @@ impl<'a> FindExpr<'a> {
             e.extra.clear();
             e.excluded.clear();
             e.other_filter = false;
+        }
+        e.shape.branches.push(branch..args.len());
+        e.shape.unfiltered = unfiltered_delete;
+        if let [all] = groups.as_slice() {
+            // The branches of the whole expression are looked at one by one.
+            e.shape.unclear |= all.negated;
+            e.shape.one_name = all.names() && !e.shape.unclear;
+            e.shape.one_name_typed = all.most == 1 && all.others == 0 && !e.shape.unclear;
         }
         Ok(e)
     }
@@ -1643,10 +1860,6 @@ fn is_find_expr(t: &str) -> bool {
     (t.starts_with('-') && t.len() > 1) || t == "!" || t == "(" || t == ")"
 }
 
-fn is_prune_next(args: &[Word], i: usize) -> bool {
-    args.get(i).is_some_and(|w| w.text == "-prune")
-}
-
 fn find_time(flag: &str, v: &str) -> String {
     match flag {
         "-newer" => format!("after {v}"),
@@ -1708,6 +1921,10 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
     if target_dir.is_none() && a.operands.last().is_some_and(|w| super::may_split(w)) {
         return None;
     }
+    // `xargs mv a b`: the destination is the last word added.
+    if target_dir.is_none() && cx.io.args_from_stdin {
+        return None;
+    }
     let (sources, dest): (Vec<&Word>, Option<&Word>) = match target_dir {
         Some(t) => (a.operands.clone(), Some(t)),
         None if a.operands.len() >= 2 => {
@@ -1731,11 +1948,10 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
     };
     let src = cx.files_phrase(&sources).unwrap_or_default();
     let dst = dest.map(|d| cx.show(d)).unwrap_or_else(|| cx.here());
-    let inputs = if sources.is_empty() && cx.io.args_from_stdin {
-        vec![Target::Stdin]
-    } else {
-        cx.targets(&sources)
-    };
+    let mut inputs = cx.targets(&sources);
+    if cx.io.args_from_stdin {
+        inputs.push(Target::Stdin);
+    }
     let mut outputs: Vec<Target> = dest.map(|d| vec![cx.target(d)]).unwrap_or_default();
     let (category, phrase, short, inputs) = match cx.name {
         "cp" => {

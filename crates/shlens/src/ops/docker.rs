@@ -23,10 +23,23 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             "DOCKER_HOST" | "DOCKER_CONTEXT" | "CONTAINER_HOST" | "CONTAINER_CONNECTION"
         )
     });
+    let daemon = env_val(
+        cx,
+        if tool == "podman" {
+            "CONTAINER_HOST"
+        } else {
+            "DOCKER_HOST"
+        },
+    )
+    .or_else(|| env_val(cx, "DOCKER_HOST"))
+    .map(Daemon::Host)
+    .or_else(|| env_val(cx, "DOCKER_CONTEXT").map(Daemon::Context))
+    .or_else(|| env_val(cx, "CONTAINER_CONNECTION").map(Daemon::Connection));
     let d = D {
         cx,
         tool,
         remote,
+        daemon,
         inputs: Vec::new(),
     };
     if cx.name.ends_with("-compose") {
@@ -35,14 +48,51 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     docker(d)
 }
 
+/// Another daemon the command targets (via CLI flag or environment variable).
+enum Daemon {
+    Host(String),
+    Context(String),
+    Connection(String),
+}
+
+impl Daemon {
+    fn suffix(&self) -> String {
+        match self {
+            Self::Host(h) => format!(" on {h}"),
+            Self::Context(c) => format!(" in the context {}", q(c)),
+            Self::Connection(c) => format!(" on the connection {}", q(c)),
+        }
+    }
+}
+
+fn env_val(cx: &Cx, name: &str) -> Option<String> {
+    cx.cmd
+        .env
+        .iter()
+        .rev()
+        .find(|a| a.name == name)
+        .and_then(|a| a.value.as_ref())
+        .filter(|w| !w.text.is_empty())
+        .map(|w| w.text.clone())
+}
+
 /// What every handler needs: the command, the tool, and whether the daemon may be on
 /// another machine (bind mounts are then its paths, not ours).
 struct D<'a> {
     cx: &'a Cx<'a>,
     tool: &'static str,
     remote: bool,
+    daemon: Option<Daemon>,
     /// Files read before the subcommand (Compose's `-f` and `--env-file`).
     inputs: Vec<Target>,
+}
+
+impl D<'_> {
+    fn daemon_suffix(&self) -> String {
+        self.daemon
+            .as_ref()
+            .map_or_else(String::new, Daemon::suffix)
+    }
 }
 
 // ------------------------------------------------------------------ option tables
@@ -790,6 +840,13 @@ fn docker(mut d: D) -> Option<Operation> {
     if rest.is_empty() {
         return g.has(&["--version"]).then(|| version_op(d.tool));
     }
+    if let Some(h) = g.value(&["--host", "--url"]) {
+        d.daemon = Some(Daemon::Host(h.text.clone()));
+    } else if let Some(c) = g.value(&["--context"]) {
+        d.daemon = Some(Daemon::Context(c.text.clone()));
+    } else if let Some(c) = g.value(&["--connection"]) {
+        d.daemon = Some(Daemon::Connection(c.text.clone()));
+    }
     d.remote |= g.has(&["--host", "--context", "--remote", "--url", "--connection"]);
     if rest[0].text == "compose" {
         return compose(d, &rest[1..]);
@@ -817,7 +874,7 @@ fn docker(mut d: D) -> Option<Operation> {
         return Some(help_op(&typed));
     }
     let short = format!("{} {sub}", d.tool);
-    match sub {
+    let mut o = match sub {
         "run" | "create" => run(&d, sub, &a, after, &short),
         "exec" => exec(&d, &a, after, &short, "the container"),
         "build" => build(&d, &a, &short),
@@ -826,7 +883,9 @@ fn docker(mut d: D) -> Option<Operation> {
             a.operands.extend(after.first());
             simple(&d, sub, &a, &short)
         }
-    }
+    }?;
+    o.phrase.push_str(&d.daemon_suffix());
+    Some(o)
 }
 
 /// `DOCKER_BUILDKIT=0 docker build`: the legacy builder, with options of its own. `None`
@@ -1374,6 +1433,7 @@ fn run(d: &D, sub: &str, a: &Args, after: &[Word], short: &str) -> Option<Operat
     if sub == "run" && a.has(&["-d", "--detach"]) {
         phrase.push_str(" in the background");
     }
+    phrase.push_str(&host_access(a));
     if !mounts.is_empty() {
         phrase.push_str(&format!(
             ", with {} mounted",
@@ -1394,6 +1454,57 @@ fn run(d: &D, sub: &str, a: &Args, after: &[Word], short: &str) -> Option<Operat
     Some(op(category, &phrase, short).inputs(inputs).outputs(outputs))
 }
 
+/// The options that give a container more of the host than usual: ", privileged, in the
+/// host's PID namespace, with the device /dev/sda".
+fn host_access(a: &Args) -> String {
+    let mut notes = Vec::new();
+    if a.has(&["--privileged"]) {
+        notes.push("privileged".to_string());
+    }
+    for (option, name) in [
+        ("--pid", "PID"),
+        ("--ipc", "IPC"),
+        ("--uts", "UTS"),
+        ("--userns", "user"),
+    ] {
+        if a.value(&[option]).is_some_and(|v| v.text == "host") {
+            notes.push(format!("in the host's {name} namespace"));
+        }
+    }
+    let texts = |option: &str| -> Vec<String> {
+        a.values(&[option]).iter().map(|w| w.text.clone()).collect()
+    };
+    let mut with = |one: &str, many: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            let noun = if items.len() == 1 { one } else { many };
+            notes.push(format!("with the {noun} {}", list(items)));
+        }
+    };
+    with(
+        "device",
+        "devices",
+        texts("--device")
+            .iter()
+            .map(|d| d.split(':').next().unwrap_or(d).to_string())
+            .collect(),
+    );
+    with("capability", "capabilities", texts("--cap-add"));
+    // `seccomp=unconfined`, `apparmor=unconfined`, `label=disable`: a protection less.
+    with(
+        "security option",
+        "security options",
+        texts("--security-opt")
+            .into_iter()
+            .filter(|o| {
+                ["unconfined", "disable", "unmask"]
+                    .iter()
+                    .any(|t| o.contains(t))
+            })
+            .collect(),
+    );
+    notes.iter().map(|n| format!(", {n}")).collect()
+}
+
 /// `docker exec C cmd…`, `docker compose exec SERVICE cmd…`: the command is quoted.
 fn exec(d: &D, a: &Args, after: &[Word], short: &str, noun: &str) -> Option<Operation> {
     let cx = d.cx;
@@ -1408,6 +1519,7 @@ fn exec(d: &D, a: &Args, after: &[Word], short: &str, noun: &str) -> Option<Oper
     if a.has(&["-d", "--detach"]) {
         phrase.push_str(" in the background");
     }
+    phrase.push_str(&host_access(a));
     let mut inputs: Vec<Target> = d.inputs.clone();
     inputs.extend(a.values(&["--env-file"]).into_iter().map(|w| cx.target(w)));
     // docker exec passes stdin with `-i`; compose exec unless detached or given
@@ -1725,13 +1837,26 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
     if a.has(&["--help"]) {
         return Some(help_op(&format!("{typed} {sub}")));
     }
+    let project = g
+        .value(&["-p", "--project-name"])
+        .map(|w| w.text.clone())
+        .or_else(|| env_val(cx, "COMPOSE_PROJECT_NAME"));
+    let project_dir = g.value(&["--project-directory"]);
+    let mut target_note = String::new();
+    if let Some(p) = project {
+        target_note.push_str(&format!(" of the project {}", q(&p)));
+    }
+    if let Some(dir) = project_dir {
+        target_note.push_str(&format!(" in {}", cx.show(dir)));
+    }
+    target_note.push_str(&d.daemon_suffix());
     let short = format!("{typed} {sub}");
     if g.has(&["--dry-run"]) || a.has(&["--dry-run"]) {
         return Some(
             op(
                 Category::Other,
                 &format!(
-                    "show what {} would do",
+                    "show what {} would do{target_note}",
                     q(&format!("{typed} {}", joined(rest)))
                 ),
                 &short,
@@ -1752,7 +1877,10 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
     } else {
         ""
     };
-    match sub {
+    if sub == "version" {
+        return Some(version_op(&typed));
+    }
+    let mut o = match sub {
         "up" if a.has(&["--no-start"]) => {
             let verb = if a.has(&["--build"]) {
                 "build and create"
@@ -1833,16 +1961,15 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
                 } else {
                     "the Compose configuration"
                 };
-                return with(
+                with(
                     op(
                         Category::Write,
                         &format!("write {what} to {}", cx.show(f)),
                         &short,
                     )
                     .outputs(vec![cx.target(f)]),
-                );
-            }
-            if a.has(&["--services"]) {
+                )
+            } else if a.has(&["--services"]) {
                 find("list the Compose services".into())
             } else if a.has(&["--volumes"]) {
                 find("list the Compose volumes".into())
@@ -1954,6 +2081,7 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             if a.has(&["-d", "--detach"]) {
                 phrase.push_str(" in the background");
             }
+            phrase.push_str(&host_access(&a));
             if !mounts.is_empty() {
                 phrase.push_str(&format!(
                     ", with {} mounted",
@@ -1973,5 +2101,7 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             o.inputs(ins)
         }),
         _ => None,
-    }
+    }?;
+    o.phrase.push_str(&target_note);
+    Some(o)
 }

@@ -157,7 +157,10 @@ fn pdm() {
     );
     assert_eq!(phrase("pdm update"), "upgrade the dependencies with pdm");
     let cmd = "pdm build -d build/dist";
-    assert_eq!(phrase(cmd), "build the package with pdm into build/dist");
+    assert_eq!(
+        phrase(cmd),
+        "build the package with pdm into build/dist (emptied first)"
+    );
     assert_eq!(written(cmd), ["build/dist"]);
     assert_eq!(
         phrase("pdm publish"),
@@ -518,7 +521,7 @@ fn checkers() {
     assert_eq!(written("pyrefly check --suppress-errors src"), ["src"]);
     assert_eq!(
         read("pyrefly check -c ci/pyrefly.toml"),
-        ["ci/pyrefly.toml"]
+        [".", "ci/pyrefly.toml"]
     );
     unknown("pyrefly check --frobnicate");
     assert_eq!(

@@ -46,7 +46,7 @@ fn global_options_are_strict() {
     );
     assert_eq!(
         phrase("git -c core.hooksPath=/dev/null commit -m hi"),
-        "commit staged changes: `hi`"
+        "commit staged changes: `hi`, skipping hooks"
     );
     assert_eq!(
         phrase("git --version --build-options"),

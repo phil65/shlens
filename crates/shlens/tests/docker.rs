@@ -472,11 +472,11 @@ fn save_and_load() {
 fn global_options_come_before_the_subcommand() {
     assert_eq!(
         phrase("docker --context remote ps -a"),
-        "list all containers"
+        "list all containers in the context `remote`"
     );
     assert_eq!(
         phrase("docker -H tcp://192.0.2.5:2375 ps"),
-        "list the running containers"
+        "list the running containers on tcp://192.0.2.5:2375"
     );
     assert_eq!(phrase("docker --log-level error images"), "list the images");
 }
@@ -580,7 +580,7 @@ fn compose_files_are_read() {
     );
     assert_eq!(
         phrase("docker compose -f deploy/compose.yml -p app logs web"),
-        "show the logs of the service `web`"
+        "show the logs of the service `web` of the project `app`"
     );
     assert_eq!(
         phrase("docker compose --dry-run up -d"),

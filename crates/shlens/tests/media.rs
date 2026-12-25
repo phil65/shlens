@@ -201,12 +201,14 @@ fn identify_montage_mogrify() {
     assert_eq!(f.read, ["/srv/app/a.png"]);
     assert_eq!(f.written, ["/srv/app/a.png"]);
     assert_eq!(category("mogrify -strip a.png"), Some(Category::Edit));
-    // New files elsewhere: their names aren't known.
     assert_eq!(
         category("mogrify -format webp a.png"),
         Some(Category::Write)
     );
-    assert!(files("mogrify -format webp a.png").written.is_empty());
+    assert_eq!(
+        files("mogrify -format webp a.png").written,
+        ["/srv/app/a.webp"]
+    );
 }
 
 #[test]

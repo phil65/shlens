@@ -399,26 +399,136 @@ const NBCONVERT: &str = "--debug --show-config --show-config-json --generate-con
     --theme= --sanitize_html= --writer= --post= --output= --output-dir= --reveal-prefix= \
     --nbformat= --help|-h --version";
 
+const JUPYTER_LAB_CLEAN: &str = "--all --extensions --settings --static --app-dir= --debug \
+    --show-config --show-config-json --generate-config -y --log-level= --config= --help|-h --version";
+
+const JUPYTER_LAB_BUILD: &str = "--name= --version= --dev-build= --minimize= --app-dir= --debug \
+    --show-config --show-config-json --generate-config -y --log-level= --config= --help|-h";
+
+const JUPYTER_LAB_SUBCOMMANDS: &[&str] = &[
+    "build",
+    "clean",
+    "path",
+    "paths",
+    "workspace",
+    "workspaces",
+    "licenses",
+    "extension",
+    "check",
+];
+
 fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
     let sub = args.first()?.text.as_str();
     let rest = args.get(1..).unwrap_or_default();
     match sub {
         "nbconvert" => nbconvert(cx, rest),
-        "lab" | "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => {
-            let what = if sub == "lab" {
-                "JupyterLab"
-            } else {
-                "Jupyter Notebook"
-            };
-            Some(
-                op(
-                    Category::RunCode,
-                    &format!("start {what}"),
-                    &format!("jupyter {sub}"),
-                )
-                .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
-            )
+        "lab" => match rest.first().map(|w| w.text.as_str()) {
+            Some("clean") => {
+                let a = opts!(
+                    &rest[1..],
+                    JUPYTER_LAB_CLEAN,
+                    ARGPARSE_EXACT,
+                    "jupyter",
+                    "jupyter lab clean"
+                );
+                if !a.operands.is_empty()
+                    || a.has(&[
+                        "--config",
+                        "--generate-config",
+                        "--show-config",
+                        "--show-config-json",
+                    ])
+                {
+                    return None;
+                }
+                // `staging` always, the others when named (jupyterlab's `clean`).
+                let folders: Vec<&str> = ["staging", "extensions", "settings", "static"]
+                    .into_iter()
+                    .filter(|f| *f == "staging" || a.has(&[&format!("--{f}")]))
+                    .collect();
+                let all = a.has(&["--all"]);
+                let what = if all {
+                    "the JupyterLab application folder".to_string()
+                } else {
+                    let noun = if folders.len() == 1 {
+                        "folder"
+                    } else {
+                        "folders"
+                    };
+                    let names = list(folders.iter().map(|f| f.to_string()).collect());
+                    format!("the JupyterLab {names} {noun}")
+                };
+                let mut o = op(
+                    Category::Delete,
+                    &format!("delete {what}"),
+                    "jupyter lab clean",
+                );
+                if let Some(dir) = a.value(&["--app-dir"]) {
+                    o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                    let base = dir.text.trim_end_matches('/');
+                    o.outputs = if all {
+                        vec![cx.target(dir)]
+                    } else {
+                        folders
+                            .iter()
+                            .map(|f| cx.target(&crate::ops::sub_word(dir, &format!("{base}/{f}"))))
+                            .collect()
+                    };
+                }
+                Some(o)
+            }
+            Some("build") => {
+                let a = opts!(
+                    &rest[1..],
+                    JUPYTER_LAB_BUILD,
+                    ARGPARSE_EXACT,
+                    "jupyter",
+                    "jupyter lab build"
+                );
+                if !a.operands.is_empty()
+                    || a.has(&[
+                        "--config",
+                        "--generate-config",
+                        "--show-config",
+                        "--show-config-json",
+                    ])
+                {
+                    return None;
+                }
+                let mut o = op(
+                    Category::Write,
+                    "build the JupyterLab application",
+                    "jupyter lab build",
+                );
+                if let Some(dir) = a.value(&["--app-dir"]) {
+                    o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                    o.outputs = vec![cx.target(dir)];
+                }
+                Some(o)
+            }
+            Some(s) if JUPYTER_LAB_SUBCOMMANDS.contains(&s) => None,
+            _ if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => Some(
+                op(Category::RunCode, "start JupyterLab", "jupyter lab")
+                    .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
+            ),
+            _ => None,
+        },
+        // Commands, no notebooks.
+        "notebook"
+            if rest
+                .first()
+                .is_some_and(|w| matches!(w.text.as_str(), "list" | "stop" | "password")) =>
+        {
+            None
         }
+        "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => Some(
+            op(
+                Category::RunCode,
+                "start Jupyter Notebook",
+                "jupyter notebook",
+            )
+            .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
+        ),
         _ => None,
     }
 }
@@ -507,6 +617,39 @@ fn nbconvert(cx: &Cx, args: &[Word]) -> Option<Operation> {
     } else if let Some(dir) = a.value(&["--output-dir"]) {
         o.phrase.push_str(&format!(" in {}", cx.show(dir)));
         o.outputs = vec![cx.target(dir)];
+    } else {
+        let ext = match a.value(&["--to"]) {
+            // nbconvert asks for a format and writes nothing.
+            None => None,
+            Some(t) if t.dynamic => None,
+            Some(t) => match t.text.to_ascii_lowercase().as_str() {
+                "html" => Some("html"),
+                "slides" => Some("slides.html"),
+                "pdf" | "webpdf" | "qtpdf" => Some("pdf"),
+                "latex" => Some("tex"),
+                "markdown" => Some("md"),
+                "rst" => Some("rst"),
+                "asciidoc" => Some("asciidoc"),
+                "python" => Some("py"),
+                "qtpng" => Some("png"),
+                // `--nbformat 3` names it `a.v3.ipynb`.
+                "notebook" if !a.has(&["--nbformat"]) => Some("nbconvert.ipynb"),
+                _ => None,
+            },
+        };
+        if let Some(ext) = ext {
+            o.outputs = a
+                .operands
+                .iter()
+                // The name of `"$F"` is not known.
+                .filter(|w| !w.dynamic || w.text.ends_with(".ipynb"))
+                .map(|w| {
+                    let base = w.text.strip_suffix(".ipynb").unwrap_or(&w.text);
+                    let out = super::super::sub_word(w, &format!("{base}.{ext}"));
+                    cx.target(&out)
+                })
+                .collect();
+        }
     }
     Some(o)
 }

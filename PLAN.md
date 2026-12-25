@@ -295,7 +295,6 @@ Parser and views:
   command, a delimiter with a substitution (all marked incomplete, not misread)
 
 Handlers:
-- `kill -9 PID` reads "stop the process" (the signal is not named)
 - A quoted `~` is a literal folder name and its target is right (`./~/notes.txt`), but
   the phrase shows `~/notes.txt`
 - `Word.text` drops the escapes of a sed script (`parse.rs`): scripts with escaped

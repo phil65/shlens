@@ -46,6 +46,41 @@ fn would(o: Operation) -> Operation {
     )
 }
 
+/// What a package spec names, as `npm-package-arg` reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spec {
+    /// `./web`, `/srv/web`, `file:web`.
+    Folder,
+    /// `web.tgz`, `./web.tar.gz`.
+    Tarball,
+    /// `user/repo`, `github:user/repo`, `git+https://…`.
+    Git,
+    /// `left-pad`, `@types/node@20`, `https://…/x.tgz`.
+    Remote,
+}
+
+fn spec(text: &str) -> Spec {
+    let tarball = [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|end| text.ends_with(end));
+    let url = text.starts_with("https://") || text.starts_with("http://");
+    if !url
+        && (tarball
+            || text.starts_with(['.', '/'])
+            || text.starts_with("~/")
+            || text.starts_with("file:"))
+    {
+        return if tarball { Spec::Tarball } else { Spec::Folder };
+    }
+    let hosted = ["git", "github:", "gitlab:", "bitbucket:", "gist:"]
+        .iter()
+        .any(|p| text.starts_with(p) && text.contains(':'));
+    if hosted || text.ends_with(".git") || (!url && !text.starts_with('@') && text.contains('/')) {
+        return Spec::Git;
+    }
+    Spec::Remote
+}
+
 /// Whether a `--dry-run` follows a word only known at runtime: an option there may take
 /// it as its value (`npm install $OPTS --dry-run`, with `OPTS=--prefix`).
 fn dry_run_taken(words: &[Word]) -> bool {
@@ -118,6 +153,11 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
     let sub = npm_command(&sub.text)?;
     let here = scope(cx, &a, &["--prefix"], &["--workspace"], &["--workspaces"]);
     let dry = a.on(&["--dry-run"], "--no-dry-run") && !dry_run_taken(cx.args);
+    let registry = a.value(&["--registry"]).map(|r| r.text.as_str());
+    let to_registry = registry.map_or(String::new(), |r| format!(" to the registry {r}"));
+    let in_registry = registry.map_or("the npm registry".to_string(), |r| {
+        format!("the registry {r}")
+    });
     let o = match sub {
         "install" => {
             let mut o = install(&rest);
@@ -153,22 +193,94 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
                 [one] => cx.show(one),
                 _ => return None,
             };
-            let o = op(Category::Send, &format!("publish {what}{here}"), "publish");
+            let o = op(
+                Category::Send,
+                &format!("publish {what}{here}{to_registry}"),
+                "publish",
+            );
             if dry {
                 return Some(would(o));
             }
             o
         }
         "pack" => {
-            let what = match rest.as_slice() {
-                [] => "the package".to_string(),
-                many => list(quoted(many)),
+            let kinds: Vec<Spec> = rest.iter().map(|w| spec(&w.text)).collect();
+            // `… | xargs npm pack`: names or folders, not known here.
+            let listed = rest.is_empty() && cx.io.args_from_stdin;
+            let local_paths = !listed
+                && kinds
+                    .iter()
+                    .all(|k| matches!(k, Spec::Folder | Spec::Tarball));
+            // Of a folder and of a git repository, not of a finished archive.
+            let scripts = (rest.is_empty() && !listed
+                || kinds.iter().any(|k| matches!(k, Spec::Folder | Spec::Git)))
+                && !a.on(&["--ignore-scripts"], "--no-ignore-scripts");
+            let scripts = if scripts {
+                " (running package scripts)"
+            } else {
+                ""
             };
-            let mut o = op(Category::Archive, &format!("pack {what}{here}"), "pack");
-            if let Some(d) = a.value(&["--pack-destination"]) {
-                o.phrase.push_str(&format!(" into {}", cx.show(d)));
-                o.outputs = vec![cx.target(d)];
+            let dest = a.value(&["--pack-destination"]);
+            let into = dest.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+            let mut o = if local_paths {
+                let what = match rest.as_slice() {
+                    [] => "the package".to_string(),
+                    many => list(many.iter().map(|w| cx.show(w)).collect()),
+                };
+                op(
+                    Category::Archive,
+                    &format!("pack {what}{here}{into}{scripts}"),
+                    "pack",
+                )
+                .inputs(cx.targets(&rest))
+            } else if listed {
+                op(
+                    Category::Fetch,
+                    &format!("pack each listed package{here}{into}"),
+                    "pack",
+                )
+                .inputs(vec![Target::Stdin])
+            } else {
+                let noun = if rest.len() == 1 {
+                    "the package"
+                } else {
+                    "the packages"
+                };
+                let ext = if rest.len() == 1 {
+                    "a .tgz file"
+                } else {
+                    ".tgz files"
+                };
+                op(
+                    Category::Fetch,
+                    &format!(
+                        "download {noun} {} as {ext}{here}{into}{scripts}",
+                        list(quoted(&rest))
+                    ),
+                    "pack",
+                )
+                .inputs(
+                    rest.iter()
+                        .zip(&kinds)
+                        .filter(|(_, k)| matches!(k, Spec::Folder | Spec::Tarball))
+                        .map(|(w, _)| cx.target(w))
+                        .collect(),
+                )
+            };
+            if dry {
+                return Some(would(o));
             }
+            o.outputs = match dest {
+                Some(d) => vec![cx.target(d)],
+                None => vec![cx.target(&Word {
+                    text: "*.tgz".into(),
+                    dynamic: false,
+                    glob: true,
+                    braces: false,
+                    quoted: false,
+                    span: cx.cmd.span,
+                })],
+            };
             o
         }
         "version" => match rest.as_slice() {
@@ -265,13 +377,17 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
             "help",
         )
         .outputs(vec![Target::Stdout]),
-        "login" | "adduser" => op(Category::Send, "log in to the npm registry", "login"),
-        "logout" => op(Category::Send, "log out of the npm registry", "logout"),
+        "login" | "adduser" => op(Category::Send, &format!("log in to {in_registry}"), "login"),
+        "logout" => op(
+            Category::Send,
+            &format!("log out of {in_registry}"),
+            "logout",
+        ),
         "deprecate" | "undeprecate" | "unpublish" => {
             let (pkg, _) = rest.split_first()?;
             let o = op(
                 Category::Send,
-                &format!("{sub} {} in the npm registry", q(&pkg.text)),
+                &format!("{sub} {} in {in_registry}", q(&pkg.text)),
                 sub,
             );
             if dry {
@@ -920,7 +1036,14 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
         )
         .outputs(vec![Target::Stdout]),
         "publish" => {
-            let o = op(Category::Send, "publish the package", "publish");
+            let to = a
+                .value(&["--registry"])
+                .map_or(String::new(), |r| format!(" to the registry {}", r.text));
+            let o = op(
+                Category::Send,
+                &format!("publish the package{to}"),
+                "publish",
+            );
             if dry {
                 return Some(at_scope(would(o), &here));
             }
@@ -1078,7 +1201,7 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
         {
             ["use", version] if a.has(&["--global"]) => op(
                 Category::Fetch,
-                &format!("install and use Node.js {version} globally"),
+                &format!("install and use Node.js {version}"),
                 "use node",
             ),
             ["list" | "ls"] => op(
@@ -1761,7 +1884,10 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
                 [tarball] => cx.show(tarball),
                 _ => return None,
             };
-            op(Category::Send, &format!("publish {what}"), "publish")
+            let to = a
+                .value(&["--registry"])
+                .map_or(String::new(), |r| format!(" to the registry {}", r.text));
+            op(Category::Send, &format!("publish {what}{to}"), "publish")
         }
         "patch" => match (rest.as_slice(), a.has(&["--commit"])) {
             ([pkg], false) => op(
@@ -1802,19 +1928,21 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
             o
         }
         "check" => {
+            let project = a.value(&["--project"]);
             let what = cx
                 .files_phrase(rest)
-                .or_else(|| {
-                    a.value(&["--project"])
-                        .map(|p| format!("the project {}", cx.show(p)))
-                })
+                .or_else(|| project.map(|p| format!("the project {}", cx.show(p))))
                 .unwrap_or_else(|| "the project".into());
+            let inputs = match (rest.is_empty(), project) {
+                (true, Some(p)) => vec![cx.target(p)],
+                _ => paths(cx, rest),
+            };
             let check = op(
                 Category::Other,
                 &format!("type-check {what} with bun"),
                 "type-check",
             )
-            .inputs(paths(cx, rest));
+            .inputs(inputs);
             if a.has(&["--no-script"]) {
                 check
             } else {

@@ -146,9 +146,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             op(Category::Print, &format!("print {what}"), "environment")
                 .outputs(vec![Target::Stdout])
         }
-        "history" => {
-            op(Category::Print, "show the shell history", "history").outputs(vec![Target::Stdout])
-        }
+        "history" => history(cx)?,
         "true" | ":" => op(Category::Other, "do nothing (succeed)", "succeed"),
         "false" => op(Category::Other, "fail", "fail"),
         "exit" | "return" => {
@@ -176,24 +174,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "clear" => op(Category::Other, "clear the screen", "clear"),
         "help" => op(Category::Print, "show shell help", "help").outputs(vec![Target::Stdout]),
-        "hostname" => {
-            op(Category::Print, "print the host name", "host name").outputs(vec![Target::Stdout])
-        }
+        "hostname" => hostname(cx)?,
         "whoami" | "id" => op(Category::Print, "print the current user", "current user")
             .outputs(vec![Target::Stdout]),
-        "date" => {
-            let fmt = cx
-                .args
-                .iter()
-                .find(|w| w.text.starts_with('+'))
-                .map(|w| format!(" as {}", q(&w.text[1..])));
-            op(
-                Category::Print,
-                &format!("print the date{}", fmt.unwrap_or_default()),
-                "date",
-            )
-            .outputs(vec![Target::Stdout])
-        }
+        "date" => date(cx)?,
         "sleep" => {
             let d = cx.args.first().map_or(String::new(), |w| w.text.clone());
             op(
@@ -297,26 +281,216 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "trap" => trap(cx)?,
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
-        "kill" => {
-            let names: Vec<String> = cx
-                .args
-                .iter()
-                .filter(|w| !w.text.starts_with('-'))
-                .map(|w| w.text.clone())
-                .collect();
-            let phrase = if !names.is_empty() {
-                format!("stop the process {}", list(names))
-            } else if cx.io.args_from_stdin {
-                match &cx.io.args_from_file {
-                    Some(f) => format!("stop each process listed in {}", f.text),
-                    None => "stop each listed process".into(),
-                }
-            } else {
-                "stop a process".into()
-            };
-            op(Category::Other, &phrase, "stop process")
-        }
+        "kill" => kill(cx)?,
         _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ shell and system
+
+/// `kill` (bash's own): `-s SIGNAL`, `-n NUMBER`, `-SIGNAL`, `-l`; a negative ID is a
+/// process group.
+fn kill(cx: &Cx) -> Option<Operation> {
+    use super::system::{leading_signal, processes, signal, signal_verb};
+    let first = cx.args.first();
+    if first.is_some_and(|w| matches!(w.text.as_str(), "-l" | "-L")) {
+        return Some(
+            op(Category::Print, "list the signal names", "list signals")
+                .outputs(vec![Target::Stdout]),
+        );
+    }
+    let (sig, mut ids) = match first.map(|w| w.text.as_str()) {
+        Some("-s" | "-n") => {
+            let given = cx.args.get(1)?;
+            let sig = if given.dynamic {
+                given.text.clone()
+            } else {
+                signal(&given.text)?
+            };
+            (Some(sig), &cx.args[2..])
+        }
+        // `kill -$SIG`
+        Some(t) if t.starts_with("-$") => (Some(t[1..].to_string()), &cx.args[1..]),
+        _ => leading_signal(cx.args),
+    };
+    if ids.first().is_some_and(|w| w.text == "--") {
+        ids = &ids[1..];
+    } else if sig.is_none() && ids.first().is_some_and(|w| w.text.starts_with('-')) {
+        // An unknown signal or option.
+        return None;
+    }
+    let (mut pids, mut groups, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+    for w in ids {
+        match w.text.strip_prefix('-') {
+            Some("1") => parts.push("every process".to_string()),
+            Some(group) => groups.push(group.to_string()),
+            None if w.text == "0" => parts.push("the processes of this group".to_string()),
+            None => pids.push(w.text.clone()),
+        }
+    }
+    if !groups.is_empty() {
+        let noun = if groups.len() == 1 { "group" } else { "groups" };
+        parts.push(format!("the process {noun} {}", list(groups)));
+    }
+    if !pids.is_empty() {
+        parts.push(processes(&pids));
+    }
+    if cx.io.args_from_stdin {
+        parts.push(match &cx.io.args_from_file {
+            Some(f) => format!("each process listed in {}", f.text),
+            None => "each listed process".into(),
+        });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let what = list(parts);
+    Some(if matches!(sig.as_deref(), Some("0")) {
+        op(
+            Category::Other,
+            &format!("check whether a signal can be sent to {what}"),
+            "check process",
+        )
+    } else {
+        let verb = signal_verb(sig.as_deref());
+        let short = if verb == "stop" || verb == "kill" {
+            format!("{verb} process")
+        } else {
+            "send signal".into()
+        };
+        op(Category::Other, &format!("{verb} {what}"), &short)
+    })
+}
+
+/// GNU date 9.5 (`date --help`).
+const DATE: &str = "-d|--date= --debug -f|--file= -I|--iso-8601=? -r|--reference= --resolution \
+    --rfc-3339= -R|--rfc-email|--rfc-822 -s|--set= -u|--utc|--universal --help --version";
+
+fn date(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs date`: a word it adds may be a new time.
+        return None;
+    }
+    let print = |format: Option<&Word>| {
+        let format = format.map_or(String::new(), |w| format!(" as {}", q(&w.text[1..])));
+        op(Category::Print, &format!("print the date{format}"), "date")
+            .outputs(vec![Target::Stdout])
+    };
+    // BSD date: `-j` never sets the clock, and with `-v` (a changed date) it prints.
+    if cx
+        .args
+        .iter()
+        .any(|w| w.text.starts_with("-j") || w.text.starts_with("-v"))
+    {
+        return Some(print(cx.args.iter().find(|w| w.text.starts_with('+'))));
+    }
+    let a = args!(cx, DATE, super::GNU);
+    // `date MMDDhhmm`
+    let given = a.value(&["--set"]).or_else(|| {
+        a.operands
+            .iter()
+            .copied()
+            .find(|w| !w.text.starts_with('+'))
+    });
+    // `date "$FMT"`: a format or a new time.
+    if !a.has(&["--set"]) && given.is_some_and(|w| w.dynamic && w.text.starts_with(['$', '`'])) {
+        return None;
+    }
+    Some(match given {
+        Some(to) => op(
+            Category::Other,
+            &format!("set the system clock to {}", q(&to.text)),
+            "set the clock",
+        ),
+        None => print(a.operands.first().copied()),
+    })
+}
+
+/// hostname 3.23 (Debian).
+const HOSTNAME: &str = "-a|--alias -A|--all-fqdns -b|--boot -d|--domain -f|--fqdn|--long \
+    -F|--file= -i|--ip-address -I|--all-ip-addresses -s|--short -y|--yp|--nis -h|--help \
+    -V|--version";
+
+fn hostname(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs hostname`: a word it adds is a new name.
+        return None;
+    }
+    let a = args!(cx, HOSTNAME, super::GNU);
+    let set = |to: String| {
+        op(
+            Category::Other,
+            &format!("set the host name {to}"),
+            "set host name",
+        )
+    };
+    Some(if let Some(f) = a.value(&["--file"]) {
+        set(format!("from {}", cx.show(f))).inputs(vec![cx.target(f)])
+    } else if let Some(name) = a.operands.first() {
+        set(format!("to {}", name.text))
+    } else {
+        op(Category::Print, "print the host name", "host name").outputs(vec![Target::Stdout])
+    })
+}
+
+/// `history` (bash's): the last of `-anrw`, after `-c` and `-d`.
+fn history(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, "-c -d= -a -n -r -w -p -s", super::EXACT);
+    let whole = "the shell history";
+    if a.has(&["-s"]) {
+        let text: Vec<&str> = a.operands.iter().map(|w| w.text.as_str()).collect();
+        let phrase = format!("add {} to {whole}", q(&text.join(" ")));
+        return Some(op(Category::Other, &phrase, "history"));
+    }
+    if a.has(&["-p"]) {
+        return Some(
+            op(
+                Category::Print,
+                "print an expansion of the shell history",
+                "history",
+            )
+            .outputs(vec![Target::Stdout]),
+        );
+    }
+    let mut parts = Vec::new();
+    if a.has(&["-c"]) {
+        parts.push(format!("clear {whole}"));
+    }
+    if let Some(n) = a.value(&["-d"]) {
+        parts.push(format!("delete {} from {whole}", q(&n.text)));
+    }
+    let deletes = !parts.is_empty();
+    let file = a.operands.first().copied();
+    let named = file.map_or("the history file".to_string(), |f| cx.show(f));
+    let files: Vec<Target> = file.map(|f| vec![cx.target(f)]).unwrap_or_default();
+    let writes = a.has(&["-a", "-w"]);
+    let reads = a.has(&["-n", "-r"]);
+    if a.has(&["-w"]) {
+        parts.push(format!("write {whole} to {named}"));
+    } else if a.has(&["-a"]) {
+        parts.push(format!("append the new entries of {whole} to {named}"));
+    } else if reads {
+        parts.push(format!("add the entries of {named} to {whole}"));
+    }
+    if parts.is_empty() {
+        return Some(
+            op(Category::Print, "show the shell history", "history").outputs(vec![Target::Stdout]),
+        );
+    }
+    let category = if deletes {
+        Category::Delete
+    } else if writes {
+        Category::Write
+    } else {
+        Category::Read
+    };
+    let o = op(category, &parts.join(" and "), "history");
+    Some(if writes {
+        o.outputs(files)
+    } else if reads {
+        o.inputs(files)
+    } else {
+        o
     })
 }
 
@@ -587,17 +761,56 @@ fn curl_words(args: &[Word]) -> Option<Vec<Word>> {
     Some(words)
 }
 
+/// Where a download goes.
+enum Saved {
+    /// Printed, or thrown away (`/dev/null`).
+    No,
+    File(Word),
+    /// To a file whose name the command does not tell.
+    Unnamed,
+}
+
+/// `curl` and `wget`; curl's requests separated by `--next` one after the other.
 fn fetch(cx: &Cx) -> Option<Operation> {
+    if cx.name != "curl" {
+        return request(cx, cx.args);
+    }
+    let words = curl_words(cx.args)?;
+    let parts: Vec<&[Word]> = words
+        .split(|w| matches!(w.text.as_str(), "--next" | "-:"))
+        .collect();
+    let a = args!(cx, &words, CURL, CURL_SYNTAX);
+    let next = a.flags.iter().filter(|(f, _)| f == "--next").count();
+    if parts.len() != next + 1 {
+        // One in a group of short options, or the value of an option.
+        return if next == 0 { request(cx, &words) } else { None };
+    }
+    let mut requests = parts
+        .into_iter()
+        // Nothing after the last `--next`.
+        .filter(|part| !part.is_empty())
+        .map(|part| request(cx, part))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter();
+    let mut all = requests.next()?;
+    for o in requests {
+        all.phrase = format!("{}, then {}", all.phrase, o.phrase);
+        all.short = format!("{}, {}", all.short, o.short);
+        if o.category == Category::Send {
+            all.category = o.category;
+        }
+        all.inputs.extend(o.inputs);
+        all.outputs.extend(o.outputs);
+    }
+    Some(all)
+}
+
+fn request(cx: &Cx, words: &[Word]) -> Option<Operation> {
     let curl = cx.name == "curl";
-    let words = if curl {
-        curl_words(cx.args)?
-    } else {
-        cx.args.to_vec()
-    };
     let a = if curl {
-        args!(cx, &words, CURL, CURL_SYNTAX)
+        args!(cx, words, CURL, CURL_SYNTAX)
     } else {
-        args!(cx, &words, WGET, WGET_SYNTAX)
+        args!(cx, words, WGET, WGET_SYNTAX)
     };
     if a.has(&["--manual", "--dump-ca-embed"]) {
         return Some(super::system::help_op(cx.name));
@@ -640,17 +853,20 @@ fn fetch(cx: &Cx) -> Option<Operation> {
         (None, Some(l)) => format!("the URLs listed in {}", cx.show(l)),
         (None, None) => String::new(),
     };
-    let short_url = trunc(&url, 60);
+    // All of them, for the phrase.
+    let shown: Vec<String> = if urls.is_empty() {
+        vec![trunc(&url, 60)]
+    } else {
+        urls.iter().map(|w| trunc(&w.text, 60)).collect()
+    };
     let method_word = if curl {
         a.value(&["--request"])
     } else {
         a.value(&["--method"])
     };
     // `-G` puts the `-d` data into the URL's query string: no body, and the method stays
-    // GET. A form is posted all the same, and with `--next` the options count per transfer,
-    // which isn't followed here.
-    let several = curl && a.has(&["--next"]);
-    let get = curl && a.on(&["--get"], "--no-get") && !several;
+    // GET. A form is posted all the same.
+    let get = curl && a.on(&["--get"], "--no-get");
     let data = a.has(CURL_DATA) && !get || curl && a.has(CURL_FORM);
     let method = if curl {
         if let Some(m) = method_word {
@@ -689,19 +905,25 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             _ => w.clone(),
         }
     };
-    let out_file: Option<Word> = if curl {
-        a.value(&["--output"]).map(in_dir)
-    } else {
-        a.value(&["--output-document"])
-            .filter(|w| w.text != "-")
-            .cloned()
-    };
     // The last of a switch and its `--no-` form counts.
     let on = |name: &str| a.on(&[name], &format!("--no-{}", &name[2..]));
-    let remote_name = curl && (on("--remote-name") || on("--remote-name-all"));
-    let wget_stdout = !curl
-        && a.value(&["--output-document"])
-            .is_some_and(|w| w.text == "-");
+    // `-o` and `-O` go to the URLs in the order given; URLs without one are printed.
+    let mut given: Vec<Option<&Word>> = Vec::new();
+    if curl {
+        for (f, value) in &a.flags {
+            match f.as_str() {
+                "--output" => given.push(value.as_ref()),
+                "--remote-name" if on("--remote-name") => given.push(None),
+                _ => {}
+            }
+        }
+    }
+    let by_name = !curl || on("--remote-name-all");
+    let document = if curl {
+        None
+    } else {
+        a.value(&["--output-document"])
+    };
     // The name of a download is not the URL's last segment: the server's
     // (`-J`, `--content-disposition`), with an extension added (`-E`), in folders of the
     // site (`-r`, `-x`), or there are several (`-i`); `--spider` and `--delete-after`
@@ -726,68 +948,119 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             .any(on)
     };
     let recursive = !curl && (on("--recursive") || on("--mirror"));
-    let mut outputs = Vec::new();
-    let phrase = if method == "GET" {
-        if let Some(f) = out_file
-            .as_ref()
-            .filter(|f| f.text != "-" && !super::is_device(f))
-        {
-            outputs.push(cx.target(f));
-            format!("download {short_url} to {}", f.text)
-        } else if remote_name || (!curl && !wget_stdout && out_file.is_none()) {
-            if on("--spider") {
-                outputs.push(Target::Stdout);
-                format!("check that {short_url} exists")
-            } else if named_elsewhere {
-                if let Some(d) = out_dir {
-                    outputs.push(cx.target(d));
-                }
-                let how = if recursive { " recursively" } else { "" };
-                format!(
-                    "download {short_url}{how}{}",
-                    super::suffix("into", out_dir.map(|d| d.text.clone()))
-                )
-            } else {
-                let name = url
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("a file");
-                let name = name.split('?').next().unwrap_or(name);
-                let file = in_dir(&Word {
-                    text: name.to_string(),
-                    dynamic: urls.first().is_some_and(|w| w.dynamic),
+    let spider = !curl && on("--spider");
+    let saved: Vec<Saved> = (0..shown.len())
+        .map(|i| {
+            // With wget's `-O` all downloads go to one file.
+            let file = document.or_else(|| given.get(i).copied().flatten());
+            if let Some(f) = file {
+                return if f.text == "-" || super::is_device(f) {
+                    Saved::No
+                } else if curl {
+                    Saved::File(in_dir(f))
+                } else {
+                    Saved::File(f.clone())
+                };
+            }
+            if spider || !by_name && given.get(i).is_none() {
+                return Saved::No;
+            }
+            let name = urls
+                .get(i)
+                .filter(|_| !named_elsewhere)
+                .and_then(|u| Some((u, download_name(curl, u)?)));
+            match name {
+                Some((u, name)) => Saved::File(in_dir(&Word {
+                    text: name,
+                    dynamic: u.dynamic,
                     glob: false,
                     braces: false,
                     quoted: false,
                     span: cx.cmd.span,
-                });
-                outputs.push(cx.target(&file));
-                format!("download {short_url} to {}", file.text)
+                })),
+                None => Saved::Unnamed,
             }
-        } else {
-            outputs.push(Target::Stdout);
-            format!("fetch {short_url}")
+        })
+        .collect();
+    let mut outputs = Vec::new();
+    for s in &saved {
+        match s {
+            Saved::No => outputs.push(Target::Stdout),
+            Saved::File(f) => outputs.push(cx.target(f)),
+            Saved::Unnamed => outputs.extend(out_dir.map(|d| cx.target(d))),
         }
-    } else if method == "HEAD" {
-        outputs.push(Target::Stdout);
-        format!("fetch the headers of {short_url}")
+    }
+    outputs.dedup();
+    let what = list(shown.clone());
+    let mut phrase = if method == "GET" {
+        if spider {
+            let exist = if shown.len() > 1 { "exist" } else { "exists" };
+            format!("check that {what} {exist}")
+        } else {
+            downloads(
+                &shown,
+                &saved,
+                if recursive { " recursively" } else { "" },
+                out_dir,
+            )
+        }
     } else {
-        outputs.push(Target::Stdout);
-        let body = a
-            .value(&["--data", "--data-binary", "--json", "--data-ascii"])
-            .map(|d| {
-                if let Some(f) = d.text.strip_prefix('@') {
-                    format!(" with the contents of {f}")
-                } else {
-                    String::new()
-                }
+        let files: Vec<String> = saved
+            .iter()
+            .filter_map(|s| match s {
+                Saved::No => None,
+                Saved::File(f) => Some(format!("to {}", f.text)),
+                Saved::Unnamed => Some(match out_dir {
+                    Some(d) => format!("into {}", d.text),
+                    None => "to a file".into(),
+                }),
             })
-            .unwrap_or_default();
-        format!("send a {method} request to {short_url}{body}")
+            .collect();
+        let several = files.len() > 1;
+        let files = list(distinct(files));
+        if method == "HEAD" {
+            let kept = if files.is_empty() {
+                String::new()
+            } else {
+                format!(", saving them {files}")
+            };
+            format!("fetch the headers of {what}{kept}")
+        } else {
+            let body = a
+                .value(&["--data", "--data-binary", "--json", "--data-ascii"])
+                .and_then(|d| d.text.strip_prefix('@'))
+                .map(|f| format!(" with the contents of {f}"))
+                .unwrap_or_default();
+            let kept = match (files.is_empty(), several) {
+                (true, _) => String::new(),
+                (_, false) => format!(", saving the response {files}"),
+                (_, true) => format!(", saving the responses {files}"),
+            };
+            format!("send a {method} request to {what}{body}{kept}")
+        }
     };
+    if curl {
+        if let Some(sock) = a.value(&["--unix-socket"]) {
+            phrase.push_str(&format!(" through {}", cx.show(sock)));
+        } else if let Some(sock) = a.value(&["--abstract-unix-socket"]) {
+            phrase.push_str(&format!(" through abstract socket {}", q(&sock.text)));
+        }
+        let connect_to = a.values(&["--connect-to"]);
+        if !connect_to.is_empty() {
+            phrase.push_str(&format!(
+                " (connecting via {})",
+                list(connect_to.iter().map(|w| q(&w.text)).collect())
+            ));
+        }
+    }
     let mut inputs = match url_list {
         Some(l) if urls.is_empty() => vec![file_or_stdin(cx, l)],
+        _ if urls.len() > 1 => urls
+            .iter()
+            .map(|w| Target::Url {
+                url: w.text.clone(),
+            })
+            .collect(),
         _ => vec![Target::Url { url: url.clone() }],
     };
     let (read, written) = if curl {
@@ -797,14 +1070,15 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     };
     inputs.extend(read);
     outputs.extend(written);
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(&url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let host = |url: &str| {
+        let rest = url.split("://").nth(1).unwrap_or(url);
+        rest.split('/').next().unwrap_or("").to_string()
+    };
+    let host = if urls.is_empty() {
+        host(&url)
+    } else {
+        list(distinct(urls.iter().map(|w| host(&w.text)).collect()))
+    };
     let short = if method == "GET" {
         format!("fetch {host}")
     } else {
@@ -817,7 +1091,7 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     } else {
         a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
     };
-    // Every method given has to be a reading one (`--next` starts another request).
+    // Every method given has to be a reading one.
     let reads = matches!(method.as_str(), "GET" | "HEAD")
         && a.values(if curl { &["--request"] } else { &["--method"] })
             .iter()
@@ -837,6 +1111,68 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             .outputs(outputs)
             .details(Details::Fetch { url, method }),
     )
+}
+
+fn distinct(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// "download A to a and fetch B": what happens to each URL.
+fn downloads(urls: &[String], saved: &[Saved], how: &str, dir: Option<&Word>) -> String {
+    let (mut to_file, mut elsewhere, mut printed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut files = Vec::new();
+    for (url, s) in urls.iter().zip(saved) {
+        match s {
+            Saved::No => printed.push(url.clone()),
+            Saved::File(f) => {
+                files.push(f.text.clone());
+                to_file.push(url.clone());
+            }
+            Saved::Unnamed => elsewhere.push(url.clone()),
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(first) = files.first() {
+        // All in one file (wget's `-O`).
+        let what = if files.iter().all(|f| f == first) {
+            format!("{} to {first}", list(to_file))
+        } else {
+            let each = to_file.iter().zip(&files);
+            list(each.map(|(url, f)| format!("{url} to {f}")).collect())
+        };
+        parts.push(format!("download {what}"));
+    }
+    if !elsewhere.is_empty() {
+        let into = super::suffix("into", dir.map(|d| d.text.clone()));
+        parts.push(format!("download {}{how}{into}", list(elsewhere)));
+    }
+    if !printed.is_empty() {
+        parts.push(format!("fetch {}", list(printed)));
+    }
+    parts.join(" and ")
+}
+
+/// The name a download gets from its URL: the last part of the path. Without one wget
+/// takes `index.html`; curl has none (`None`).
+fn download_name(curl: bool, url: &Word) -> Option<String> {
+    let t = url.text.split(['?', '#']).next().unwrap_or("");
+    let rest = t.split_once("://").map_or(t, |(_, rest)| rest);
+    let name = match rest.rsplit_once('/') {
+        Some((_, name)) => name,
+        // `wget "$URL"`
+        None if url.dynamic => rest,
+        None => "",
+    };
+    if name.is_empty() {
+        return (!curl).then(|| "index.html".to_string());
+    }
+    Some(name.to_string())
 }
 
 /// The options that give curl a request body (and make the method POST), unless `-G`
@@ -998,18 +1334,123 @@ fn language(name: &str) -> &'static str {
     }
 }
 
+/// perl and ruby with `-n`, `-p` or `-i`: the code works on the lines of the files named
+/// after it.
+struct LineArgs<'a> {
+    /// `-i` edits the files in place; the suffix of the backups (`-i.bak`), if any.
+    in_place: Option<Word>,
+    /// Code given with `-e`: there is no script among the words.
+    has_code: bool,
+    files: Vec<&'a Word>,
+}
+
+impl<'a> LineArgs<'a> {
+    fn parse(cx: &'a Cx) -> Option<Self> {
+        // Options that take the rest of the word, and those that take the next word when
+        // there is none.
+        let (rest, next) = match cx.name {
+            "perl" => ("iIMmFCDxdV", "I"),
+            "ruby" => ("iIrFCxKEW", "IrC"),
+            _ => return None,
+        };
+        let mut out = Self {
+            in_place: None,
+            has_code: false,
+            files: Vec::new(),
+        };
+        let mut loops = false;
+        let mut i = 0;
+        while let Some(w) = cx.args.get(i) {
+            let Some(cluster) = w.text.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                break;
+            };
+            i += 1;
+            if cluster == "-" {
+                break;
+            }
+            if cluster.starts_with('-') {
+                continue;
+            }
+            for (at, c) in cluster.char_indices() {
+                let value = &cluster[at + c.len_utf8()..];
+                match c {
+                    'n' | 'p' => loops = true,
+                    'i' => out.in_place = Some(sub_word(w, value)),
+                    'e' | 'E' if c == 'e' || cx.name == "perl" => {
+                        out.has_code = true;
+                        // perl takes the next word also when more letters follow.
+                        i += usize::from(value.is_empty());
+                        break;
+                    }
+                    _ => {}
+                }
+                if rest.contains(c) {
+                    i += usize::from(value.is_empty() && next.contains(c));
+                    break;
+                }
+            }
+        }
+        if !loops && out.in_place.is_none() {
+            return None;
+        }
+        out.files = cx.args.get(i..).unwrap_or_default().iter().collect();
+        if !out.has_code && !out.files.is_empty() {
+            out.files.remove(0);
+        }
+        Some(out)
+    }
+
+    fn suffix(&self) -> Option<&Word> {
+        self.in_place.as_ref().filter(|s| !s.text.is_empty())
+    }
+
+    fn backup_note(&self) -> String {
+        self.suffix().map_or(String::new(), |s| {
+            format!(", keeping backups with the suffix {}", q(&s.text))
+        })
+    }
+
+    /// The files edited in place and their backups.
+    fn written(&self, cx: &Cx) -> Vec<Target> {
+        if self.in_place.is_none() {
+            return Vec::new();
+        }
+        let mut out = cx.targets(&self.files);
+        if let Some(s) = self
+            .suffix()
+            .filter(|s| !s.dynamic && !s.text.contains(['*', '/']))
+        {
+            for w in &self.files {
+                out.push(cx.target(&sub_word(w, &format!("{}{}", w.text, s.text))));
+            }
+        }
+        out
+    }
+}
+
 pub(super) fn run_code(cx: &Cx) -> Operation {
     let lang = language(cx.name);
     let lang_id = lang.to_lowercase();
+    let lines = LineArgs::parse(cx);
     if let Some(e) = &cx.cmd.embedded {
         let n = line_count(&e.source);
-        let phrase = if n == 1 && e.source.trim().chars().count() <= 60 {
-            format!("run {lang}: {}", q(&e.source))
+        let code = if n == 1 && e.source.trim().chars().count() <= 60 {
+            format!(": {}", q(&e.source))
         } else {
-            format!("run {lang} code ({})", plural(n, "line", "lines"))
+            format!(" code ({})", plural(n, "line", "lines"))
+        };
+        let files = lines.as_ref().filter(|l| l.has_code);
+        let named = files.and_then(|l| Some((l, cx.files_phrase(&l.files)?)));
+        let phrase = match &named {
+            Some((l, f)) if l.in_place.is_some() => {
+                format!("edit {f} in place with {lang}{code}{}", l.backup_note())
+            }
+            Some((_, f)) => format!("run {lang} on {f}{code}"),
+            None => format!("run {lang}{code}"),
         };
         return op(Category::RunCode, &phrase, &format!("run {lang}"))
-            .inputs(Vec::new())
+            .inputs(files.map(|l| cx.targets(&l.files)).unwrap_or_default())
+            .outputs(files.map(|l| l.written(cx)).unwrap_or_default())
             .details(Details::Code {
                 language: lang_id,
                 source: Some(e.source.clone()),
@@ -1049,16 +1490,28 @@ pub(super) fn run_code(cx: &Cx) -> Operation {
         } else {
             format!(" with {}", q(&rest.join(" ")))
         };
-        return op(
-            Category::RunCode,
-            &format!("run the {lang} script {}{with}", cx.show(script)),
-            &format!("run {}", script.text),
-        )
-        .inputs(vec![cx.target(script)])
-        .details(Details::Code {
-            language: lang_id,
-            source: None,
-        });
+        let script_name = cx.show(script);
+        let edits = lines
+            .as_ref()
+            .filter(|l| !l.has_code && l.in_place.is_some());
+        let phrase = match edits.and_then(|l| Some((l, cx.files_phrase(&l.files)?))) {
+            Some((l, f)) => format!(
+                "edit {f} in place with the {lang} script {script_name}{}",
+                l.backup_note()
+            ),
+            None => format!("run the {lang} script {script_name}{with}"),
+        };
+        return op(Category::RunCode, &phrase, &format!("run {}", script.text))
+            .inputs(
+                std::iter::once(cx.target(script))
+                    .chain(edits.map(|l| cx.targets(&l.files)).unwrap_or_default())
+                    .collect(),
+            )
+            .outputs(edits.map(|l| l.written(cx)).unwrap_or_default())
+            .details(Details::Code {
+                language: lang_id,
+                source: None,
+            });
     }
     if args.iter().any(|w| w.text == "--version" || w.text == "-V") {
         return op(

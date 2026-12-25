@@ -35,6 +35,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     // Global options before the subcommand (`git -h`); exact names, stop at subcommand.
     let mut i = 0;
     let mut dir: Option<String> = None;
+    let mut repo = Repo::from_env(cx.cmd);
+    let mut without_hooks = false;
     while let Some(w) = args.get(i) {
         let t = w.text.as_str();
         if !t.starts_with('-') || t == "-" {
@@ -60,6 +62,8 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 if may_split(kv) || !safe_config_override(&kv.text) {
                     return None;
                 }
+                // Only a value that turns the hooks off gets here.
+                without_hooks |= kv.text.to_ascii_lowercase().contains("core.hookspath");
                 i += 2;
             }
             "--config-env" => {
@@ -74,6 +78,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                 if may_split(v) {
                     return None;
                 }
+                repo.set(t, &v.text);
                 i += 2;
             }
             "-v" | "--version" => {
@@ -118,7 +123,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                         return None;
                     }
                     match k {
-                        "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => i += 1,
+                        "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" => {
+                            repo.set(k, v);
+                            i += 1;
+                        }
                         "--config-env" if safe_config_override(v) => i += 1,
                         "--list-cmds" if i + 1 == args.len() => {
                             return Some(printed(
@@ -141,8 +149,27 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     }
     let sub = sub_word.text.as_str();
     let dir = dir.filter(|d| d != ".");
+    if repo.is_set() && matches!(sub, "init" | "clone") || repo.is_empty() {
+        return None;
+    }
+    let start = path::join(cx.cwd(), dir.as_deref().unwrap_or("."));
+    let work_tree = repo
+        .work_tree
+        .as_ref()
+        .map(|t| path::join(dir.as_deref(), t));
+    let inside = work_tree
+        .as_ref()
+        .map_or(Some(true), |t| is_inside(&start, &path::join(cx.cwd(), t)));
+    let work_tree = work_tree.filter(|_| inside == Some(false));
+    let elsewhere = repo.note(work_tree.is_some());
+    // git runs at the top of the work tree unless it was started inside of it.
+    let dir = work_tree.or(dir);
     let moved;
     let cmd = match &dir {
+        _ if inside.is_none() => {
+            moved = in_dir(cx.cmd, "$PWD".into());
+            &moved
+        }
         Some(d) => {
             moved = in_dir(cx.cmd, path::join(cx.cmd.cwd.as_deref(), d));
             &moved
@@ -161,8 +188,125 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     {
         o.phrase = format!("{}, in {d}", o.phrase);
     }
+    if let Some(note) = elsewhere {
+        o.phrase.push_str(&note);
+    }
+    if without_hooks && RUNS_HOOKS.contains(&sub) && !o.phrase.contains("skipping hooks") {
+        o.phrase.push_str(", skipping hooks");
+    }
     Some(o)
 }
+
+/// The repository and work tree named by `--git-dir` / `--work-tree`, or by the variables
+/// `GIT_DIR` / `GIT_WORK_TREE` set for the command (the options win).
+#[derive(Default)]
+struct Repo {
+    git_dir: Option<String>,
+    work_tree: Option<String>,
+}
+
+impl Repo {
+    fn from_env(cmd: &Command) -> Self {
+        let mut repo = Self::default();
+        for a in &cmd.env {
+            let value = a.value.as_ref().map_or("", |w| w.text.as_str());
+            match a.name.as_str() {
+                "GIT_DIR" => repo.set("--git-dir", value),
+                "GIT_WORK_TREE" => repo.set("--work-tree", value),
+                _ => {}
+            }
+        }
+        repo
+    }
+
+    fn set(&mut self, option: &str, value: &str) {
+        match option {
+            "--git-dir" => self.git_dir = Some(value.to_string()),
+            "--work-tree" => self.work_tree = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.git_dir.is_some() || self.work_tree.is_some()
+    }
+
+    /// An empty value: git fails.
+    fn is_empty(&self) -> bool {
+        self.git_dir.as_deref() == Some("") || self.work_tree.as_deref() == Some("")
+    }
+
+    /// What to add to the phrase; `moved`: it already names the work tree.
+    fn note(&self, moved: bool) -> Option<String> {
+        let tree = self.work_tree.as_deref().map(path::normalize);
+        let git_dir = self.git_dir.as_deref().map(path::normalize);
+        let tree = tree.unwrap_or_else(|| ".".into());
+        let tree = match tree.trim_end_matches('/') {
+            "" => "/",
+            t => t,
+        };
+        let git_dir = git_dir.filter(|d| {
+            let d = d.trim_end_matches('/');
+            d != path::join(Some(tree), ".git")
+        });
+        let mut note = String::new();
+        if !moved && tree != "." {
+            note.push_str(&format!(", in the work tree {tree}"));
+        }
+        if let Some(d) = git_dir {
+            let with = if moved || tree != "." { "with" } else { "in" };
+            note.push_str(&format!(", {with} the repository {d}"));
+        }
+        (!note.is_empty()).then_some(note)
+    }
+}
+
+/// Whether the folder `dir` is `tree` or below it, as far as the paths tell: a path that
+/// starts elsewhere (`/srv` for a relative folder) counts as another place. `None` when it
+/// depends on the value of a variable or on where the home folder is.
+fn is_inside(dir: &str, tree: &str) -> Option<bool> {
+    let home = |p: &str| match p.strip_prefix("$HOME") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => p.to_string(),
+    };
+    let (tree, dir) = (home(tree), home(dir));
+    let tree = tree.trim_end_matches('/');
+    let dir = dir.trim_end_matches('/');
+    if tree.is_empty() {
+        // `/`
+        return Some(true);
+    }
+    if tree == "." {
+        return Some(!dir.starts_with(['/', '~', '$', '.']) || dir == ".");
+    }
+    // `..`, `../..`: the folders above.
+    if tree.split('/').all(|p| p == "..") {
+        return Some(dir == "." || dir == tree);
+    }
+    let first = |p: &str| p.split('/').next().unwrap_or_default().to_string();
+    let (from, to) = (first(dir), first(tree));
+    if from != to && (to.starts_with(['~', '$']) || from.starts_with('$')) {
+        return None;
+    }
+    let inside = dir
+        .strip_prefix(tree)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    Some(inside)
+}
+
+/// Subcommands that may run hooks of the repository.
+const RUNS_HOOKS: &[&str] = &[
+    "commit",
+    "push",
+    "pull",
+    "merge",
+    "rebase",
+    "checkout",
+    "switch",
+    "cherry-pick",
+    "revert",
+    "worktree",
+];
 
 /// Config overrides passed to `git -c` / `--config-env` that run an arbitrary command
 /// leave the command unknown.
@@ -185,6 +329,10 @@ fn safe_config_override(kv: &str) -> bool {
             | "core.alternateeditor"
     ) {
         return false;
+    }
+    // The hooks of another folder; without a folder none run.
+    if key == "core.hookspath" {
+        return matches!(val, Some("" | "/dev/null"));
     }
     if key.starts_with("filter.")
         && (key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process"))
@@ -344,7 +492,21 @@ fn gc(cx: &Cx) -> Option<Operation> {
     if !all_operands(&a, after).is_empty() {
         return None;
     }
-    Some(op(Category::Other, "clean up the repository", "git gc"))
+    let now = a
+        .value(&["--prune", "--no-prune"])
+        .is_some_and(|w| is_now(&w.text));
+    let notes: &[&str] = if now {
+        &["deleting unreachable objects of any age"]
+    } else {
+        &[]
+    };
+    let phrase = noted("clean up the repository".into(), notes);
+    Some(op(Category::Other, &phrase, "git gc"))
+}
+
+/// An expiry date that leaves nothing out.
+fn is_now(date: &str) -> bool {
+    matches!(date, "now" | "all")
 }
 
 /// An operation whose result is printed.
@@ -1285,10 +1447,12 @@ fn reflog(cx: &Cx) -> Option<Operation> {
                 tables::REFLOG_DELETE
             };
             let (a, _) = git_args!(args, "reflog", &[table], PARSE_OPT);
-            let what = if action == "expire" {
-                "old reflog entries"
-            } else {
-                "reflog entries"
+            let now = |o: &str| a.value(&[o]).is_some_and(|w| is_now(&w.text));
+            let what = match action {
+                "expire" if now("--expire") => "all reflog entries",
+                "expire" if now("--expire-unreachable") => "old and unreachable reflog entries",
+                "expire" => "old reflog entries",
+                _ => "reflog entries",
             };
             let s = format!("git reflog {action}");
             Some(if a.on(&["--dry-run"], "--no-dry-run") {
@@ -1422,7 +1586,7 @@ fn add(cx: &Cx) -> Option<Operation> {
         return Some(op(Category::Other, "refresh the staging information", &s));
     }
     let tracked = a.on(&["--update"], "--no-update");
-    let files = shown(cx, &paths);
+    let files = cx.files_phrase(&paths).unwrap_or_default();
     let mut inputs = path_targets(cx, &paths);
     push_file(
         cx,
@@ -1462,6 +1626,8 @@ fn add(cx: &Cx) -> Option<Operation> {
         }
     } else {
         match paths.as_slice() {
+            // `git add` with the paths xargs adds.
+            _ if cx.io.args_from_stdin => format!("stage {files}"),
             [] if a.on(&["--all"], "--no-all")
                 || a.on(&["--no-ignore-removal"], "--ignore-removal") =>
             {
@@ -1566,14 +1732,21 @@ fn commit(cx: &Cx) -> Option<Operation> {
     Some(op(Category::Edit, &noted(phrase, &notes), &s).inputs(inputs))
 }
 
+/// Note of the options that take over a branch of the name (`-B`, `-C`, `branch -f`).
+const RESETS: &str = "resetting it if it exists";
+
 /// `-b new [start]`: "create the branch new from start and switch to it".
-fn create_and_switch(sub: &str, new: &Word, start: Option<&Word>) -> Operation {
+fn create_and_switch(sub: &str, new: &Word, start: Option<&Word>, reset: bool) -> Operation {
     let from = start
         .map(|w| format!(" from {}", w.text))
         .unwrap_or_default();
+    let notes: &[&str] = if reset { &[RESETS] } else { &[] };
     op(
         Category::Edit,
-        &format!("create the branch {}{from} and switch to it", new.text),
+        &noted(
+            format!("create the branch {}{from} and switch to it", new.text),
+            notes,
+        ),
         &short(sub),
     )
 }
@@ -1601,7 +1774,12 @@ fn checkout(cx: &Cx) -> Option<Operation> {
     let (a, after) = git_args!(cx.args, "checkout", &[tables::CHECKOUT], PARSE_OPT);
     let ops = &a.operands;
     if let Some(new) = a.value(&["-b", "-B", "--orphan", "--no-orphan"]) {
-        return Some(create_and_switch("checkout", new, ops.first().copied()));
+        return Some(create_and_switch(
+            "checkout",
+            new,
+            ops.first().copied(),
+            a.has(&["-B"]),
+        ));
     }
     let patch = a.on(&["--patch"], "--no-patch");
     let (rev, paths): (Option<&Word>, Vec<&Word>) = match after {
@@ -1685,7 +1863,12 @@ fn switch(cx: &Cx) -> Option<Operation> {
         "--orphan",
         "--no-orphan",
     ]) {
-        return Some(create_and_switch("switch", new, ops.first().copied()));
+        return Some(create_and_switch(
+            "switch",
+            new,
+            ops.first().copied(),
+            a.has(&["--force-create"]),
+        ));
     }
     Some(switch_to(
         "switch",
@@ -1774,7 +1957,13 @@ fn branch(cx: &Cx) -> Option<Operation> {
             [old, new, ..] => format!("{verb} the branch {} to {}", old.text, new.text),
             [] => format!("{verb} the current branch"),
         };
-        return Some(op(Category::Edit, &phrase, &s));
+        let force = a.has(&["-M", "-C"]) || a.on(&["--force"], "--no-force");
+        let notes: &[&str] = if force {
+            &["replacing an existing one"]
+        } else {
+            &[]
+        };
+        return Some(op(Category::Edit, &noted(phrase, notes), &s));
     }
     if let Some(up) = a.value(&["--set-upstream-to", "--no-set-upstream-to"]) {
         let of = ops
@@ -1825,6 +2014,9 @@ fn branch(cx: &Cx) -> Option<Operation> {
                 format!("move the branch {} to {}", name.text, start.text)
             }
             [name, start, ..] => format!("create the branch {} at {}", name.text, start.text),
+            [name] if a.on(&["--force"], "--no-force") => {
+                noted(format!("create the branch {}", name.text), &[RESETS])
+            }
             [name] => format!("create the branch {}", name.text),
             [] => String::new(),
         };
@@ -2501,9 +2693,9 @@ fn remote(cx: &Cx) -> Option<Operation> {
 fn rm(cx: &Cx) -> Option<Operation> {
     let (a, after) = git_args!(cx.args, "rm", &[tables::RM], PARSE_OPT);
     let paths = all_operands(&a, after);
-    let files = shown(cx, &paths);
+    let files = cx.files_phrase(&paths).unwrap_or_default();
     let s = short("rm");
-    let one = paths.len() == 1;
+    let one = paths.len() == 1 && !cx.io.args_from_stdin;
     if a.on(&["--cached"], "--no-cached") {
         let keeping = if one {
             "keeping the file"
@@ -2600,6 +2792,9 @@ fn worktree(cx: &Cx) -> Option<Operation> {
                 phrase.push_str(&format!(" on the new branch {}", new.text));
                 if let Some(c) = commit {
                     phrase.push_str(&format!(" from {}", c.text));
+                }
+                if a.has(&["-B"]) {
+                    phrase = noted(phrase, &[RESETS]);
                 }
             } else if a.on(&["--detach"], "--no-detach") {
                 let at = commit.map_or("the current commit".to_string(), |c| c.text.clone());
@@ -2726,9 +2921,20 @@ fn pick(cx: &Cx, sub: &str) -> Option<Operation> {
 
 fn clean(cx: &Cx) -> Option<Operation> {
     let (a, after) = git_args!(cx.args, "clean", &[tables::CLEAN], PARSE_OPT);
-    let paths = all_operands(&a, after);
+    let mut paths = all_operands(&a, after);
+    // `:!keep`, `:^keep`: what stays. Other pathspecs with a `:` are no paths.
+    let mut kept = Vec::new();
+    paths.retain(|w| {
+        let name = w.text.strip_prefix(":!").or(w.text.strip_prefix(":^"));
+        kept.extend(name.map(q));
+        name.is_none()
+    });
+    if paths.iter().any(|w| w.text.starts_with(':')) {
+        return None;
+    }
     let dot = word(cx, ".");
     let places: Vec<&Word> = if paths.is_empty() { vec![&dot] } else { paths };
+    let kept = (!kept.is_empty()).then(|| format!("skipping {}", list(kept)));
     let (what, condition) = if a.has(&["-X"]) {
         ("ignored files", "ignored")
     } else if a.has(&["-x"]) {
@@ -2747,7 +2953,10 @@ fn clean(cx: &Cx) -> Option<Operation> {
     if a.on(&["--dry-run"], "--no-dry-run") {
         return Some(printed(
             Category::Find,
-            format!("list {what} that would be deleted in {where_}"),
+            noted(
+                format!("list {what} that would be deleted in {where_}"),
+                kept.as_deref().as_slice(),
+            ),
             &s,
         ));
     }
@@ -2761,19 +2970,20 @@ fn clean(cx: &Cx) -> Option<Operation> {
                 patterns: Vec::new(),
                 file_type: (!folders).then(|| "file".to_string()),
                 recursive: true,
-                conditions: vec![condition.to_string()],
+                conditions: std::iter::once(condition.to_string())
+                    .chain(kept.clone())
+                    .collect(),
             })
         })
         .collect();
-    let notes: &[&str] = if a.on(&["--interactive"], "--no-interactive") {
-        &["interactively"]
-    } else {
-        &[]
-    };
+    let mut notes: Vec<&str> = kept.as_deref().into_iter().collect();
+    if a.on(&["--interactive"], "--no-interactive") {
+        notes.push("interactively");
+    }
     Some(
         op(
             Category::Delete,
-            &noted(format!("delete {what} in {where_}"), notes),
+            &noted(format!("delete {what} in {where_}"), &notes),
             &s,
         )
         .outputs(outputs),
@@ -3127,7 +3337,10 @@ fn dry_run(phrase: &str, sub: &str) -> Operation {
 fn push(cx: &Cx) -> Option<Operation> {
     let (a, after) = git_args!(cx.args, "push", &[tables::PUSH], PARSE_OPT);
     let ops = all_operands(&a, after);
-    let remote = ops.first().copied();
+    let remote = ops
+        .first()
+        .copied()
+        .or_else(|| a.value(&["--repo", "--no-repo"]));
     let refs = ops.get(1..).unwrap_or_default();
     let to = remote.map_or(String::new(), |r| format!(" to {}", r.text));
     let on = remote.map_or(" on the remote".to_string(), |r| format!(" on {}", r.text));
@@ -3141,17 +3354,15 @@ fn push(cx: &Cx) -> Option<Operation> {
         .filter(|d| !d.is_empty())
         .collect();
     let phrase = if a.on(&["--delete"], "--no-delete") {
-        format!("delete {}{on}", texts(refs))
+        format!("delete {}{on}", list(refspecs(refs)))
     } else if !refs.is_empty() && deleted.len() == refs.len() {
         format!(
             "delete {}{on}",
             list(deleted.iter().map(|d| d.to_string()).collect())
         )
     } else {
-        let specs: Vec<&str> = refs
-            .iter()
-            .map(|w| w.text.trim_start_matches('+'))
-            .collect();
+        let specs = refspecs(refs);
+        let specs: Vec<&str> = specs.iter().map(|s| s.trim_start_matches('+')).collect();
         match specs.as_slice() {
             [] if a.on(&["--tags"], "--no-tags") => format!("{verb} all tags{to}"),
             [] if a.on(&["--all"], "--no-all") || a.on(&["--branches"], "--no-branches") => {
@@ -3175,6 +3386,12 @@ fn push(cx: &Cx) -> Option<Operation> {
         return Some(dry_run(&phrase, "push"));
     }
     let mut notes = Vec::new();
+    if !refs.is_empty() && a.on(&["--tags"], "--no-tags") {
+        notes.push("with all tags");
+    }
+    if a.on(&["--mirror"], "--no-mirror") {
+        notes.push("overwriting refs there and deleting those gone here");
+    }
     if lease {
         notes.push("only if unchanged there");
     }
@@ -3191,6 +3408,22 @@ fn push(cx: &Cx) -> Option<Operation> {
         notes.push("skipping hooks");
     }
     Some(op(Category::Send, &noted(phrase, &notes), &short("push")).outputs(url_targets(remote)))
+}
+
+/// The refspecs of `git push`; `tag NAME` is one: "the tag NAME".
+fn refspecs(refs: &[&Word]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut words = refs.iter();
+    while let Some(w) = words.next() {
+        match words.as_slice().first() {
+            Some(name) if w.text == "tag" => {
+                out.push(format!("the tag {}", name.text));
+                words.next();
+            }
+            _ => out.push(w.text.clone()),
+        }
+    }
+    out
 }
 
 fn pull(cx: &Cx) -> Option<Operation> {
@@ -3284,7 +3517,8 @@ fn clone(cx: &Cx) -> Option<Operation> {
     let Some(url) = ops.first().copied() else {
         return Some(op(Category::Fetch, "clone a repository", &s));
     };
-    let derived = clone_dir(url).map(|d| word(cx, &d));
+    let bare = a.on(&["--bare"], "--no-bare") || a.on(&["--mirror"], "--no-mirror");
+    let derived = clone_dir(url).map(|d| word(cx, &if bare { format!("{d}.git") } else { d }));
     let dir = ops.get(1).copied().or(derived.as_ref());
     let mut phrase = format!("clone {}", url.text);
     if let Some(d) = dir {

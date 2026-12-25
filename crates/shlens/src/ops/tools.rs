@@ -530,7 +530,26 @@ fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
                 .as_ref()
                 .map_or(String::new(), |w| format!(" of {}", cx.show(w)));
             let site = o.value(&["-d", "--site-dir"]);
+            // The last of `--clean` (the default) and `--dirty` counts.
+            let empties = o
+                .flags
+                .iter()
+                .rev()
+                .find(|(f, _)| matches!(*f, "-c" | "--clean" | "--dirty"))
+                .is_none_or(|(f, _)| *f != "--dirty");
+            let outputs = match (site, &c) {
+                (Some(d), None) if empties => vec![cx.target(d), cx.emptied(d)],
+                (Some(d), None) => vec![cx.target(d)],
+                _ => Vec::new(),
+            };
+            let mut into = site.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
             let mut n = strict(&o);
+            // `gh-deploy` builds first, into the same folder.
+            if empties && sub == "gh-deploy" {
+                into.push_str(" (emptied first)");
+            } else if empties {
+                n.push("emptied first".into());
+            }
             if sub == "gh-deploy" {
                 if o.has(&["--force"]) {
                     n.push("force".into());
@@ -539,19 +558,15 @@ fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
                     op(
                         Category::Send,
                         &format!(
-                            "build the MkDocs site{of} and push it to GitHub Pages{}",
+                            "build the MkDocs site{of}{into} and push it to GitHub Pages{}",
                             notes(&n)
                         ),
                         &short,
                     )
-                    .inputs(config_inputs(&c)),
+                    .inputs(config_inputs(&c))
+                    .outputs(outputs),
                 );
             }
-            let into = site.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
-            let outputs = match (site, &c) {
-                (Some(d), None) => vec![cx.target(d)],
-                _ => Vec::new(),
-            };
             op(
                 Category::Write,
                 &format!("build the MkDocs site{of}{into}{}", notes(&n)),
@@ -1053,32 +1068,49 @@ fn knip(cx: &Cx, h: Help) -> Option<Operation> {
     } else {
         format!(" ({})", list(types.iter().map(|w| q(&w.text)).collect()))
     };
-    Some(if fix {
-        if removes_files {
-            op(
-                Category::Delete,
-                &format!("remove unused code and files found by knip{place}{types}"),
-                "knip --fix",
-            )
+    // Looked up in the folder of `-D`.
+    let dir = o.value(&["-D", "--directory"]);
+    let inputs: Vec<Target> = o
+        .values(&["-c", "--config", "-t", "--tsConfig"])
+        .into_iter()
+        .map(|w| match dir {
+            Some(d) => {
+                let mut file = super::sub_word(w, &crate::path::join(Some(&d.text), &w.text));
+                file.dynamic |= d.dynamic;
+                cx.target(&file)
+            }
+            None => cx.target(w),
+        })
+        .collect();
+    Some(
+        if fix {
+            if removes_files {
+                op(
+                    Category::Delete,
+                    &format!("remove unused code and files found by knip{place}{types}"),
+                    "knip --fix",
+                )
+            } else {
+                op(
+                    Category::Edit,
+                    &format!("remove unused code found by knip{place}{types}"),
+                    "knip --fix",
+                )
+            }
         } else {
+            let what = if types.is_empty() {
+                "unused files, dependencies and exports"
+            } else {
+                "unused code"
+            };
             op(
-                Category::Edit,
-                &format!("remove unused code found by knip{place}{types}"),
-                "knip --fix",
+                Category::Other,
+                &format!("find {what} with knip{place}{types}"),
+                "knip",
             )
         }
-    } else {
-        let what = if types.is_empty() {
-            "unused files, dependencies and exports"
-        } else {
-            "unused code"
-        };
-        op(
-            Category::Other,
-            &format!("find {what} with knip{place}{types}"),
-            "knip",
-        )
-    })
+        .inputs(inputs),
+    )
 }
 
 // ------------------------------------------------------------------ builds
@@ -1885,6 +1917,9 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                     .outputs(vec![cx.target(&file)]),
                 );
             }
+            let sep = o.value(&["-sep"]).map_or("-", |w| w.text.as_str());
+            let mut glob = super::sub_word(prefix, &format!("{}{sep}*.{ext}", prefix.text));
+            glob.glob = true;
             Some(
                 op(
                     Category::Write,
@@ -1894,7 +1929,8 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                     ),
                     &short,
                 )
-                .inputs(input),
+                .inputs(input)
+                .outputs(vec![cx.target(&glob)]),
             )
         }
     }
