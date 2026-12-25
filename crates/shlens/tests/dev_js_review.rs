@@ -60,7 +60,10 @@ fn the_last_of_a_switch_and_its_negation_counts() {
         phrase("tsc -b --dry --dry false"),
         "build the project with tsc"
     );
-    assert_eq!(phrase("vite build --help --no-help"), "build the Vite app");
+    assert_eq!(
+        phrase("vite build --help --no-help"),
+        "build the Vite app (emptied first)"
+    );
     // Help asked for and not taken back.
     assert_eq!(
         phrase("vite build --no-help --help"),

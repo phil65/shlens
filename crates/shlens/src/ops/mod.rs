@@ -533,6 +533,30 @@ impl Cx<'_> {
         })
     }
 
+    /// All entries inside a folder that is emptied before writing (`mkdocs build`,
+    /// `tsdown`, `uv build --clear`).
+    fn emptied(&self, dir: &Word) -> Target {
+        let t = self.target(dir);
+        let Target::Path {
+            path,
+            resolved,
+            dynamic,
+            ..
+        } = t
+        else {
+            return t;
+        };
+        Target::Matching(Matching {
+            path,
+            resolved,
+            dynamic,
+            patterns: Vec::new(),
+            file_type: None,
+            recursive: true,
+            conditions: Vec::new(),
+        })
+    }
+
     /// Input targets: the operands, else stdin (or the `< file`).
     fn inputs(&self, operands: &[&Word]) -> Vec<Target> {
         if operands.is_empty() {
