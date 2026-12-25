@@ -295,7 +295,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             )
             .outputs(vec![Target::Stdout])
         }
-        "trap" => op(Category::Navigate, "set a signal handler", "trap"),
+        "trap" => trap(cx)?,
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
         "kill" => {
             let names: Vec<String> = cx
@@ -337,6 +337,96 @@ pub(crate) fn duration(d: &str) -> String {
     } else {
         format!("{n} {unit}s")
     }
+}
+
+/// `trap [-lp] [[arg] signal_spec ...]`.
+fn trap(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        return None;
+    }
+    let mut list_signals = false;
+    let mut print = false;
+    let mut i = 0;
+    while let Some(w) = cx.args.get(i) {
+        let t = w.text.as_str();
+        if t == "--" && !w.dynamic && !super::may_split(w) {
+            i += 1;
+            break;
+        }
+        if t == "-" || !t.starts_with('-') {
+            break;
+        }
+        if w.dynamic || super::may_split(w) {
+            return None;
+        }
+        for c in t[1..].chars() {
+            match c {
+                'l' => list_signals = true,
+                'p' => print = true,
+                _ => return None,
+            }
+        }
+        i += 1;
+    }
+    let operands = &cx.args[i..];
+    if list_signals {
+        if !operands.is_empty() {
+            return None;
+        }
+        return Some(
+            op(Category::Print, "list the signal names", "trap").outputs(vec![Target::Stdout]),
+        );
+    }
+    let sigs = |words: &[Word]| list(words.iter().map(|w| w.text.clone()).collect());
+    if print || operands.is_empty() {
+        let phrase = if operands.is_empty() {
+            "list the signal handlers".to_string()
+        } else {
+            let noun = if operands.len() == 1 {
+                "handler"
+            } else {
+                "handlers"
+            };
+            format!("list the signal {noun} of {}", sigs(operands))
+        };
+        return Some(op(Category::Print, &phrase, "trap").outputs(vec![Target::Stdout]));
+    }
+    let first = &operands[0];
+    let rest = &operands[1..];
+    let reset = |targets: &[Word]| {
+        let noun = if targets.len() == 1 {
+            "handler"
+        } else {
+            "handlers"
+        };
+        op(
+            Category::Navigate,
+            &format!("reset the {noun} of {}", sigs(targets)),
+            "trap",
+        )
+    };
+    if rest.is_empty()
+        || (!first.dynamic
+            && !first.text.is_empty()
+            && first.text.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Some(reset(operands));
+    }
+    if first.text == "-" && !first.dynamic {
+        return Some(reset(rest));
+    }
+    if first.text.is_empty() && !first.dynamic {
+        return Some(op(
+            Category::Navigate,
+            &format!("ignore {}", sigs(rest)),
+            "trap",
+        ));
+    }
+    Some(op(
+        Category::RunCode,
+        &format!("run {} on {}", q(&first.text), sigs(rest)),
+        "trap",
+    ))
 }
 
 // ------------------------------------------------------------------ curl / wget

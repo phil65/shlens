@@ -1793,6 +1793,19 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
         _ => {
             let symbolic = a.has(&["--symbolic"]);
             let kind = if symbolic { "symlink" } else { "hard link" };
+            // One operand without `-t` creates a link with its basename in the current folder.
+            if target_dir.is_none()
+                && dest.is_none()
+                && let [only] = sources.as_slice()
+                && let Some(base) = only
+                    .text
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            {
+                outputs.push(cx.target(&sub_word(only, base)));
+            }
             // The text of a symlink is read from the link's folder, not from here: shlens
             // names what it points to only when that is the same (`-r`, an absolute path).
             let inputs = if symbolic && !a.has(&["--relative"]) {
@@ -1894,6 +1907,35 @@ fn tar_words(args: &[Word]) -> Option<Vec<Word>> {
     }
     words.extend(rest.cloned());
     Some(words)
+}
+
+/// Strip a tar archive's compression and `.tar` suffixes for `--one-top-level`.
+fn tar_archive_stem(name: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tar.lzo",
+        ".tar.Z",
+        ".tgz",
+        ".tbz2",
+        ".tbz",
+        ".txz",
+        ".tzst",
+        ".tlz",
+        ".tar",
+    ];
+    for s in SUFFIXES {
+        if let Some(stem) = name.strip_suffix(s)
+            && !stem.is_empty()
+        {
+            return Some(stem);
+        }
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 fn tar(cx: &Cx) -> Option<Operation> {
@@ -2097,12 +2139,33 @@ fn tar(cx: &Cx) -> Option<Operation> {
                     vec![Target::Stdout],
                 )
             } else {
-                // The last `-C` before the end is where it unpacks.
-                let into = dirs.last().map(|d| {
+                // The last `-C` before the end is where it unpacks; `--one-top-level`
+                // extracts into a subdirectory below it (named explicitly, or derived
+                // from the archive name).
+                let mut into = dirs.last().map(|d| {
                     let mut end = (*d).clone();
                     end.span.start = usize::MAX;
                     dir_before(&end).unwrap_or_else(|| (*d).clone())
                 });
+                let top_level = a.value(&["--one-top-level"]).cloned().or_else(|| {
+                    a.has(&["--one-top-level"]).then(|| {
+                        file.filter(|f| !f.dynamic).and_then(|f| {
+                            let base = f.text.rsplit('/').next().unwrap_or(&f.text);
+                            let stem = tar_archive_stem(base)?;
+                            Some(sub_word(f, stem))
+                        })
+                    })?
+                });
+                if let Some(top) = top_level {
+                    into = Some(match into {
+                        Some(prev) if !top.text.starts_with('/') => {
+                            let mut joined = sub_word(&top, &format!("{}/{}", prev.text, top.text));
+                            joined.dynamic |= prev.dynamic;
+                            joined
+                        }
+                        _ => top,
+                    });
+                }
                 let into_phrase = into
                     .as_ref()
                     .map(|d| format!(" into {}", d.text))
