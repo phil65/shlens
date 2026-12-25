@@ -600,7 +600,7 @@ fn fetch(cx: &Cx) -> Option<Operation> {
         }
     };
     let out_file: Option<Word> = if curl {
-        a.value(&["--output"]).map(&in_dir)
+        a.value(&["--output"]).map(in_dir)
     } else {
         a.value(&["--output-document"])
             .filter(|w| w.text != "-")
