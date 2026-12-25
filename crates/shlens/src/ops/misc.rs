@@ -728,7 +728,7 @@ fn request(cx: &Cx, words: &[Word]) -> Option<Operation> {
     }
     outputs.dedup();
     let what = list(shown.clone());
-    let phrase = if method == "GET" {
+    let mut phrase = if method == "GET" {
         if spider {
             let exist = if shown.len() > 1 { "exist" } else { "exists" };
             format!("check that {what} {exist}")
@@ -775,6 +775,20 @@ fn request(cx: &Cx, words: &[Word]) -> Option<Operation> {
             format!("send a {method} request to {what}{body}{kept}")
         }
     };
+    if curl {
+        if let Some(sock) = a.value(&["--unix-socket"]) {
+            phrase.push_str(&format!(" through {}", cx.show(sock)));
+        } else if let Some(sock) = a.value(&["--abstract-unix-socket"]) {
+            phrase.push_str(&format!(" through abstract socket {}", q(&sock.text)));
+        }
+        let connect_to = a.values(&["--connect-to"]);
+        if !connect_to.is_empty() {
+            phrase.push_str(&format!(
+                " (connecting via {})",
+                list(connect_to.iter().map(|w| q(&w.text)).collect())
+            ));
+        }
+    }
     let mut inputs = match url_list {
         Some(l) if urls.is_empty() => vec![file_or_stdin(cx, l)],
         _ if urls.len() > 1 => urls

@@ -9,7 +9,9 @@
 //! - one node per command, labelled with its phrase; unparsed parts are dashed and grey,
 //!   and unfinished input without one ends in a grey "… (incomplete)" node
 //! - control flow: `;` plain arrow, `&&` "then", `||` "if it fails", the branches of an
-//!   `if` "then" / "else", case arms "if <pattern>"
+//!   `if` "then" / "else", case arms "if <pattern>"; an arm that ends in `;;&` goes on to
+//!   every arm below it that may match, in a long `case` only to the next one
+//!   (`MAX_JUMPS`)
 //! - data flow: pipes `==>`, `$(…)` / `<(…)` `==>` labelled with the syntax, a file one step
 //!   writes and a later one reads `-.->` labelled with the file
 //! - nested code a command runs (`sh -c`, `bash <<EOF`, `find -exec`): an arrow labelled
@@ -20,11 +22,16 @@
 //! After `a && b`, a following `; c` is drawn from `b` only: `a` failing also reaches `c`,
 //! but drawing every such edge clutters the common `cd x && … ; …` chains.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::ir::{Flow, LoopKind, Node};
+use crate::ir::{ArmEnd, Flow, LoopKind, Node};
 use crate::ops::trunc;
 use crate::views::{self, EdgeKind, Step};
+
+/// The edges a `case` gets from arms that end in `;;&` over the next arm to later ones: all
+/// of them or, if there were more, none. Their number grows with the square of the number of
+/// arms, and Mermaid draws no more than 500 edges.
+const MAX_JUMPS: usize = 60;
 
 /// How a path leaves a fragment, i.e. under which outcome the next part runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +61,15 @@ impl Frag {
     }
 }
 
+/// An arm of a `case`, drawn.
+struct Arm {
+    entry: Option<String>,
+    exits: Vec<(String, Out)>,
+    end: ArmEnd,
+    /// When it runs; `None` for `*`.
+    label: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arrow {
     /// Control flow.
@@ -71,6 +87,8 @@ struct Builder<'a> {
     /// Node and subgraph ids in declaration order (edges are sorted by it).
     order: HashMap<String, usize>,
     edges: Vec<(String, String, String)>,
+    /// The lines of `edges`: each is drawn once.
+    drawn: HashSet<String>,
     depth: usize,
     blocks: usize,
     opaque: Vec<String>,
@@ -110,6 +128,7 @@ pub(crate) fn mermaid(flow: &Flow, steps: &[Step], direction: Direction) -> Stri
         lines: Vec::new(),
         order: HashMap::new(),
         edges: Vec::new(),
+        drawn: HashSet::new(),
         depth: 1,
         blocks: 0,
         opaque: Vec::new(),
@@ -177,7 +196,7 @@ impl Builder<'_> {
             Some(l) => format!("{from} {a}|\"{}\"| {to}", esc(l)),
             None => format!("{from} {a} {to}"),
         };
-        if !self.edges.iter().any(|(_, _, l)| *l == line) {
+        if self.drawn.insert(line.clone()) {
             self.edges.push((from.to_string(), to.to_string(), line));
         }
     }
@@ -460,22 +479,33 @@ impl Builder<'_> {
         let label = format!("match `{}`", trunc(&subject.text, 40));
         let line = format!("{}{id}{{\"{}\"}}", self.indent(), esc(&label));
         self.declare(&id, line);
-        let mut exits = Vec::new();
         let mut catch_all = false;
-        for arm in arms {
-            let Some(body) = &arm.body else { continue };
+        let mut drawn = Vec::new();
+        for (patterns, _, body) in views::case_entries(arms) {
+            let end = arms
+                .iter()
+                .find(|a| a.body.as_ref().is_some_and(|b| std::ptr::eq(b, body)))
+                .map_or(ArmEnd::Break, |a| a.end);
             let f = self.node(body);
-            let label = if arm.patterns.iter().any(|p| p == "*") {
-                catch_all = true;
+            let all = patterns.iter().any(|p| p == "*");
+            let label = if all {
                 "otherwise".to_string()
             } else {
-                format!("if {}", arm.patterns.join(" or "))
+                format!("if {}", patterns.join(" or "))
             };
+            let label = trunc(&label, 40);
             if let Some(entry) = &f.entry {
-                self.edge(&id, entry, Arrow::Normal, Some(&trunc(&label, 40)));
+                self.edge(&id, entry, Arrow::Normal, Some(&label));
             }
-            exits.extend(f.exits);
+            catch_all |= all;
+            drawn.push(Arm {
+                entry: f.entry,
+                exits: f.exits,
+                end,
+                label: (!all).then_some(label),
+            });
         }
+        let mut exits = self.leave_arms(&drawn);
         if !catch_all {
             exits.push((id.clone(), Out::Skip));
         }
@@ -483,6 +513,54 @@ impl Builder<'_> {
             entry: Some(id),
             exits,
         }
+    }
+
+    /// Connects the arms that go on with a later one (`;&`, `;;&`). Returns the exits that
+    /// may leave the `case`.
+    fn leave_arms(&mut self, arms: &[Arm]) -> Vec<(String, Out)> {
+        // For each arm the next `*` below it: no arm goes on beyond that one.
+        let mut otherwise = arms.len();
+        let mut stops = vec![0; arms.len()];
+        for (i, arm) in arms.iter().enumerate().rev() {
+            stops[i] = otherwise;
+            if arm.entry.is_some() && arm.label.is_none() {
+                otherwise = i;
+            }
+        }
+        let jumps: usize = arms
+            .iter()
+            .zip(&stops)
+            .enumerate()
+            .filter(|(_, (arm, _))| arm.end == ArmEnd::NextMatch)
+            .map(|(i, (arm, stop))| arm.exits.len() * stop.saturating_sub(i + 2))
+            .sum();
+        let mut exits = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            // Where it goes on whatever the subject is, and where if that matches.
+            let (always, matching) = match arm.end {
+                ArmEnd::Break => (None, 0..0),
+                ArmEnd::NextArm => (arms.get(i + 1), 0..0),
+                ArmEnd::NextMatch if jumps > MAX_JUMPS => {
+                    (arms.get(stops[i]), i + 1..stops[i].min(i + 2))
+                }
+                ArmEnd::NextMatch => (arms.get(stops[i]), i + 1..stops[i]),
+            };
+            for to in &arms[matching] {
+                if let Some(entry) = &to.entry {
+                    for (exit, _) in &arm.exits {
+                        self.edge(exit, entry, Arrow::Normal, to.label.as_deref());
+                    }
+                }
+            }
+            if let Some(entry) = always.and_then(|a| a.entry.as_ref()) {
+                for (exit, _) in &arm.exits {
+                    self.edge(exit, entry, Arrow::Normal, None);
+                }
+            } else {
+                exits.extend(arm.exits.iter().cloned());
+            }
+        }
+        exits
     }
 
     /// A part shlens could not parse.

@@ -1797,6 +1797,9 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
     if let Some(m) = a.value(&["--machine"]) {
         place.push_str(&format!(" in the container {}", q(&m.text)));
     }
+    if let Some(r) = a.value(&["--root"]) {
+        place.push_str(&format!(" in {}", cx.show(r)));
+    }
     let short = match verb {
         Some(v) => format!("systemctl {v}"),
         None => "systemctl".into(),

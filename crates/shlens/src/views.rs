@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    Assignment, Category, Command, Flow, FunctionCall, LoopKind, Matching, Node, Operation,
-    Redirect, RedirectKind, Span, Target, Wrapper,
+    ArmEnd, Assignment, CaseArm, Category, Command, Flow, FunctionCall, LoopKind, Matching, Node,
+    Operation, Redirect, RedirectKind, Span, Target, Wrapper,
 };
 use crate::ops::{self, trunc};
 
@@ -159,6 +159,10 @@ pub enum Block {
     CaseArm {
         subject: String,
         patterns: Vec<String>,
+        /// How an arm above may lead here: `next_arm` when the one directly above goes on
+        /// with this one (`;&`), `next_match` when one goes on testing patterns (`;;&`).
+        #[serde(default, skip_serializing_if = "ArmEnd::is_break")]
+        after: ArmEnd,
         span: Span,
     },
     #[schemars(title = "SubshellBlock")]
@@ -449,17 +453,41 @@ fn case_steps(
         return;
     };
     let mut c = cond;
-    for arm in arms {
-        if let Some(body) = &arm.body {
-            let block = Block::CaseArm {
-                subject: subject.text.clone(),
-                patterns: arm.patterns.clone(),
-                span: *span,
-            };
-            nested(body, src, c, block, blocks, out);
-            c = Condition::Start;
-        }
+    for (patterns, after, body) in case_entries(arms) {
+        let block = Block::CaseArm {
+            subject: subject.text.clone(),
+            patterns,
+            after,
+            span: *span,
+        };
+        nested(body, src, c, block, blocks, out);
+        c = Condition::Start;
     }
+}
+
+/// The arms with a body: when each runs (its patterns and those of the empty arms above
+/// that go on with it, `a) ;& b) x;;`), and how an arm above may lead there.
+pub(crate) fn case_entries(arms: &[CaseArm]) -> Vec<(Vec<String>, ArmEnd, &Node)> {
+    let mut out = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    let mut after = ArmEnd::Break;
+    let mut goes_on = false;
+    for arm in arms {
+        patterns.extend(arm.patterns.iter().cloned());
+        if let Some(body) = &arm.body {
+            out.push((std::mem::take(&mut patterns), after, body));
+            goes_on |= arm.end == ArmEnd::NextMatch;
+        } else if arm.end == ArmEnd::NextArm {
+            continue;
+        }
+        patterns.clear();
+        after = match arm.end {
+            ArmEnd::NextArm => ArmEnd::NextArm,
+            _ if goes_on => ArmEnd::NextMatch,
+            _ => ArmEnd::Break,
+        };
+    }
+    out
 }
 
 fn opaque_step(text: &str, span: Span, cond: Condition, blocks: &[Block], out: &mut Vec<Step>) {
@@ -817,6 +845,13 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
             _ => {
                 ins.iter().for_each(|p| push(&mut f, READ, p));
                 outs.iter().for_each(|p| push(&mut f, WRITTEN, p));
+                for t in &op.outputs {
+                    if let Target::Matching(m) = t
+                        && !f.deleted_matching.contains(m)
+                    {
+                        f.deleted_matching.push(m.clone());
+                    }
+                }
             }
         }
     }

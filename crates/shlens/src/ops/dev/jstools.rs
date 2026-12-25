@@ -48,10 +48,26 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
     let mut o = match sub {
         Some("build") => {
             let out = a.value(&["--outDir"]);
+            // Vite empties its output folder by default when inside the project,
+            // and anywhere with `--emptyOutDir`; `--no-emptyOutDir` disables it.
+            let inside_project = |d: &Word| {
+                !d.dynamic
+                    && !d.text.starts_with(['/', '~', '$'])
+                    && d.text != ".."
+                    && !d.text.starts_with("../")
+            };
+            let empties = if a.has(&["--no-emptyOutDir"]) {
+                false
+            } else if a.has(&["--emptyOutDir"]) {
+                true
+            } else {
+                out.is_none_or(inside_project)
+            };
+            let emptied = if empties { " (emptied first)" } else { "" };
             let mut o = op(
                 Category::Other,
                 &format!(
-                    "build the Vite app{of}{}",
+                    "build the Vite app{of}{}{emptied}",
                     out.map(|d| format!(" into {}", cx.show(d)))
                         .unwrap_or_default()
                 ),
@@ -59,7 +75,11 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
             );
             if let Some(d) = out {
                 o.category = Category::Write;
-                o.outputs = vec![cx.target(d)];
+                o.outputs = if empties {
+                    vec![cx.target(d), cx.emptied(d)]
+                } else {
+                    vec![cx.target(d)]
+                };
             }
             if a.has(&["--watch"]) {
                 o.phrase.push_str(" in watch mode");
@@ -121,6 +141,16 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
         .map(|d| cx.show(d))
         .unwrap_or_else(|| "dist".to_string());
     let writes = !a.has(&["--no-write"]);
+    // tsdown cleans by default (unless `--no-clean`); tsup cleans with `--clean`.
+    let cleans = writes
+        && if name == "tsdown" {
+            !a.has(&["--no-clean"])
+        } else {
+            a.has(&["--clean"])
+        };
+    let emptied = if cleans { " (emptied first)" } else { "" };
+    let mut inputs = cx.targets(&a.operands);
+    inputs.extend(a.values(&["--config"]).iter().map(|w| cx.target(w)));
     let mut o = op(
         if writes {
             Category::Write
@@ -128,13 +158,13 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
             Category::Other
         },
         &if writes {
-            format!("bundle {what} with {name} into {into}")
+            format!("bundle {what} with {name} into {into}{emptied}")
         } else {
             format!("bundle {what} with {name} without writing files")
         },
         "bundle",
     )
-    .inputs(cx.targets(&a.operands));
+    .inputs(inputs);
     if writes {
         let dir = out.cloned().unwrap_or(Word {
             text: "dist".into(),
@@ -145,6 +175,9 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
             span: cx.cmd.span,
         });
         o.outputs = vec![cx.target(&dir)];
+        if cleans && (out.is_some() || name == "tsup") {
+            o.outputs.push(cx.emptied(&dir));
+        }
     }
     if a.has(&["--watch"]) {
         o.phrase.push_str(" in watch mode");
