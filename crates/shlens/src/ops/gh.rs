@@ -110,7 +110,14 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         short,
         repo_flag: spec.values.contains(&"--repo"),
     };
-    handler(&g)
+    let mut o = handler(&g)?;
+    if !matches!(group, "auth" | "api")
+        && let Some(h) = g.gh_host()
+        && !o.phrase.contains(&h)
+    {
+        o.phrase.push_str(&format!(" on {h}"));
+    }
+    Some(o)
 }
 
 /// Complete option set of one `gh` subcommand (gh 2.97.0).
@@ -1587,6 +1594,21 @@ impl<'a> G<'_, 'a> {
             .rev()
             .find(|(f, _)| names.contains(&f.as_str()))
             .map(|(_, v)| v.as_ref())
+    }
+
+    /// The host of `--hostname` or `GH_HOST`.
+    fn gh_host(&self) -> Option<String> {
+        self.text(&["--hostname"]).or_else(|| {
+            self.cx
+                .cmd
+                .env
+                .iter()
+                .rev()
+                .find(|a| a.name == "GH_HOST")
+                .and_then(|a| a.value.as_ref())
+                .filter(|w| !w.text.is_empty())
+                .map(|w| w.text.clone())
+        })
     }
 
     /// The repository of `-R/--repo` or `GH_REPO`.
@@ -3136,7 +3158,7 @@ fn api(g: &G) -> Option<Operation> {
     let get = matches!(method.as_str(), "GET" | "HEAD") && !method_word.is_some_and(|m| m.dynamic);
     // Only a GET (HEAD) or a GraphQL query just reads; a method known only at runtime
     // may change something.
-    let (phrase, reads) = if graphql {
+    let (mut phrase, reads) = if graphql {
         // A query is posted; with any other method given the request is not known.
         let posted = method_word.is_none_or(|m| !m.dynamic && method == "POST");
         let (phrase, query) = graphql_phrase(g, input, &mut notes);
@@ -3151,6 +3173,11 @@ fn api(g: &G) -> Option<Operation> {
             get && !input,
         )
     };
+    if let Some(h) = g.gh_host()
+        && !phrase.contains(&h)
+    {
+        phrase.push_str(&format!(" on {h}"));
+    }
     if g.on(&["--paginate"]) {
         notes.push("all pages".to_string());
     }
@@ -3366,6 +3393,7 @@ fn workflow_enable(g: &G) -> Option<Operation> {
 
 fn host(g: &G, prep: &str) -> String {
     g.text(&["-h", "--hostname"])
+        .or_else(|| g.gh_host())
         .map(|h| format!(" {prep} {h}"))
         .unwrap_or_default()
 }
