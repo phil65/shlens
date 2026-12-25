@@ -46,6 +46,41 @@ fn would(o: Operation) -> Operation {
     )
 }
 
+/// What a package spec names, as `npm-package-arg` reads it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spec {
+    /// `./web`, `/srv/web`, `file:web`.
+    Folder,
+    /// `web.tgz`, `./web.tar.gz`.
+    Tarball,
+    /// `user/repo`, `github:user/repo`, `git+https://…`.
+    Git,
+    /// `left-pad`, `@types/node@20`, `https://…/x.tgz`.
+    Remote,
+}
+
+fn spec(text: &str) -> Spec {
+    let tarball = [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|end| text.ends_with(end));
+    let url = text.starts_with("https://") || text.starts_with("http://");
+    if !url
+        && (tarball
+            || text.starts_with(['.', '/'])
+            || text.starts_with("~/")
+            || text.starts_with("file:"))
+    {
+        return if tarball { Spec::Tarball } else { Spec::Folder };
+    }
+    let hosted = ["git", "github:", "gitlab:", "bitbucket:", "gist:"]
+        .iter()
+        .any(|p| text.starts_with(p) && text.contains(':'));
+    if hosted || text.ends_with(".git") || (!url && !text.starts_with('@') && text.contains('/')) {
+        return Spec::Git;
+    }
+    Spec::Remote
+}
+
 /// Whether a `--dry-run` follows a word only known at runtime: an option there may take
 /// it as its value (`npm install $OPTS --dry-run`, with `OPTS=--prefix`).
 fn dry_run_taken(words: &[Word]) -> bool {
@@ -160,10 +195,22 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
             o
         }
         "pack" => {
-            let local_paths = rest.is_empty()
-                || rest
+            let kinds: Vec<Spec> = rest.iter().map(|w| spec(&w.text)).collect();
+            // `… | xargs npm pack`: names or folders, not known here.
+            let listed = rest.is_empty() && cx.io.args_from_stdin;
+            let local_paths = !listed
+                && kinds
                     .iter()
-                    .all(|w| w.text == "." || w.text.starts_with(['/', '.', '~']));
+                    .all(|k| matches!(k, Spec::Folder | Spec::Tarball));
+            // Of a folder and of a git repository, not of a finished archive.
+            let scripts = (rest.is_empty() && !listed
+                || kinds.iter().any(|k| matches!(k, Spec::Folder | Spec::Git)))
+                && !a.on(&["--ignore-scripts"], "--no-ignore-scripts");
+            let scripts = if scripts {
+                " (running package scripts)"
+            } else {
+                ""
+            };
             let dest = a.value(&["--pack-destination"]);
             let into = dest.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
             let mut o = if local_paths {
@@ -171,16 +218,19 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
                     [] => "the package".to_string(),
                     many => list(many.iter().map(|w| cx.show(w)).collect()),
                 };
-                let scripts = if a.has(&["--ignore-scripts"]) {
-                    ""
-                } else {
-                    " (running package scripts)"
-                };
                 op(
                     Category::Archive,
                     &format!("pack {what}{here}{into}{scripts}"),
                     "pack",
                 )
+                .inputs(cx.targets(&rest))
+            } else if listed {
+                op(
+                    Category::Fetch,
+                    &format!("pack each listed package{here}{into}"),
+                    "pack",
+                )
+                .inputs(vec![Target::Stdin])
             } else {
                 let noun = if rest.len() == 1 {
                     "the package"
@@ -195,10 +245,17 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
                 op(
                     Category::Fetch,
                     &format!(
-                        "download {noun} {} as {ext}{here}{into}",
+                        "download {noun} {} as {ext}{here}{into}{scripts}",
                         list(quoted(&rest))
                     ),
                     "pack",
+                )
+                .inputs(
+                    rest.iter()
+                        .zip(&kinds)
+                        .filter(|(_, k)| matches!(k, Spec::Folder | Spec::Tarball))
+                        .map(|(w, _)| cx.target(w))
+                        .collect(),
                 )
             };
             if dry {

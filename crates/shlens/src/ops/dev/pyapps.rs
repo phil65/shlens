@@ -441,10 +441,22 @@ fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
                 {
                     return None;
                 }
-                let what = if a.has(&["--all"]) {
-                    "the JupyterLab application folder"
+                // `staging` always, the others when named (jupyterlab's `clean`).
+                let folders: Vec<&str> = ["staging", "extensions", "settings", "static"]
+                    .into_iter()
+                    .filter(|f| *f == "staging" || a.has(&[&format!("--{f}")]))
+                    .collect();
+                let all = a.has(&["--all"]);
+                let what = if all {
+                    "the JupyterLab application folder".to_string()
                 } else {
-                    "the JupyterLab staging folder"
+                    let noun = if folders.len() == 1 {
+                        "folder"
+                    } else {
+                        "folders"
+                    };
+                    let names = list(folders.iter().map(|f| f.to_string()).collect());
+                    format!("the JupyterLab {names} {noun}")
                 };
                 let mut o = op(
                     Category::Delete,
@@ -453,6 +465,15 @@ fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
                 );
                 if let Some(dir) = a.value(&["--app-dir"]) {
                     o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                    let base = dir.text.trim_end_matches('/');
+                    o.outputs = if all {
+                        vec![cx.target(dir)]
+                    } else {
+                        folders
+                            .iter()
+                            .map(|f| cx.target(&crate::ops::sub_word(dir, &format!("{base}/{f}"))))
+                            .collect()
+                    };
                 }
                 Some(o)
             }
@@ -492,6 +513,14 @@ fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
             ),
             _ => None,
         },
+        // Commands, no notebooks.
+        "notebook"
+            if rest
+                .first()
+                .is_some_and(|w| matches!(w.text.as_str(), "list" | "stop" | "password")) =>
+        {
+            None
+        }
         "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => Some(
             op(
                 Category::RunCode,
