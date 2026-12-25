@@ -156,7 +156,7 @@ fn a_command_the_added_words_change_has_no_description() {
         "curl -sO",
         "mv a b",
         "cp a b",
-        "tar czf o.tgz a",
+        "tar tf o.tgz",
     ] {
         let flow = shlens::parse(&format!("list | xargs {cmd}"));
         let step = &flow.steps()[1];
@@ -184,6 +184,27 @@ fn a_command_the_added_words_change_has_no_description() {
         phrases("ls | xargs python3 fix.py")[1],
         "run the Python script fix.py"
     );
+}
+
+#[test]
+fn a_named_output_file_is_written_whatever_the_added_words_are() {
+    for (cmd, read, written) in [
+        ("tar czf a.tgz", &[][..], &["a.tgz"][..]),
+        ("tar czf a.tgz src", &["src"], &["a.tgz"]),
+        ("tar xzf a.tgz -C out", &["a.tgz"], &["out"]),
+        ("curl -o out", &[], &["out"]),
+        ("curl -o out > log", &[], &["out", "log"]),
+        ("wget -O out", &[], &["out"]),
+        ("git archive -o a.zip HEAD", &[], &["a.zip"]),
+    ] {
+        let flow = shlens::parse(&format!("list | xargs {cmd}"));
+        let files = flow.files();
+        assert_eq!(files.read, read, "{cmd}");
+        assert_eq!(files.written, written, "{cmd}");
+        let name = cmd.split(" > ").next().unwrap();
+        let phrase = &flow.steps()[1].phrase;
+        assert!(phrase.starts_with(&format!("run `{name}`")), "{phrase}");
+    }
 }
 
 #[test]

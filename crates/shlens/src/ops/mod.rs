@@ -135,7 +135,7 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
     };
     let described = by_handler(&cx)?;
     if io.args_from_stdin && !has_added_words(&cx, &described) {
-        return None;
+        return with_known_files(&cx, described);
     }
     Some(described)
 }
@@ -187,6 +187,33 @@ fn has_added_words(cx: &Cx, o: &Operation) -> bool {
         || o.category == Category::RunCode
             && INTERPRETERS.contains(&cx.name)
             && cx.args.iter().any(|w| !w.text.starts_with('-'))
+}
+
+/// The command left unknown, but with the files an archiver or a download names itself
+/// (`xargs tar czf a.tgz`, `xargs curl -o out`): it writes them whatever the words are.
+fn with_known_files(cx: &Cx, o: Operation) -> Option<Operation> {
+    // Not a name that the URL gives (`curl -O`).
+    let path = |t: &Target| match t {
+        Target::Path { path, .. } => {
+            path == "." || !path.is_empty() && cx.args.iter().any(|w| w.text.ends_with(path))
+        }
+        _ => false,
+    };
+    let known = o.category == Category::Archive || matches!(cx.name, "curl" | "wget" | "tar");
+    if !known || !o.outputs.iter().any(path) {
+        return None;
+    }
+    let argv: Vec<&str> = cx.cmd.argv.iter().map(|w| w.text.as_str()).collect();
+    let files = |ts: Vec<Target>| ts.into_iter().filter(path).collect();
+    Some(
+        op(
+            Category::Other,
+            &unknown_phrase(&argv),
+            &unknown_short(&argv),
+        )
+        .inputs(files(o.inputs))
+        .outputs(files(o.outputs)),
+    )
 }
 
 fn by_handler(cx: &Cx) -> Option<Operation> {
