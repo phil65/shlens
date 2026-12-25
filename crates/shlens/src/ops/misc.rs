@@ -908,18 +908,123 @@ fn language(name: &str) -> &'static str {
     }
 }
 
+/// perl and ruby with `-n`, `-p` or `-i`: the code works on the lines of the files named
+/// after it.
+struct LineArgs<'a> {
+    /// `-i` edits the files in place; the suffix of the backups (`-i.bak`), if any.
+    in_place: Option<Word>,
+    /// Code given with `-e`: there is no script among the words.
+    has_code: bool,
+    files: Vec<&'a Word>,
+}
+
+impl<'a> LineArgs<'a> {
+    fn parse(cx: &'a Cx) -> Option<Self> {
+        // Options that take the rest of the word, and those that take the next word when
+        // there is none.
+        let (rest, next) = match cx.name {
+            "perl" => ("iIMmFCDxdV", "I"),
+            "ruby" => ("iIrFCxKEW", "IrC"),
+            _ => return None,
+        };
+        let mut out = Self {
+            in_place: None,
+            has_code: false,
+            files: Vec::new(),
+        };
+        let mut loops = false;
+        let mut i = 0;
+        while let Some(w) = cx.args.get(i) {
+            let Some(cluster) = w.text.strip_prefix('-').filter(|c| !c.is_empty()) else {
+                break;
+            };
+            i += 1;
+            if cluster == "-" {
+                break;
+            }
+            if cluster.starts_with('-') {
+                continue;
+            }
+            for (at, c) in cluster.char_indices() {
+                let value = &cluster[at + c.len_utf8()..];
+                match c {
+                    'n' | 'p' => loops = true,
+                    'i' => out.in_place = Some(sub_word(w, value)),
+                    'e' | 'E' if c == 'e' || cx.name == "perl" => {
+                        out.has_code = true;
+                        // perl takes the next word also when more letters follow.
+                        i += usize::from(value.is_empty());
+                        break;
+                    }
+                    _ => {}
+                }
+                if rest.contains(c) {
+                    i += usize::from(value.is_empty() && next.contains(c));
+                    break;
+                }
+            }
+        }
+        if !loops && out.in_place.is_none() {
+            return None;
+        }
+        out.files = cx.args.get(i..).unwrap_or_default().iter().collect();
+        if !out.has_code && !out.files.is_empty() {
+            out.files.remove(0);
+        }
+        Some(out)
+    }
+
+    fn suffix(&self) -> Option<&Word> {
+        self.in_place.as_ref().filter(|s| !s.text.is_empty())
+    }
+
+    fn backup_note(&self) -> String {
+        self.suffix().map_or(String::new(), |s| {
+            format!(", keeping backups with the suffix {}", q(&s.text))
+        })
+    }
+
+    /// The files edited in place and their backups.
+    fn written(&self, cx: &Cx) -> Vec<Target> {
+        if self.in_place.is_none() {
+            return Vec::new();
+        }
+        let mut out = cx.targets(&self.files);
+        if let Some(s) = self
+            .suffix()
+            .filter(|s| !s.dynamic && !s.text.contains(['*', '/']))
+        {
+            for w in &self.files {
+                out.push(cx.target(&sub_word(w, &format!("{}{}", w.text, s.text))));
+            }
+        }
+        out
+    }
+}
+
 pub(super) fn run_code(cx: &Cx) -> Operation {
     let lang = language(cx.name);
     let lang_id = lang.to_lowercase();
+    let lines = LineArgs::parse(cx);
     if let Some(e) = &cx.cmd.embedded {
         let n = line_count(&e.source);
-        let phrase = if n == 1 && e.source.trim().chars().count() <= 60 {
-            format!("run {lang}: {}", q(&e.source))
+        let code = if n == 1 && e.source.trim().chars().count() <= 60 {
+            format!(": {}", q(&e.source))
         } else {
-            format!("run {lang} code ({})", plural(n, "line", "lines"))
+            format!(" code ({})", plural(n, "line", "lines"))
+        };
+        let files = lines.as_ref().filter(|l| l.has_code);
+        let named = files.and_then(|l| Some((l, cx.files_phrase(&l.files)?)));
+        let phrase = match &named {
+            Some((l, f)) if l.in_place.is_some() => {
+                format!("edit {f} in place with {lang}{code}{}", l.backup_note())
+            }
+            Some((_, f)) => format!("run {lang} on {f}{code}"),
+            None => format!("run {lang}{code}"),
         };
         return op(Category::RunCode, &phrase, &format!("run {lang}"))
-            .inputs(Vec::new())
+            .inputs(files.map(|l| cx.targets(&l.files)).unwrap_or_default())
+            .outputs(files.map(|l| l.written(cx)).unwrap_or_default())
             .details(Details::Code {
                 language: lang_id,
                 source: Some(e.source.clone()),
@@ -959,16 +1064,28 @@ pub(super) fn run_code(cx: &Cx) -> Operation {
         } else {
             format!(" with {}", q(&rest.join(" ")))
         };
-        return op(
-            Category::RunCode,
-            &format!("run the {lang} script {}{with}", cx.show(script)),
-            &format!("run {}", script.text),
-        )
-        .inputs(vec![cx.target(script)])
-        .details(Details::Code {
-            language: lang_id,
-            source: None,
-        });
+        let script_name = cx.show(script);
+        let edits = lines
+            .as_ref()
+            .filter(|l| !l.has_code && l.in_place.is_some());
+        let phrase = match edits.and_then(|l| Some((l, cx.files_phrase(&l.files)?))) {
+            Some((l, f)) => format!(
+                "edit {f} in place with the {lang} script {script_name}{}",
+                l.backup_note()
+            ),
+            None => format!("run the {lang} script {script_name}{with}"),
+        };
+        return op(Category::RunCode, &phrase, &format!("run {}", script.text))
+            .inputs(
+                std::iter::once(cx.target(script))
+                    .chain(edits.map(|l| cx.targets(&l.files)).unwrap_or_default())
+                    .collect(),
+            )
+            .outputs(edits.map(|l| l.written(cx)).unwrap_or_default())
+            .details(Details::Code {
+                language: lang_id,
+                source: None,
+            });
     }
     if args.iter().any(|w| w.text == "--version" || w.text == "-V") {
         return op(
