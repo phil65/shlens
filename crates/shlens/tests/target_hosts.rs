@@ -195,3 +195,65 @@ fn systemctl_root_and_curl_socket_are_named() {
         "fetch https://example.com (connecting via `example.com:443:127.0.0.1:8443`)"
     );
 }
+
+// ------------------------------------------------------------------ review
+
+/// Only a repository or URL that says the host counts, not the same text elsewhere.
+#[test]
+fn a_gh_host_is_named_whatever_else_the_phrase_says() {
+    for (cmd, expected) in [
+        (
+            "GH_HOST=repo gh repo delete o/r --yes",
+            "delete the repository o/r on repo",
+        ),
+        (
+            "GH_HOST=ghe.example gh issue create -t 'ghe.example is down' -b x",
+            "create an issue: `ghe.example is down` on ghe.example",
+        ),
+        (
+            "gh api --hostname ghe.example -X DELETE repos/ghe.example/r",
+            "call the GitHub API: DELETE repos/ghe.example/r on ghe.example",
+        ),
+        (
+            "GH_HOST=ghe.example gh repo delete ghe.example/o/r --yes",
+            "delete the repository ghe.example/o/r",
+        ),
+        (
+            "GH_HOST=ghe.example gh pr merge 1 -R ghe.example/o/r",
+            "merge pull request 1 in ghe.example/o/r",
+        ),
+    ] {
+        assert_eq!(phrase(cmd), expected, "{cmd}");
+    }
+}
+
+#[test]
+fn docker_and_podman_read_their_own_variables() {
+    assert_eq!(
+        phrase("DOCKER_HOST=tcp://a podman ps"),
+        "list the running containers"
+    );
+    assert_eq!(
+        phrase("CONTAINER_CONNECTION=c docker ps"),
+        "list the running containers"
+    );
+    assert_eq!(
+        phrase("CONTAINER_CONNECTION=c podman ps"),
+        "list the running containers on the connection `c`"
+    );
+    assert_eq!(
+        phrase("docker compose -p p --dry-run up"),
+        "show what `docker compose up` of the project `p` would do"
+    );
+}
+
+#[test]
+fn cargo_clean_reads_the_build_target_dir_too() {
+    let cmd = "CARGO_BUILD_TARGET_DIR=/srv/x cargo clean";
+    assert_eq!(phrase(cmd), "delete the build output in /srv/x");
+    assert_eq!(files(cmd).deleted, ["/srv/x"]);
+    assert_eq!(
+        phrase("CARGO_BUILD_TARGET_DIR=b CARGO_TARGET_DIR=a cargo clean"),
+        "delete the build output in a"
+    );
+}
