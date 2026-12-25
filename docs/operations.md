@@ -10,9 +10,9 @@ Some operations have `details`, told apart by `details.kind`:
 |---|---|---|
 | `search` | `pattern`, `fixed`, `ignore_case`, `invert` | grep, rg, git grep |
 | `replace` | `pattern`, `replacement`, `global` (of the first `s` command) | sed |
-| `query` | `language` (`jq`, `yq`, `xan`, `xsv`, `qsv`, `sql`), `expression` | jq, yq, xan, xsv, qsv, sqlite3 |
+| `query` | `language` (`jq`, `yq`, `xan`, `xsv`, `qsv`, `sql`), `expression` | jq, yq, xan, xsv, qsv, sqlite3 (category `edit`, the database written, unless every statement is known to read or `-readonly` is given) |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
-| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, nu, xan (`run`, expressions from a file, preprocessing) |
+| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl (these two with `-i`: "edit f in place with Perl: …", the files written), sh, nu, xan (`run`, expressions from a file, preprocessing) |
 | `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (curl's `-K`, wget's `--config`), a `-w` format from a file or known only at runtime and wget's `-e` settings beyond how it talks to the server leave it unknown) |
 
 ## Wrappers

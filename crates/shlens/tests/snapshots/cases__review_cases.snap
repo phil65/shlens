@@ -54,7 +54,7 @@ $ sed -i.new 's/old/new/g' a.py
   summary: replace `old`
 
 $ sed -ni 's/a/b/p' f
-① replace `a` with `b` in f (first match per line)
+① replace `a` with `b` in f (first match per line), keeping only the changed lines
   summary: replace `a`
 
 $ find . | xargs -i cp {} backup/
