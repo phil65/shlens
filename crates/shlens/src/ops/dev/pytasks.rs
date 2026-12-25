@@ -237,7 +237,18 @@ fn coverage(cx: &Cx) -> Option<Operation> {
             inputs.extend(cx.targets(&a.operands));
             op(Category::Edit, "combine the coverage data files", "combine")
         }
-        "erase" if none => op(Category::Delete, "erase the coverage data", "erase"),
+        "erase" if none => {
+            // The file named is deleted, not read.
+            let data = a
+                .value(&["--data-file"])
+                .or_else(|| super::python::variable(cx, "COVERAGE_FILE"));
+            let mut o = op(Category::Delete, "erase the coverage data", "erase");
+            if let Some(f) = data {
+                o.phrase.push_str(&format!(" in {}", cx.show(f)));
+                o.outputs.push(cx.target(f));
+            }
+            return Some(o.inputs(file_targets(cx, &a.values(&["--rcfile"]))));
+        }
         _ => return None,
     };
     // The reports take the source files to report on as operands.

@@ -58,7 +58,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             "go back",
         ),
         "export" | "local" | "declare" | "typeset" | "readonly" => {
-            let names: Vec<String> = cx.cmd.env.iter().map(|a| a.name.clone()).collect();
+            let names = super::variables(cx.cmd, cx.io);
             let verb = if cx.name == "export" { "export" } else { "set" };
             let phrase = if names.is_empty() {
                 format!("{verb} variables")

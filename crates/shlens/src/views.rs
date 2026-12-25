@@ -62,7 +62,15 @@ impl Step {
         match &self.op {
             Some(op) => op.phrase.clone(),
             None if self.opaque => opaque_phrase(&self.text),
-            None => ops::with_notes(ops::unknown_phrase(&self.argv_refs()), &self.wrappers),
+            None => {
+                let mut phrase = ops::unknown_phrase(&self.argv_refs());
+                phrase.push_str(&crate::environ::notes(
+                    &self.argv,
+                    &self.wrappers,
+                    &self.env,
+                ));
+                ops::with_notes(phrase, &self.wrappers)
+            }
         }
     }
 

@@ -365,7 +365,18 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
         }
         "ping" if rest.is_empty() => op(Category::Fetch, "ping the npm registry", "ping"),
         "doctor" => op(Category::Fetch, "check the npm environment", "doctor"),
-        "cache" => npm_cache(&rest)?,
+        "cache" => {
+            let o = npm_cache(&rest)?;
+            if o.category == Category::Delete {
+                let var = ["npm_config_cache", "NPM_CONFIG_CACHE"]
+                    .into_iter()
+                    .find(|v| super::python::variable(cx, v).is_some())
+                    .unwrap_or("npm_config_cache");
+                super::python::emptied(cx, o, a.value(&["--cache"]), var, "_cacache")
+            } else {
+                o
+            }
+        }
         "config" | "get" | "set" => npm_config(cx, &a, sub, &rest)?,
         "pkg" => npm_pkg(cx, &rest, &here)?,
         "help" | "help-search" => op(
@@ -1668,7 +1679,13 @@ fn yarn_other(cx: &Cx, sub: &str, after: &[Word], here: &str) -> Option<Operatio
             };
             op(Category::Send, &format!("publish {what}"), "publish")
         }
-        ("cache", ["clean"]) => op(Category::Delete, "delete the yarn cache", "clean cache"),
+        ("cache", ["clean"]) => super::python::emptied(
+            cx,
+            op(Category::Delete, "delete the yarn cache", "clean cache"),
+            None,
+            "YARN_CACHE_FOLDER",
+            "",
+        ),
         ("global", ["add", pkgs @ ..])
             if !pkgs.is_empty() && pkgs.iter().all(|p| !p.starts_with('-')) =>
         {
@@ -2166,7 +2183,13 @@ fn bun_pm(cx: &Cx, global: &Args, after: &[Word]) -> Option<Operation> {
         }
         ["cache"] => printed("print the bun cache folder", "cache"),
         ["cache", "rm" | "clean"] => {
-            let o = op(Category::Delete, "delete the bun cache", "clean cache");
+            let o = super::python::emptied(
+                cx,
+                op(Category::Delete, "delete the bun cache", "clean cache"),
+                a.value(&["--cache-dir"]),
+                "BUN_INSTALL_CACHE_DIR",
+                "",
+            );
             if a.has(&["--dry-run"]) { would(o) } else { o }
         }
         ["untrusted"] => printed(
@@ -2329,9 +2352,13 @@ pub(super) fn corepack(cx: &Cx) -> Option<Operation> {
             "update the project's package manager to its latest release",
             "up",
         ),
-        ["cache", "clean" | "clear"] => {
-            op(Category::Delete, "delete the corepack cache", "clean cache")
-        }
+        ["cache", "clean" | "clear"] => super::python::emptied(
+            cx,
+            op(Category::Delete, "delete the corepack cache", "clean cache"),
+            None,
+            "COREPACK_HOME",
+            "",
+        ),
         _ => return None,
     })
 }

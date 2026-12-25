@@ -362,7 +362,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         && cmd
             .argv
             .first()
-            .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+            .is_some_and(|w| crate::program::runs(&w.text, "ssh"));
     if ssh {
         drop_stale_stdin_code(cmd);
     }
@@ -373,10 +373,23 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         Some(_) => ops::unknown(cmd, &io),
         None if unread => ops::unknown(cmd, &io),
         None => {
+            // The handlers read the variables the flow exported like the ones in front.
+            let own = cmd.env.len();
+            if let Some(e) = io.environs.get(&cmd.id)
+                && !crate::program::is_builtin(cmd)
+            {
+                let exported: Vec<_> = e
+                    .assignments()
+                    .into_iter()
+                    .filter(|a| a.name != "PATH" && cmd.env.iter().all(|o| o.name != a.name))
+                    .collect();
+                cmd.env.extend(exported);
+            }
             let mut described = ops::describe(cmd, &io);
             if let (Some(o), Some(at)) = (described.as_mut(), lit.get(&cmd.id)) {
                 literal_tildes(cmd, &io, at, o);
             }
+            cmd.env.truncate(own);
             described.or_else(|| ops::unknown(cmd, &io))
         }
     };
@@ -632,7 +645,7 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
                 let hop = c
                     .argv
                     .first()
-                    .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+                    .is_some_and(|w| crate::program::runs(&w.text, "ssh"));
                 let reads = c.op.as_ref().is_some_and(|o| {
                     (hop && o.category == Category::Fetch
                         || matches!(
@@ -767,6 +780,7 @@ fn fresh(io: &Io) -> Io {
     Io {
         base_cwd: io.base_cwd.clone(),
         unread: std::rc::Rc::clone(&io.unread),
+        environs: std::rc::Rc::clone(&io.environs),
         ..Io::default()
     }
 }

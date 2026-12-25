@@ -37,6 +37,9 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let mut dir: Option<String> = None;
     let mut repo = Repo::from_env(cx.cmd);
     let mut without_hooks = false;
+    if !safe_config_variables(cx.cmd) {
+        return None;
+    }
     while let Some(w) = args.get(i) {
         let t = w.text.as_str();
         if !t.starts_with('-') || t == "-" {
@@ -308,6 +311,50 @@ const RUNS_HOOKS: &[&str] = &[
     "worktree",
 ];
 
+/// Whether the settings given by `GIT_CONFIG_KEY_0=… GIT_CONFIG_VALUE_0=…` are ones `git
+/// -c` may be given.
+fn safe_config_variables(cmd: &Command) -> bool {
+    let value = |name: &str| {
+        cmd.env
+            .iter()
+            .rev()
+            .find(|a| a.name == name)
+            .and_then(|a| a.value.as_ref())
+    };
+    cmd.env.iter().all(|a| {
+        let Some(n) = a.name.strip_prefix("GIT_CONFIG_KEY_") else {
+            return true;
+        };
+        let Some(key) = &a.value else { return true };
+        let set = value(&format!("GIT_CONFIG_VALUE_{n}")).map_or("", |v| v.text.as_str());
+        !key.dynamic && safe_config_override(&format!("{}={set}", key.text))
+    })
+}
+
+/// Settings whose value is a command, or a file with more settings: by the end of the key.
+const RUNS_VALUE: &[&str] = &[
+    ".clean",
+    ".smudge",
+    ".process",
+    ".cmd",
+    ".command",
+    ".textconv",
+    ".driver",
+    ".helper",
+    ".program",
+    ".gitproxy",
+    ".packobjectshook",
+    ".uploadpack",
+    ".receivepack",
+    ".vcs",
+    ".difffilter",
+    ".templatedir",
+    ".tocmd",
+    ".cccmd",
+    ".smtpserver",
+    ".path",
+];
+
 /// Config overrides passed to `git -c` / `--config-env` that run an arbitrary command
 /// leave the command unknown.
 fn safe_config_override(kv: &str) -> bool {
@@ -334,12 +381,17 @@ fn safe_config_override(kv: &str) -> bool {
     if key == "core.hookspath" {
         return matches!(val, Some("" | "/dev/null"));
     }
-    if key.starts_with("filter.")
-        && (key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process"))
-    {
-        return false;
+    // Empty turns it off.
+    if RUNS_VALUE.iter().any(|end| key.ends_with(end)) {
+        return matches!(val, Some("" | "/dev/null")) && !key.ends_with(".helper");
     }
-    if (key.starts_with("difftool.") || key.starts_with("mergetool.")) && key.ends_with(".cmd") {
+    // `submodule.NAME.update=!cmd`, `alias.NAME=!cmd`; an address of the `ext` transport
+    // is a command too.
+    if val.is_some_and(|v| v.trim_start().starts_with('!') || v.contains("ext::"))
+        || key.contains("ext::")
+        || key == "protocol.ext.allow"
+        || key == "protocol.allow"
+    {
         return false;
     }
     if key == "core.pager" || key.starts_with("pager.") {

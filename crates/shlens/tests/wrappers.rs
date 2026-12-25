@@ -226,7 +226,6 @@ fn options_of_uv_run_are_skipped_with_their_values() {
         "uv run --only-group lint --package core --env-file .env mytool a",
         "uv run --project sub --no-dev mytool a",
         "uv run --refresh-package x --upgrade-package y mytool a",
-        "uv run --with-editable . --with-requirements req.txt mytool a",
         "uv run -P pkg -i https://example.org/simple mytool a",
         "uv run -q -v mytool a",
         "uv run -qq mytool a",
@@ -263,6 +262,10 @@ fn the_python_and_packages_of_a_runner_are_in_its_note() {
     assert_eq!(
         phrase("uv run -p 3.15 --with httpx mytool"),
         "run `mytool`, via uv with Python 3.15 and `httpx`"
+    );
+    assert_eq!(
+        phrase("uv run --with-editable . --with-requirements req.txt mytool a"),
+        "run `mytool a`, via uv with the package in . and the packages of req.txt"
     );
     assert_eq!(
         phrase("uvx --from my-pkg mytool"),
@@ -332,7 +335,7 @@ fn a_runner_directory_is_the_working_directory_of_its_command() {
         "uv run --directory sub cat x; cat y",
         "uv --directory sub run cat x; cat y",
         "uv run --directory=sub cat x; cat y",
-        "bunx --cwd sub cat x; cat y",
+        "bunx --cwd sub prettier --check x; cat y",
         "pnpm -C sub exec cat x; cat y",
         "pnpm --dir sub exec cat x; cat y",
         "yarn --cwd sub exec cat x; cat y",
@@ -572,7 +575,7 @@ fn redirects_are_opened_where_the_shell_is() {
     for cmd in [
         "uv run --directory sub cat x > out.txt",
         "env -C sub cat x > out.txt",
-        "bunx --cwd sub cat x > out.txt",
+        "bunx --cwd sub prettier x > out.txt",
     ] {
         let flow = shlens::parse_with(cmd, Some("/repo"));
         assert_eq!(flow.files().read, ["/repo/sub/x"], "{cmd}");

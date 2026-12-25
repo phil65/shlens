@@ -586,7 +586,13 @@ fn command(cx: &Cx, sub: &str, after: &[Word]) -> Option<Operation> {
         }
         "clean" if !files.is_empty() => return None,
         "clean" => {
-            let o = op(Category::Delete, "delete the Deno cache", "clean cache");
+            let o = super::python::emptied(
+                cx,
+                op(Category::Delete, "delete the Deno cache", "clean cache"),
+                None,
+                "DENO_DIR",
+                "",
+            );
             if a.has(&["--dry-run"]) {
                 op(
                     Category::Other,

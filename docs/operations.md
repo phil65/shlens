@@ -60,6 +60,70 @@ command elsewhere leave it unknown too: `pnpm -w` / `-r` / `--filter`, `npm exec
 name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not a function
 (`sudo f`).
 
+## Which program runs
+
+A handler describes the tool of a name. Where something else of that name may run, the
+command is unknown ("run `./ls -la`"):
+
+- **Places.** A name is the tool when it stands alone or in a folder programs are installed
+  in: the system's (`/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, any `bin` below
+  `/usr` or `/opt`), a tool installer's (`~/.cargo/bin`, `~/.local/bin`,
+  `$BUN_INSTALL/bin`, nvm, pyenv, mise, …). In a project's `node_modules/.bin` and in a
+  virtual environment (a folder named like one: `.venv/bin`, `/tmp/test-venv/bin`,
+  `.tox/py312/bin`) only the tools npm and PyPI install there are (`tsc`, `ruff`,
+  `python`; not `ls`). `./git`, `/tmp/x/ls`, `$DIR/rg` are unknown, and so is what
+  `./sudo` runs. A program elsewhere that runs code anyway keeps its description with a
+  note ("run the tests, via `python -m`, using `v/bin/python`").
+- **`PATH`.** With another folder in front (`PATH=/tmp/x:$PATH ls`, or exported before,
+  also in a branch that may have run) every program is unknown, the shell's own commands
+  (`cd`, `echo`, `test`) are not. The usual folders above, a project's `node_modules/.bin`
+  and `.venv/bin` in front, and folders behind `$PATH`, change nothing. The assignment
+  says so: "export PATH (with `/tmp/x` in front)".
+- **Other names for a command.** After `alias NAME=…`, `hash -p FILE NAME` or
+  `BASH_CMDS[NAME]=…` in the flow NAME is unknown; a function exported with `export -f`
+  shadows the command in the shells started after it.
+- **Toolchains.** `cargo +/dir`, `RUSTUP_TOOLCHAIN=/dir`, `rustup run /dir`: unknown.
+  `+nightly` is a toolchain.
+- **Packages.** A runner that downloads (`npx`, `npm exec`, `bunx`, `pnpm dlx`, `yarn dlx`,
+  `deno x`, `uvx`, `pipx run`, `pixi exec`) runs what is in a package. The tool is
+  described when the word names its own package, with nothing but a version or tag
+  (`tsc`, `prettier@3`, `@biomejs/biome@latest`, `ruff@0.16`, `--from 'ruff>=0.16'`): the
+  tables are in `program.rs`. System commands (`npx ls`), aliases (`x@npm:y`), other
+  scopes, git sources, addresses, folders and other registries (`--registry`,
+  `--index-url`, `UV_INDEX_URL`) leave it unknown. Packages installed besides
+  (`--with`, `--with-editable`) and a Python from a folder are named, and the category is
+  no longer one that only reads.
+
+Variables of the flow, in front of a command or exported before it (`export`, `declare
+-x`, `set -a`), are read by the handlers alike. Some make a tool run code:
+
+| Variables | Effect |
+|---|---|
+| `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_*`, `OPENSSL_CONF`; `PS4` with a `$(…)` | any program is unknown |
+| `GIT_EXTERNAL_DIFF`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `GIT_PAGER`, `PAGER` | git runs it: "show unstaged changes, with GIT_EXTERNAL_DIFF=`./d`" (`run_code`; what changes something keeps its category). A pager only when the output goes to the terminal, an editor only for subcommands that open one |
+| `GIT_CONFIG_KEY_n`, `GIT_CONFIG_GLOBAL`, `GIT_EXEC_PATH`, `BASH_ENV` | git with settings that run code (as for `git -c`), another configuration, a shell with code of its own: unknown |
+| `NODE_OPTIONS` with `--require`, `--import`, `--loader` | the npm tools run it (`run_code`) |
+| `RUSTC`, `RUSTC_WRAPPER`, `RUSTFMT`, `CARGO_TARGET_*_RUNNER` / `_LINKER`, a `linker=` in `RUSTFLAGS` | cargo runs it (`run_code`) |
+| an absolute `PYTHONPATH`, `PYTHONHOME` | the Python tools load from there (`run_code`) |
+
+Values that change nothing are no news: `GIT_PAGER=cat`, `EDITOR=vim`,
+`GIT_SSH_COMMAND='ssh -i KEY'`, `NODE_OPTIONS=--max-old-space-size=4096`,
+`RUSTC_WRAPPER=sccache`, `PYTHONPATH=src`. Not read: files that set variables (`source
+env.sh`, `uv run --env-file`, `dotenv -e`; the step that reads one is shown), `HOME` for
+git, `CARGO_HOME`, and what the environment holds already.
+
+Options that name code are part of the phrase, with the category `run_code`: a program
+(`mypy --python-executable X`, `pyright --pythonpath X`: "…, with the Python X"; `npm
+--script-shell X`) and a configuration that is a script (`eslint -c /tmp/x.cjs .`: "lint
+the current folder with eslint, with the configuration /tmp/x.cjs"). The configuration a
+tool finds by itself (`eslint .`, `eslint -c eslint.config.js .`, `vite build`, `cargo
+check` with a build script) is not said: `other` does not mean that no code of the project
+runs.
+
+An address (`https://…`) where a file is expected is a `url` target, no file. A tool that
+downloads it is `fetch` ("fetch and type-check https://host/x.ts with deno"), or says so
+("…, fetching https://host/c.json" for the configuration of dprint or a schema of taplo).
+
 ## Dev tools
 
 | Tool | Category | Phrase |
@@ -74,7 +138,7 @@ name shadows the wrapper (`sudo() { …; }`), and a wrapper runs a program, not 
 | `npm version` (with a git commit and tag unless `--no-git-tag-version`), `npm pkg set`, `npm config set`, `changeset version` | `edit` | "bump the package version (patch), with a git commit and tag", "set `scripts.lint=eslint` in package.json" |
 | npm `ls` / `why` / `root` / `prefix` / `query` / `sbom` / `config get`, pnpm `list` / `why` / `licenses`, `bun pm ls` / `bin` / `untrusted`, `bun why` | `print` | "list the installed versions of `zod`", "explain why `zod` is installed" |
 | `npm init PKG` / `create`, `pnpm create`, `bun create`, `deno init --npm` | `run_code` | "run the project initializer `create-vite` with `web`" (`npm init` alone writes package.json) |
-| `npm cache clean`, `pnpm store prune`, `bun pm cache rm`, `yarn cache clean`, `deno clean`, `npm prune` | `delete` | "delete the npm cache" |
+| `npm cache clean`, `pnpm store prune`, `bun pm cache rm`, `yarn cache clean`, `deno clean`, `npm prune` | `delete` | "delete the npm cache"; a folder named by an option or a variable (`npm --cache DIR`, `uv --cache-dir DIR`, `PRE_COMMIT_HOME=DIR`): "clear the uv cache: DIR with everything in it", listed as deleted |
 | `npm login` / `logout` / `dist-tag add` / `deprecate` / `unpublish` / `owner add` / `star` | `send` | "deprecate `zod@1` in the npm registry" |
 | `deno run` / `serve` / `SCRIPT` / `eval`, `node`, `bun FILE` | `run_code` | "run the JavaScript script main.ts, with all permissions", "fetch and run the script `https://…`", "run the JavaScript script x.ts, loading `tsx` first" |
 | `deno test` / `bench` / `fmt` / `lint` / `check` / `compile -o` / `bundle -o`, `node --test` / `--check`, `bun check` / `fmt` | as the test runners, formatters, linters; `write` | "compile main.ts into an executable build/app" (`bun check` / `fmt` run the package script of that name if there is one) |
@@ -142,8 +206,8 @@ work on, the package and folder of dpkg-deb (`-b` without a file name names the 
 itself: no target) and the script tsx runs.
 
 Behind a runner (`uv run`, `npx`, `bunx`, …) the tool is described the same way, with a
-note ("lint src with ruff, via uv"); a version after the name (`bunx oxlint@latest`) is
-ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
+note ("lint src with ruff, via uv"), when it is that tool that runs (see [Which program
+runs](#which-program-runs)); a version after the name (`bunx oxlint@latest`) is ignored. `--help` / `-h` before `--` asks for the tool's help (`print`: "show the help of
 `npm install`"). The command runs in a runner's directory (`uv run --directory sub`,
 `env -C sub`), its redirects stay where the shell is.
 
@@ -431,8 +495,8 @@ or touches unaccounted files (`--receive-pack`, `--upload-pack`, `archive --exec
 -O`, `--pathspec-from-file` on `checkout` / `restore` / `rm`, `apply --build-fake-ancestor`,
 `clone --bundle-uri`, `read-tree --index-output`, `merge-tree --stdin`, `cat-file --batch`,
 `show-ref --exclude-existing`, `git --exec-path=DIR`, and `-c` overrides such as
-`core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `diff.external` or an arbitrary
-`core.pager`) leaves the command unknown. `git -C DIR` resolves paths against DIR and adds
+`core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `diff.external`, `include.path`,
+`*.textconv`, `*.driver` or an arbitrary `core.pager`) leaves the command unknown. `git -C DIR` resolves paths against DIR and adds
 "in DIR" to the phrase. So does the work tree of `--work-tree` / `GIT_WORK_TREE`, unless
 the command starts inside of it. Whether it does may not be known (`--work-tree=$HOME`):
 paths are under `$PWD` then. Another repository (`--git-dir` / `GIT_DIR`) is named too.
@@ -541,7 +605,8 @@ command unknown. `--help` and `--version` (in each tool's spelling: `-h` is help
 A signal that doesn't stop a process is named (`pkill -HUP nginx`: "send the signal `HUP`
 to processes whose name matches `nginx`"). `systemctl --user` names the user service,
 `-H HOST` adds "on HOST", `--dry-run` is "show what `systemctl reboot` would do".
-Commands `ip netns exec`, `ip -batch`, `tmux -c`, `tmux run-shell` and several tmux
+Commands `ip netns exec`, `ip -batch`, `tmux -c`, `tmux run-shell`, a tmux format with a
+command in it (`tmux list-panes -F '#(cmd)'`) and several tmux
 commands joined with `\;` run other commands and stay unknown. The command a tmux pane
 runs and the keys sent to it are quoted, not parsed: their paths are no targets. Targets
 are the files `ss -F` reads and `ss -D` writes, `journalctl --file`/`-D`, `pgrep`/`pkill
@@ -716,11 +781,17 @@ ffmpeg's inputs are the values of `-i` (a device or generated source after `-f l
 `-f x11grab`, … is no file; `-` is stdin) and its outputs the words that are no option or
 value; every option takes a value except ffmpeg's switches (`-y`, `-an`, `-shortest`,
 `-hide_banner`, `-noX`, …). Side outputs (`-vstats_file`, `-print_graphs_file`, `-sdp_file`,
-`-dump_attachment`, `-progress` to a file, `ffprobe -o`) are tracked as written, while
+`-dump_attachment`, `-hls_segment_filename`, `-progress` to a file, `FFREPORT=file=F`,
+`ffprobe -o`) are tracked as written, and so are the files filters name (`-vf
+metadata=print:file=F`, `psnr=stats_file=F`, `libvmaf=log_path=F`; `subtitles=F`,
+`movie=F` are read), while
 unpredictable file writers (`-report`, `-vstats`, `-pass`, `-passlogfile`, `-f tee`),
+a filter only known at runtime, one that loads code (`ladspa`, `frei0r`) or has an option
+that looks like a file and isn't in the table,
 missing or splittable option values, and dynamic option words stay unknown. ImageMagick options take as many values as `magick -help`
 lists (per tool: `montage` and `identify` have tables of their own); an option not in the
-table, a missing value, `@file` arg lists, or a splittable output image leaves the command unknown. The last image is the output, the others are inputs;
+table, a missing value, `@file` arg lists, an image that is a command (`'|cmd'`, `msl:`),
+or a splittable output image leaves the command unknown. The last image is the output, the others are inputs;
 `-write FILE` writes another one. Pseudo-images (`xc:white`, `label:Hi`, `info:`) are no
 files, `png:out.png` names out.png and `in.gif[0]` names in.gif.
 

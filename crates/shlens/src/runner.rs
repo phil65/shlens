@@ -10,6 +10,7 @@
 
 use crate::ir::Word;
 use crate::ops::{list, q};
+use crate::program::Registry;
 
 mod rust;
 
@@ -24,6 +25,22 @@ pub(crate) struct Runner {
     pub dir: Option<String>,
     /// "via uv with Python 3.14", "via npx from `pkg`, in web".
     pub note: String,
+    pub source: Source,
+}
+
+/// Where the program a runner starts comes from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Source {
+    /// It downloads the package the command names, or those in `from`.
+    pub registry: Option<Registry>,
+    pub from: Vec<String>,
+    /// Another registry, a configuration or a folder of its own takes the place of the
+    /// registry: any package may have that name.
+    pub elsewhere: bool,
+    /// Packages installed besides (`--with`): their code is there too.
+    pub extra: bool,
+    /// An option names a program to run (`--python ./x`).
+    pub runs: bool,
 }
 
 /// The runner `name` with its arguments `args` (the words after the name); `None` when
@@ -153,25 +170,37 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 }
                 granted
             };
-            Some(finish(args, &opts, &[])?.note(
-                if name == "deno" { "deno x" } else { "dx" },
-                opts.values(&["-p", "--package"]),
-                with,
-                None,
-            ))
+            let from = ["-p", "--package"];
+            Some(
+                finish(args, &opts, &[])?
+                    .note(
+                        if name == "deno" { "deno x" } else { "dx" },
+                        opts.values(&from),
+                        with,
+                        None,
+                    )
+                    .downloads(Registry::Npm, &opts, &from, &[]),
+            )
         }
         "yarn" => {
             let global = scan(args, 0, &YARN)?;
             match word(args, global.end)? {
-                "exec" | "dlx" if !global.dashdash => {
+                sub @ ("exec" | "dlx") if !global.dashdash => {
                     let own = scan(args, global.end + 1, &YARN)?;
                     let opts = global.merge(own);
-                    Some(finish(args, &opts, &[])?.note(
+                    let from = ["-p", "--package"];
+                    let runner = finish(args, &opts, &[])?.note(
                         "yarn",
-                        opts.values(&["-p", "--package"]),
+                        opts.values(&from),
                         Vec::new(),
                         opts.value(&["--cwd"]),
-                    ))
+                    );
+                    Some(if sub == "dlx" {
+                        let other = ["--registry", "--use-yarnrc"];
+                        runner.downloads(Registry::Npm, &opts, &from, &other)
+                    } else {
+                        runner
+                    })
                 }
                 _ => None,
             }
@@ -182,7 +211,13 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             }
             let own = scan(args, 1, &PIPX_RUN)?;
             let with = with_parts(&own, &["--python"], &["--with"]);
-            Some(finish(args, &own, &[])?.note("pipx", own.values(&["--spec"]), with, None))
+            let other = ["-i", "--index-url", "--pip-args", "--path", "--pypackages"];
+            Some(
+                finish(args, &own, &[])?
+                    .note("pipx", own.values(&["--spec"]), with, None)
+                    .downloads(Registry::Python, &own, &["--spec"], &other)
+                    .with(&own, &["--with"], &["--python"]),
+            )
         }
         "poetry" => {
             let global = scan(args, 0, &POETRY)?;
@@ -250,7 +285,13 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
                 return None;
             }
             let with = with_parts(&opts, &[], &["-w", "--with"]);
-            Some(finish(args, &opts, &[])?.note("pixi", opts.values(&["-s", "--spec"]), with, None))
+            let from = ["-s", "--spec"];
+            Some(
+                finish(args, &opts, &[])?
+                    .note("pixi", opts.values(&from), with, None)
+                    .downloads(Registry::Python, &opts, &from, &["-c", "--channel"])
+                    .with(&opts, &["-w", "--with"], &[]),
+            )
         }
         "mbx" => rust::mbx(args),
         "rustup" => rust::rustup(args),
@@ -261,7 +302,13 @@ pub(crate) fn runner(name: &str, args: &[Word], stdin_text: bool) -> Option<Runn
             }
             let own = scan(args, global.end + 1, &BUNDLE_EXEC)?;
             let opts = global.merge(own);
-            Some(finish(args, &opts, &[])?.note("bundler", Vec::new(), Vec::new(), None))
+            // A Gemfile is Ruby code.
+            let mut files = opts.values(&["--gemfile"]);
+            files.retain(|f| f != "Gemfile");
+            let with = files.iter().map(|f| format!("the Gemfile {f}")).collect();
+            let mut runner = finish(args, &opts, &[])?.note("bundler", Vec::new(), with, None);
+            runner.source.runs = !files.is_empty();
+            Some(runner)
         }
         _ => None,
     }
@@ -349,6 +396,24 @@ pub(crate) fn dir(name: &str, args: &[Word]) -> Option<String> {
     runner(name, &words, false)?.dir.filter(|d| !d.is_empty())
 }
 
+/// The [`Source`] of a runner (recorded as a wrapper: its name and its own words); `None`
+/// for no runner.
+pub(crate) fn source(name: &str, args: &[Word]) -> Option<Source> {
+    if !is_runner(name) {
+        return None;
+    }
+    let mut words = args.to_vec();
+    words.push(Word {
+        text: "cmd".into(),
+        dynamic: false,
+        glob: false,
+        braces: false,
+        quoted: false,
+        span: crate::ir::Span { start: 0, end: 0 },
+    });
+    Some(runner(name, &words, false)?.source)
+}
+
 /// Whether a wrapper of this name is a runner (`uv` of `uv run`, `bun` of `bun x`, …).
 pub(crate) fn is_runner(name: &str) -> bool {
     matches!(
@@ -401,7 +466,11 @@ fn uv(args: &[Word], stdin_text: bool) -> Option<Runner> {
                     skip: opts.end,
                     prefix: &["python"],
                 };
-                return Some(python.note("uv", Vec::new(), with, dir));
+                return Some(python.note("uv", Vec::new(), with, dir).with(
+                    &opts,
+                    UV_EXTRA,
+                    &["-p", "--python"],
+                ));
             };
             // `uv run -m mod`, `uv run --script file`, `uv run script.py`, `uv run -`.
             let prefix: &'static [&'static str] = if opts.has(&["-m", "--module"]) {
@@ -415,7 +484,11 @@ fn uv(args: &[Word], stdin_text: bool) -> Option<Runner> {
             } else {
                 &[]
             };
-            Some(finish(args, &opts, prefix)?.note("uv", Vec::new(), with, dir))
+            Some(
+                finish(args, &opts, prefix)?
+                    .note("uv", Vec::new(), with, dir)
+                    .with(&opts, UV_EXTRA, &["-p", "--python"]),
+            )
         }
         "tool" if word(args, global.end + 1) == Some("run") => {
             let start = global.end + 2;
@@ -430,7 +503,12 @@ fn uv_tool_run(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
     let opts = global.merge(scan(args, start, &UV_TOOL_RUN)?);
     let with = with_parts(&opts, &["-p", "--python"], &["-w", "--with"]);
     let dir = opts.value(&["--directory"]);
-    Some(finish(args, &opts, &[])?.note("uvx", opts.values(&["--from"]), with, dir))
+    Some(
+        finish(args, &opts, &[])?
+            .note("uvx", opts.values(&["--from"]), with, dir)
+            .downloads(Registry::Python, &opts, &["--from"], UV_ELSEWHERE)
+            .with(&opts, UV_EXTRA, &["-p", "--python"]),
+    )
 }
 
 /// `npx …`, `npm exec …`: options from `start`.
@@ -448,20 +526,31 @@ fn npm_exec(args: &[Word], global: Scan, start: usize, via: &str) -> Option<Runn
     if opts.has(&["-c", "--call"]) || opts.has(&elsewhere) {
         return None;
     }
-    Some(finish(args, &opts, &[])?.note(via, opts.values(&["-p", "--package"]), Vec::new(), None))
+    let from = ["-p", "--package"];
+    Some(
+        finish(args, &opts, &[])?
+            .note(via, opts.values(&from), Vec::new(), None)
+            .downloads(Registry::Npm, &opts, &from, NPM_ELSEWHERE),
+    )
 }
 
 /// `bunx …`, `bun x …`: options from `start`.
 fn bunx(args: &[Word], global: Scan, start: usize) -> Option<Runner> {
     let opts = global.merge(scan(args, start, &BUNX)?);
     let dir = opts.value(&["--cwd"]);
-    Some(finish(args, &opts, &[])?.note("bunx", opts.values(&["-p", "--package"]), Vec::new(), dir))
+    let from = ["-p", "--package"];
+    Some(
+        finish(args, &opts, &[])?
+            .note("bunx", opts.values(&from), Vec::new(), dir)
+            .downloads(Registry::Npm, &opts, &from, NPM_ELSEWHERE),
+    )
 }
 
 /// `pnpm [options] exec …`, `pnpm [options] dlx …`.
 fn pnpm(args: &[Word]) -> Option<Runner> {
     let global = scan(args, 0, &PNPM)?;
-    if global.dashdash || !matches!(word(args, global.end)?, "exec" | "dlx") {
+    let sub = word(args, global.end)?;
+    if global.dashdash || !matches!(sub, "exec" | "dlx") {
         return None;
     }
     let own = scan(args, global.end + 1, &PNPM)?;
@@ -480,7 +569,13 @@ fn pnpm(args: &[Word]) -> Option<Runner> {
         return None;
     }
     let dir = opts.value(&["-C", "--dir"]);
-    Some(finish(args, &opts, &[])?.note("pnpm", opts.values(&["--package"]), Vec::new(), dir))
+    let runner =
+        finish(args, &opts, &[])?.note("pnpm", opts.values(&["--package"]), Vec::new(), dir);
+    Some(if sub == "dlx" {
+        runner.downloads(Registry::Npm, &opts, &["--package"], &[])
+    } else {
+        runner
+    })
 }
 
 /// `mise [options] exec|x [options] [TOOL@VERSION]… -- CMD`: the command follows `--`.
@@ -513,7 +608,11 @@ fn mise(args: &[Word]) -> Option<Runner> {
     }
     opts.end = dashdash + 1;
     let dir = opts.value(&["-C", "--cd"]);
-    Some(finish(args, &opts, &[])?.note("mise", Vec::new(), tools, dir))
+    // `ubi:owner/repo`, `npm:pkg`: a program of any name may be in there.
+    let elsewhere = tools.iter().any(|t| t.contains([':', '/', '$']));
+    let mut runner = finish(args, &opts, &[])?.note("mise", Vec::new(), tools, dir);
+    runner.source.elsewhere = elsewhere;
+    Some(runner)
 }
 
 /// `fnm [global options] exec [options] [--] CMD…` (fnm 1.39.0).
@@ -587,9 +686,52 @@ impl Partial {
             prefix: self.prefix,
             dir,
             note,
+            source: Source::default(),
         }
     }
 }
+
+impl Runner {
+    /// A runner that downloads: from `registry` the packages `from`, unless one of the
+    /// options `other` names another place (its official address changes nothing).
+    fn downloads(mut self, registry: Registry, opts: &Scan, from: &[&str], other: &[&str]) -> Self {
+        self.source.registry = Some(registry);
+        self.source.from = opts.values(from);
+        self.source.elsewhere = opts.opts.iter().any(|(f, v)| {
+            other.contains(&f.as_str())
+                && !v.as_deref().is_some_and(crate::environ::official_registry)
+        });
+        self
+    }
+
+    /// With the packages of the options `names`, and Python from `python`.
+    fn with(mut self, opts: &Scan, names: &[&str], python: &[&str]) -> Self {
+        self.source.extra = opts.has(names);
+        self.source.runs = opts
+            .value(python)
+            .is_some_and(|p| p.contains(['/', '$']) && !crate::program::usual_place(&p));
+        self
+    }
+}
+
+const NPM_ELSEWHERE: &[&str] = &["--registry", "--userconfig"];
+
+/// The options of uv that name packages to install besides.
+const UV_EXTRA: &[&str] = &["-w", "--with", "--with-editable", "--with-requirements"];
+
+/// … and other places to take them from.
+const UV_ELSEWHERE: &[&str] = &[
+    "--config-file",
+    "--default-index",
+    "--extra-index-url",
+    "--find-links",
+    "--index",
+    "--index-url",
+    "--override",
+    "--overrides",
+    "-f",
+    "-i",
+];
 
 /// "Python 3.14" and the extra packages (`--with`) as shown in a note.
 fn with_parts(opts: &Scan, python: &[&str], packages: &[&str]) -> Vec<String> {
@@ -604,6 +746,10 @@ fn with_parts(opts: &Scan, python: &[&str], packages: &[&str]) -> Vec<String> {
         });
     }
     parts.extend(opts.values(packages).iter().map(|p| q(p)));
+    let editable = opts.values(&["--with-editable"]);
+    parts.extend(editable.iter().map(|p| format!("the package in {p}")));
+    let files = opts.values(&["--with-requirements"]);
+    parts.extend(files.iter().map(|p| format!("the packages of {p}")));
     parts
 }
 

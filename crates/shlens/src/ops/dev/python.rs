@@ -101,6 +101,30 @@ pub(super) fn file_targets(cx: &Cx, words: &[&Word]) -> Vec<Target> {
         .collect()
 }
 
+/// `o`, which empties a tool's cache, with the folder the command says that is: by an
+/// option, or by the variable `name`. `inside`: the part of it that goes. Everything in
+/// there is deleted, whatever it is.
+pub(super) fn emptied(
+    cx: &Cx,
+    mut o: Operation,
+    option: Option<&Word>,
+    name: &str,
+    inside: &str,
+) -> Operation {
+    let folder = option
+        .filter(|w| !w.text.is_empty())
+        .or_else(|| variable(cx, name));
+    let Some(folder) = folder else { return o };
+    let mut folder = folder.clone();
+    if !inside.is_empty() {
+        folder.text = format!("{}/{inside}", folder.text.trim_end_matches('/'));
+    }
+    o.phrase
+        .push_str(&format!(": {} with everything in it", cx.show(&folder)));
+    o.outputs.push(cx.target(&folder));
+    o
+}
+
 /// ", writing a and b" for the files an option writes, or nothing.
 pub(super) fn writing(cx: &Cx, what: &str, words: &[&Word]) -> String {
     let shown: Vec<String> = words
@@ -376,6 +400,19 @@ fn config_files(cx: &Cx, values: &[&Word]) -> Vec<Target> {
     file_targets(cx, &files)
 }
 
+/// Whether the settings of `--config` (`KEY = VALUE`) turn `key` on; `None` when none
+/// says so. The last one counts. A value only known at runtime may.
+fn ruff_setting(settings: &[&Word], key: &str) -> Option<bool> {
+    settings.iter().rev().find_map(|w| {
+        w.text.split(['\n', ';']).find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            let name = name.trim().trim_matches(['"', '\'']);
+            let value = value.split('#').next().unwrap_or("").trim();
+            (name == key).then(|| value != "false")
+        })
+    })
+}
+
 fn ruff(cx: &Cx) -> Option<Operation> {
     let (global, at) = pyopts::before_operand(cx.args, RUFF_GLOBAL, CLAP)?;
     if let Some(o) = asked(&global, "ruff", "ruff") {
@@ -433,7 +470,18 @@ fn ruff(cx: &Cx) -> Option<Operation> {
         op(Category::Print, phrase, short).outputs(vec![Target::Stdout])
     };
     Some(match sub {
-        "check" => ruff_check(cx, &a, configs),
+        "check" => {
+            let mut settings = global.values(&["--config"]);
+            settings.extend(a.values(&["--config"]));
+            // The whole setting is only known at runtime: it may be `fix = true`.
+            if settings
+                .iter()
+                .any(|w| w.dynamic && w.text.starts_with('$'))
+            {
+                return None;
+            }
+            ruff_check(cx, &a, configs, &settings)
+        }
         "format" => ruff_format(cx, &a, configs),
         "rule" => match (a.operands.as_slice(), a.has(&["--all"])) {
             ([], true) => shown("explain all ruff rules", "explain rules"),
@@ -475,10 +523,27 @@ fn stdin_form(a: &Args) -> bool {
     a.has(&["--stdin-filename"]) || a.operands.iter().any(|w| w.text == "-")
 }
 
-fn ruff_check(cx: &Cx, a: &Args, configs: Vec<Target>) -> Operation {
-    let fix = (a.on(&["--fix"], "--no-fix") || a.on(&["--fix-only"], "--no-fix-only"))
+/// A variable set for the command, or exported before it.
+pub(super) fn variable<'c>(cx: &Cx<'c>, name: &str) -> Option<&'c Word> {
+    let set = cx.cmd.env.iter().rev().find(|v| v.name == name)?;
+    set.value.as_ref().filter(|w| !w.text.is_empty())
+}
+
+fn ruff_check(cx: &Cx, a: &Args, configs: Vec<Target>, settings: &[&Word]) -> Operation {
+    // An option wins over a setting: `--config 'fix = true' --no-fix`.
+    let on = |yes: &str, no: &str, key: &str| {
+        if a.has(&[yes, no]) {
+            a.on(&[yes], no)
+        } else {
+            ruff_setting(settings, key).unwrap_or(false)
+        }
+    };
+    let fix = (on("--fix", "--no-fix", "fix") || on("--fix-only", "--no-fix-only", "fix-only"))
         && !a.has(&["--diff"]);
-    let outputs = a.values(&["--output-file"]);
+    let mut outputs = a.values(&["--output-file"]);
+    if outputs.is_empty() {
+        outputs.extend(variable(cx, "RUFF_OUTPUT_FILE"));
+    }
     let mut o = if a.has(&["--show-settings"]) {
         op(
             Category::Print,
@@ -522,7 +587,7 @@ fn ruff_check(cx: &Cx, a: &Args, configs: Vec<Target>) -> Operation {
         .outputs(targets)
     } else {
         let mut o = lint(cx, "ruff", &a.operands, fix);
-        if fix && a.on(&["--unsafe-fixes"], "--no-unsafe-fixes") {
+        if fix && on("--unsafe-fixes", "--no-unsafe-fixes", "unsafe-fixes") {
             o.phrase.push_str(" (unsafe fixes too)");
         }
         if a.has(&["--watch"]) {
@@ -1107,7 +1172,13 @@ fn prek_here(cx: &Cx) -> Option<Operation> {
             "remove unused data from the prek cache",
             "gc",
         ),
-        "clean" => op(Category::Delete, "clear the prek cache", "clear cache"),
+        "clean" => emptied(
+            cx,
+            op(Category::Delete, "clear the prek cache", "clear cache"),
+            None,
+            "PREK_HOME",
+            "",
+        ),
         "init" => {
             let (into, outputs) = match a.operands.as_slice() {
                 [] => (String::new(), Vec::new()),
@@ -1140,7 +1211,13 @@ fn prek_here(cx: &Cx) -> Option<Operation> {
                 "cache size",
             )
             .outputs(vec![Target::Stdout]),
-            [w] if w.text == "clean" => op(Category::Delete, "clear the prek cache", "clear cache"),
+            [w] if w.text == "clean" => emptied(
+                cx,
+                op(Category::Delete, "clear the prek cache", "clear cache"),
+                None,
+                "PREK_HOME",
+                "",
+            ),
             [w] if w.text == "gc" => op(
                 Category::Delete,
                 "remove unused data from the prek cache",
@@ -1281,10 +1358,16 @@ fn pre_commit(cx: &Cx) -> Option<Operation> {
             "migrate the pre-commit configuration",
             "migrate config",
         ),
-        "clean" => op(
-            Category::Delete,
-            "clear the pre-commit cache",
-            "clear cache",
+        "clean" => emptied(
+            cx,
+            op(
+                Category::Delete,
+                "clear the pre-commit cache",
+                "clear cache",
+            ),
+            None,
+            "PRE_COMMIT_HOME",
+            "",
         ),
         "gc" => op(
             Category::Delete,

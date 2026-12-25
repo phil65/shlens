@@ -32,6 +32,15 @@ in a "known" section that turns unknown fails the test.
     only between steps on the same machine); no IR field says "remote".
   - `heredoc.rs` — finds heredocs the way bash does before tree-sitter-bash parses
     (see below).
+  - `program.rs` — which program runs: the only place that decides whether a path, a word
+    behind a package runner or a `PATH` means the tool of that name (tables of the npm and
+    PyPI tools with a handler: a new one gets a row, or `npx NEWTOOL` stays unknown).
+    `environ.rs` — the exported variables of the flow (`Vars::environ`; the opposite rule
+    of the values: every value a variable *may* have is kept), handed to `annotate.rs` per
+    command (`Counters::environs`), and the table of the variables that make a tool run
+    code with the values that change nothing. `ops/loads.rs` — options that name code.
+    When something can't be told, the command is unknown; a new rule needs the everyday
+    values in `tests/what_runs.rs` too.
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
     heredoc) and stdout (pipe, `> file`). The redirects of a block (`{ …; } > f > g`)
     and of a command that runs nested code (`sh -c '…' > f`) are opened where the shell

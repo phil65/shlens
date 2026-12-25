@@ -8,12 +8,14 @@
 //! ```
 
 mod annotate;
+mod environ;
 mod heredoc;
 pub mod ir;
 mod mermaid;
 mod ops;
 mod parse;
 pub mod path;
+mod program;
 mod render;
 mod runner;
 mod vars;
@@ -68,6 +70,7 @@ pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
         &ops::Io {
             base_cwd: cwd_owned.clone(),
             unread: std::rc::Rc::new(std::mem::take(&mut counters.unread)),
+            environs: std::rc::Rc::new(std::mem::take(&mut counters.environs)),
             ..ops::Io::default()
         },
         &counters.literal_tildes,

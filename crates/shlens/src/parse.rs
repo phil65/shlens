@@ -13,6 +13,7 @@ use crate::ir::{
     Redirect, RedirectKind, Span, Word, Wrapper,
 };
 use crate::path;
+use crate::program;
 use crate::vars::{self, Arg, Defined, Function, Mark, Param, Params, VarFlags, Vars};
 
 /// Counters shared by nested parses (ids and groups stay unique per flow).
@@ -42,6 +43,9 @@ pub(crate) struct Counters {
     /// with a `~` bash does not expand (`'~/notes.txt'`): a folder of that name, not the
     /// home folder.
     pub literal_tildes: std::collections::HashMap<usize, Vec<usize>>,
+    /// The variables exported before each command (by id), its own `PATH` among them;
+    /// nothing for a command without any.
+    pub environs: std::collections::HashMap<usize, std::rc::Rc<crate::environ::Environ>>,
 }
 
 /// How bash reads a `~` in front of a word.
@@ -311,6 +315,8 @@ pub(crate) struct Lower<'a, 'c> {
     /// What is known about the words of the command being built (set right before
     /// `make_command`).
     pending: Pending,
+    /// The exported variables at the end of the code [`Lower::nested`] read last.
+    nested_environ: Option<std::rc::Rc<crate::environ::Environ>>,
 }
 
 /// How deep the flow tree may get, in levels of its JSON; what lies deeper stays
@@ -472,6 +478,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd_words: FdWords::default(),
             unread: Unread::default(),
             pending: Pending::default(),
+            nested_environ: None,
         }
     }
 
@@ -1798,6 +1805,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd_words: FdWords::default(),
             unread: Unread::default(),
             pending: Pending::default(),
+            nested_environ: None,
         };
         let mut rest_node = lower.program(tree.root_node());
         let (cwd, dir_stack, oldpwd) = (lower.cwd, lower.dir_stack, lower.oldpwd);
@@ -2505,13 +2513,25 @@ impl<'a, 'c> Lower<'a, 'c> {
             .collect();
         // A function of the flow shadows a wrapper of that name (`sudo() { …; }`).
         let time_keyword = self.time_keyword(&cmd);
-        unwrap_wrappers_until(
+        // `alias ls=…; ls`: which command that is is not known.
+        let renamed = self.vars.environ().has_renamed()
+            && cmd
+                .argv
+                .first()
+                .is_some_and(|w| self.vars.environ().is_renamed(&w.text));
+        let foreign = unwrap_wrappers_until(
             &mut cmd,
             |name| self.vars.function(name).is_some(),
             time_keyword,
         );
+        self.keep_environ(&cmd);
         let tildes = self.place_tildes(&mut cmd, built, &marked, known);
-        if pending.unread {
+        if foreign && !pending.unread && !renamed {
+            // `npx ls`: a package of any code, which changes nothing in this shell.
+            self.counters.unread.insert(cmd.id);
+            return Node::Command(Box::new(cmd));
+        }
+        if pending.unread || renamed {
             // A word tree-sitter-bash can't read: what the command is, does and changes
             // is not known (a `cd`, an assignment, a function call alike).
             self.unknown_call();
@@ -2559,6 +2579,22 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         Node::Command(Box::new(cmd))
+    }
+
+    /// Keeps the variables exported now for `cmd` ([`Counters::environs`]), with the `PATH`
+    /// in front of it.
+    fn keep_environ(&mut self, cmd: &Command) {
+        if cmd.argv.is_empty() {
+            return;
+        }
+        let mut environ = std::rc::Rc::clone(self.vars.environ());
+        for a in own_env(cmd).iter().filter(|a| a.name == "PATH") {
+            let vars = &self.vars;
+            std::rc::Rc::make_mut(&mut environ).set("PATH", a.value.clone(), |n| vars.was_set(n));
+        }
+        if !environ.is_empty() {
+            self.counters.environs.insert(cmd.id, environ);
+        }
     }
 
     /// What the command name of `cmd` means when the flow defines a function of that
@@ -2709,8 +2745,12 @@ impl<'a, 'c> Lower<'a, 'c> {
         let vflags = self.vflags.clone();
         let dirs = self.dirs();
         // `X=1 f`: the body sees X; afterwards its value is not certain.
+        let environ = self.vars.keep_environ();
         for a in &cmd.env {
             self.prefix_for_call(a);
+            if self.vars.environ().exports(&a.name) {
+                self.vars.export(&a.name, a.value.clone());
+            }
         }
         let caller = self
             .vars
@@ -2752,6 +2792,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd_words: FdWords::default(),
             unread: Unread::default(),
             pending: Pending::default(),
+            nested_environ: None,
         };
         lower.fd_words = FdWords::find(root, &prepared.text);
         lower.unread = Unread::find(root, &prepared.text);
@@ -2770,6 +2811,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             ) = before;
             // The unread entries in the body are undone with it: their ids go to later commands.
             self.counters.unread.retain(|&id| id <= before.0);
+            self.counters.environs.retain(|&id, _| id <= before.0);
             self.vars.restore(&snapshot);
             self.vflags = vflags;
             (self.cwd, self.dir_stack, self.oldpwd) = dirs;
@@ -2788,15 +2830,17 @@ impl<'a, 'c> Lower<'a, 'c> {
         for (local, value) in frame.locals {
             match value {
                 Some(v) => self.vars.set(&local, v.to_string()),
-                None => self.forget_var(&local),
+                None => self.forget_value(&local),
             }
+            self.vars.restore_exported(&environ, &local);
         }
         for local in frame.maybe_locals {
-            self.forget_var(&local);
+            self.forget_value(&local);
         }
         self.vars.restore_params(caller);
         for a in &cmd.env {
-            self.forget_var(&a.name);
+            self.forget_value(&a.name);
+            self.vars.restore_exported(&environ, &a.name);
         }
         cmd.inner = Some(Box::new(body));
         true
@@ -2851,7 +2895,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         match raw {
             Some(raw) => self.set_var(&a.name, a.value.as_ref(), raw, false),
             None if a.value.is_none() => self.set_var(&a.name, None, "", false),
-            None => self.forget_var(&a.name),
+            None => self.forget_value(&a.name),
         }
     }
 
@@ -3122,6 +3166,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd_words: FdWords::default(),
             unread: Unread::default(),
             pending: Pending::default(),
+            nested_environ: None,
         };
         let node = lower.program(root);
         self.vars = lower.vars;
@@ -3159,6 +3204,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.collect_subst(a, &mut subst);
                 substitutions.extend(self.lower_substitutions(subst));
                 self.assign_var(a, &asg);
+                self.export_assigned(a, &asg, false);
                 env.push(asg);
             }
         }
@@ -3177,6 +3223,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // `X=notes${x#{}…`: the value is not what was read.
             self.forget_everything();
         }
+        self.keep_assigned(&node);
         node
     }
 
@@ -3193,6 +3240,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         // A declaration is a command: all its words are expanded (and its `$(…)` run)
         // before it assigns anything. Its effects are applied after the command is built.
         let mut effects: Vec<DeclArg> = Vec::new();
+        let mut quoted: Vec<(String, Word)> = Vec::new();
         self.risky(n);
         for (child, rest) in glued(&all_children(n)) {
             let kind = child.kind();
@@ -3229,6 +3277,10 @@ impl<'a, 'c> Lower<'a, 'c> {
                 | "expansion" => {
                     self.collect_subst(child, &mut subst);
                     let w = self.glued_word(child, &rest);
+                    // `export "PATH=/x:$PATH"`: an assignment too.
+                    if let Some((name, value)) = quoted_assignment(&w) {
+                        quoted.push((name, value));
+                    }
                     effects.push(if w.dynamic {
                         DeclArg::Unknown
                     } else if w.text.starts_with(['-', '+']) {
@@ -3291,10 +3343,28 @@ impl<'a, 'c> Lower<'a, 'c> {
                 DeclArg::Unknown => self.vflags.disabled = true,
             }
         }
+        if !decl.no_assign && builtin != "unset" {
+            for (name, value) in quoted {
+                if decl.exported || self.vars.environ().exports(&name) {
+                    self.vars.export(&name, Some(value));
+                }
+            }
+        }
         if unread {
             self.forget_everything();
         }
+        self.keep_assigned(&node);
         node
+    }
+
+    /// For the phrase of assignments (`export PATH=…`): the variables after them.
+    fn keep_assigned(&mut self, node: &Node) {
+        if let Node::Command(cmd) = node
+            && cmd.env.iter().any(|a| a.name == "PATH")
+        {
+            let environ = std::rc::Rc::clone(self.vars.environ());
+            self.counters.environs.insert(cmd.id, environ);
+        }
     }
 
     /// A declaration whose builtin a function of the flow shadows (`export() { …; };
@@ -4000,7 +4070,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             // `A[0]=x`: an array element.
             let base = name.child_by_field_name("name").unwrap_or(name);
             let base = self.text(base).to_string();
-            self.forget_var(&base);
+            self.forget_value(&base);
             return;
         }
         let append = all_children(n).iter().any(|k| k.kind() == "+=");
@@ -4016,13 +4086,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             || self.vflags.poisoned.contains(name)
             || self.vflags.readonly.contains(name)
         {
-            self.forget_var(name);
+            self.forget_value(name);
             return;
         }
         let text = match value {
             None => "",
             Some(w) if w.dynamic => {
-                self.forget_var(name);
+                self.forget_value(name);
                 // `N=$((…))` holds a number: arithmetic naming it assigns nothing.
                 if !append && is_arithmetic_only(raw) {
                     self.vflags.expressions.remove(name);
@@ -4033,14 +4103,14 @@ impl<'a, 'c> Lower<'a, 'c> {
         };
         // `P+=~/b`: bash expands the `~`.
         if !literal_value(text, raw) || (append && text.starts_with('~')) {
-            self.forget_var(name);
+            self.forget_value(name);
             return;
         }
         let value = if append {
             match self.vars.get(name) {
                 Some(old) => format!("{old}{text}"),
                 None => {
-                    self.forget_var(name);
+                    self.forget_value(name);
                     return;
                 }
             }
@@ -4052,8 +4122,53 @@ impl<'a, 'c> Lower<'a, 'c> {
         self.vflags.expressions.remove(name);
     }
 
-    /// The value of `name` may have changed.
+    /// Hands an assignment (`exported`: of `export`, `declare -x`) to the commands after
+    /// it, when they see that variable.
+    fn export_assigned(&mut self, n: TsNode, a: &Assignment, exported: bool) {
+        // `BASH_CMDS[ls]=/tmp/x/ls`, `BASH_ALIASES[ls]=…`: what bash runs for `ls`.
+        let (name, subscript) = a.name.split_once('[').unwrap_or((&a.name, ""));
+        if matches!(name, "BASH_CMDS" | "BASH_ALIASES") {
+            let key = subscript.trim_end_matches(']').trim_matches(['"', '\'']);
+            let plain = !key.is_empty() && !key.contains(['$', '`']);
+            self.vars
+                .environ_mut()
+                .rename(if plain { key } else { "*" });
+            return;
+        }
+        if !exported && !self.vars.environ().exports(&a.name) {
+            return;
+        }
+        let append = all_children(n).iter().any(|k| k.kind() == "+=");
+        let mut value = a.value.clone().unwrap_or_else(|| {
+            let mut empty = crate::environ::unknown("");
+            empty.text.clear();
+            empty.dynamic = false;
+            empty
+        });
+        if append {
+            // What is added to `PATH` comes after the folders it has, also without a `:`.
+            let colon = if a.name == "PATH" { ":" } else { "" };
+            value.text = format!("${}{colon}{}", a.name, value.text);
+            value.dynamic = true;
+        }
+        self.vars.export(&a.name, Some(value));
+    }
+
+    /// The value of `name` may have changed, also the one the commands after it see.
     fn forget_var(&mut self, name: &str) {
+        self.forget_value(name);
+        if self.vars.environ().exports(name) {
+            let mut value = crate::environ::unknown(name);
+            if name == "PATH" {
+                // Not `$PATH`, which is the one it had.
+                value.text = "?".into();
+            }
+            self.vars.export(name, Some(value));
+        }
+    }
+
+    /// The value of `name` may have changed: it is not put into words anymore.
+    fn forget_value(&mut self, name: &str) {
         if name == "IFS" {
             self.vars.set_ifs_changed();
         }
@@ -4077,6 +4192,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         if decl.nameref {
             self.vflags.disabled = true;
         }
+        if !decl.no_assign && decl.builtin != "unset" {
+            self.export_assigned(n, a, decl.exported);
+        }
         let local_outside = decl.builtin == "local" && self.in_function == 0 && !self.frame.in_call;
         self.make_local(decl, &a.name);
         if decl.attributes || local_outside || decl.no_assign {
@@ -4084,11 +4202,11 @@ impl<'a, 'c> Lower<'a, 'c> {
             if decl.attributes {
                 self.vflags.poisoned.insert(a.name.clone());
             }
-            self.forget_var(&a.name);
+            self.forget_value(&a.name);
             return;
         }
         if decl.builtin == "unset" {
-            self.forget_var(&a.name);
+            self.forget_value(&a.name);
             return;
         }
         self.assign_var(n, a);
@@ -4111,6 +4229,23 @@ impl<'a, 'c> Lower<'a, 'c> {
             self.vflags.readonly.insert(name.to_string());
         }
         self.make_local(decl, name);
+        if decl.exported && decl.function_names {
+            self.vars.environ_mut().export_function(name);
+        } else if decl.exported
+            && !decl.no_assign
+            && name.len() == text.len()
+            && !self.vars.environ().exports(name)
+        {
+            // `P=x; export P`; one that comes from outside of the flow stays as it is.
+            if let Some(v) = self.vars.get(name).cloned() {
+                let mut value = crate::environ::unknown(name);
+                value.text = v.to_string();
+                value.dynamic = false;
+                self.vars.export(name, Some(value));
+            } else if self.vars.was_set(name) {
+                self.vars.export(name, Some(crate::environ::unknown(name)));
+            }
+        }
         match decl.builtin {
             // The value stays.
             "export" | "readonly" if !decl.attributes && name.len() == text.len() => {}
@@ -4119,11 +4254,16 @@ impl<'a, 'c> Lower<'a, 'c> {
             // `unset -fv f` fails: bash unsets neither.
             "unset" if decl.functions && decl.variables => {}
             "unset" if decl.functions => self.vars.undefine(name),
-            "unset" if !decl.variables => {
-                self.vars.function_uncertain(name);
-                self.forget_var(name);
+            "unset" => {
+                if !decl.variables {
+                    self.vars.function_uncertain(name);
+                }
+                self.forget_value(name);
+                if self.vars.environ().exports(name) {
+                    self.vars.export(name, None);
+                }
             }
-            _ => self.forget_var(name),
+            _ => self.forget_value(name),
         }
     }
 
@@ -4168,7 +4308,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if SPECIAL_BUILTINS.contains(&name) {
             // In POSIX mode their prefix assignments stay.
             for a in &cmd.env {
-                self.forget_var(&a.name);
+                self.forget_value(&a.name);
             }
         }
         let args = &cmd.argv[1..];
@@ -4189,9 +4329,50 @@ impl<'a, 'c> Lower<'a, 'c> {
                         .iter()
                         .all(|w| matches!(w.name.as_str(), "builtin" | "command")) => {}
             "shift" => self.shift(args),
-            "set" => self.set_args(args),
+            "set" => {
+                self.set_args(args);
+                // `set -a`, `set -o allexport`: every assignment from here on exports.
+                for (i, w) in args.iter().enumerate() {
+                    let on = w.text.starts_with('-');
+                    if !on && !w.text.starts_with('+') || w.text == "--" {
+                        break;
+                    }
+                    let named = args.get(i + 1).is_some_and(|n| n.text == "allexport");
+                    if w.text.contains('a') || w.text.ends_with('o') && named {
+                        self.vars.environ_mut().export_all(on);
+                    }
+                }
+            }
+            // The names an alias or bash's table of programs gives another command.
+            "alias" => {
+                for w in args {
+                    let name = w.text.split_once('=').map(|(n, _)| n);
+                    if let Some(name) = name.or(w.dynamic.then_some("*")) {
+                        let any = name.contains(['$', '`']);
+                        self.vars.environ_mut().rename(if any { "*" } else { name });
+                    }
+                }
+            }
+            "hash" | "enable"
+                if args
+                    .iter()
+                    .any(|w| w.text.starts_with(if name == "hash" { "-p" } else { "-f" })) =>
+            {
+                for w in args {
+                    let any = w.dynamic || w.may_split();
+                    self.vars
+                        .environ_mut()
+                        .rename(if any { "*" } else { &w.text });
+                }
+            }
             "read" | "mapfile" | "readarray" | "getopts" | "unset" | "export" | "declare"
             | "typeset" | "local" | "readonly" => {
+                // `builtin export PATH=/x:$PATH`.
+                if matches!(name, "export" | "declare" | "typeset") {
+                    for (name, value) in args.iter().filter_map(quoted_assignment) {
+                        self.vars.export(&name, Some(value));
+                    }
+                }
                 for w in args {
                     if w.dynamic {
                         self.forget_everything();
@@ -4201,7 +4382,11 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // counts as a name too.
                     let t = w.text.trim_start_matches(['-', '+']);
                     let n = t.split(['=', '[']).next().unwrap_or(t);
-                    self.forget_var(n);
+                    if w.text.contains('=') {
+                        self.forget_value(n);
+                    } else {
+                        self.forget_var(n);
+                    }
                     if name == "unset" {
                         self.vars.function_uncertain(n);
                     }
@@ -4492,6 +4677,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 self.vars.functions_uncertain();
             }
         }
+        if !text.is_empty() && self.in_function == 0 {
+            self.exported_in_loop(n);
+        }
         let mut suspend = big;
         let mut risky = Vec::new();
         let mut stack = vec![n];
@@ -4555,12 +4743,44 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         for t in forget {
-            self.forget_var(&t);
+            self.forget_value(&t);
         }
         for k in risky {
             self.risky(k);
         }
         LoopGuard { ifs, suspend }
+    }
+
+    /// What a loop assigns holds for its first commands in a later round: `for i in 1 2;
+    /// do ls; PATH=/tmp/x:$PATH; done`.
+    fn exported_in_loop(&mut self, n: TsNode) {
+        let mut found = Vec::new();
+        let mut stack = vec![(n, false)];
+        while let Some((k, declared)) = stack.pop() {
+            match k.kind() {
+                "variable_assignment" => found.push((k, declared)),
+                // Only for that command, or not in this shell.
+                "command" | "subshell" | "command_substitution" | "function_definition" => continue,
+                _ => {}
+            }
+            let export = k.kind() == "declaration_command" && {
+                let t = self.text(k);
+                t.starts_with("export")
+                    || t.starts_with("declare -x")
+                    || t.starts_with("typeset -x")
+            };
+            let mut c = k.walk();
+            stack.extend(k.named_children(&mut c).map(|c| (c, export)));
+        }
+        if found.is_empty() {
+            return;
+        }
+        let mut before = self.vars.mark();
+        for (k, declared) in found {
+            let a = self.assignment(k);
+            self.export_assigned(k, &a, declared);
+        }
+        self.vars.may_have_exported(&mut before);
     }
 
     /// Arithmetic in a loop that may assign a variable shlens can't name, or evaluate an
@@ -4674,7 +4894,24 @@ impl<'a, 'c> Lower<'a, 'c> {
     fn specials(&mut self, cmd: &mut Command) {
         // The last redirect of stdin counts (`<<A <<B` reads B, `<<A < f` the file).
         let heredoc = stdin_text(&cmd.redirects);
+        // The code it runs sees the variables in front of the command.
+        let own = own_env(cmd);
+        if own.is_empty() {
+            self.specials_with(cmd, heredoc);
+            return;
+        }
+        let environ = self.vars.keep_environ();
+        for a in own {
+            match a.name.strip_prefix("BASH_FUNC_") {
+                Some(f) => {
+                    let name = f.trim_end_matches(['%', '(', ')']);
+                    self.vars.environ_mut().export_function(name);
+                }
+                None => self.vars.export(&a.name, a.value),
+            }
+        }
         self.specials_with(cmd, heredoc);
+        self.vars.restore_environ(&environ);
     }
 
     /// [`Lower::specials`] with the text the command reads on stdin, if it is given
@@ -4683,6 +4920,15 @@ impl<'a, 'c> Lower<'a, 'c> {
         let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
             return;
         };
+        // `/tmp/x/bash -c …`: what a program of that name does with the code is not known.
+        // Code for an interpreter is shown all the same.
+        let interpreter = matches!(
+            name.as_str(),
+            "python" | "python3" | "node" | "js-exec" | "bun" | "ruby" | "perl"
+        );
+        if !interpreter && !program::usual_place(&cmd.argv[0].text) {
+            return;
+        }
         match name.as_str() {
             "sh" | "bash" | "zsh" | "dash" => {
                 let args = shell_args(&cmd.argv[1..]);
@@ -4772,7 +5018,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             "hyperfine" => self.hyperfine(cmd),
             "watchexec" => self.watchexec(cmd),
             "just" => self.just_command(cmd),
-            "ssh" => self.ssh(cmd),
+            "ssh" => {
+                // Another machine, with variables of its own.
+                let environ = self.vars.keep_environ();
+                self.vars.clear_environ();
+                self.ssh(cmd);
+                self.vars.restore_environ(&environ);
+            }
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
             // Shells whose code is not read.
             "ksh" | "mksh" | "ash" | "fish" | "csh" | "tcsh" | "busybox" => {
@@ -4833,6 +5085,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         let (directory, function) = changes_shell(&node);
         if directory {
             self.dirs_unknown();
+        }
+        // It runs in this shell: what it exports stays.
+        if let Some(environ) = self.nested_environ.take() {
+            self.vars.adopt_environ(environ);
         }
         // Calls of a function it defines are not followed.
         self.counters.error |= function;
@@ -4952,7 +5208,11 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// A heredoc that reached an `ssh` command after it was built (`a && ssh host
     /// 'bash -s' <<EOF`: a trailing redirect binds to the whole list).
     fn ssh_heredoc(&mut self, cmd: &mut Command) {
-        if cmd.argv.first().map(|w| base_name(&w.text)) != Some("ssh") {
+        if !cmd
+            .argv
+            .first()
+            .is_some_and(|w| program::runs(&w.text, "ssh"))
+        {
             return;
         }
         let Some(Node::Command(c)) = cmd.inner.as_deref_mut() else {
@@ -5087,6 +5347,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             self.counters.error = true;
         }
         let counters = &mut *self.counters;
+        let vars = Vars::for_shell(params, self.vars.environ());
         let mut lower = Lower {
             src: &prepared.text,
             orig: &joined.text,
@@ -5105,8 +5366,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             dir_stack: DirStack::default(),
             oldpwd: None,
             depth: self.depth + 1,
-            // Another shell: it sees exported variables only. Simple and safe: none.
-            vars: Vars::with_params(params),
+            // Another shell: it sees exported variables only. Simple and safe: no values
+            // for its words, but what they make its commands run.
+            vars,
             vflags: VarFlags::default(),
             in_function: 0,
             frame: Frame::default(),
@@ -5117,8 +5379,12 @@ impl<'a, 'c> Lower<'a, 'c> {
             fd_words: FdWords::default(),
             unread: Unread::default(),
             pending: Pending::default(),
+            nested_environ: None,
         };
-        lower.program(tree.root_node())
+        let node = lower.program(tree.root_node());
+        let environ = std::rc::Rc::clone(lower.vars.environ());
+        self.nested_environ = Some(environ);
+        node
     }
 
     /// The outer source text for a span (spans are in outer coordinates).
@@ -5188,12 +5454,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                 op: None,
                 span,
             };
-            unwrap_wrappers(&mut inner);
+            let foreign = unwrap_wrappers(&mut inner);
+            self.keep_environ(&inner);
             // `-exec ssh host cat {} \;`: the found names become part of the command text
             // there, which is then not known.
             let each_name_there = inner.name().map(base_name) == Some("ssh")
                 && inner.argv.iter().any(|w| w.text.contains("{}"));
-            if each_name_there {
+            if foreign {
+                self.counters.unread.insert(inner.id);
+            } else if each_name_there {
                 self.counters.error = true;
             } else if !self.inputs_as_code(&inner, "{}") {
                 self.deeper(STATEMENT, |l| l.specials(&mut inner));
@@ -5416,11 +5685,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             op: None,
             span,
         };
-        unwrap_wrappers(&mut inner);
+        let foreign = unwrap_wrappers(&mut inner);
+        self.keep_environ(&inner);
         let each_name_there = placeholder
             && inner.name().map(base_name) == Some("ssh")
             && inner.argv.iter().any(|w| w.text.contains("{}"));
-        if each_name_there {
+        if foreign {
+            self.counters.unread.insert(inner.id);
+        } else if each_name_there {
             self.counters.error = true;
         } else if !(placeholder && self.inputs_as_code(&inner, "{}")) {
             self.deeper(STATEMENT, |l| l.specials(&mut inner));
@@ -5909,6 +6181,10 @@ struct Declaration<'s> {
     no_assign: bool,
     /// `-g`: global, also in a function.
     global: bool,
+    /// `export`, `declare -x`: the commands after it see it.
+    exported: bool,
+    /// `export -f`, `declare -f`: the names are functions.
+    function_names: bool,
     /// `unset -f`: functions; `unset -v`: variables.
     functions: bool,
     variables: bool,
@@ -5923,6 +6199,8 @@ impl<'s> Declaration<'s> {
             nameref: false,
             no_assign: false,
             global: false,
+            exported: builtin == "export",
+            function_names: false,
             functions: false,
             variables: false,
         }
@@ -5942,6 +6220,10 @@ impl<'s> Declaration<'s> {
             _ => "xrg",
         };
         for c in word.chars().skip(1) {
+            if matches!(self.builtin, "declare" | "typeset" | "local") && c == 'x' {
+                self.exported = word.starts_with('-');
+            }
+            self.function_names |= c == 'f' && self.builtin != "unset";
             match c {
                 'f' if self.builtin == "unset" => self.functions = true,
                 'v' if self.builtin == "unset" => self.variables = true,
@@ -7395,9 +7677,10 @@ pub(crate) fn shell_args(args: &[Word]) -> ShellArgs<'_> {
 }
 
 /// Removes wrappers (`sudo`, `env`, `timeout`, `xargs`, … and the runners) from the front
-/// of argv, recording them in `wrappers` (see [`crate::wrappers`]).
-pub(crate) fn unwrap_wrappers(cmd: &mut Command) {
-    unwrap_wrappers_until(cmd, |_| false, Some(false));
+/// of argv, recording them in `wrappers` (see [`crate::wrappers`]). Whether what is left is
+/// a package of any code, not the program of its name (`npx ls`, see [`crate::program`]).
+pub(crate) fn unwrap_wrappers(cmd: &mut Command) -> bool {
+    unwrap_wrappers_until(cmd, |_| false, Some(false))
 }
 
 /// [`unwrap_wrappers`], stopping at a name `function` says is a function of the flow,
@@ -7407,7 +7690,7 @@ pub(crate) fn unwrap_wrappers_until(
     cmd: &mut Command,
     function: impl Fn(&str) -> bool,
     time_keyword: Option<bool>,
-) {
+) -> bool {
     loop {
         if cmd.wrappers.iter().all(|w| w.name == "time")
             && cmd
@@ -7415,22 +7698,39 @@ pub(crate) fn unwrap_wrappers_until(
                 .first()
                 .is_some_and(|w| !w.dynamic && function(&w.text))
         {
-            return;
+            return false;
         }
         let Some(name) = cmd.argv.first().map(|w| base_name(&w.text).to_string()) else {
-            return;
+            return false;
         };
+        // `./sudo ls`: some program of that name.
+        if !cmd
+            .argv
+            .first()
+            .is_some_and(|w| program::usual_place(&w.text))
+        {
+            return false;
+        }
         // tree-sitter-bash drops the `-` of `uv run - <<EOF`: a heredoc can be the program.
         let stdin_text = cmd
             .redirects
             .iter()
             .any(|r| matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring));
         if let Some(r) = crate::runner::runner(&name, &cmd.argv[1..], stdin_text) {
+            let source = r.source.clone();
             unwrap_runner(cmd, name, r);
+            let known = |registry| {
+                cmd.argv
+                    .first()
+                    .is_some_and(|w| program::packaged(registry, w, &source.from).is_some())
+            };
+            if source.elsewhere || source.registry.is_some_and(|r| !known(r)) {
+                return true;
+            }
             continue;
         }
         if !crate::wrappers::is_wrapper(&name) {
-            return;
+            return false;
         }
         let assigned: Vec<&str> = cmd.env.iter().map(|a| a.name.as_str()).collect();
         let cx = crate::wrappers::Context {
@@ -7442,7 +7742,7 @@ pub(crate) fn unwrap_wrappers_until(
             assigned: &assigned,
         };
         let Some(p) = crate::wrappers::parse(&name, &cmd.argv[1..], &cx) else {
-            return;
+            return false;
         };
         let span = cmd.argv[0].span;
         let skip = p.start.min(cmd.argv.len() - 1);
@@ -7484,6 +7784,25 @@ pub(crate) fn unwrap_wrappers_until(
         let note = crate::wrappers::note(&name, &args);
         cmd.wrappers.push(Wrapper { name, args, note });
     }
+}
+
+/// The variables set for `cmd` alone: in front of it, by `env`, `sudo` and `cross-env`.
+fn own_env(cmd: &Command) -> Vec<Assignment> {
+    let mut env = cmd.env.clone();
+    for w in &cmd.wrappers {
+        env.extend(crate::wrappers::env_assignments(&w.name, &w.args));
+    }
+    env
+}
+
+/// `"PATH=/x:$PATH"`: the name and the value of a word that is an assignment for `export`.
+fn quoted_assignment(w: &Word) -> Option<(String, Word)> {
+    let (name, value) = w.text.split_once('=')?;
+    vars::is_identifier(name).then(|| {
+        let mut word = w.clone();
+        word.text = value.to_string();
+        (name.to_string(), word)
+    })
 }
 
 /// The directory a command runs in: `cmd.cwd` (where the shell is) changed by its

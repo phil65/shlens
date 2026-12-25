@@ -22,6 +22,7 @@ mod docker;
 pub(crate) mod files;
 mod gh;
 mod git;
+mod loads;
 mod media;
 pub(crate) mod misc;
 pub(crate) mod modern;
@@ -36,6 +37,7 @@ mod xan;
 use crate::ir::{Category, Command, Details, Matching, Operation, Target, Word};
 use crate::parse::base_name;
 use crate::path;
+use crate::program;
 
 /// Where a command's input comes from and where its output goes.
 #[derive(Debug, Clone, Default)]
@@ -65,6 +67,9 @@ pub(crate) struct Io {
     pub shell_cwd: Option<String>,
     /// Commands whose words could not be read reliably (syntax error or unknown `~`), by id.
     pub unread: std::rc::Rc<std::collections::HashSet<usize>>,
+    /// The variables the flow exported before each command (by id), when there are any.
+    pub environs:
+        std::rc::Rc<std::collections::HashMap<usize, std::rc::Rc<crate::environ::Environ>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -90,6 +95,7 @@ pub(crate) fn find_each(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
     // `fd -x` / `-X`, when its commands are steps of their own.
     if let Some(first) = cmd.argv.first()
         && matches!(base_name(&first.text), "fd" | "fdfind")
+        && program::usual_place(&first.text)
         && cmd.inner.is_some()
     {
         return Some(modern::fd_each(&Cx {
@@ -103,8 +109,9 @@ pub(crate) fn find_each(cmd: &Command, io: &Io) -> Option<Vec<Target>> {
 }
 
 fn with_find<T>(cmd: &Command, io: &Io, f: impl FnOnce(&Cx) -> T) -> Option<T> {
-    let name = base_name(&cmd.argv.first()?.text);
-    (name == "find").then(|| {
+    let first = &cmd.argv.first()?.text;
+    let name = base_name(first);
+    program::runs(first, "find").then(|| {
         f(&Cx {
             cmd,
             io,
@@ -115,7 +122,7 @@ fn with_find<T>(cmd: &Command, io: &Io, f: impl FnOnce(&Cx) -> T) -> Option<T> {
 }
 
 pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
-    let Some(first) = cmd.argv.first() else {
+    if cmd.argv.is_empty() {
         if cmd.env.is_empty() {
             // The header of a loop or `case` (`for f in $(ls)`): its `$(…)` run first.
             if cmd.redirects.is_empty() && !cmd.substitutions.is_empty() {
@@ -141,25 +148,191 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
             }
             return Some(op(Category::Other, "redirect only", "redirect"));
         }
-        let names: Vec<&str> = cmd.env.iter().map(|a| a.name.as_str()).collect();
-        let phrase = format!(
-            "set {}",
-            list(names.iter().map(|n| n.to_string()).collect())
-        );
+        let phrase = format!("set {}", list(variables(cmd, io)));
         return Some(op(Category::Navigate, &phrase, &phrase));
-    };
-    let name = program_name(cmd, &first.text);
+    }
+    // The program that runs, not the last part of its path alone.
+    let program = program::identify(cmd)?;
     let cx = Cx {
         cmd,
         io,
-        name,
+        name: program.name,
         args: &cmd.argv[1..],
     };
-    let described = by_handler(&cx)?;
+    let described = with_code(&cx, by_handler(&cx)?, program.doubt)?;
     if io.args_from_stdin && !has_added_words(&cx, &described) {
         return with_known_files(&cx, described);
     }
     Some(described)
+}
+
+/// The names of assignments for a phrase: the ones that make a later command run something
+/// first, with their value.
+pub(crate) fn variables(cmd: &Command, io: &Io) -> Vec<String> {
+    let after = io.environs.get(&cmd.id);
+    let mut names: Vec<(bool, String)> = cmd
+        .env
+        .iter()
+        .map(|a| match crate::environ::assigned(a, after) {
+            Some(shown) => (false, shown),
+            None => (true, a.name.clone()),
+        })
+        .collect();
+    names.sort_by_key(|(plain, _)| *plain);
+    names.into_iter().map(|(_, n)| n).collect()
+}
+
+/// `o` with the code its variables, its runner or its toolchain make the command run.
+/// `None` when that makes it another program than the one described (`doubt`, an unusual
+/// `PATH`): what such a command does is not known, only, when it runs code anyway, that.
+fn with_code(cx: &Cx, mut o: Operation, doubt: Option<String>) -> Option<Operation> {
+    use crate::environ::Effect;
+    // Categories that promise no harm, for a command that runs code besides.
+    const QUIET: &[Category] = &[
+        Category::Read,
+        Category::Search,
+        Category::Find,
+        Category::Transform,
+        Category::Query,
+        Category::Compare,
+        Category::Print,
+        Category::Navigate,
+    ];
+    let cmd = cx.cmd;
+    let harmless =
+        |c: Category| QUIET.contains(&c) || matches!(c, Category::Other | Category::Fetch);
+    let mut other = doubt.is_some();
+    let mut notes: Vec<String> = doubt.into_iter().collect();
+    let mut runs = false;
+    if let Some(folder) = toolchain_folder(cx) {
+        other = true;
+        notes.push(format!(", with the toolchain in {}", q(&folder)));
+    }
+    let terminal = !cx.io.piped_out && cx.io.stdout_to.is_none();
+    for effect in crate::environ::effects(cmd, cx.io.environs.get(&cmd.id), terminal) {
+        let (Effect::Other(note) | Effect::Runs(note)) = &effect;
+        match effect {
+            Effect::Other(_) => other = true,
+            // Where the code comes from that runs anyway.
+            Effect::Runs(_)
+                if o.category == Category::RunCode && note.starts_with("with PYTHONPATH") =>
+            {
+                continue;
+            }
+            Effect::Runs(_) => runs = true,
+        }
+        notes.push(format!(", {note}"));
+    }
+    for code in loads::loaded(cx) {
+        if code.config && o.category == Category::RunCode {
+            continue;
+        }
+        other |= code.other;
+        // `npm install` runs scripts anyway.
+        if harmless(o.category) && o.category != Category::Fetch {
+            o.category = Category::RunCode;
+        }
+        notes.push(code.note);
+    }
+    if other && (o.category != Category::RunCode || cmd.inner.is_some()) {
+        return None;
+    }
+    for source in cmd
+        .wrappers
+        .iter()
+        .filter_map(|w| crate::runner::source(&w.name, &w.args))
+    {
+        // The note of the runner names them.
+        runs |= source.runs;
+        if source.extra && QUIET.contains(&o.category) {
+            o.category = Category::RunCode;
+        }
+    }
+    if runs && harmless(o.category) {
+        o.category = Category::RunCode;
+    }
+    let colon = o.phrase.ends_with(':');
+    if colon && !notes.is_empty() {
+        o.phrase.pop();
+    }
+    let some = !notes.is_empty();
+    notes.iter().for_each(|n| o.phrase.push_str(n));
+    if colon && some {
+        o.phrase.push(':');
+    }
+    Some(fetched(cx, o))
+}
+
+/// Tools that download an input given as an address.
+const FETCHES: &[&str] = &[
+    "deno", "convert", "dprint", "magick", "identify", "montage", "mogrify", "ffmpeg", "ffprobe",
+    "qsv", "taplo",
+];
+
+/// `identify https://host/a.png`: a request to that host, whatever is done with the answer.
+fn fetched(cx: &Cx, mut o: Operation) -> Operation {
+    // `deno lint URL` asks for nothing.
+    if !FETCHES.contains(&cx.name) || cx.name == "deno" && o.phrase.starts_with("lint") {
+        return o;
+    }
+    let urls = o.inputs.iter().filter_map(|t| match t {
+        Target::Url { url } => Some(url.clone()),
+        _ => None,
+    });
+    let urls: Vec<String> = urls.collect();
+    if urls.is_empty() {
+        return o;
+    }
+    // A configuration or schema: its address is not in the phrase.
+    let hidden: Vec<String> = urls
+        .iter()
+        .filter(|u| !o.phrase.contains(u.as_str()))
+        .cloned()
+        .collect();
+    let quiet = matches!(
+        o.category,
+        Category::Read
+            | Category::Query
+            | Category::Print
+            | Category::Transform
+            | Category::Other
+            | Category::Search
+            | Category::Find
+            | Category::Compare
+    );
+    if quiet {
+        o.category = Category::Fetch;
+    }
+    if !hidden.is_empty() {
+        o.phrase.push_str(&format!(", fetching {}", list(hidden)));
+    } else if quiet && !o.phrase.contains("fetch") && !o.phrase.contains("download") {
+        o.phrase = format!("fetch and {}", o.phrase);
+    }
+    o
+}
+
+/// The folder of `cargo +FOLDER …`, `rustup run FOLDER …`.
+fn toolchain_folder(cx: &Cx) -> Option<String> {
+    let rust = matches!(
+        cx.name,
+        "cargo" | "rustc" | "rustfmt" | "rustdoc" | "rustup" | "clippy-driver"
+    ) || cx.name.starts_with("cargo-");
+    let own = cx
+        .args
+        .first()
+        .and_then(|w| w.text.strip_prefix('+'))
+        .filter(|_| rust);
+    let run = cx
+        .cmd
+        .wrappers
+        .iter()
+        .filter(|w| w.name == "rustup")
+        .flat_map(|w| w.args.iter().rfind(|a| a.text != "--"))
+        .map(|w| w.text.as_str());
+    own.into_iter()
+        .chain(run)
+        .find(|t| program::toolchain_folder(t))
+        .map(str::to_string)
 }
 
 /// The tools whose subcommands do something else with more words: `git checkout` with a
@@ -314,23 +487,6 @@ pub(crate) fn unknown_short(argv: &[&str]) -> String {
     }
 }
 
-/// The name a command is known by: `tsc` for `./node_modules/.bin/tsc`, and behind a
-/// runner without the version (`oxlint@latest`, `pyright@1.1`).
-fn program_name<'a>(cmd: &Command, text: &'a str) -> &'a str {
-    let name = base_name(text);
-    if !cmd
-        .wrappers
-        .iter()
-        .any(|w| crate::runner::is_runner(&w.name))
-    {
-        return name;
-    }
-    match name.char_indices().find(|&(i, c)| c == '@' && i > 0) {
-        Some((i, _)) => name.get(..i).unwrap_or(name),
-        None => name,
-    }
-}
-
 /// Whether the shell may make several words of `w`: an unquoted glob or brace list
 /// (`Word.glob || Word.braces`). A variable is one word, as everywhere in shlens.
 pub(crate) fn may_split(w: &Word) -> bool {
@@ -405,6 +561,11 @@ pub(crate) fn dash_files(operands: &mut Vec<&Word>, from: usize) {
 
 fn is_dash(w: &Word) -> bool {
     w.text == "-" && !w.dynamic
+}
+
+/// `https://host/x`.
+pub(crate) fn is_address(text: &str) -> bool {
+    text.starts_with("https://") || text.starts_with("http://")
 }
 
 /// What is inside a `<(…)` or `>(…)` word. A quoted name that looks like one is not
@@ -570,6 +731,12 @@ impl Cx<'_> {
         }
         if process_substitution(w).is_some() {
             return Target::Stdin;
+        }
+        // No local file is meant by that.
+        if is_address(&w.text) {
+            return Target::Url {
+                url: w.text.clone(),
+            };
         }
         Target::Path {
             path: w.text.clone(),
