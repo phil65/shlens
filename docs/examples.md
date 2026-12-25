@@ -674,7 +674,7 @@ Processes and sockets (`ps`, `pgrep`, `pkill`, `kill`, `ss`, `lsof`), the machin
 | `ps aux \| grep node` | list all processes; keep lines matching `node` | find, search |
 | `pgrep -f 'vite dev'` | find processes whose command line matches `vite dev` | find |
 | `pkill -f 'vite dev'` | stop processes whose command line matches `vite dev` | other |
-| `kill -9 4242` | stop the process 4242 | other |
+| `kill -9 4242` | kill the process 4242 | other |
 | `ss -tlnp` | list the listening TCP sockets (with processes) | find |
 | `lsof -i :3000` | list the processes using port 3000 | find |
 | `df -h` | show the free disk space of all file systems | read |

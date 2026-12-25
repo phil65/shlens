@@ -146,9 +146,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             op(Category::Print, &format!("print {what}"), "environment")
                 .outputs(vec![Target::Stdout])
         }
-        "history" => {
-            op(Category::Print, "show the shell history", "history").outputs(vec![Target::Stdout])
-        }
+        "history" => history(cx)?,
         "true" | ":" => op(Category::Other, "do nothing (succeed)", "succeed"),
         "false" => op(Category::Other, "fail", "fail"),
         "exit" | "return" => {
@@ -176,24 +174,10 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "clear" => op(Category::Other, "clear the screen", "clear"),
         "help" => op(Category::Print, "show shell help", "help").outputs(vec![Target::Stdout]),
-        "hostname" => {
-            op(Category::Print, "print the host name", "host name").outputs(vec![Target::Stdout])
-        }
+        "hostname" => hostname(cx)?,
         "whoami" | "id" => op(Category::Print, "print the current user", "current user")
             .outputs(vec![Target::Stdout]),
-        "date" => {
-            let fmt = cx
-                .args
-                .iter()
-                .find(|w| w.text.starts_with('+'))
-                .map(|w| format!(" as {}", q(&w.text[1..])));
-            op(
-                Category::Print,
-                &format!("print the date{}", fmt.unwrap_or_default()),
-                "date",
-            )
-            .outputs(vec![Target::Stdout])
-        }
+        "date" => date(cx)?,
         "sleep" => {
             let d = cx.args.first().map_or(String::new(), |w| w.text.clone());
             op(
@@ -297,26 +281,216 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
         }
         "trap" => op(Category::Navigate, "set a signal handler", "trap"),
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
-        "kill" => {
-            let names: Vec<String> = cx
-                .args
-                .iter()
-                .filter(|w| !w.text.starts_with('-'))
-                .map(|w| w.text.clone())
-                .collect();
-            let phrase = if !names.is_empty() {
-                format!("stop the process {}", list(names))
-            } else if cx.io.args_from_stdin {
-                match &cx.io.args_from_file {
-                    Some(f) => format!("stop each process listed in {}", f.text),
-                    None => "stop each listed process".into(),
-                }
-            } else {
-                "stop a process".into()
-            };
-            op(Category::Other, &phrase, "stop process")
-        }
+        "kill" => kill(cx)?,
         _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ shell and system
+
+/// `kill` (bash's own): `-s SIGNAL`, `-n NUMBER`, `-SIGNAL`, `-l`; a negative ID is a
+/// process group.
+fn kill(cx: &Cx) -> Option<Operation> {
+    use super::system::{leading_signal, processes, signal, signal_verb};
+    let first = cx.args.first();
+    if first.is_some_and(|w| matches!(w.text.as_str(), "-l" | "-L")) {
+        return Some(
+            op(Category::Print, "list the signal names", "list signals")
+                .outputs(vec![Target::Stdout]),
+        );
+    }
+    let (sig, mut ids) = match first.map(|w| w.text.as_str()) {
+        Some("-s" | "-n") => {
+            let given = cx.args.get(1)?;
+            let sig = if given.dynamic {
+                given.text.clone()
+            } else {
+                signal(&given.text)?
+            };
+            (Some(sig), &cx.args[2..])
+        }
+        // `kill -$SIG`
+        Some(t) if t.starts_with("-$") => (Some(t[1..].to_string()), &cx.args[1..]),
+        _ => leading_signal(cx.args),
+    };
+    if ids.first().is_some_and(|w| w.text == "--") {
+        ids = &ids[1..];
+    } else if sig.is_none() && ids.first().is_some_and(|w| w.text.starts_with('-')) {
+        // An unknown signal or option.
+        return None;
+    }
+    let (mut pids, mut groups, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+    for w in ids {
+        match w.text.strip_prefix('-') {
+            Some("1") => parts.push("every process".to_string()),
+            Some(group) => groups.push(group.to_string()),
+            None if w.text == "0" => parts.push("the processes of this group".to_string()),
+            None => pids.push(w.text.clone()),
+        }
+    }
+    if !groups.is_empty() {
+        let noun = if groups.len() == 1 { "group" } else { "groups" };
+        parts.push(format!("the process {noun} {}", list(groups)));
+    }
+    if !pids.is_empty() {
+        parts.push(processes(&pids));
+    }
+    if cx.io.args_from_stdin {
+        parts.push(match &cx.io.args_from_file {
+            Some(f) => format!("each process listed in {}", f.text),
+            None => "each listed process".into(),
+        });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let what = list(parts);
+    Some(if matches!(sig.as_deref(), Some("0")) {
+        op(
+            Category::Other,
+            &format!("check whether a signal can be sent to {what}"),
+            "check process",
+        )
+    } else {
+        let verb = signal_verb(sig.as_deref());
+        let short = if verb == "stop" || verb == "kill" {
+            format!("{verb} process")
+        } else {
+            "send signal".into()
+        };
+        op(Category::Other, &format!("{verb} {what}"), &short)
+    })
+}
+
+/// GNU date 9.5 (`date --help`).
+const DATE: &str = "-d|--date= --debug -f|--file= -I|--iso-8601=? -r|--reference= --resolution \
+    --rfc-3339= -R|--rfc-email|--rfc-822 -s|--set= -u|--utc|--universal --help --version";
+
+fn date(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs date`: a word it adds may be a new time.
+        return None;
+    }
+    let print = |format: Option<&Word>| {
+        let format = format.map_or(String::new(), |w| format!(" as {}", q(&w.text[1..])));
+        op(Category::Print, &format!("print the date{format}"), "date")
+            .outputs(vec![Target::Stdout])
+    };
+    // BSD date: `-j` never sets the clock, and with `-v` (a changed date) it prints.
+    if cx
+        .args
+        .iter()
+        .any(|w| w.text.starts_with("-j") || w.text.starts_with("-v"))
+    {
+        return Some(print(cx.args.iter().find(|w| w.text.starts_with('+'))));
+    }
+    let a = args!(cx, DATE, super::GNU);
+    // `date MMDDhhmm`
+    let given = a.value(&["--set"]).or_else(|| {
+        a.operands
+            .iter()
+            .copied()
+            .find(|w| !w.text.starts_with('+'))
+    });
+    // `date "$FMT"`: a format or a new time.
+    if !a.has(&["--set"]) && given.is_some_and(|w| w.dynamic && w.text.starts_with(['$', '`'])) {
+        return None;
+    }
+    Some(match given {
+        Some(to) => op(
+            Category::Other,
+            &format!("set the system clock to {}", q(&to.text)),
+            "set the clock",
+        ),
+        None => print(a.operands.first().copied()),
+    })
+}
+
+/// hostname 3.23 (Debian).
+const HOSTNAME: &str = "-a|--alias -A|--all-fqdns -b|--boot -d|--domain -f|--fqdn|--long \
+    -F|--file= -i|--ip-address -I|--all-ip-addresses -s|--short -y|--yp|--nis -h|--help \
+    -V|--version";
+
+fn hostname(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs hostname`: a word it adds is a new name.
+        return None;
+    }
+    let a = args!(cx, HOSTNAME, super::GNU);
+    let set = |to: String| {
+        op(
+            Category::Other,
+            &format!("set the host name {to}"),
+            "set host name",
+        )
+    };
+    Some(if let Some(f) = a.value(&["--file"]) {
+        set(format!("from {}", cx.show(f))).inputs(vec![cx.target(f)])
+    } else if let Some(name) = a.operands.first() {
+        set(format!("to {}", name.text))
+    } else {
+        op(Category::Print, "print the host name", "host name").outputs(vec![Target::Stdout])
+    })
+}
+
+/// `history` (bash's): the last of `-anrw`, after `-c` and `-d`.
+fn history(cx: &Cx) -> Option<Operation> {
+    let a = args!(cx, "-c -d= -a -n -r -w -p -s", super::EXACT);
+    let whole = "the shell history";
+    if a.has(&["-s"]) {
+        let text: Vec<&str> = a.operands.iter().map(|w| w.text.as_str()).collect();
+        let phrase = format!("add {} to {whole}", q(&text.join(" ")));
+        return Some(op(Category::Other, &phrase, "history"));
+    }
+    if a.has(&["-p"]) {
+        return Some(
+            op(
+                Category::Print,
+                "print an expansion of the shell history",
+                "history",
+            )
+            .outputs(vec![Target::Stdout]),
+        );
+    }
+    let mut parts = Vec::new();
+    if a.has(&["-c"]) {
+        parts.push(format!("clear {whole}"));
+    }
+    if let Some(n) = a.value(&["-d"]) {
+        parts.push(format!("delete {} from {whole}", q(&n.text)));
+    }
+    let deletes = !parts.is_empty();
+    let file = a.operands.first().copied();
+    let named = file.map_or("the history file".to_string(), |f| cx.show(f));
+    let files: Vec<Target> = file.map(|f| vec![cx.target(f)]).unwrap_or_default();
+    let writes = a.has(&["-a", "-w"]);
+    let reads = a.has(&["-n", "-r"]);
+    if a.has(&["-w"]) {
+        parts.push(format!("write {whole} to {named}"));
+    } else if a.has(&["-a"]) {
+        parts.push(format!("append the new entries of {whole} to {named}"));
+    } else if reads {
+        parts.push(format!("add the entries of {named} to {whole}"));
+    }
+    if parts.is_empty() {
+        return Some(
+            op(Category::Print, "show the shell history", "history").outputs(vec![Target::Stdout]),
+        );
+    }
+    let category = if deletes {
+        Category::Delete
+    } else if writes {
+        Category::Write
+    } else {
+        Category::Read
+    };
+    let o = op(category, &parts.join(" and "), "history");
+    Some(if writes {
+        o.outputs(files)
+    } else if reads {
+        o.inputs(files)
+    } else {
+        o
     })
 }
 
