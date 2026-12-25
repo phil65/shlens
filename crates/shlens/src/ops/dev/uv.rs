@@ -332,9 +332,13 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
                 [] => "the package".to_string(),
                 files => list(files.iter().map(|w| cx.show(w)).collect()),
             };
-            let to = a
-                .value(&["--index"])
-                .map_or(String::new(), |i| format!(" to the index {}", q(&i.text)));
+            let to = if let Some(i) = a.value(&["--index"]) {
+                format!(" to the index {}", q(&i.text))
+            } else if let Some(u) = a.value(&["--publish-url"]) {
+                format!(" to {}", u.text)
+            } else {
+                String::new()
+            };
             let inputs = cx.targets(&a.operands);
             if dry {
                 op(
@@ -707,7 +711,10 @@ fn uv_pip(cx: &Cx, sub: &str, a: &Args) -> Option<Operation> {
                 return None;
             }
             inputs.extend(file_targets(cx, &requirements));
-            let phrase = format!("install {}{into_phrase}", list(what));
+            let from = a
+                .value(&["--index-url", "--default-index"])
+                .map_or_else(String::new, |u| format!(" from {}", u.text));
+            let phrase = format!("install {}{from}{into_phrase}", list(what));
             if a.has(&["--dry-run"]) {
                 return Some(dry_run_op(&phrase, "install").inputs(inputs));
             }
