@@ -399,26 +399,107 @@ const NBCONVERT: &str = "--debug --show-config --show-config-json --generate-con
     --theme= --sanitize_html= --writer= --post= --output= --output-dir= --reveal-prefix= \
     --nbformat= --help|-h --version";
 
+const JUPYTER_LAB_CLEAN: &str = "--all --extensions --settings --static --app-dir= --debug \
+    --show-config --show-config-json --generate-config -y --log-level= --config= --help|-h --version";
+
+const JUPYTER_LAB_BUILD: &str = "--name= --version= --dev-build= --minimize= --app-dir= --debug \
+    --show-config --show-config-json --generate-config -y --log-level= --config= --help|-h";
+
+const JUPYTER_LAB_SUBCOMMANDS: &[&str] = &[
+    "build",
+    "clean",
+    "path",
+    "paths",
+    "workspace",
+    "workspaces",
+    "licenses",
+    "extension",
+    "check",
+];
+
 fn jupyter(cx: &Cx, args: &[Word]) -> Option<Operation> {
     let sub = args.first()?.text.as_str();
     let rest = args.get(1..).unwrap_or_default();
     match sub {
         "nbconvert" => nbconvert(cx, rest),
-        "lab" | "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => {
-            let what = if sub == "lab" {
-                "JupyterLab"
-            } else {
-                "Jupyter Notebook"
-            };
-            Some(
-                op(
-                    Category::RunCode,
-                    &format!("start {what}"),
-                    &format!("jupyter {sub}"),
-                )
-                .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
+        "lab" => match rest.first().map(|w| w.text.as_str()) {
+            Some("clean") => {
+                let a = opts!(
+                    &rest[1..],
+                    JUPYTER_LAB_CLEAN,
+                    ARGPARSE_EXACT,
+                    "jupyter",
+                    "jupyter lab clean"
+                );
+                if !a.operands.is_empty()
+                    || a.has(&[
+                        "--config",
+                        "--generate-config",
+                        "--show-config",
+                        "--show-config-json",
+                    ])
+                {
+                    return None;
+                }
+                let what = if a.has(&["--all"]) {
+                    "the JupyterLab application folder"
+                } else {
+                    "the JupyterLab staging folder"
+                };
+                let mut o = op(
+                    Category::Delete,
+                    &format!("delete {what}"),
+                    "jupyter lab clean",
+                );
+                if let Some(dir) = a.value(&["--app-dir"]) {
+                    o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                }
+                Some(o)
+            }
+            Some("build") => {
+                let a = opts!(
+                    &rest[1..],
+                    JUPYTER_LAB_BUILD,
+                    ARGPARSE_EXACT,
+                    "jupyter",
+                    "jupyter lab build"
+                );
+                if !a.operands.is_empty()
+                    || a.has(&[
+                        "--config",
+                        "--generate-config",
+                        "--show-config",
+                        "--show-config-json",
+                    ])
+                {
+                    return None;
+                }
+                let mut o = op(
+                    Category::Write,
+                    "build the JupyterLab application",
+                    "jupyter lab build",
+                );
+                if let Some(dir) = a.value(&["--app-dir"]) {
+                    o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                    o.outputs = vec![cx.target(dir)];
+                }
+                Some(o)
+            }
+            Some(s) if JUPYTER_LAB_SUBCOMMANDS.contains(&s) => None,
+            _ if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => Some(
+                op(Category::RunCode, "start JupyterLab", "jupyter lab")
+                    .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
+            ),
+            _ => None,
+        },
+        "notebook" if rest.iter().all(|w| !w.text.starts_with('-')) && rest.len() <= 1 => Some(
+            op(
+                Category::RunCode,
+                "start Jupyter Notebook",
+                "jupyter notebook",
             )
-        }
+            .inputs(cx.targets(&rest.iter().collect::<Vec<_>>())),
+        ),
         _ => None,
     }
 }

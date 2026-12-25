@@ -113,10 +113,8 @@ pub(super) fn fnm(cx: &Cx) -> Option<Operation> {
         }
     }
 
-    let fnm_dir = a
-        .value("--fnm-dir")
-        .or_else(|| top.value("--fnm-dir"))
-        .map(|w| cx.target(w));
+    let fnm_dir_word = a.value("--fnm-dir").or_else(|| top.value("--fnm-dir"));
+    let fnm_dir = fnm_dir_word.map(|w| cx.target(w));
     let corepack = top.has(&["--corepack-enabled"]) || a.has(&["--corepack-enabled"]);
 
     Some(match sub {
@@ -277,8 +275,40 @@ pub(super) fn fnm(cx: &Cx) -> Option<Operation> {
                 Some(ver) => format!("uninstall Node.js {} with fnm", q(&ver.text)),
                 None => "uninstall the project's Node.js version with fnm".to_string(),
             };
-            op(Category::Delete, &phrase, "uninstall Node.js")
-                .outputs(fnm_dir.into_iter().collect())
+            let outputs = fnm_dir_word
+                .and_then(|d| {
+                    let base = d.text.trim_end_matches('/');
+                    let versions = crate::ops::sub_word(d, &format!("{base}/node-versions"));
+                    let Target::Path {
+                        path,
+                        resolved,
+                        dynamic,
+                        ..
+                    } = cx.target(&versions)
+                    else {
+                        return None;
+                    };
+                    let (patterns, conditions) = match a.operands.first() {
+                        Some(ver) if !ver.dynamic => {
+                            let v = ver.text.strip_prefix('v').unwrap_or(&ver.text);
+                            (vec![format!("v{v}*")], Vec::new())
+                        }
+                        Some(ver) => (Vec::new(), vec![format!("version {}", q(&ver.text))]),
+                        None => (Vec::new(), vec!["the project's version".into()]),
+                    };
+                    Some(Target::Matching(crate::ir::Matching {
+                        path,
+                        resolved,
+                        dynamic,
+                        patterns,
+                        file_type: None,
+                        recursive: true,
+                        conditions,
+                    }))
+                })
+                .into_iter()
+                .collect();
+            op(Category::Delete, &phrase, "uninstall Node.js").outputs(outputs)
         }
         // `fnm exec` without a command (non-empty `exec` is unwrapped in `crate::runner`).
         _ => return None,
