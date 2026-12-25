@@ -1678,7 +1678,7 @@ fn another_work_tree_is_named_and_resolves_the_paths() {
     );
     assert_eq!(
         phrase("git --git-dir=$HOME/.cfg --work-tree=$HOME checkout -f"),
-        "check out the current branch (discarding local changes), in $HOME, with the repository $HOME/.cfg"
+        "check out the current branch (discarding local changes), in the work tree $HOME, with the repository $HOME/.cfg"
     );
     // Both are relative to `-C`.
     let cmd = "git --git-dir=../site/.git --work-tree=../site -C sub rm a";
@@ -1722,6 +1722,60 @@ fn paths_stay_where_git_starts_inside_the_work_tree() {
     ] {
         assert_eq!(category(cmd), None, "{cmd}");
     }
+}
+
+#[test]
+fn whether_git_starts_inside_the_work_tree_may_be_unknown() {
+    let home = "git --git-dir=$HOME/.cfg --work-tree=$HOME";
+    for (cmd, cwd, file) in [
+        // `/home/u/proj/.bashrc` if `/home/u` is the home folder, else `~/.bashrc`.
+        (
+            format!("{home} checkout -- .bashrc"),
+            Some("/home/u/proj"),
+            "$PWD/.bashrc",
+        ),
+        (format!("{home} checkout -- .bashrc"), None, "$PWD/.bashrc"),
+        (format!("{home} checkout -- ~/.bashrc"), None, "~/.bashrc"),
+        (
+            "git --work-tree=~ checkout -- .bashrc".into(),
+            None,
+            "$PWD/.bashrc",
+        ),
+        (
+            "git -C sub --work-tree=$D checkout -- a".into(),
+            Some("/repo"),
+            "$PWD/a",
+        ),
+        (
+            "cd $D; git --work-tree=/srv/site checkout -- a".into(),
+            Some("/repo"),
+            "$PWD/a",
+        ),
+        // Known: the same start.
+        (format!("cd ~/x && {home} checkout -- a"), None, "~/x/a"),
+        (format!("cd ~ && {home} checkout -- a"), None, "~/a"),
+        (
+            "cd ~/x && git --work-tree=~/y checkout -- a".into(),
+            None,
+            "~/y/a",
+        ),
+        (
+            "git --work-tree=/srv/site checkout -- a".into(),
+            None,
+            "/srv/site/a",
+        ),
+    ] {
+        let written = shlens::parse_with(&cmd, cwd).files().written;
+        assert_eq!(written, [file], "{cmd} in {cwd:?}");
+    }
+    assert_eq!(
+        phrase(&format!("{home} checkout -- .bashrc")),
+        "discard changes to .bashrc, in the work tree $HOME, with the repository $HOME/.cfg"
+    );
+    assert_eq!(
+        phrase("git --work-tree=/ rm -rf etc"),
+        "delete etc (with everything inside) and stop tracking it, in the work tree /"
+    );
 }
 
 #[test]

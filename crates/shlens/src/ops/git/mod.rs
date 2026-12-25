@@ -156,13 +156,20 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let work_tree = repo
         .work_tree
         .as_ref()
-        .map(|t| path::join(dir.as_deref(), t))
-        .filter(|t| !is_inside(&start, &path::join(cx.cwd(), t)));
+        .map(|t| path::join(dir.as_deref(), t));
+    let inside = work_tree
+        .as_ref()
+        .map_or(Some(true), |t| is_inside(&start, &path::join(cx.cwd(), t)));
+    let work_tree = work_tree.filter(|_| inside == Some(false));
     let elsewhere = repo.note(work_tree.is_some());
     // git runs at the top of the work tree unless it was started inside of it.
     let dir = work_tree.or(dir);
     let moved;
     let cmd = match &dir {
+        _ if inside.is_none() => {
+            moved = in_dir(cx.cmd, "$PWD".into());
+            &moved
+        }
         Some(d) => {
             moved = in_dir(cx.cmd, path::join(cx.cmd.cwd.as_deref(), d));
             &moved
@@ -234,7 +241,10 @@ impl Repo {
         let tree = self.work_tree.as_deref().map(path::normalize);
         let git_dir = self.git_dir.as_deref().map(path::normalize);
         let tree = tree.unwrap_or_else(|| ".".into());
-        let tree = tree.trim_end_matches('/');
+        let tree = match tree.trim_end_matches('/') {
+            "" => "/",
+            t => t,
+        };
         let git_dir = git_dir.filter(|d| {
             let d = d.trim_end_matches('/');
             d != path::join(Some(tree), ".git")
@@ -252,8 +262,9 @@ impl Repo {
 }
 
 /// Whether the folder `dir` is `tree` or below it, as far as the paths tell: a path that
-/// starts elsewhere (`/srv` for a relative folder) counts as another place.
-fn is_inside(dir: &str, tree: &str) -> bool {
+/// starts elsewhere (`/srv` for a relative folder) counts as another place. `None` when it
+/// depends on the value of a variable or on where the home folder is.
+fn is_inside(dir: &str, tree: &str) -> Option<bool> {
     let home = |p: &str| match p.strip_prefix("$HOME") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
         _ => p.to_string(),
@@ -261,15 +272,26 @@ fn is_inside(dir: &str, tree: &str) -> bool {
     let (tree, dir) = (home(tree), home(dir));
     let tree = tree.trim_end_matches('/');
     let dir = dir.trim_end_matches('/');
+    if tree.is_empty() {
+        // `/`
+        return Some(true);
+    }
     if tree == "." {
-        return !dir.starts_with(['/', '~', '$', '.']) || dir == ".";
+        return Some(!dir.starts_with(['/', '~', '$', '.']) || dir == ".");
     }
     // `..`, `../..`: the folders above.
-    if !tree.is_empty() && tree.split('/').all(|p| p == "..") {
-        return dir == "." || dir == tree;
+    if tree.split('/').all(|p| p == "..") {
+        return Some(dir == "." || dir == tree);
     }
-    dir.strip_prefix(tree)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    let first = |p: &str| p.split('/').next().unwrap_or_default().to_string();
+    let (from, to) = (first(dir), first(tree));
+    if from != to && (to.starts_with(['~', '$']) || from.starts_with('$')) {
+        return None;
+    }
+    let inside = dir
+        .strip_prefix(tree)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    Some(inside)
 }
 
 /// Subcommands that may run hooks of the repository.

@@ -434,7 +434,8 @@ or touches unaccounted files (`--receive-pack`, `--upload-pack`, `archive --exec
 `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `diff.external` or an arbitrary
 `core.pager`) leaves the command unknown. `git -C DIR` resolves paths against DIR and adds
 "in DIR" to the phrase. So does the work tree of `--work-tree` / `GIT_WORK_TREE`, unless
-the command starts inside of it; another repository (`--git-dir` / `GIT_DIR`) is named too.
+the command starts inside of it. Whether it does may not be known (`--work-tree=$HOME`):
+paths are under `$PWD` then. Another repository (`--git-dir` / `GIT_DIR`) is named too.
 `--help` / `-h` is recognized as an option (not when consumed as another option's
 value: `git commit -m --help` commits with that message, and `git grep -h pat` uses
 `grep`'s `-h`).
