@@ -37,7 +37,7 @@ fn a_list_after_three_stages_is_not_part_of_the_pipeline() {
 
 #[test]
 fn a_cd_after_a_long_pipeline_counts() {
-    let flow = shlens::parse("ls | sort | head -3 && cd sub && ls; cat x");
+    let flow = shlens::parse("ls | sort | head -3 && cd sub && ls && cat x");
     let steps = flow.steps();
     assert_eq!(steps.last().unwrap().cwd.as_deref(), Some("sub"));
     assert_eq!(flow.files().read, ["sub/x"]);

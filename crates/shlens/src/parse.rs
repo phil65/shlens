@@ -9,8 +9,8 @@ use tree_sitter::Node as TsNode;
 
 use crate::heredoc::{self, Cut, ExpansionKind, Heredoc};
 use crate::ir::{
-    Assignment, CaseArm, Command, Embedded, FunctionCall, IfBranch, LoopKind, Node, Redirect,
-    RedirectKind, Span, Word, Wrapper,
+    ArmEnd, Assignment, CaseArm, Command, Embedded, FunctionCall, IfBranch, LoopKind, Node,
+    Redirect, RedirectKind, Span, Word, Wrapper,
 };
 use crate::path;
 use crate::vars::{self, Arg, Defined, Function, Mark, Param, Params, VarFlags, Vars};
@@ -130,6 +130,92 @@ const MAX_CALLS: usize = 256;
 /// The working directory and what `cd -` and `popd` go back to.
 type Dirs = (Option<String>, Vec<Option<String>>, Option<Option<String>>);
 
+/// The directories after a statement when it succeeded and when it failed; `None`: the
+/// shell doesn't go on there (`exit`).
+#[derive(Debug, Clone, Default)]
+struct Outcome {
+    ok: Ways,
+    fail: Ways,
+}
+
+/// One result of a statement. The flow counts on `cd DIR` to succeed: that it failed only
+/// counts where the command asks for it (`cd DIR || …`, `if cd DIR`).
+#[derive(Debug, Clone, Default)]
+struct Ways {
+    likely: Option<Dirs>,
+    unlikely: Option<Dirs>,
+}
+
+impl Outcome {
+    /// `dirs` whatever the result.
+    fn either(dirs: Dirs) -> Self {
+        Self {
+            ok: Ways::likely(dirs.clone()),
+            fail: Ways::likely(dirs),
+        }
+    }
+
+    /// Success in `dirs`; `failed` is where a failure, not counted on, leaves the shell.
+    fn succeeds(dirs: Dirs, failed: Dirs) -> Self {
+        Self {
+            ok: Ways::likely(dirs),
+            fail: Ways {
+                likely: None,
+                unlikely: Some(failed),
+            },
+        }
+    }
+
+    /// Where the shell goes on, whatever the result; `None` when it doesn't.
+    fn end(self) -> Option<Dirs> {
+        either_dirs(self.ok.likely, self.fail.likely)
+            .or_else(|| either_dirs(self.ok.unlikely, self.fail.unlikely))
+    }
+}
+
+impl Ways {
+    fn likely(dirs: Dirs) -> Self {
+        Self {
+            likely: Some(dirs),
+            unlikely: None,
+        }
+    }
+
+    fn all(&self) -> Option<Dirs> {
+        either_dirs(self.likely.clone(), self.unlikely.clone())
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            likely: either_dirs(self.likely, other.likely),
+            unlikely: either_dirs(self.unlikely, other.unlikely),
+        }
+    }
+}
+
+/// The directories after one of two ways that go on: what they agree on, else unknown.
+fn either_dirs(a: Option<Dirs>, b: Option<Dirs>) -> Option<Dirs> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let unknown = unknown_dirs();
+            Some((
+                if a.0 == b.0 { a.0 } else { unknown.0 },
+                if a.1 == b.1 { a.1 } else { unknown.1 },
+                if a.2 == b.2 { a.2 } else { unknown.2 },
+            ))
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn unknown_dirs() -> Dirs {
+    (
+        Some("$PWD".into()),
+        Vec::new(),
+        Some(Some("$OLDPWD".into())),
+    )
+}
+
 /// The state of the function call whose body is being lowered.
 #[derive(Debug, Default)]
 struct Frame {
@@ -144,6 +230,12 @@ struct Frame {
     /// at each.
     maybe_returned: Option<Mark>,
     dirs_at_return: Vec<Dirs>,
+    /// Where the statement lowered last left the shell.
+    outcome: Option<Outcome>,
+    /// The next list starts with the last stage of a pipeline (`a | b && c`).
+    piped: bool,
+    /// The directories of a list without what its last command did (`a && b | c`).
+    before_last: Option<Dirs>,
     /// The variables made local in the call, with the caller's values.
     locals: Vec<(String, Option<std::rc::Rc<str>>)>,
     /// Variables that may or may not be local (`local` in a branch, a loop, a subshell):
@@ -493,6 +585,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             if let Some((vars, dirs)) = saved {
                 self.vars.restore(&vars);
                 (self.cwd, self.dir_stack, self.oldpwd) = dirs;
+                self.frame.outcome = None;
             }
         }
         match items.len() {
@@ -505,7 +598,81 @@ impl<'a, 'c> Lower<'a, 'c> {
         if self.depth + STATEMENT > MAX_DEPTH {
             return Some(self.too_deep(n));
         }
-        self.deeper(STATEMENT, |s| s.statement_inner(n))
+        let before = self.dirs();
+        self.frame.outcome = None;
+        let node = self.deeper(STATEMENT, |s| s.statement_inner(n));
+        let inner = self.frame.outcome.take();
+        self.frame.outcome = node.as_ref().map(|n| self.outcome(n, before, inner));
+        node
+    }
+
+    /// Where `node`, just lowered, leaves the shell. `before`: the directories before it,
+    /// `inner`: the outcome of the statement lowered last inside it.
+    fn outcome(&self, node: &Node, before: Dirs, inner: Option<Outcome>) -> Outcome {
+        let here = self.dirs();
+        match node {
+            Node::Command(c) => {
+                // Not a function of that name, nor another program that runs it.
+                let shell = c.function_call.is_none()
+                    && c.wrappers
+                        .iter()
+                        .all(|w| matches!(w.name.as_str(), "builtin" | "command"));
+                match c.name() {
+                    Some("exit" | "return" | "break" | "continue") if shell => Outcome::default(),
+                    Some("cd" | "pushd" | "popd") if shell => Outcome::succeeds(here, before),
+                    Some("true" | ":" | "echo" | "printf") if shell => {
+                        Outcome::succeeds(here.clone(), here)
+                    }
+                    None if c.redirects.is_empty() && c.substitutions.is_empty() => {
+                        Outcome::succeeds(here.clone(), here)
+                    }
+                    _ => Outcome::either(here),
+                }
+            }
+            Node::Pipeline {
+                stages, negated, ..
+            } if stages.len() == 1 => {
+                let Outcome { ok, fail } = self.outcome(&stages[0], before, inner);
+                if *negated {
+                    Outcome { ok: fail, fail: ok }
+                } else {
+                    Outcome { ok, fail }
+                }
+            }
+            Node::Seq { .. }
+            | Node::And { .. }
+            | Node::Or { .. }
+            | Node::Group { .. }
+            | Node::If { .. }
+            | Node::Case { .. } => inner.unwrap_or_else(|| Outcome::either(here)),
+            _ => Outcome::either(here),
+        }
+    }
+
+    fn set_dirs(&mut self, dirs: Dirs) {
+        (self.cwd, self.dir_stack, self.oldpwd) = dirs;
+    }
+
+    /// The outcome of the statements lowered last (`None`: there were none).
+    fn take_outcome(&mut self) -> Outcome {
+        self.frame
+            .outcome
+            .take()
+            .unwrap_or_else(|| Outcome::either(self.dirs()))
+    }
+
+    /// After the statements of a branch: where the shell goes on, if it does.
+    fn branch_end(&mut self) -> Option<Dirs> {
+        self.take_outcome().end().map(|_| self.dirs())
+    }
+
+    /// After a statement of which one branch ran, whose ends are `ends`.
+    fn after_branches(&mut self, end: Option<Dirs>, before: Dirs) {
+        self.frame.outcome = Some(match &end {
+            Some(dirs) => Outcome::either(dirs.clone()),
+            None => Outcome::default(),
+        });
+        self.set_dirs(end.unwrap_or(before));
     }
 
     /// Lowers what lies `levels` deeper in the tree than the statement around it.
@@ -870,6 +1037,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut chain = Chain {
             start: self.vars.mark(),
             dirs: self.dirs(),
+            outcome: None,
+            before_last: None,
+            piped: std::mem::take(&mut self.frame.piped),
             cursor: None,
             all_and: true,
             premise: true,
@@ -881,6 +1051,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             result = Some(self.too_deep(spine[keep]));
             spine.truncate(keep);
             chain.premise = false;
+            chain.outcome = Some(Outcome::either(self.dirs()));
             // The unread head is the link that always runs.
             chain.cursor = Some(self.vars.mark());
         }
@@ -897,6 +1068,11 @@ impl<'a, 'c> Lower<'a, 'c> {
         {
             self.vars.forget_since(m);
         }
+        if let Some(end) = chain.outcome.clone().and_then(Outcome::end) {
+            self.set_dirs(end);
+        }
+        self.frame.outcome = chain.outcome;
+        self.frame.before_last = chain.before_last.and_then(Outcome::end);
         result.unwrap_or_else(|| empty(self.span(n)))
     }
 
@@ -921,6 +1097,46 @@ impl<'a, 'c> Lower<'a, 'c> {
             chain.all_and = true;
             chain.premise = true;
         }
+    }
+
+    /// Lowers a link of a chain in the directory it starts in.
+    fn chain_statement(
+        &mut self,
+        child: TsNode,
+        op: Option<&str>,
+        chain: &mut Chain,
+    ) -> Option<Node> {
+        let earlier = chain.outcome.take();
+        let start = match (&earlier, op) {
+            (Some(o), Some("&&")) => o.ok.all(),
+            (Some(o), Some("||")) => o.fail.all(),
+            (Some(o), _) => o.clone().end(),
+            (None, _) => None,
+        };
+        if let Some(dirs) = start {
+            self.set_dirs(dirs);
+        }
+        let start = self.dirs();
+        let node = self.statement(child);
+        if std::mem::take(&mut chain.piped) {
+            // Its `cd` stays in the pipeline.
+            self.set_dirs(start.clone());
+            self.frame.outcome = None;
+        }
+        let join = |now: Outcome| match (earlier.clone(), op) {
+            (Some(o), Some("&&")) => Outcome {
+                ok: now.ok,
+                fail: o.fail.or(now.fail),
+            },
+            (Some(o), Some("||")) => Outcome {
+                ok: o.ok.or(now.ok),
+                fail: now.fail,
+            },
+            _ => now,
+        };
+        chain.before_last = Some(join(Outcome::either(start)));
+        chain.outcome = Some(join(self.take_outcome()));
+        node
     }
 
     /// A link the flow already counts on to succeed: `cd DIR` and `pushd DIR` (the
@@ -982,6 +1198,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // In the background: what it set stays there.
                     self.vars.forget_since(&mut chain.start.clone());
                     (self.cwd, self.dir_stack, self.oldpwd) = chain.dirs.clone();
+                    chain.outcome = None;
                     if let Some(prev) = result.take() {
                         let span = prev.span();
                         result = Some(Node::Background {
@@ -1003,7 +1220,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                     let guard =
                         matches!(op, Some("&&" | "||")) || background.is_some_and(|b| i < b);
                     self.frame.guarded += usize::from(guard);
-                    let node = self.statement(child);
+                    let node = self.chain_statement(child, op, chain);
                     self.frame.guarded -= usize::from(guard);
                     let Some(node) = node else {
                         continue;
@@ -1056,10 +1273,19 @@ impl<'a, 'c> Lower<'a, 'c> {
                     // Every stage runs in its own subshell: `cd` doesn't leak.
                     let saved = self.cwd.clone();
                     let saved_vars = self.vars.snapshot();
+                    self.frame.piped = child.kind() == "list" && !stages.is_empty();
                     let stage = self.guarded(|s| s.deeper(STAGE, |s| s.stage(child, group)));
+                    self.frame.piped = false;
                     // A list here is a tree-sitter quirk fixed below: most of its commands
                     // are not part of the pipeline, their `cd` does count.
                     let list = stage.as_ref().is_some_and(is_list);
+                    if list
+                        && child.next_named_sibling().is_some()
+                        && let Some(dirs) = self.frame.before_last.take()
+                    {
+                        // Its last command is the first stage.
+                        self.set_dirs(dirs);
+                    }
                     if let Some(s) = stage {
                         stages.push(s);
                     }
@@ -1514,50 +1740,69 @@ impl<'a, 'c> Lower<'a, 'c> {
         let mut else_body = None;
         let children = all_children(n);
         let (cond, body, rest) = split_if(&children);
-        // Only one branch runs: each starts from the directory before the `if`.
-        let saved = self.cwd.clone();
+        // Only one branch runs: each starts where its condition left the shell.
+        let before = self.dirs();
+        let mut end = None;
         // Values set in one branch are not known in the next one, nor after the `if`.
         let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
         self.frame.guarded += 1;
-        branches.push(IfBranch {
-            condition: self.statement_list(&cond, &[], span),
-            body: self.statement_list(&body, &[], span),
-        });
+        let (branch, mut otherwise) = self.if_branch(&cond, &body, span, &mut end);
+        branches.push(branch);
         for clause in rest {
             let kids = all_children(clause);
             match clause.kind() {
                 "elif_clause" => {
-                    self.cwd = saved.clone();
+                    self.set_dirs(otherwise.clone().unwrap_or_else(|| before.clone()));
                     self.vars.forget_since(&mut vars_mark);
                     let (c, b, _) = split_if(&kids);
-                    branches.push(IfBranch {
-                        condition: self.statement_list(&c, &[], span),
-                        body: self.statement_list(&b, &[], span),
-                    });
+                    let (branch, failed) = self.if_branch(&c, &b, span, &mut end);
+                    branches.push(branch);
+                    otherwise = failed;
                 }
                 "else_clause" => {
-                    self.cwd = saved.clone();
+                    self.set_dirs(otherwise.take().unwrap_or_else(|| before.clone()));
                     self.vars.forget_since(&mut vars_mark);
                     else_body = Some(Box::new(self.statement_list(
                         &kids,
                         &["else"],
                         self.span(clause),
                     )));
+                    end = either_dirs(end, self.branch_end());
                 }
                 _ => {}
             }
         }
         self.depth -= BRANCH;
         self.frame.guarded -= 1;
-        // Which branch ran is unknown: continue from the directory before the `if`.
-        self.cwd = saved;
+        // Which branch ran is unknown: the directory only if they agree.
+        self.after_branches(either_dirs(end, otherwise), before);
         self.vars.forget_since(&mut vars_mark);
         Node::If {
             branches,
             else_body,
             span,
         }
+    }
+
+    /// A condition and what runs when it succeeds. Adds the end of that to `end` and
+    /// returns where the shell is when the condition failed.
+    fn if_branch(
+        &mut self,
+        condition: &[TsNode],
+        body: &[TsNode],
+        span: Span,
+        end: &mut Option<Dirs>,
+    ) -> (IfBranch, Option<Dirs>) {
+        self.frame.outcome = None;
+        let condition = self.statement_list(condition, &[], span);
+        let Outcome { ok, fail } = self.take_outcome();
+        if let Some(dirs) = ok.all() {
+            self.set_dirs(dirs);
+        }
+        let body = self.statement_list(body, &[], span);
+        *end = either_dirs(end.take(), self.branch_end());
+        (IfBranch { condition, body }, fail.all())
     }
 
     fn case_statement(&mut self, n: TsNode) -> Node {
@@ -1569,12 +1814,20 @@ impl<'a, 'c> Lower<'a, 'c> {
             .child_by_field_name("value")
             .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
         let mut arms = Vec::new();
-        let saved = self.cwd.clone();
+        let before = self.dirs();
+        // Where the shell is after the arms that end the `case`, and where the ones that
+        // go on (`;&`, `;;&`) may take it into a later one.
+        let mut end = None;
+        let mut goes_on: Option<Dirs> = None;
+        let mut catch_all = false;
         let mut vars_mark = self.vars.mark();
         self.depth += BRANCH;
         self.frame.guarded += 1;
         for item in named_children(n) {
-            self.cwd = saved.clone();
+            self.set_dirs(before.clone());
+            if let Some(dirs) = either_dirs(Some(before.clone()), goes_on.clone()) {
+                self.set_dirs(dirs);
+            }
             self.vars.forget_since(&mut vars_mark);
             // The patterns are expanded in turn until one matches (`$((P=2)))`).
             if item.kind() == "case_item" {
@@ -1589,6 +1842,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
             let mut patterns = Vec::new();
             let mut body_nodes = Vec::new();
+            let mut arm_end = ArmEnd::Break;
             let mut seen_paren = false;
             let mut c = item.walk();
             for (i, k) in item.children(&mut c).enumerate() {
@@ -1601,20 +1855,41 @@ impl<'a, 'c> Lower<'a, 'c> {
                     }
                     continue;
                 }
-                if field != Some("termination") && k.kind() != ";;" {
-                    body_nodes.push(k);
+                match k.kind() {
+                    ";&" => arm_end = ArmEnd::NextArm,
+                    ";;&" => arm_end = ArmEnd::NextMatch,
+                    ";;" => {}
+                    _ if field == Some("termination") => {}
+                    _ => body_nodes.push(k),
                 }
             }
+            catch_all |= patterns.iter().any(|p| p == "*");
+            self.frame.outcome = None;
             let body = if body_nodes.iter().any(|k| k.is_named()) {
                 Some(self.statement_list(&body_nodes, &[], self.span(item)))
             } else {
                 None
             };
-            arms.push(CaseArm { patterns, body });
+            let after = self.branch_end();
+            match arm_end {
+                ArmEnd::Break => end = either_dirs(end, after),
+                ArmEnd::NextArm => goes_on = after,
+                ArmEnd::NextMatch => goes_on = either_dirs(goes_on, after),
+            }
+            arms.push(CaseArm {
+                patterns,
+                body,
+                end: arm_end,
+            });
         }
         self.depth -= BRANCH;
         self.frame.guarded -= 1;
-        self.cwd = saved;
+        // The last arm may go on too, and no arm may match.
+        end = either_dirs(end, goes_on);
+        if !catch_all {
+            end = either_dirs(end, Some(before.clone()));
+        }
+        self.after_branches(end, before);
         self.vars.forget_since(&mut vars_mark);
         Node::Case {
             subject,
@@ -2333,9 +2608,7 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// The working directory may be any: `$PWD`, whatever it is when a later command
     /// runs.
     fn dirs_unknown(&mut self) {
-        self.cwd = Some("$PWD".into());
-        self.dir_stack.clear();
-        self.oldpwd = Some(Some("$OLDPWD".into()));
+        self.set_dirs(unknown_dirs());
     }
 
     /// `return` in the body of a call: unconditional, the rest of the body does not
@@ -4984,6 +5257,12 @@ struct Chain {
     start: Mark,
     /// The directories before the chain (a background chain doesn't change them).
     dirs: Dirs,
+    /// What the links so far did to the directories, and the same if the last of them
+    /// had not changed them.
+    outcome: Option<Outcome>,
+    before_last: Option<Outcome>,
+    /// The first link is the last stage of a pipeline.
+    piped: bool,
     cursor: Option<Mark>,
     all_and: bool,
     /// Every link so far is one the flow counts on to succeed (see [`Lower::premise`]).

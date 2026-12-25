@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Category, Flow, LoopKind};
+use crate::ir::{ArmEnd, Category, Flow, LoopKind};
 use crate::views::{Block, Condition, Step};
 
 const INDENT: &str = "   ";
@@ -180,10 +180,24 @@ fn header(block: &Block, src: &str) -> Option<String> {
         Block::IfCondition { .. } => "else if:".into(),
         Block::IfBody { .. } => "then:".into(),
         Block::Else { .. } => "else:".into(),
-        Block::CaseArm { patterns, .. } if patterns.iter().any(|p| p == "*") => "otherwise:".into(),
         Block::CaseArm {
-            subject, patterns, ..
-        } => format!("if {subject} is {}:", patterns.join(" or ")),
+            subject,
+            patterns,
+            after,
+            ..
+        } => {
+            let otherwise = patterns.iter().any(|p| p == "*");
+            let when = if otherwise {
+                "otherwise".to_string()
+            } else {
+                format!("if {subject} is {}", patterns.join(" or "))
+            };
+            match after {
+                ArmEnd::NextArm => format!("{when}, or after the arm above:"),
+                ArmEnd::NextMatch if otherwise => format!("{when}, or after an arm above:"),
+                _ => format!("{when}:"),
+            }
+        }
         Block::Subshell { .. } => "in a subshell:".into(),
         Block::Background { .. } => "in the background:".into(),
         Block::Function { name, .. } => format!("define the function {name}:"),

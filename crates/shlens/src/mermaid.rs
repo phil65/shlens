@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Flow, LoopKind, Node};
+use crate::ir::{ArmEnd, Flow, LoopKind, Node};
 use crate::ops::trunc;
 use crate::views::{self, EdgeKind, Step};
 
@@ -462,20 +462,45 @@ impl Builder<'_> {
         self.declare(&id, line);
         let mut exits = Vec::new();
         let mut catch_all = false;
-        for arm in arms {
-            let Some(body) = &arm.body else { continue };
+        // The exits of the arms so far, by how each ends.
+        let mut above: Vec<(ArmEnd, Vec<(String, Out)>)> = Vec::new();
+        for (patterns, _, body) in views::case_entries(arms) {
+            let end = arms
+                .iter()
+                .find(|a| a.body.as_ref().is_some_and(|b| std::ptr::eq(b, body)))
+                .map_or(ArmEnd::Break, |a| a.end);
             let f = self.node(body);
-            let label = if arm.patterns.iter().any(|p| p == "*") {
-                catch_all = true;
+            let all = patterns.iter().any(|p| p == "*");
+            let label = if all {
                 "otherwise".to_string()
             } else {
-                format!("if {}", arm.patterns.join(" or "))
+                format!("if {}", patterns.join(" or "))
             };
+            let label = trunc(&label, 40);
             if let Some(entry) = &f.entry {
-                self.edge(&id, entry, Arrow::Normal, Some(&trunc(&label, 40)));
+                self.edge(&id, entry, Arrow::Normal, Some(&label));
+                let last = above.len().saturating_sub(1);
+                for (i, (end, from)) in above.iter_mut().enumerate() {
+                    let label = match end {
+                        ArmEnd::NextArm if i == last => None,
+                        ArmEnd::NextMatch if all => None,
+                        ArmEnd::NextMatch => Some(label.as_str()),
+                        _ => continue,
+                    };
+                    for (exit, _) in from.iter() {
+                        self.edge(exit, entry, Arrow::Normal, label);
+                    }
+                    if label.is_none() {
+                        // It always goes on there.
+                        from.clear();
+                        *end = ArmEnd::Break;
+                    }
+                }
             }
-            exits.extend(f.exits);
+            catch_all |= all;
+            above.push((end, f.exits));
         }
+        exits.extend(above.into_iter().flat_map(|(_, from)| from));
         if !catch_all {
             exits.push((id.clone(), Out::Skip));
         }

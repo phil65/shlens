@@ -236,6 +236,10 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   and function and sets the directory to `$PWD` (`Lower::unknown_call`). `sh -c CODE
   NAME ARGS…` and `bash -s ARGS…` pass their parameters to the nested flow
   (`Lower::shell_params`).
+- Directories after a statement: `Frame::outcome` has them for success and for failure
+  (`Lower::outcome`); chains, `if` and `case` merge them (`either_dirs`: the same, or
+  `$PWD`). `cd` failing is `unlikely`: it counts only where the command handles it (`||`,
+  a condition).
 - Phrases: English, lowercase, verb first, values in backticks, paths as written.
   Unknown commands get no operation (rendered as "run `cmd`"), unless a redirect names a
   file they read or write (`ops::unknown`). New commands: add a handler
