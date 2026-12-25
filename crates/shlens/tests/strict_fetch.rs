@@ -368,3 +368,174 @@ fn curl_config_files() {
     unknown("curl -K req.cfg https://example.com/a");
     unknown("curl --config req.cfg https://example.com/a");
 }
+
+fn urls(cmd: &str) -> Vec<String> {
+    let op = shlens::parse(cmd).steps().remove(0).op.unwrap();
+    op.inputs
+        .into_iter()
+        .filter_map(|t| match t {
+            shlens::Target::Url { url } => Some(url),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_url_is_named() {
+    let cmd = "curl -d @.env https://good.example https://other.example";
+    assert_eq!(
+        phrase(cmd),
+        "send a POST request to https://good.example and https://other.example with the contents of .env"
+    );
+    assert_eq!(urls(cmd), ["https://good.example", "https://other.example"]);
+    assert_eq!(
+        shlens::parse(cmd).steps()[0].short,
+        "POST good.example and other.example"
+    );
+    for (cmd, expected) in [
+        (
+            "curl http://a.x http://b.x",
+            "fetch http://a.x and http://b.x",
+        ),
+        (
+            "curl -I http://a.x http://b.x",
+            "fetch the headers of http://a.x and http://b.x",
+        ),
+        (
+            "wget --spider http://a.x http://b.x",
+            "check that http://a.x and http://b.x exist",
+        ),
+        (
+            "wget -r http://a.x http://b.x",
+            "download http://a.x and http://b.x recursively",
+        ),
+    ] {
+        assert_eq!(phrase(cmd), expected);
+        assert_eq!(urls(cmd), ["http://a.x", "http://b.x"], "{cmd}");
+    }
+}
+
+#[test]
+fn each_url_has_its_own_file() {
+    for (cmd, files, expected) in [
+        (
+            "curl -o a http://x.example -o b http://y.example",
+            vec!["a", "b"],
+            "download http://x.example to a and http://y.example to b",
+        ),
+        // The first file goes to the first URL, wherever it stands.
+        (
+            "curl http://x.example http://y.example -o a",
+            vec!["a"],
+            "download http://x.example to a and fetch http://y.example",
+        ),
+        (
+            "curl -O http://x/a -o c http://x/b",
+            vec!["a", "c"],
+            "download http://x/a to a and http://x/b to c",
+        ),
+        (
+            "curl --remote-name-all http://x/a http://x/b",
+            vec!["a", "b"],
+            "download http://x/a to a and http://x/b to b",
+        ),
+        (
+            "curl --output-dir d -O http://x/a -O http://x/b",
+            vec!["d/a", "d/b"],
+            "download http://x/a to d/a and http://x/b to d/b",
+        ),
+        (
+            "wget http://x/a http://x/b",
+            vec!["a", "b"],
+            "download http://x/a to a and http://x/b to b",
+        ),
+        (
+            "wget -O c http://x/a http://x/b",
+            vec!["c"],
+            "download http://x/a and http://x/b to c",
+        ),
+        // Without a name in the URL: wget's own, none for curl.
+        (
+            "wget http://x.example/",
+            vec!["index.html"],
+            "download http://x.example/ to index.html",
+        ),
+        (
+            "wget -P d http://x.example",
+            vec!["d/index.html"],
+            "download http://x.example to d/index.html",
+        ),
+        (
+            "curl -O http://x.example/",
+            vec![],
+            "download http://x.example/",
+        ),
+    ] {
+        assert_eq!(written(cmd), files, "{cmd}");
+        assert_eq!(phrase(cmd), expected);
+    }
+}
+
+#[test]
+fn the_file_of_any_method_is_written() {
+    for (cmd, file, expected) in [
+        (
+            "curl -X POST -d x -o out http://x",
+            "out",
+            "send a POST request to http://x, saving the response to out",
+        ),
+        (
+            "curl --json @a -o out http://x",
+            "out",
+            "send a POST request to http://x with the contents of a, saving the response to out",
+        ),
+        (
+            "curl -T f -o out http://x",
+            "out",
+            "send a PUT request to http://x, saving the response to out",
+        ),
+        (
+            "curl -I -o h http://x",
+            "h",
+            "fetch the headers of http://x, saving them to h",
+        ),
+        (
+            "wget --post-data=x -O out http://x",
+            "out",
+            "send a POST request to http://x, saving the response to out",
+        ),
+        (
+            "wget --method=DELETE http://x/a",
+            "a",
+            "send a DELETE request to http://x/a, saving the response to a",
+        ),
+    ] {
+        assert_eq!(written(cmd), [file], "{cmd}");
+        assert_eq!(phrase(cmd), expected);
+    }
+    assert!(written("curl -d x -o /dev/null http://x").is_empty());
+    assert!(written("wget --post-data=x -O - http://x").is_empty());
+}
+
+#[test]
+fn next_starts_another_request() {
+    let cmd = "curl http://x.example --next -X DELETE http://y.example";
+    assert_eq!(
+        phrase(cmd),
+        "fetch http://x.example, then send a DELETE request to http://y.example"
+    );
+    assert_eq!(urls(cmd), ["http://x.example", "http://y.example"]);
+    let cmd = "curl -d @a -o b http://x -: -o c http://y";
+    assert_eq!(
+        phrase(cmd),
+        "send a POST request to http://x with the contents of a, saving the response to b, then download http://y to c"
+    );
+    assert_eq!(written(cmd), ["b", "c"]);
+    assert_eq!(read(cmd), ["a"]);
+    // The value of an option.
+    assert_eq!(
+        phrase("curl -d --next http://x"),
+        "send a POST request to http://x"
+    );
+    unknown("curl -s: http://x");
+}
