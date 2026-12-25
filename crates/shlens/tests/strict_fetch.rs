@@ -537,5 +537,7 @@ fn next_starts_another_request() {
         phrase("curl -d --next http://x"),
         "send a POST request to http://x"
     );
+    // Nothing follows.
+    assert_eq!(phrase("curl http://x --next"), "fetch http://x");
     unknown("curl -s: http://x");
 }

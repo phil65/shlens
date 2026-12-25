@@ -523,6 +523,8 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     }
     let mut requests = parts
         .into_iter()
+        // Nothing after the last `--next`.
+        .filter(|part| !part.is_empty())
         .map(|part| request(cx, part))
         .collect::<Option<Vec<_>>>()?
         .into_iter();
