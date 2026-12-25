@@ -628,8 +628,9 @@ What runs where:
   `$DIR` is the local variable (its known value is used), in `ssh web1 'rm -rf $DIR'` the
   remote one (not known: the flow there starts without values, and what it sets stays
   there). An unquoted glob, `~` or brace list (`/srv/{a,b}`, `{1..3}`), `$(…)`, an
-  unknown value, `$'…'`, or a known value holding a `~` (bash expanded it when it was
-  assigned) make the text unknown: the command is quoted in one step, not parsed. So do
+  unknown value, `$'…'` next to other text, or a known value holding a `~` (bash expanded it when it was
+  assigned) make the text unknown: the command is quoted in one step, not parsed, and the
+  flow is incomplete. So do
   words a runner adds at runtime (`xargs ssh host …`, `find -exec ssh host cat {} \;`):
   then ssh is unknown. The local quotes are gone there: `ssh web1
   rm -rf "a b"` deletes `a` and `b`.
@@ -646,7 +647,7 @@ What runs where:
   first value counts; `-n`, `-f` and `-N` count whatever came before (as `ssh -G`
   shows). An unknown option, a missing value, a word before the command that is only
   known at runtime or may be several words or an option (`ssh $OPTS host`,
-  `ssh "$HOST" …`, a glob, a brace list, `$'…'`), `-s` (subsystem), `-O`, `-W`, `-w`, `-I`
+  `ssh "$HOST" …`, a glob, a brace list), `-s` (subsystem), `-O`, `-W`, `-w`, `-I`
   (a PKCS#11 library), `-N` with a command (which doesn't run), `-f` without one or `-N`
   after another session type (errors), and the `-o` keywords that run a program or load a
   library here or run a command there (`ProxyCommand`, `LocalCommand`,

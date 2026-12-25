@@ -7,7 +7,7 @@
 
 use tree_sitter::Node as TsNode;
 
-use crate::heredoc::{self, Cut, ExpansionKind, Heredoc};
+use crate::heredoc::{self, Cut, ExpansionKind, Heredoc, Keyword, Prefix, Substitution};
 use crate::ir::{
     ArmEnd, Assignment, CaseArm, Command, Embedded, FunctionCall, IfBranch, LoopKind, Node,
     Redirect, RedirectKind, Span, Word, Wrapper,
@@ -25,6 +25,8 @@ pub(crate) struct Counters {
     /// Bytes of variable values put into words so far (see
     /// [`vars::SUBSTITUTION_BUDGET`]).
     pub substituted: std::cell::Cell<usize>,
+    /// A `$'…'` whose text is not known (`\u00e9` depends on the locale).
+    pub undecoded: std::cell::Cell<bool>,
     /// Bytes of `ssh`, `fd -x` and `find -exec` command text parsed so far (see
     /// [`REMOTE_BUDGET`]).
     pub remote: usize,
@@ -262,6 +264,16 @@ pub(crate) struct Lower<'a, 'c> {
     /// The heredocs found in `orig` (see [`crate::heredoc`]), by the position of
     /// their `<<`.
     heredocs: &'a [Heredoc<'a>],
+    /// The keywords in front of blocks blanked in `src`, and the ones lowered.
+    prefixes: &'a [Prefix],
+    prefixes_taken: std::collections::HashSet<usize>,
+    /// Every `$(…)` and `` `…` `` in `orig`, and the ones lowered, by their start.
+    scanned: &'a [Substitution],
+    scanned_taken: std::collections::HashSet<usize>,
+    /// The source as written, from `offset` on: `orig` with its line continuations
+    /// (`joins`, see [`heredoc::join_lines`]).
+    written: &'a str,
+    joins: &'a [Cut],
     /// Added to every byte position (nested code inside a word or heredoc).
     offset: usize,
     /// When nested code doesn't map 1:1 onto the outer source (escapes), every span
@@ -426,15 +438,22 @@ fn misread_newlines(
 impl<'a, 'c> Lower<'a, 'c> {
     pub(crate) fn new(
         prepared: &'a heredoc::Prepared<'a>,
-        orig: &'a str,
+        joined: &'a heredoc::Joined<'a>,
+        written: &'a str,
         counters: &'c mut Counters,
         cwd: Option<String>,
     ) -> Self {
         Self {
             src: &prepared.text,
-            orig,
+            orig: &joined.text,
             cuts: &prepared.cuts,
             heredocs: &prepared.heredocs,
+            prefixes: &prepared.prefixes,
+            prefixes_taken: Default::default(),
+            scanned: &prepared.substitutions,
+            scanned_taken: Default::default(),
+            written,
+            joins: &joined.cuts,
             offset: 0,
             fixed_span: None,
             counters,
@@ -460,17 +479,55 @@ impl<'a, 'c> Lower<'a, 'c> {
     pub(crate) fn program(&mut self, root: TsNode) -> Node {
         self.fd_words = FdWords::find(root, self.src);
         self.unread = Unread::find(root, self.src);
-        self.statements(root, &[])
+        let node = self.statements(root, &[]);
+        // Code or a keyword that ended up in no step: the flow does not show it.
+        let lost = self
+            .scanned
+            .iter()
+            .any(|s| !self.scanned_taken.contains(&s.start))
+            || self
+                .prefixes
+                .iter()
+                .any(|p| !self.prefixes_taken.contains(&p.start));
+        self.counters.error |= lost;
+        node
     }
 
     fn span(&self, n: TsNode) -> Span {
         if let Some(s) = self.fixed_span {
             return s;
         }
-        Span {
-            start: self.start(n) + self.offset,
-            end: self.end(n) + self.offset,
+        self.span_of(self.start(n), self.end(n))
+    }
+
+    /// The span of a range of `orig`.
+    fn span_of(&self, start: usize, end: usize) -> Span {
+        if let Some(s) = self.fixed_span {
+            return s;
         }
+        let from = heredoc::start(self.joins, start);
+        let to = if end > start {
+            heredoc::end(self.joins, end)
+        } else {
+            from
+        };
+        Span {
+            start: from + self.offset,
+            end: to + self.offset,
+        }
+    }
+
+    /// The position in `orig` of a position of the outer source.
+    fn position(&self, outer: usize) -> Option<usize> {
+        let p = outer.checked_sub(self.offset)?;
+        Some(heredoc::position(self.joins, p))
+    }
+
+    /// The text of `n` with its line continuations.
+    fn as_written(&self, n: TsNode) -> &'a str {
+        let from = heredoc::start(self.joins, self.start(n));
+        let to = heredoc::end(self.joins, self.end(n));
+        self.written.get(from..to).unwrap_or("")
     }
 
     /// Where `n` starts in `orig`.
@@ -515,8 +572,46 @@ impl<'a, 'c> Lower<'a, 'c> {
                     out.push(n);
                 }
             }
-            None => collect_substitutions(n, out),
+            None => {
+                let first = out.len();
+                collect_substitutions(n, out);
+                let missing = self.not_in_tree(n, &out[first..]);
+                if missing.is_empty() {
+                    return;
+                }
+                // The node around each stands for it (see `lower_substitutions`).
+                for s in missing {
+                    let from = heredoc::position(self.cuts, s.start);
+                    let to = heredoc::position(self.cuts, s.end);
+                    let around = n.descendant_for_byte_range(from, to).unwrap_or(n);
+                    if out[first..].iter().all(|k| k.id() != around.id()) {
+                        out.push(around);
+                    }
+                }
+                out[first..].sort_by_key(|k| k.start_byte());
+            }
         }
+    }
+
+    /// The substitutions in `n` that are in none of `found`, the ones the tree has there
+    /// (in source order): the grammar reads some words as plain text (`` ${x:-`cmd`} ``).
+    fn not_in_tree(&self, n: TsNode, found: &[TsNode]) -> Vec<Substitution> {
+        let (start, end) = (self.start(n), self.end(n));
+        let from = self.scanned.partition_point(|s| s.start < start);
+        let mut found = found.iter().peekable();
+        // Up to here everything is read.
+        let mut read = start;
+        let mut out = Vec::new();
+        for s in self.scanned[from..].iter().take_while(|s| s.start < end) {
+            while let Some(k) = found.next_if(|k| self.start(**k) <= s.start) {
+                read = read.max(self.end(*k));
+            }
+            if s.start >= read && s.end <= end {
+                out.push(*s);
+                read = s.end;
+            }
+        }
+        out
     }
 
     /// The source between two positions of the tree; empty when they don't form a range.
@@ -686,7 +781,120 @@ impl<'a, 'c> Lower<'a, 'c> {
         out
     }
 
+    /// The keywords in front of statement `n` that the grammar doesn't know there.
+    fn take_prefix(&mut self, n: TsNode) -> Option<&'a Prefix> {
+        if self.prefixes.is_empty() {
+            return None;
+        }
+        // Of a list or a pipeline they belong to the first command.
+        let mut inner = n;
+        while inner.kind() == "redirected_statement" {
+            match inner.child_by_field_name("body") {
+                Some(b) => inner = b,
+                None => break,
+            }
+        }
+        if matches!(
+            inner.kind(),
+            "list" | "pipeline" | "negated_command" | "program"
+        ) {
+            return None;
+        }
+        let start = self.start(n);
+        let prefixes = self.prefixes;
+        let i = prefixes.binary_search_by_key(&start, |p| p.command).ok()?;
+        self.prefixes_taken
+            .insert(prefixes[i].start)
+            .then_some(&prefixes[i])
+    }
+
+    /// Statement `n` behind `time`, `!` or `coproc`.
+    fn prefixed(&mut self, n: TsNode, prefix: &Prefix, group: Option<usize>) -> Option<Node> {
+        let levels = STATEMENT * prefix.keywords.len();
+        if self.depth + levels + STATEMENT > MAX_DEPTH {
+            return Some(self.too_deep(n));
+        }
+        let span = self.span_of(prefix.start, self.end(n));
+        // Where each `time` is, the last first.
+        let written = self.orig.get(prefix.start..prefix.command).unwrap_or("");
+        let words: Vec<usize> = written.match_indices("time").map(|(i, _)| i).collect();
+        let mut words = words.into_iter().rev();
+        let group = group.unwrap_or_else(|| self.next_group());
+        // Ids in source order: `time` comes before what it runs.
+        let ids: Vec<usize> = prefix.keywords.iter().map(|_| self.next_id()).collect();
+        let coproc = prefix.keywords.iter().find_map(|k| match k {
+            Keyword::Coproc(name) => Some(name),
+            _ => None,
+        });
+        let mut node = match coproc {
+            // Its own shell, in the background.
+            Some(name) => {
+                let (vars, dirs) = (self.vars.snapshot(), self.dirs());
+                let node = self.guarded(|s| s.deeper(levels, |s| s.statement(n)));
+                self.vars.restore(&vars);
+                (self.cwd, self.dir_stack, self.oldpwd) = dirs;
+                self.forget_var(name);
+                self.forget_var(&format!("{name}_PID"));
+                node?
+            }
+            None => self.deeper(levels, |s| s.statement(n))?,
+        };
+        for (i, (keyword, id)) in prefix.keywords.iter().zip(ids).enumerate().rev() {
+            let group = if i == 0 { group } else { self.next_group() };
+            node = match keyword {
+                Keyword::Coproc(_) => Node::Background {
+                    body: Box::new(node),
+                    span,
+                },
+                Keyword::Not => Node::Pipeline {
+                    group,
+                    stages: vec![node],
+                    negated: true,
+                    span,
+                },
+                Keyword::Time => Node::Command(Box::new(Command {
+                    id,
+                    group,
+                    argv: vec![{
+                        let at = prefix.start + words.next().unwrap_or(0);
+                        self.word_from_text("time", self.span_of(at, at + "time".len()))
+                    }],
+                    wrappers: Vec::new(),
+                    env: Vec::new(),
+                    redirects: Vec::new(),
+                    substitutions: Vec::new(),
+                    embedded: None,
+                    inner: Some(Box::new(node)),
+                    function_call: None,
+                    cwd: self.cwd.clone(),
+                    op: None,
+                    span,
+                })),
+            };
+        }
+        Some(node)
+    }
+
+    /// The `$(…)` in the header of `node`, a loop or a `case` (`for f in $(ls)`): bash
+    /// runs them first. A step in front of it has them.
+    fn behind_header(&mut self, n: TsNode, subst: Vec<TsNode>, node: Node) -> Node {
+        if subst.is_empty() {
+            return node;
+        }
+        let span = self.span(subst[0]);
+        let first = self.deeper(2, |s| {
+            s.make_command(Vec::new(), Vec::new(), Vec::new(), subst, None, span)
+        });
+        Node::Seq {
+            items: vec![first, node],
+            span: self.span(n),
+        }
+    }
+
     fn statement_inner(&mut self, n: TsNode) -> Option<Node> {
+        if let Some(prefix) = self.take_prefix(n) {
+            return self.prefixed(n, prefix, None);
+        }
         let span = self.span(n);
         Some(match n.kind() {
             "command" => self.command(n, None, Vec::new(), Vec::new()),
@@ -726,6 +934,13 @@ impl<'a, 'c> Lower<'a, 'c> {
             "declaration_command" | "unset_command" => self.declaration(n),
             "test_command" => self.test_command(n, None),
             "ERROR" => self.error(n),
+            // `$(<f)`: reads the file.
+            "file_redirect" => {
+                let mut subst = Vec::new();
+                let redirect = self.redirect_of_statement(n, &mut subst);
+                let redirects = redirect.into_iter().collect();
+                self.make_command(Vec::new(), Vec::new(), redirects, subst, None, span)
+            }
             k if k.ends_with("_statement") || k == "program" => self.statements(n, &[]),
             // `((P++))`: its expressions.
             k if k.ends_with("_expression") || matches!(k, "number" | "variable_name") => {
@@ -762,12 +977,18 @@ impl<'a, 'c> Lower<'a, 'c> {
         let body = n.child_by_field_name("body");
         let header_end = body.map_or(n.end_byte(), |b| b.start_byte());
         let header = self.between(n.start_byte(), header_end);
+        let mut subst = Vec::new();
+        for k in all_children(n) {
+            if k.end_byte() <= header_end {
+                self.collect_subst(k, &mut subst);
+            }
+        }
         self.arithmetic(header, false);
         let mark = self.vars.mark();
         let guard = self.loop_start(n);
         let body = self.guarded(|s| body.map(|b| s.body(b)).unwrap_or_else(|| empty(span)));
         self.loop_end(mark, guard);
-        Node::Loop {
+        let node = Node::Loop {
             kind: LoopKind::For,
             variable: None,
             items: None,
@@ -775,7 +996,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             body: Box::new(body),
             redirects: Vec::new(),
             span,
-        }
+        };
+        self.behind_header(n, subst, node)
     }
 
     fn subshell(&mut self, n: TsNode) -> Node {
@@ -806,9 +1028,9 @@ impl<'a, 'c> Lower<'a, 'c> {
                 .map(|b| self.function_changes(b))
                 .unwrap_or_default();
             let f = Function {
-                text: self.text(n).to_string(),
+                text: self.as_written(n).to_string(),
                 span,
-                offset: self.offset + self.start(n),
+                offset: self.offset + heredoc::start(self.joins, self.start(n)),
                 fixed_span: self.fixed_span,
                 defines: changes.direct,
                 calls: changes.calls,
@@ -979,7 +1201,7 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     fn opaque(&self, n: TsNode) -> Node {
         Node::Opaque {
-            text: self.text(n).to_string(),
+            text: self.as_written(n).to_string(),
             span: self.span(n),
         }
     }
@@ -1331,6 +1553,9 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// A pipeline stage: a plain command joins the pipeline's group.
     fn stage(&mut self, n: TsNode, group: usize) -> Option<Node> {
+        if let Some(prefix) = self.take_prefix(n) {
+            return self.deeper(STATEMENT, |s| s.prefixed(n, prefix, Some(group)));
+        }
         match n.kind() {
             "command" => Some(self.command(n, Some(group), Vec::new(), Vec::new())),
             "redirected_statement"
@@ -1338,6 +1563,19 @@ impl<'a, 'c> Lower<'a, 'c> {
                     .is_none_or(|b| b.kind() == "command") =>
             {
                 Some(self.redirected_in(n, Some(group)))
+            }
+            // With the step of its header (see `behind_header`): one stage.
+            "for_statement" | "c_style_for_statement" | "case_statement" => {
+                let node = self.deeper(1, |s| s.statement(n))?;
+                Some(if is_list(&node) {
+                    Node::Group {
+                        span: node.span(),
+                        body: Box::new(node),
+                        redirects: Vec::new(),
+                    }
+                } else {
+                    node
+                })
             }
             _ => self.statement(n),
         }
@@ -1518,13 +1756,29 @@ impl<'a, 'c> Lower<'a, 'c> {
         // `:` stands on the byte before `rest`; spans starting there are fixed below.
         let (offset, fixed_span) = match self.fixed_span {
             Some(s) => (0, Some(s)),
-            None => (self.offset + orig_from - 1, None),
+            None => (
+                self.offset + heredoc::start(self.joins, orig_from - 1),
+                None,
+            ),
         };
+        let joins = heredoc::compose(&[], self.joins, orig_from - 1);
+        let seen = self
+            .scanned
+            .iter()
+            .map(|s| s.start)
+            .filter(|s| (orig_from..orig_end).contains(s));
+        self.scanned_taken.extend(seen);
         let mut lower = Lower {
             src: &code,
             orig: &orig,
             cuts: &[],
             heredocs: &heredocs,
+            prefixes: &[],
+            prefixes_taken: Default::default(),
+            scanned: &[],
+            scanned_taken: Default::default(),
+            written: &orig,
+            joins: &joins,
             offset,
             fixed_span,
             counters: &mut *self.counters,
@@ -1676,6 +1930,14 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         };
         // The items are expanded once, before the first round.
+        let mut subst = Vec::new();
+        {
+            let mut c = n.walk();
+            let values: Vec<TsNode> = n.children_by_field_name("value", &mut c).collect();
+            for v in values {
+                self.collect_subst(v, &mut subst);
+            }
+        }
         let mark = self.vars.mark();
         let ifs = self.loop_start(n);
         if let Some(v) = &variable {
@@ -1690,7 +1952,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if let Some(v) = &variable {
             self.forget_var(v);
         }
-        Node::Loop {
+        let node = Node::Loop {
             kind: LoopKind::For,
             variable,
             items,
@@ -1698,7 +1960,8 @@ impl<'a, 'c> Lower<'a, 'c> {
             body: Box::new(body),
             redirects: Vec::new(),
             span,
-        }
+        };
+        self.behind_header(n, subst, node)
     }
 
     fn while_loop(&mut self, n: TsNode) -> Node {
@@ -1816,6 +2079,10 @@ impl<'a, 'c> Lower<'a, 'c> {
         let subject = n
             .child_by_field_name("value")
             .map_or_else(|| self.word_from_text("", span), |v| self.word(v));
+        let mut subst = Vec::new();
+        if let Some(v) = n.child_by_field_name("value") {
+            self.collect_subst(v, &mut subst);
+        }
         let mut arms = Vec::new();
         let before = self.dirs();
         // Where the shell is after the arms that end the `case`, and where the ones that
@@ -1838,6 +2105,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let patterns: Vec<TsNode> = item.children_by_field_name("value", &mut c).collect();
                 for p in patterns {
                     self.risky(p);
+                    self.collect_subst(p, &mut subst);
                 }
             }
             if item.kind() != "case_item" {
@@ -1894,11 +2162,12 @@ impl<'a, 'c> Lower<'a, 'c> {
         }
         self.after_branches(end, before);
         self.vars.forget_since(&mut vars_mark);
-        Node::Case {
+        let node = Node::Case {
             subject,
             arms,
             span,
-        }
+        };
+        self.behind_header(n, subst, node)
     }
 
     // ---------------------------------------------------------------- commands
@@ -1952,13 +2221,7 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let (Some(first), Some(end)) = (kids.first(), kids.last()) else {
                     continue;
                 };
-                let part_span = match s.fixed_span {
-                    Some(f) => f,
-                    None => Span {
-                        start: s.start(*first) + s.offset,
-                        end: s.end(*end) + s.offset,
-                    },
-                };
+                let part_span = s.span_of(s.start(*first), s.end(*end));
                 let (g, r, x) = extra.take_if(|_| i == last).unwrap_or_default();
                 let tail = (i == last).then_some(n);
                 items.push(s.simple_command(kids, part_span, g, r, x, tail));
@@ -2069,6 +2332,17 @@ impl<'a, 'c> Lower<'a, 'c> {
             }
         }
         self.masked = outer;
+        // `{`, `for`, … as the name of a command, a `( … )` among its words: a block the
+        // grammar did not see.
+        let block = children.iter().any(|k| k.kind() == "subshell")
+            || words
+                .iter()
+                .find(|(head, _)| is_word_node(*head) && !self.text(*head).is_empty())
+                .is_some_and(|(head, _)| RESERVED.contains(&self.text(*head)));
+        if block {
+            self.counters.error = true;
+            self.unknown_call();
+        }
         // `X=$a-$b.c Y=1 cmd`: `Y=1` is an assignment, not the command. Not read: it
         // may set any variable.
         if name_in_value && argv.first().is_some_and(|w| looks_like_assignment(&w.text)) {
@@ -2133,17 +2407,14 @@ impl<'a, 'c> Lower<'a, 'c> {
         if gap == 0 || next.len() == tail.len() || !(next.starts_with("<<") || numbered) {
             return None;
         }
-        let start = self.end(n) + gap + self.offset;
+        let start = self.end(n) + gap;
         Some(Word {
             text: "-".into(),
             dynamic: false,
             glob: false,
             braces: false,
             quoted: false,
-            span: self.fixed_span.unwrap_or(Span {
-                start,
-                end: start + 1,
-            }),
+            span: self.span_of(start, start + 1),
         })
     }
 
@@ -2349,11 +2620,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if self.fixed_span.is_some() {
             return None;
         }
-        let written = cmd
-            .span
-            .start
-            .checked_sub(self.offset)
-            .and_then(|s| self.orig.get(s..))?;
+        let written = self.orig.get(self.position(cmd.span.start)?..)?;
         Some(written.starts_with("time") && written[4..].starts_with([' ', '\t']))
     }
 
@@ -2413,7 +2680,8 @@ impl<'a, 'c> Lower<'a, 'c> {
         // its parse at every call.
         self.counters.called += f.text.len();
         self.counters.calls_followed += 1;
-        let prepared = heredoc::prepare(&f.text);
+        let joined = heredoc::join_lines(&f.text);
+        let prepared = heredoc::prepare(&joined.text);
         let Some(tree) = parse_tree(&prepared.text) else {
             return false;
         };
@@ -2425,6 +2693,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if def.kind() != "function_definition"
             || has_real_error(root, &prepared.text)
             || !prepared.complete()
+            || !joined.complete
         {
             return false;
         }
@@ -2452,9 +2721,15 @@ impl<'a, 'c> Lower<'a, 'c> {
         };
         let mut lower = Lower {
             src: &prepared.text,
-            orig: &f.text,
+            orig: &joined.text,
             cuts: &prepared.cuts,
             heredocs: &prepared.heredocs,
+            prefixes: &prepared.prefixes,
+            prefixes_taken: Default::default(),
+            scanned: &prepared.substitutions,
+            scanned_taken: Default::default(),
+            written: &f.text,
+            joins: &joined.cuts,
             offset,
             fixed_span,
             counters: &mut *self.counters,
@@ -2566,10 +2841,7 @@ impl<'a, 'c> Lower<'a, 'c> {
         if self.fixed_span.is_some() {
             return None;
         }
-        let (s, e) = (
-            span.start.checked_sub(self.offset)?,
-            span.end.checked_sub(self.offset)?,
-        );
+        let (s, e) = (self.position(span.start)?, self.position(span.end)?);
         self.orig.get(s..e)
     }
 
@@ -2661,14 +2933,94 @@ impl<'a, 'c> Lower<'a, 'c> {
         for s in nodes {
             match self.heredoc_at(s) {
                 Some(h) => out.extend(self.heredoc_substitutions(h)),
-                None => out.push(self.substitution(s, &saved)),
+                None => out.extend(self.node_substitutions(s, &saved)),
             }
         }
         out
     }
 
+    /// The substitutions node `n` stands for: itself, or the ones in it that the tree has
+    /// not (see `collect_subst`).
+    fn node_substitutions(&mut self, n: TsNode, saved: &Option<String>) -> Vec<Node> {
+        if matches!(n.kind(), "command_substitution" | "process_substitution") {
+            let scanned = self.scanned;
+            let found = scanned.binary_search_by_key(&self.start(n), |s| s.start);
+            // The code in backticks is blanked in the tree.
+            return match found {
+                Ok(i) if self.text(n).starts_with('`') => {
+                    vec![self.scanned_substitution(scanned[i], saved)]
+                }
+                _ => vec![self.substitution(n, saved)],
+            };
+        }
+        let mut found = Vec::new();
+        collect_substitutions(n, &mut found);
+        self.not_in_tree(n, &found)
+            .into_iter()
+            .map(|s| self.scanned_substitution(s, saved))
+            .collect()
+    }
+
+    /// A substitution read from the source, not from the tree.
+    fn scanned_substitution(&mut self, s: Substitution, saved: &Option<String>) -> Node {
+        // The ones inside it are read with its code.
+        let from = self.scanned.partition_point(|i| i.start < s.start);
+        let inside = self.scanned[from..].iter().map(|i| i.start);
+        self.scanned_taken.extend(inside.take_while(|i| *i < s.end));
+        let text = self.orig.get(s.start..s.end).unwrap_or("");
+        let outer = self.span_of(s.start, s.end);
+        let (open, backtick) = if text.starts_with('`') {
+            (1, true)
+        } else {
+            (2, false)
+        };
+        let code = text.get(open..text.len().saturating_sub(1)).unwrap_or("");
+        let quoted = s.quoted && backtick;
+        self.code_substitution(code, s.start + open, backtick, quoted, outer, saved)
+    }
+
+    /// The code of a substitution, at `start` of the source: a subshell. `outer`: the span
+    /// of all of it. In backticks `\\`, `\$` and `` \` `` stand for the character, inside
+    /// `"…"` (`quoted`) also `\"`.
+    fn code_substitution(
+        &mut self,
+        code: &str,
+        start: usize,
+        backtick: bool,
+        quoted: bool,
+        outer: Span,
+        saved: &Option<String>,
+    ) -> Node {
+        let (code, fixed) = if backtick && code.contains('\\') {
+            let quotes: &[char] = if quoted {
+                &['\\', '$', '`', '"']
+            } else {
+                &['\\', '$', '`']
+            };
+            // The code no longer maps onto the source.
+            (
+                std::borrow::Cow::Owned(unescape_only(code, quotes)),
+                Some(outer),
+            )
+        } else {
+            (std::borrow::Cow::Borrowed(code), self.fixed_span)
+        };
+        let vars = self.vars.snapshot();
+        let mut body = self.deeper(SUBSTITUTION, |l| l.subshell_code(&code, start, fixed));
+        self.cwd = saved.clone();
+        self.vars.restore(&vars);
+        if let Node::Seq { span, .. } = &mut body {
+            *span = outer;
+        }
+        Node::Seq {
+            items: vec![body],
+            span: outer,
+        }
+    }
+
     /// One `$(…)` / `<(…)` of the tree; `saved`: the directory around it.
     fn substitution(&mut self, s: TsNode, saved: &Option<String>) -> Node {
+        self.scanned_taken.insert(self.start(s));
         let vars = self.vars.snapshot();
         let body = self.guarded(|l| {
             l.deeper(SUBSTITUTION, |l| {
@@ -2693,45 +3045,31 @@ impl<'a, 'c> Lower<'a, 'c> {
             let Some(code) = h.code_of(e) else {
                 continue;
             };
-            let outer = self.fixed_span.unwrap_or(Span {
-                start: e.range.start + self.offset,
-                end: e.range.end + self.offset,
-            });
+            let outer = self.span_of(e.range.start, e.range.end);
+            let backtick = e.kind == ExpansionKind::Backtick;
             let text = h.text_of(&code);
-            // In backticks `\\`, `\$` and `` \` `` stand for the character.
-            let (code_text, fixed) = if e.kind == ExpansionKind::Backtick && text.contains('\\') {
-                (
-                    std::borrow::Cow::Owned(unescape_backticks(text)),
-                    Some(outer),
-                )
-            } else {
-                (std::borrow::Cow::Borrowed(text), self.fixed_span)
-            };
-            let vars = self.vars.snapshot();
-            let mut body = self.deeper(SUBSTITUTION, |l| {
-                l.subshell_code(&code_text, code.start, fixed)
-            });
-            self.cwd = saved.clone();
-            self.vars.restore(&vars);
-            if let Node::Seq { span, .. } = &mut body {
-                *span = outer;
-            }
-            out.push(Node::Seq {
-                items: vec![body],
-                span: outer,
-            });
+            out.push(self.code_substitution(text, code.start, backtick, false, outer, &saved));
         }
         out
+    }
+
+    /// For code that is the part of this source from `at` on, joined itself (`cuts`): its
+    /// offset, its text as written and its line continuations.
+    fn part(&self, at: usize, cuts: &[Cut]) -> (usize, &'a str, Vec<Cut>) {
+        let from = heredoc::start(self.joins, at);
+        (
+            self.offset + from,
+            self.written.get(from..).unwrap_or(""),
+            heredoc::compose(cuts, self.joins, at),
+        )
     }
 
     /// Code found in this source at `start` (a `$(…)` in a heredoc body) that runs in a
     /// subshell of this shell: it sees the variables.
     fn subshell_code(&mut self, code: &str, start: usize, fixed_span: Option<Span>) -> Node {
-        let prepared = heredoc::prepare(code);
-        let outer = fixed_span.unwrap_or(Span {
-            start: start + self.offset,
-            end: start + self.offset + code.len(),
-        });
+        let joined = heredoc::join_lines(code);
+        let prepared = heredoc::prepare(&joined.text);
+        let outer = fixed_span.unwrap_or_else(|| self.span_of(start, start + code.len()));
         let Some(tree) = parse_tree(&prepared.text) else {
             self.counters.error = true;
             self.forget_all();
@@ -2741,19 +3079,27 @@ impl<'a, 'c> Lower<'a, 'c> {
             };
         };
         let root = tree.root_node();
-        if has_real_error(root, &prepared.text) || !prepared.complete() {
+        if has_real_error(root, &prepared.text) || !prepared.complete() || !joined.complete {
             self.counters.error = true;
         }
+        // `code` is a part of this source, unless its span is fixed.
+        let (offset, written, joins) = if fixed_span.is_some() {
+            (0, code, joined.cuts.clone())
+        } else {
+            self.part(start, &joined.cuts)
+        };
         let mut lower = Lower {
             src: &prepared.text,
-            orig: code,
+            orig: &joined.text,
             cuts: &prepared.cuts,
             heredocs: &prepared.heredocs,
-            offset: if fixed_span.is_some() {
-                0
-            } else {
-                self.offset + start
-            },
+            prefixes: &prepared.prefixes,
+            prefixes_taken: Default::default(),
+            scanned: &prepared.substitutions,
+            scanned_taken: Default::default(),
+            written,
+            joins: &joins,
+            offset,
             fixed_span,
             counters: &mut *self.counters,
             cwd: self.cwd.clone(),
@@ -3119,8 +3465,19 @@ impl<'a, 'c> Lower<'a, 'c> {
                 (false, false, true)
             }
             "ansi_c_string" => {
-                out.push_str(strip(raw, "$'", "'"));
-                (false, false, true)
+                let inner = strip(raw, "$'", "'");
+                let decoded = heredoc::decode_ansi(inner.as_bytes());
+                match decoded.and_then(|b| String::from_utf8(b).ok()) {
+                    Some(text) => {
+                        out.push_str(&text);
+                        (false, false, true)
+                    }
+                    None => {
+                        self.counters.undecoded.set(true);
+                        out.push_str(inner);
+                        (true, false, true)
+                    }
+                }
             }
             "string" | "translated_string" => {
                 let mut dynamic = false;
@@ -3504,24 +3861,22 @@ impl<'a, 'c> Lower<'a, 'c> {
 
     /// A heredoc found before parsing (see [`crate::heredoc`]); `n` is its opener.
     fn heredoc_redirect(&self, n: TsNode, h: &Heredoc) -> Redirect {
-        let at = |start: usize, end: usize| {
-            self.fixed_span.unwrap_or(Span {
-                start: start + self.offset,
-                end: end + self.offset,
-            })
-        };
         Redirect {
             fd: self.descriptor(n),
             kind: RedirectKind::Heredoc,
             target: Some(Word {
-                text: h.text().into_owned(),
+                text: if h.quoted {
+                    h.text().into_owned()
+                } else {
+                    unescape_only(&h.text(), &['\\', '$', '`'])
+                },
                 dynamic: !h.expansions.is_empty(),
                 glob: false,
                 braces: false,
                 quoted: false,
-                span: at(h.body_start, h.body_start + h.body.len()),
+                span: self.span_of(h.body_start, h.body_start + h.body.len()),
             }),
-            span: at(self.start(n), h.end.max(self.end(n))),
+            span: self.span_of(self.start(n), h.end.max(self.end(n))),
         }
     }
 
@@ -4335,18 +4690,27 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let code = match (args.code, args.script) {
                     (Some(c), _) => Some(c.clone()),
                     (None, None) => heredoc.clone(),
+                    // `bash /dev/stdin <<EOF`
+                    (None, Some(f)) if is_stdin_file(f) => heredoc.clone(),
                     (None, Some(_)) => None,
                 };
                 // `sh -c *.sh`: the code is the first word the glob makes, the others are
                 // its parameters (as for `flock lk -c *.sh`, `wrappers::shell_code`).
                 if args.code.is_some_and(Word::may_split) {
                     self.counters.unread.insert(cmd.id);
+                    self.counters.error = true;
                     return;
                 }
-                if let Some(code) = code
-                    && !code.dynamic
-                    && !code.may_split()
-                {
+                // `xargs -I{} sh -c 'cp {} d'`: the inputs become part of the code.
+                if placeholder(cmd).is_some_and(|token| self.inputs_as_code(cmd, token)) {
+                    return;
+                }
+                if let Some(code) = code {
+                    if code.dynamic || code.may_split() {
+                        // What runs is only known at runtime.
+                        self.counters.error = true;
+                        return;
+                    }
                     let params = self.shell_params(cmd, &args);
                     let cwd = run_cwd(cmd);
                     cmd.inner = Some(Box::new(self.nested(&code, cwd, params)));
@@ -4410,11 +4774,92 @@ impl<'a, 'c> Lower<'a, 'c> {
             "just" => self.just_command(cmd),
             "ssh" => self.ssh(cmd),
             "sudo" | "su" | "runuser" | "flock" | "script" => self.shell_runner(cmd, &name),
+            // Shells whose code is not read.
+            "ksh" | "mksh" | "ash" | "fish" | "csh" | "tcsh" | "busybox" => {
+                self.counters.error |= cmd.argv[1..]
+                    .iter()
+                    .any(|w| w.text.starts_with('-') && w.text.contains('c'));
+            }
+            // `. /dev/stdin <<EOF`: code that is not read.
+            "source" | "." => {
+                self.counters.error |=
+                    heredoc.is_some() && cmd.argv.get(1).is_some_and(is_stdin_file);
+            }
+            "eval" => self.eval(cmd),
+            "trap" => self.trap(cmd),
             "nu" => {
                 cmd.embedded = crate::ops::modern::nu_embedded(&cmd.argv[1..], heredoc);
             }
             _ => {}
         }
+    }
+
+    /// `xargs -I{} sh -c 'cp {} d'`, `find -exec sh -c 'cp {} d'`: what the inputs add to
+    /// the code is not known. Returns whether they are all of it (`sh -c '{}'`).
+    fn inputs_as_code(&mut self, cmd: &Command, token: &str) -> bool {
+        if !matches!(
+            cmd.name().map(base_name),
+            Some("sh" | "bash" | "zsh" | "dash")
+        ) {
+            return false;
+        }
+        let Some(code) = shell_args(&cmd.argv[1..]).code else {
+            return false;
+        };
+        self.counters.error |= code.text.contains(token);
+        code.text.trim() == token
+    }
+
+    /// `eval WORDS…`: the words, joined with blanks, run as code of this shell. What it
+    /// changes is not followed (see [`Lower::effects`]); nor are functions it may call.
+    fn eval(&mut self, cmd: &mut Command) {
+        let words = &cmd.argv[1..];
+        let words = match words.first() {
+            Some(w) if w.text == "--" => &words[1..],
+            _ => words,
+        };
+        let (Some(first), Some(last)) = (words.first(), words.last()) else {
+            return;
+        };
+        let known = !words.iter().any(|w| w.dynamic || w.may_split());
+        let mut code = first.clone();
+        code.text = crate::ops::remote::joined(words);
+        code.span.end = last.span.end.max(code.span.end);
+        if !known || xargs_adds(cmd) || self.vars.has_functions() || !self.remote_budget(&code) {
+            self.counters.error = true;
+            return;
+        }
+        let node = self.nested(&code, run_cwd(cmd), Params::default());
+        let (directory, function) = changes_shell(&node);
+        if directory {
+            self.dirs_unknown();
+        }
+        // Calls of a function it defines are not followed.
+        self.counters.error |= function;
+        cmd.inner = Some(Box::new(node));
+    }
+
+    /// `trap CODE SIGNAL…`: code that runs later, wherever the shell is then. `trap -
+    /// SIGNAL`, `trap SIGNAL` and `trap -p` set none.
+    fn trap(&mut self, cmd: &mut Command) {
+        let words = &cmd.argv[1..];
+        let words = match words.first() {
+            Some(w) if w.text == "--" => &words[1..],
+            Some(w) if w.text.starts_with('-') && !w.dynamic => return,
+            _ => words,
+        };
+        let [code, _, ..] = words else { return };
+        let reset = !code.text.is_empty() && code.text.bytes().all(|b| b.is_ascii_digit());
+        if code.text.is_empty() || (reset && !code.dynamic) {
+            return;
+        }
+        let known = !code.dynamic && !code.may_split();
+        if !known || self.vars.has_functions() || !self.remote_budget(code) {
+            self.counters.error = true;
+            return;
+        }
+        let node = self.nested(code, Some("$PWD".into()), Params::default());
+        cmd.inner = Some(Box::new(node));
     }
 
     /// `sudo -s CMD…`, `su -c CODE`, `flock FILE -c CODE`, `script -c CODE`: another shell
@@ -4426,6 +4871,7 @@ impl<'a, 'c> Lower<'a, 'c> {
             return;
         };
         if sc.code.dynamic || (!sc.words.is_empty() && self.remote_command(&sc.words).is_none()) {
+            self.counters.error = true;
             return;
         }
         let cwd = match (&sc.dir, sc.login) {
@@ -4449,9 +4895,12 @@ impl<'a, 'c> Lower<'a, 'c> {
                     .is_none_or(|p| cmd.argv.iter().any(|a| a.text.contains(p)))
         });
         if added {
+            self.counters.error = true;
             return;
         }
         let Some(s) = crate::ops::remote::ssh_args(&cmd.argv[1..]) else {
+            // What is an option, the host or a command is not known.
+            self.counters.error |= cmd.argv.iter().any(|w| w.dynamic || w.may_split());
             return;
         };
         if s.mode != crate::ops::remote::SshMode::Connect {
@@ -4464,10 +4913,15 @@ impl<'a, 'c> Lower<'a, 'c> {
                 Some(code) if !s.no_command && !code.dynamic => {
                     self.nested(&code, None, Params::default())
                 }
+                Some(_) if !s.no_command => {
+                    self.counters.error = true;
+                    return;
+                }
                 _ => return,
             }
         } else {
             let Some(code) = self.remote_command(s.command) else {
+                self.counters.error = true;
                 return;
             };
             if self.counters.remote + code.text.len() > REMOTE_BUDGET {
@@ -4525,8 +4979,8 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// The text `ssh` sends for its command words, as one word in the outer source;
     /// `None` when the local shell expands something in them whose result is not known:
     /// an unknown value or `$(…)`, a glob, a `~` (the home folder here; also inside a
-    /// known value, which bash expanded when it was assigned), or `$'…'` (escapes shlens
-    /// doesn't decode).
+    /// known value, which bash expanded when it was assigned), or `$'…'` next to other
+    /// text.
     fn remote_command(&self, words: &[Word]) -> Option<Word> {
         // In nested code that doesn't map onto the source, a word's own text is not
         // there: decided by what the code may hold.
@@ -4545,14 +4999,11 @@ impl<'a, 'c> Lower<'a, 'c> {
                 }
                 continue;
             }
-            // Spans are positions in `orig` (not in the parsed text, see `between`).
-            let raw = self
-                .orig
-                .get(
-                    w.span.start.saturating_sub(self.offset)
-                        ..w.span.end.saturating_sub(self.offset),
-                )
-                .unwrap_or("");
+            let raw = self.full_source_slice(w.span);
+            if is_ansi_string(raw) {
+                // Decoded (else the word is dynamic); nothing in it is expanded.
+                continue;
+            }
             if raw.contains("$'") || raw.contains("$\"") || expands_here(raw) {
                 return None;
             }
@@ -4605,33 +5056,48 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// Parses shell code found inside a word or heredoc as a nested flow, `params` its
     /// `$0` and arguments.
     fn nested(&mut self, code: &Word, cwd: Option<String>, params: Params) -> Node {
-        let prepared = heredoc::prepare(&code.text);
+        let joined = heredoc::join_lines(&code.text);
+        let prepared = heredoc::prepare(&joined.text);
         let Some(tree) = parse_tree(&prepared.text) else {
             return Node::Opaque {
                 text: code.text.clone(),
                 span: code.span,
             };
         };
-        let (offset, fixed_span) = match self.fixed_span {
-            Some(s) => (0, Some(s)),
-            None => {
-                // Spans map 1:1 when the text appears verbatim inside the word.
-                let outer = &self.full_source_slice(code.span);
-                match outer.find(code.text.as_str()) {
-                    Some(pos) if !code.text.is_empty() => (code.span.start + pos, None),
-                    _ => (0, Some(code.span)),
-                }
-            }
+        // Spans map 1:1 when the text appears verbatim inside the word.
+        let verbatim = if self.fixed_span.is_some() || code.text.is_empty() {
+            None
+        } else {
+            let outer = self.full_source_slice(code.span);
+            outer
+                .find(code.text.as_str())
+                .and_then(|pos| Some(self.position(code.span.start)? + pos))
         };
-        if has_real_error(tree.root_node(), &prepared.text) || !prepared.complete() {
+        let (fixed_span, (offset, written, joins)) = match verbatim {
+            Some(at) => (None, self.part(at, &joined.cuts)),
+            None => (
+                Some(self.fixed_span.unwrap_or(code.span)),
+                (0, code.text.as_str(), joined.cuts.clone()),
+            ),
+        };
+        if has_real_error(tree.root_node(), &prepared.text)
+            || !prepared.complete()
+            || !joined.complete
+        {
             self.counters.error = true;
         }
         let counters = &mut *self.counters;
         let mut lower = Lower {
             src: &prepared.text,
-            orig: &code.text,
+            orig: &joined.text,
             cuts: &prepared.cuts,
             heredocs: &prepared.heredocs,
+            prefixes: &prepared.prefixes,
+            prefixes_taken: Default::default(),
+            scanned: &prepared.substitutions,
+            scanned_taken: Default::default(),
+            written,
+            joins: &joins,
             offset,
             fixed_span,
             counters,
@@ -4656,15 +5122,18 @@ impl<'a, 'c> Lower<'a, 'c> {
     }
 
     /// The outer source text for a span (spans are in outer coordinates).
-    fn full_source_slice(&self, span: Span) -> String {
-        let start = span.start.saturating_sub(self.offset);
-        let end = span.end.saturating_sub(self.offset);
-        self.orig.get(start..end).unwrap_or("").to_string()
+    fn full_source_slice(&self, span: Span) -> &'a str {
+        match (self.position(span.start), self.position(span.end)) {
+            (Some(start), Some(end)) => self.orig.get(start..end).unwrap_or(""),
+            _ => "",
+        }
     }
 
     /// `find … -exec cmd {} \;` → the exec'd command(s) as a nested flow.
     fn find_exec(&mut self, cmd: &mut Command) {
         if xargs_adds(cmd) {
+            let execs = crate::ops::files::find_execs(&cmd.argv[1..]);
+            self.counters.error |= !matches!(execs, crate::ops::files::FindExecs::None);
             return;
         }
         let execs = match crate::ops::files::find_execs(&cmd.argv[1..]) {
@@ -4724,7 +5193,9 @@ impl<'a, 'c> Lower<'a, 'c> {
             // there, which is then not known.
             let each_name_there = inner.name().map(base_name) == Some("ssh")
                 && inner.argv.iter().any(|w| w.text.contains("{}"));
-            if !each_name_there {
+            if each_name_there {
+                self.counters.error = true;
+            } else if !self.inputs_as_code(&inner, "{}") {
                 self.deeper(STATEMENT, |l| l.specials(&mut inner));
             }
             items.push(Node::Command(Box::new(inner)));
@@ -4736,20 +5207,25 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// file or once with all, in the folder of `-C`; without a `{}` the path is added
     /// at the end. As for `find -exec`, its inner flow.
     fn fd_exec(&mut self, cmd: &mut Command) {
-        if xargs_adds(cmd) {
-            return;
-        }
         let Some(runs) = crate::ops::modern::fd_runs(&cmd.argv[1..]) else {
             return;
         };
+        if xargs_adds(cmd) {
+            self.counters.error = true;
+            return;
+        }
         let cwd = match &runs.base {
-            Some(b) if b.dynamic => return,
+            Some(b) if b.dynamic => {
+                self.counters.error = true;
+                return;
+            }
             Some(b) => Some(path::join(run_cwd(cmd).as_deref(), &b.text)),
             None => run_cwd(cmd),
         };
         let mut items = Vec::new();
         for words in runs.commands {
             let Some(node) = self.exec_words(words, cwd.clone(), true) else {
+                self.counters.error = true;
                 return;
             };
             items.push(node);
@@ -4762,8 +5238,12 @@ impl<'a, 'c> Lower<'a, 'c> {
     /// shell of `-S`), or with `-N` directly (when a shell would read the same words).
     /// A command with a parameter (`{name}` of `-L` / `-P`) is only known at runtime.
     fn hyperfine(&mut self, cmd: &mut Command) {
-        if let Some(inner) = self.hyperfine_runs(cmd) {
-            cmd.inner = Some(Box::new(inner));
+        match self.hyperfine_runs(cmd) {
+            Some(inner) => cmd.inner = Some(Box::new(inner)),
+            None => {
+                self.counters.error |= crate::ops::modern::hyperfine_runs(&cmd.argv[1..])
+                    .is_some_and(|h| !h.codes.is_empty());
+            }
         }
     }
 
@@ -4940,7 +5420,9 @@ impl<'a, 'c> Lower<'a, 'c> {
         let each_name_there = placeholder
             && inner.name().map(base_name) == Some("ssh")
             && inner.argv.iter().any(|w| w.text.contains("{}"));
-        if !each_name_there {
+        if each_name_there {
+            self.counters.error = true;
+        } else if !(placeholder && self.inputs_as_code(&inner, "{}")) {
             self.deeper(STATEMENT, |l| l.specials(&mut inner));
         }
         Some(Node::Command(Box::new(inner)))
@@ -5146,6 +5628,41 @@ fn xargs_adds(cmd: &Command) -> bool {
     cmd.wrappers.iter().any(|w| w.name == "xargs")
 }
 
+/// Whether a file argument is what the command reads on stdin.
+fn is_stdin_file(w: &Word) -> bool {
+    matches!(
+        w.text.as_str(),
+        "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"
+    )
+}
+
+/// The text `xargs -I` replaces with each input in the words of `cmd`.
+fn placeholder(cmd: &Command) -> Option<&str> {
+    cmd.wrappers.iter().rev().find_map(Wrapper::placeholder)
+}
+
+/// Whether code run in this shell may take it to another directory, and whether it defines
+/// a function.
+fn changes_shell(node: &Node) -> (bool, bool) {
+    // A stack of our own: the flow is as deep as the depth budget lets it be.
+    let mut stack = vec![node];
+    let (mut directory, mut function) = (false, false);
+    while let Some(n) = stack.pop() {
+        match n {
+            Node::Command(c) => {
+                directory |= matches!(
+                    c.name(),
+                    Some("cd" | "pushd" | "popd" | "eval" | "source" | "." | "z" | "zi")
+                );
+            }
+            Node::FunctionDef { .. } => function = true,
+            _ => {}
+        }
+        stack.extend(n.children());
+    }
+    (directory, function)
+}
+
 /// Commands that run one after another as one inner flow.
 fn seq(mut items: Vec<Node>) -> Option<Node> {
     if items.len() < 2 {
@@ -5284,6 +5801,12 @@ struct FunctionChanges {
     calls: Vec<String>,
     defined: Vec<String>,
 }
+
+/// The words that are part of a block where a command starts.
+const RESERVED: &[&str] = &[
+    "!", "{", "}", "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do",
+    "done", "case", "esac", "coproc", "function",
+];
 
 /// Bash's special builtins: before them a prefix assignment stays in POSIX mode.
 const SPECIAL_BUILTINS: &[&str] = &[
@@ -6348,20 +6871,35 @@ fn unescape_dq(s: &str) -> String {
     out
 }
 
-/// The code of `` `…` ``: a backslash before `\\`, `$` or `` ` `` stands for that character.
-fn unescape_backticks(s: &str) -> String {
+/// `s` without the backslashes in front of one of `quotes`: the code of `` `…` ``, the body
+/// of a heredoc.
+fn unescape_only(s: &str, quotes: &[char]) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('\\', Some(&n @ ('\\' | '$' | '`'))) => {
-                out.push(n);
+        match chars.peek() {
+            Some(n) if c == '\\' && quotes.contains(n) => {
+                out.push(*n);
                 chars.next();
             }
             _ => out.push(c),
         }
     }
     out
+}
+
+/// Whether a word as written is one `$'…'`.
+fn is_ansi_string(raw: &str) -> bool {
+    let Some(inner) = raw.strip_prefix("$'").and_then(|r| r.strip_suffix('\'')) else {
+        return false;
+    };
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\'' || (c == '\\' && chars.next().is_none()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether bash's brace expansion makes several words of a word as written (`raw`, with

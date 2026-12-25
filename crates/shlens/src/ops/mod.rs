@@ -117,6 +117,28 @@ fn with_find<T>(cmd: &Command, io: &Io, f: impl FnOnce(&Cx) -> T) -> Option<T> {
 pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
     let Some(first) = cmd.argv.first() else {
         if cmd.env.is_empty() {
+            // The header of a loop or `case` (`for f in $(ls)`): its `$(…)` run first.
+            if cmd.redirects.is_empty() && !cmd.substitutions.is_empty() {
+                return Some(op(Category::Other, "read the output of commands", ""));
+            }
+            // `$(<f)`, `< f`.
+            if let Stdin::File(f) = &io.stdin
+                && !is_device(f)
+                && io.stdout_to.is_none()
+            {
+                let cx = Cx {
+                    cmd,
+                    io,
+                    name: "",
+                    args: &[],
+                };
+                let phrase = format!("read {}", file_name(f));
+                return Some(
+                    op(Category::Read, &phrase, &phrase)
+                        .inputs(vec![cx.redirect_target(f)])
+                        .outputs(vec![Target::Stdout]),
+                );
+            }
             return Some(op(Category::Other, "redirect only", "redirect"));
         }
         let names: Vec<&str> = cmd.env.iter().map(|a| a.name.as_str()).collect();

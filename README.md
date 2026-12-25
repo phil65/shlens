@@ -57,7 +57,10 @@ flowchart TD
 ```
 
 Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
-unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
+unfinished or unknown parts become `opaque` nodes and `flow.complete` is false. It is also
+false when code runs that is only known at runtime (`bash -c "$CMD"`, `eval "$CMD"`,
+`xargs -I{} sh -c '{}'`). Control characters and bidirectional controls in the text output
+(tree, summary) are shown as escapes (`\x1b`, `\u{202e}`); the data keeps them.
 
 <!-- --8<-- [end:views] -->
 

@@ -35,16 +35,20 @@ pub fn parse_with(source: &str, cwd: Option<&str>) -> Flow {
     let mut counters = parse::Counters::default();
     let cwd_owned = cwd.map(str::to_string);
     // tree-sitter-bash reads heredocs wrongly: they are found first (see `heredoc`).
-    let prepared = heredoc::prepare(source);
+    let joined = heredoc::join_lines(source);
+    let prepared = heredoc::prepare(&joined.text);
     let (mut root, complete) = match parse::parse_tree(&prepared.text) {
         Some(tree) => {
             let root = tree.root_node();
-            let mut lower = parse::Lower::new(&prepared, source, &mut counters, cwd_owned.clone());
+            let mut lower =
+                parse::Lower::new(&prepared, &joined, source, &mut counters, cwd_owned.clone());
             let node = lower.program(root);
             (
                 node,
                 !parse::has_real_error(root, &prepared.text)
                     && !counters.error
+                    && !counters.undecoded.get()
+                    && joined.complete
                     && prepared.complete(),
             )
         }
@@ -230,7 +234,8 @@ impl Flow {
 #[doc(hidden)]
 pub fn dump_tree(src: &str) -> String {
     let mut out = String::new();
-    let prepared = heredoc::prepare(src);
+    let joined = heredoc::join_lines(src);
+    let prepared = heredoc::prepare(&joined.text);
     let src: &str = &prepared.text;
     let Some(tree) = parse::parse_tree(src) else {
         return out;

@@ -363,13 +363,17 @@ fn a_tilde_expands_where_it_is_unquoted() {
 }
 
 #[test]
-fn ansi_c_quoting_is_not_read() {
-    // `$'…'` escapes are not decoded: the text there is not known.
-    let s = steps("ssh web1 $'echo a\\nrm -rf /tmp/x'");
-    assert_eq!(s.len(), 1);
+fn ansi_c_quoting_is_decoded() {
+    let remote = [vec!["echo", "a"], vec!["rm", "-rf", "/tmp/x"]];
+    assert_eq!(argvs("ssh web1 $'echo a\\nrm -rf /tmp/x'")[1..], remote);
     // Also after a heredoc body (positions in the source past a body).
-    let s = steps("cat <<'A'\nsome text\nA\nssh web1 $'echo a\\nrm -rf /tmp/x'");
-    assert_eq!(s.len(), 2);
+    let cmd = "cat <<'A'\nsome text\nA\nssh web1 $'echo a\\nrm -rf /tmp/x'";
+    assert_eq!(argvs(cmd)[2..], remote);
+    // Next to other text, or a character that depends on the locale: not known.
+    for cmd in ["ssh web1 a$'\\n'rm", "ssh web1 $'rm \\u00e9'"] {
+        assert_eq!(steps(cmd).len(), 1, "{cmd}");
+        assert!(!shlens::parse(cmd).complete, "{cmd}");
+    }
     let s = steps("cat <<'A'\nsome text\nA\nssh web1 rm -rf /srv/{a,b}");
     assert!(s.iter().all(|s| host(s).is_none()));
 }
@@ -806,7 +810,7 @@ fn brace_expansion_here_makes_the_text_unknown() {
 fn words_before_the_command_must_be_what_they_say() {
     // `$'…'` is decoded here: `\x2d` is a dash, so this is an option.
     unknown("ssh $'\\x2doProxyCommand=x' echo hi");
-    unknown("ssh web1 $'\\x2dp' 22 ls");
+    assert_eq!(argvs("ssh web1 $'\\x2dp' 22 ls")[1], ["ls"]);
     // A glob or a brace list here may become several words, or an option.
     unknown("ssh -i *.pem web1 cat /etc/hostname");
     unknown("ssh web* uptime");

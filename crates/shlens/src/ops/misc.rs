@@ -279,7 +279,17 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             )
             .outputs(vec![Target::Stdout])
         }
+        "trap" if cx.cmd.inner.is_some() => op(
+            Category::Other,
+            "when the shell ends or gets a signal:",
+            "trap",
+        ),
         "trap" => trap(cx)?,
+        "eval" if cx.cmd.inner.is_some() => op(Category::RunCode, "run in this shell:", "eval"),
+        // The keyword in front of a block.
+        "time" if cx.cmd.inner.is_some() => {
+            op(Category::Other, "measure how long this takes:", "time")
+        }
         "shift" => op(Category::Navigate, "shift the arguments", "shift"),
         "kill" => kill(cx)?,
         _ => return None,
@@ -1578,6 +1588,17 @@ fn shell(cx: &Cx) -> Operation {
         });
     let phrase = match (&source, cx.cmd.inner.is_some()) {
         (Some(_), true) => "run in a new shell:".to_string(),
+        // `xargs -I{} sh -c '{}'`: the inputs are the code.
+        (Some(s), false)
+            if cx
+                .io
+                .placeholder
+                .as_ref()
+                .is_some_and(|(token, _)| s.trim() == token) =>
+        {
+            let label = cx.io.placeholder.as_ref().map_or("", |(_, label)| label);
+            format!("run {label} as shell code")
+        }
         (Some(s), false) => format!("run shell code {}", q(s)),
         (None, _) if matches!(cx.io.stdin, Stdin::Pipe) => {
             "run shell code from the input".to_string()

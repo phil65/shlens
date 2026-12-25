@@ -191,7 +191,7 @@ fn a_line_continued_in_an_unquoted_body_is_not_the_delimiter() {
     // bash joins `a\` and `EOF` to `aEOF`.
     let cmd = "cat <<EOF\na\\\nEOF\nEOF\necho b";
     assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "b"]]);
-    assert_eq!(heredoc(&shlens::parse(cmd), "cat"), "a\\\nEOF\n");
+    assert_eq!(heredoc(&shlens::parse(cmd), "cat"), "aEOF\n");
     // In a quoted one the backslash is text.
     let cmd = "cat <<'EOF'\na\\\nEOF\necho b";
     assert_eq!(argvs(cmd), [vec!["cat"], vec!["echo", "b"]]);

@@ -824,6 +824,7 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
                 {
                     open.push(stdin.clone());
                 }
+                open.extend(info.iter().flat_map(|i| i.reads.iter().cloned()));
                 let mut moved = op.inputs.len();
                 while let Some(Target::Path { path, .. }) = op.inputs[..moved].last()
                     && let Some(i) = open.iter().position(|t| t == path)
@@ -861,6 +862,8 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
 #[derive(Default, Clone)]
 struct RedirectScope {
     writes: Vec<String>,
+    /// `3< file`: read on another descriptor than stdin, by the next command.
+    reads: Vec<String>,
     stdout_redirected: bool,
     stdin_file: Option<String>,
 }
@@ -882,6 +885,9 @@ fn redirected_files(
                     if r.fd.is_none_or(|fd| fd == 1) && t.text != "/dev/tty" {
                         s.stdout_redirected = true;
                     }
+                }
+                RedirectKind::Read if r.fd.is_some_and(|fd| fd > 2) => {
+                    s.reads.push(t.text.clone());
                 }
                 RedirectKind::Read if r.fd.is_none_or(|fd| fd == 0) => {
                     if t.text.starts_with("<(") {
@@ -911,6 +917,7 @@ fn redirected_files(
             {
                 out.insert(c.id, scope.clone());
             }
+            scope.reads.clear();
             for sub in &c.substitutions {
                 let mut sub_scope = RedirectScope {
                     stdout_redirected: true,
@@ -927,6 +934,7 @@ fn redirected_files(
             for (i, stage) in stages.iter().enumerate() {
                 let mut stage_scope = RedirectScope {
                     writes: scope.writes.clone(),
+                    reads: std::mem::take(&mut scope.reads),
                     stdout_redirected: i < last || scope.stdout_redirected,
                     stdin_file: if i == 0 {
                         scope.stdin_file.clone()

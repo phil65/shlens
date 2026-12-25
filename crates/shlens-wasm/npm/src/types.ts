@@ -220,7 +220,8 @@ export interface Matching {
 export interface Flow {
   /**
    * False when the input is unfinished or has syntax errors (e.g. a tool call still
-   * streaming in); the unparsable parts are `opaque` nodes.
+   * streaming in); the unparsable parts are `opaque` nodes. Also when code runs that is
+   * only known at runtime (`bash -c "$X"`).
    */
   complete: boolean;
   /**

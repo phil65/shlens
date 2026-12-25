@@ -32,19 +32,9 @@ fn unknown(cmd: &str) {
 
 #[test]
 fn trap_describes_action_reset_ignore_and_listing() {
-    assert_eq!(
-        phrase("trap 'rm -rf build' EXIT"),
-        "run `rm -rf build` on EXIT"
-    );
-    assert_eq!(
-        category("trap 'rm -rf build' EXIT"),
-        Some(Category::RunCode)
-    );
-
-    assert_eq!(
-        phrase("trap 'cleanup' INT TERM"),
-        "run `cleanup` on INT and TERM"
-    );
+    // The code of a handler is read: see `the_code_of_eval_and_trap`.
+    let steps = shlens::parse("trap 'rm -rf build' EXIT").steps();
+    assert_eq!(steps[1].phrase, "delete build (with everything inside)");
 
     assert_eq!(phrase("trap - EXIT"), "reset the handler of EXIT");
     assert_eq!(
