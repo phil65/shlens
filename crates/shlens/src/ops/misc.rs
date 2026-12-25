@@ -497,17 +497,56 @@ fn curl_words(args: &[Word]) -> Option<Vec<Word>> {
     Some(words)
 }
 
+/// Where a download goes.
+enum Saved {
+    /// Printed, or thrown away (`/dev/null`).
+    No,
+    File(Word),
+    /// To a file whose name the command does not tell.
+    Unnamed,
+}
+
+/// `curl` and `wget`; curl's requests separated by `--next` one after the other.
 fn fetch(cx: &Cx) -> Option<Operation> {
+    if cx.name != "curl" {
+        return request(cx, cx.args);
+    }
+    let words = curl_words(cx.args)?;
+    let parts: Vec<&[Word]> = words
+        .split(|w| matches!(w.text.as_str(), "--next" | "-:"))
+        .collect();
+    let a = args!(cx, &words, CURL, CURL_SYNTAX);
+    let next = a.flags.iter().filter(|(f, _)| f == "--next").count();
+    if parts.len() != next + 1 {
+        // One in a group of short options, or the value of an option.
+        return if next == 0 { request(cx, &words) } else { None };
+    }
+    let mut requests = parts
+        .into_iter()
+        // Nothing after the last `--next`.
+        .filter(|part| !part.is_empty())
+        .map(|part| request(cx, part))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter();
+    let mut all = requests.next()?;
+    for o in requests {
+        all.phrase = format!("{}, then {}", all.phrase, o.phrase);
+        all.short = format!("{}, {}", all.short, o.short);
+        if o.category == Category::Send {
+            all.category = o.category;
+        }
+        all.inputs.extend(o.inputs);
+        all.outputs.extend(o.outputs);
+    }
+    Some(all)
+}
+
+fn request(cx: &Cx, words: &[Word]) -> Option<Operation> {
     let curl = cx.name == "curl";
-    let words = if curl {
-        curl_words(cx.args)?
-    } else {
-        cx.args.to_vec()
-    };
     let a = if curl {
-        args!(cx, &words, CURL, CURL_SYNTAX)
+        args!(cx, words, CURL, CURL_SYNTAX)
     } else {
-        args!(cx, &words, WGET, WGET_SYNTAX)
+        args!(cx, words, WGET, WGET_SYNTAX)
     };
     if a.has(&["--manual", "--dump-ca-embed"]) {
         return Some(super::system::help_op(cx.name));
@@ -550,17 +589,20 @@ fn fetch(cx: &Cx) -> Option<Operation> {
         (None, Some(l)) => format!("the URLs listed in {}", cx.show(l)),
         (None, None) => String::new(),
     };
-    let short_url = trunc(&url, 60);
+    // All of them, for the phrase.
+    let shown: Vec<String> = if urls.is_empty() {
+        vec![trunc(&url, 60)]
+    } else {
+        urls.iter().map(|w| trunc(&w.text, 60)).collect()
+    };
     let method_word = if curl {
         a.value(&["--request"])
     } else {
         a.value(&["--method"])
     };
     // `-G` puts the `-d` data into the URL's query string: no body, and the method stays
-    // GET. A form is posted all the same, and with `--next` the options count per transfer,
-    // which isn't followed here.
-    let several = curl && a.has(&["--next"]);
-    let get = curl && a.on(&["--get"], "--no-get") && !several;
+    // GET. A form is posted all the same.
+    let get = curl && a.on(&["--get"], "--no-get");
     let data = a.has(CURL_DATA) && !get || curl && a.has(CURL_FORM);
     let method = if curl {
         if let Some(m) = method_word {
@@ -599,19 +641,25 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             _ => w.clone(),
         }
     };
-    let out_file: Option<Word> = if curl {
-        a.value(&["--output"]).map(&in_dir)
-    } else {
-        a.value(&["--output-document"])
-            .filter(|w| w.text != "-")
-            .cloned()
-    };
     // The last of a switch and its `--no-` form counts.
     let on = |name: &str| a.on(&[name], &format!("--no-{}", &name[2..]));
-    let remote_name = curl && (on("--remote-name") || on("--remote-name-all"));
-    let wget_stdout = !curl
-        && a.value(&["--output-document"])
-            .is_some_and(|w| w.text == "-");
+    // `-o` and `-O` go to the URLs in the order given; URLs without one are printed.
+    let mut given: Vec<Option<&Word>> = Vec::new();
+    if curl {
+        for (f, value) in &a.flags {
+            match f.as_str() {
+                "--output" => given.push(value.as_ref()),
+                "--remote-name" if on("--remote-name") => given.push(None),
+                _ => {}
+            }
+        }
+    }
+    let by_name = !curl || on("--remote-name-all");
+    let document = if curl {
+        None
+    } else {
+        a.value(&["--output-document"])
+    };
     // The name of a download is not the URL's last segment: the server's
     // (`-J`, `--content-disposition`), with an extension added (`-E`), in folders of the
     // site (`-r`, `-x`), or there are several (`-i`); `--spider` and `--delete-after`
@@ -636,65 +684,96 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             .any(on)
     };
     let recursive = !curl && (on("--recursive") || on("--mirror"));
-    let mut outputs = Vec::new();
-    let mut phrase = if method == "GET" {
-        if let Some(f) = out_file
-            .as_ref()
-            .filter(|f| f.text != "-" && !super::is_device(f))
-        {
-            outputs.push(cx.target(f));
-            format!("download {short_url} to {}", f.text)
-        } else if remote_name || (!curl && !wget_stdout && out_file.is_none()) {
-            if on("--spider") {
-                outputs.push(Target::Stdout);
-                format!("check that {short_url} exists")
-            } else if named_elsewhere {
-                if let Some(d) = out_dir {
-                    outputs.push(cx.target(d));
-                }
-                let how = if recursive { " recursively" } else { "" };
-                format!(
-                    "download {short_url}{how}{}",
-                    super::suffix("into", out_dir.map(|d| d.text.clone()))
-                )
-            } else {
-                let name = url
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("a file");
-                let name = name.split('?').next().unwrap_or(name);
-                let file = in_dir(&Word {
-                    text: name.to_string(),
-                    dynamic: urls.first().is_some_and(|w| w.dynamic),
+    let spider = !curl && on("--spider");
+    let saved: Vec<Saved> = (0..shown.len())
+        .map(|i| {
+            // With wget's `-O` all downloads go to one file.
+            let file = document.or_else(|| given.get(i).copied().flatten());
+            if let Some(f) = file {
+                return if f.text == "-" || super::is_device(f) {
+                    Saved::No
+                } else if curl {
+                    Saved::File(in_dir(f))
+                } else {
+                    Saved::File(f.clone())
+                };
+            }
+            if spider || !by_name && given.get(i).is_none() {
+                return Saved::No;
+            }
+            let name = urls
+                .get(i)
+                .filter(|_| !named_elsewhere)
+                .and_then(|u| Some((u, download_name(curl, u)?)));
+            match name {
+                Some((u, name)) => Saved::File(in_dir(&Word {
+                    text: name,
+                    dynamic: u.dynamic,
                     glob: false,
                     braces: false,
                     quoted: false,
                     span: cx.cmd.span,
-                });
-                outputs.push(cx.target(&file));
-                format!("download {short_url} to {}", file.text)
+                })),
+                None => Saved::Unnamed,
             }
-        } else {
-            outputs.push(Target::Stdout);
-            format!("fetch {short_url}")
+        })
+        .collect();
+    let mut outputs = Vec::new();
+    for s in &saved {
+        match s {
+            Saved::No => outputs.push(Target::Stdout),
+            Saved::File(f) => outputs.push(cx.target(f)),
+            Saved::Unnamed => outputs.extend(out_dir.map(|d| cx.target(d))),
         }
-    } else if method == "HEAD" {
-        outputs.push(Target::Stdout);
-        format!("fetch the headers of {short_url}")
+    }
+    outputs.dedup();
+    let what = list(shown.clone());
+    let mut phrase = if method == "GET" {
+        if spider {
+            let exist = if shown.len() > 1 { "exist" } else { "exists" };
+            format!("check that {what} {exist}")
+        } else {
+            downloads(
+                &shown,
+                &saved,
+                if recursive { " recursively" } else { "" },
+                out_dir,
+            )
+        }
     } else {
-        outputs.push(Target::Stdout);
-        let body = a
-            .value(&["--data", "--data-binary", "--json", "--data-ascii"])
-            .map(|d| {
-                if let Some(f) = d.text.strip_prefix('@') {
-                    format!(" with the contents of {f}")
-                } else {
-                    String::new()
-                }
+        let files: Vec<String> = saved
+            .iter()
+            .filter_map(|s| match s {
+                Saved::No => None,
+                Saved::File(f) => Some(format!("to {}", f.text)),
+                Saved::Unnamed => Some(match out_dir {
+                    Some(d) => format!("into {}", d.text),
+                    None => "to a file".into(),
+                }),
             })
-            .unwrap_or_default();
-        format!("send a {method} request to {short_url}{body}")
+            .collect();
+        let several = files.len() > 1;
+        let files = list(distinct(files));
+        if method == "HEAD" {
+            let kept = if files.is_empty() {
+                String::new()
+            } else {
+                format!(", saving them {files}")
+            };
+            format!("fetch the headers of {what}{kept}")
+        } else {
+            let body = a
+                .value(&["--data", "--data-binary", "--json", "--data-ascii"])
+                .and_then(|d| d.text.strip_prefix('@'))
+                .map(|f| format!(" with the contents of {f}"))
+                .unwrap_or_default();
+            let kept = match (files.is_empty(), several) {
+                (true, _) => String::new(),
+                (_, false) => format!(", saving the response {files}"),
+                (_, true) => format!(", saving the responses {files}"),
+            };
+            format!("send a {method} request to {what}{body}{kept}")
+        }
     };
     if curl {
         if let Some(sock) = a.value(&["--unix-socket"]) {
@@ -712,6 +791,12 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     }
     let mut inputs = match url_list {
         Some(l) if urls.is_empty() => vec![file_or_stdin(cx, l)],
+        _ if urls.len() > 1 => urls
+            .iter()
+            .map(|w| Target::Url {
+                url: w.text.clone(),
+            })
+            .collect(),
         _ => vec![Target::Url { url: url.clone() }],
     };
     let (read, written) = if curl {
@@ -721,14 +806,15 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     };
     inputs.extend(read);
     outputs.extend(written);
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(&url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let host = |url: &str| {
+        let rest = url.split("://").nth(1).unwrap_or(url);
+        rest.split('/').next().unwrap_or("").to_string()
+    };
+    let host = if urls.is_empty() {
+        host(&url)
+    } else {
+        list(distinct(urls.iter().map(|w| host(&w.text)).collect()))
+    };
     let short = if method == "GET" {
         format!("fetch {host}")
     } else {
@@ -741,7 +827,7 @@ fn fetch(cx: &Cx) -> Option<Operation> {
     } else {
         a.has(&["--post-data", "--post-file", "--body-data", "--body-file"])
     };
-    // Every method given has to be a reading one (`--next` starts another request).
+    // Every method given has to be a reading one.
     let reads = matches!(method.as_str(), "GET" | "HEAD")
         && a.values(if curl { &["--request"] } else { &["--method"] })
             .iter()
@@ -761,6 +847,68 @@ fn fetch(cx: &Cx) -> Option<Operation> {
             .outputs(outputs)
             .details(Details::Fetch { url, method }),
     )
+}
+
+fn distinct(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// "download A to a and fetch B": what happens to each URL.
+fn downloads(urls: &[String], saved: &[Saved], how: &str, dir: Option<&Word>) -> String {
+    let (mut to_file, mut elsewhere, mut printed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut files = Vec::new();
+    for (url, s) in urls.iter().zip(saved) {
+        match s {
+            Saved::No => printed.push(url.clone()),
+            Saved::File(f) => {
+                files.push(f.text.clone());
+                to_file.push(url.clone());
+            }
+            Saved::Unnamed => elsewhere.push(url.clone()),
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(first) = files.first() {
+        // All in one file (wget's `-O`).
+        let what = if files.iter().all(|f| f == first) {
+            format!("{} to {first}", list(to_file))
+        } else {
+            let each = to_file.iter().zip(&files);
+            list(each.map(|(url, f)| format!("{url} to {f}")).collect())
+        };
+        parts.push(format!("download {what}"));
+    }
+    if !elsewhere.is_empty() {
+        let into = super::suffix("into", dir.map(|d| d.text.clone()));
+        parts.push(format!("download {}{how}{into}", list(elsewhere)));
+    }
+    if !printed.is_empty() {
+        parts.push(format!("fetch {}", list(printed)));
+    }
+    parts.join(" and ")
+}
+
+/// The name a download gets from its URL: the last part of the path. Without one wget
+/// takes `index.html`; curl has none (`None`).
+fn download_name(curl: bool, url: &Word) -> Option<String> {
+    let t = url.text.split(['?', '#']).next().unwrap_or("");
+    let rest = t.split_once("://").map_or(t, |(_, rest)| rest);
+    let name = match rest.rsplit_once('/') {
+        Some((_, name)) => name,
+        // `wget "$URL"`
+        None if url.dynamic => rest,
+        None => "",
+    };
+    if name.is_empty() {
+        return (!curl).then(|| "index.html".to_string());
+    }
+    Some(name.to_string())
 }
 
 /// The options that give curl a request body (and make the method POST), unless `-G`
