@@ -2,11 +2,11 @@
 //! `montage`, `mogrify`). What they read and write is the point: inputs and outputs are
 //! told apart by position (ffmpeg: `-i IN … OUT`; ImageMagick: the last image is the
 //! output). Pseudo-images (`xc:white`, `info:`), devices and generated sources are no
-//! files.
+//! files. Filter graphs of ffmpeg name files too: [`graph_files`].
 
 use super::search::next_value;
 use super::system::{help_op, shown, version_op};
-use super::{Cx, OpExt, list, may_split, op, q, shell_changes};
+use super::{Cx, OpExt, list, may_split, op, q, shell_changes, sub_word};
 use crate::ir::{Category, Operation, Target, Word};
 
 pub(super) fn describe(cx: &Cx) -> Option<Operation> {
@@ -45,6 +45,7 @@ const FFMPEG_SWITCHES: &[&str] = &[
     "copyinkf",
     "copyts",
     "debug_ts",
+    "deinterlace",
     "decoders",
     "demuxers",
     "devices",
@@ -64,12 +65,14 @@ const FFMPEG_SWITCHES: &[&str] = &[
     "hide_banner",
     "hwaccels",
     "ignore_unknown",
+    "intra",
     "layouts",
     "muxers",
     "n",
     "pix_fmts",
     "print_graphs",
     "protocols",
+    "psnr",
     "qphist",
     "re",
     "recast_media",
@@ -246,6 +249,8 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
     {
         return None;
     }
+    let graph = graph_files(cx, &opts)?;
+    let report = report_file(cx)?;
     // A `-f` names the format of the next input (`-i`) or output.
     let mut inputs: Vec<(Target, String)> = Vec::new();
     let mut extra_reads: Vec<Target> = Vec::new();
@@ -271,25 +276,59 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                 ..
             }) => {
                 let t = v.text.as_str();
+                if format == Some("lavfi") {
+                    // A source is a filter graph: `movie=a.mp4`.
+                    let files = graph_of(cx, v)?;
+                    extra_reads.extend(files.read);
+                    extra_writes.extend(files.written);
+                }
                 if let Some(f) = format.filter(|f| FFMPEG_DEVICES.contains(f)) {
                     inputs.push((Target::Stdin, format!("the {f} source {}", q(t))));
                 } else if t == "-" || t.starts_with("pipe:") {
                     inputs.push((Target::Stdin, "the input".into()));
-                } else if t.contains("://") {
+                } else if t.contains("://") && !t.starts_with("file:") {
                     inputs.push((Target::Url { url: t.to_string() }, t.to_string()));
+                } else if let Some(parts) = t.strip_prefix("concat:") {
+                    for part in parts.split('|') {
+                        let f = sub_word(v, part);
+                        inputs.push((cx.target(&f), cx.show(&f)));
+                    }
                 } else {
-                    inputs.push((cx.target(v), cx.show(v)));
+                    let f = plain_file(v);
+                    inputs.push((cx.target(&f), cx.show(&f)));
                 }
                 format = None;
             }
             FfItem::Opt(FfOption {
-                name: "vstats_file" | "print_graphs_file" | "sdp_file" | "dump_attachment",
+                name:
+                    "vstats_file"
+                    | "print_graphs_file"
+                    | "sdp_file"
+                    | "dump_attachment"
+                    | "stats_enc_pre"
+                    | "stats_enc_post"
+                    | "stats_mux_pre"
+                    | "hls_segment_filename"
+                    | "hls_fmp4_init_filename"
+                    | "master_pl_name"
+                    | "segment_list",
                 value: Some(v),
                 ..
             }) => {
                 if v.text != "-" && v.text != "/dev/null" {
-                    extra_writes.push(FfOut::File(cx.target(v), cx.show(v)));
+                    let f = plain_file(v);
+                    extra_writes.push(FfOut::File(cx.target(&f), cx.show(&f)));
                 }
+            }
+            // `stats=FILE:csv=FILE`: options of the encoder's own.
+            FfItem::Opt(FfOption {
+                name,
+                value: Some(v),
+                ..
+            }) if (name.ends_with("-params") || name.ends_with("opts"))
+                && names_encoder_file(&v.text) =>
+            {
+                return None;
             }
             FfItem::Opt(FfOption {
                 name: "progress",
@@ -302,7 +341,8 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                 } else if t.contains("://") && !t.starts_with("file:") {
                     extra_writes.push(FfOut::Remote(t.to_string()));
                 } else {
-                    extra_writes.push(FfOut::File(cx.target(v), cx.show(v)));
+                    let f = plain_file(v);
+                    extra_writes.push(FfOut::File(cx.target(&f), cx.show(&f)));
                 }
             }
             FfItem::Opt(FfOption {
@@ -319,6 +359,7 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                         | "apre"
                         | "spre"
                         | "attach"
+                        | "hls_key_info_file"
                 ) =>
             {
                 extra_reads.push(cx.target(v));
@@ -333,7 +374,12 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
                 } else if t.contains("://") && !t.starts_with("file:") {
                     FfOut::Remote(t.to_string())
                 } else {
-                    FfOut::File(cx.target(w), cx.show(w))
+                    let f = plain_file(w);
+                    // `tee:a|b`, `crypto:x`: a protocol, no file of that name.
+                    if protocol(&f.text).is_some() {
+                        return None;
+                    }
+                    FfOut::File(cx.target(&f), cx.show(&f))
                 });
                 format = None;
             }
@@ -344,6 +390,16 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
         outputs.push(FfOut::Discard);
     }
     if inputs.is_empty() {
+        return None;
+    }
+    extra_reads.extend(graph.read);
+    extra_writes.extend(graph.written);
+    extra_writes.extend(report);
+    // The filters of a script may write files; that nothing is written is not known then.
+    let script = opts.iter().any(|o| {
+        o.name.starts_with('/') || matches!(o.name, "filter_script" | "filter_complex_script")
+    });
+    if script && outputs.iter().all(|o| matches!(o, FfOut::Discard)) {
         return None;
     }
     let mut read: Vec<Target> = inputs
@@ -424,6 +480,254 @@ fn ffmpeg(cx: &Cx) -> Option<Operation> {
             .inputs(read)
             .outputs(targets),
     )
+}
+
+/// `file:a.mp4` names a.mp4.
+fn plain_file(w: &Word) -> Word {
+    match w.text.strip_prefix("file:") {
+        Some(f) => sub_word(w, f),
+        None => w.clone(),
+    }
+}
+
+/// The protocol ffmpeg reads in front of a name (`tee:`, `crypto:`; not `C:\x`, `./a:b`).
+fn protocol(name: &str) -> Option<&str> {
+    let (p, _) = name.split_once(':')?;
+    (p.len() > 1 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '+')).then_some(p)
+}
+
+/// `stats=FILE`, `csv=FILE`, … of `-x264-params`, `-x265-params`, `-x264opts`.
+fn names_encoder_file(params: &str) -> bool {
+    params.split(':').any(|p| {
+        let name = p.split('=').next().unwrap_or("").trim();
+        p.contains('=')
+            && (matches!(name, "stats" | "csv" | "recon" | "lambda-file" | "qpfile")
+                || name.contains("file")
+                || name.contains("path"))
+    })
+}
+
+/// `FFREPORT=file=NAME:level=32`: the log ffmpeg writes besides. `None` when it is on
+/// without a name (one made from the time).
+fn report_file(cx: &Cx) -> Option<Vec<FfOut>> {
+    let Some(value) = cx
+        .cmd
+        .env
+        .iter()
+        .rev()
+        .find(|a| a.name == "FFREPORT")
+        .and_then(|a| a.value.as_ref())
+    else {
+        return Some(Vec::new());
+    };
+    let options = split_unquoted(&value.text, &[':']);
+    let file = options.iter().find_map(|o| o.strip_prefix("file="))?;
+    let f = sub_word(value, &unquoted(file));
+    Some(vec![FfOut::File(cx.target(&f), cx.show(&f))])
+}
+
+// ------------------------------------------------------------------ filter graphs
+
+/// The files the filters of a command name.
+#[derive(Default)]
+struct GraphFiles {
+    read: Vec<Target>,
+    written: Vec<FfOut>,
+}
+
+/// Filters that write a file: the option, and its place among the options given without a
+/// name (from 1; 0: only by name).
+const WRITES: &[(&str, &str, usize)] = &[
+    ("metadata", "file", 0),
+    ("ametadata", "file", 0),
+    ("psnr", "stats_file", 1),
+    ("psnr", "f", 1),
+    ("ssim", "stats_file", 1),
+    ("ssim", "f", 1),
+    ("xpsnr", "stats_file", 1),
+    ("xpsnr", "f", 1),
+    ("identity", "stats_file", 0),
+    ("msad", "stats_file", 0),
+    ("ssim360", "stats_file", 1),
+    ("ssim360", "f", 1),
+    ("libvmaf", "log_path", 0),
+    ("vidstabdetect", "result", 1),
+    ("deshake", "filename", 0),
+    ("signature", "filename", 0),
+];
+
+/// Filters that read one.
+const READS: &[(&str, &str, usize)] = &[
+    ("movie", "filename", 1),
+    ("amovie", "filename", 1),
+    ("ass", "filename", 1),
+    ("ass", "f", 1),
+    ("ass", "fontsdir", 0),
+    ("subtitles", "filename", 1),
+    ("subtitles", "f", 1),
+    ("subtitles", "fontsdir", 0),
+    ("drawtext", "textfile", 0),
+    ("drawtext", "fontfile", 0),
+    ("lut3d", "file", 1),
+    ("lut1d", "file", 1),
+    ("removelogo", "filename", 1),
+    ("removelogo", "f", 1),
+    ("curves", "psfile", 0),
+    ("vidstabtransform", "input", 1),
+    ("arnndn", "model", 1),
+    ("arnndn", "m", 1),
+    ("sofalizer", "sofa", 1),
+    ("flite", "textfile", 0),
+    ("showcqt", "fontfile", 0),
+    ("lensfun", "db_path", 0),
+];
+
+/// Filters that load code or take commands from elsewhere.
+const LOADS: &[&str] = &[
+    "ladspa",
+    "lv2",
+    "frei0r",
+    "frei0r_src",
+    "openclsrc",
+    "program_opencl",
+    "zmq",
+    "azmq",
+    "sendcmd",
+    "asendcmd",
+];
+
+/// What the filter graphs of the options name; `None` for a filter that loads code, a
+/// filter only known at runtime or an option that looks like a file and isn't in the
+/// tables.
+fn graph_files(cx: &Cx, opts: &[&FfOption]) -> Option<GraphFiles> {
+    let mut all = GraphFiles::default();
+    for o in opts {
+        if !matches!(o.name, "vf" | "af" | "filter" | "filter_complex" | "lavfi") {
+            continue;
+        }
+        let Some(graph) = o.value else { continue };
+        let files = graph_of(cx, graph)?;
+        all.read.extend(files.read);
+        all.written.extend(files.written);
+    }
+    Some(all)
+}
+
+fn graph_of(cx: &Cx, graph: &Word) -> Option<GraphFiles> {
+    let mut all = GraphFiles::default();
+    for filter in split_unquoted(&graph.text, &[',', ';', '\n']) {
+        // `[0:v][1:v]overlay=…[out]`
+        let mut f = filter.trim();
+        while let Some(rest) = f.strip_prefix('[') {
+            f = rest.split_once(']')?.1.trim_start();
+        }
+        let f = f.split("[").next().unwrap_or(f).trim_end();
+        let (name, args) = f.split_once('=').unwrap_or((f, ""));
+        let name = name.split('@').next().unwrap_or(name).trim();
+        if name.is_empty() && args.is_empty() {
+            continue;
+        }
+        if name.contains(['$', '`', '{']) || LOADS.contains(&name) {
+            return None;
+        }
+        let mut positional = 0;
+        for arg in split_unquoted(args, &[':']) {
+            let named = arg.split_once('=').filter(|(k, _)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '-'))
+            });
+            let (key, value) = match named {
+                Some((k, v)) => (k, v),
+                None => {
+                    positional += 1;
+                    ("", arg.as_str())
+                }
+            };
+            let value = unquoted(value);
+            let is = |t: &&(&str, &str, usize)| {
+                t.0 == name
+                    && if key.is_empty() {
+                        t.2 == positional
+                    } else {
+                        t.1 == key
+                    }
+            };
+            if value.is_empty() {
+                continue;
+            }
+            let word = sub_word(graph, &value);
+            if WRITES.iter().any(|t| is(&t)) {
+                match value.as_str() {
+                    // To the output of ffmpeg.
+                    "-" | "/dev/stdout" | "/dev/stderr" | "/dev/null" => {}
+                    v if v.starts_with("pipe:") => {}
+                    v if v.contains("://") && !v.starts_with("file:") => {
+                        all.written.push(FfOut::Remote(value));
+                    }
+                    _ => {
+                        let file = plain_file(&word);
+                        all.written
+                            .push(FfOut::File(cx.target(&file), cx.show(&file)));
+                    }
+                }
+            } else if READS.iter().any(|t| is(&t)) {
+                all.read
+                    .push(if value.contains("://") && !value.starts_with("file:") {
+                        Target::Url { url: value }
+                    } else {
+                        cx.target(&plain_file(&word))
+                    });
+            } else if key.contains("file")
+                || key.contains("path")
+                || key.contains("destination")
+                || key.starts_with('/')
+            {
+                return None;
+            }
+        }
+    }
+    Some(all)
+}
+
+/// `text` split at the characters `at` that are neither quoted nor escaped (ffmpeg's own
+/// quoting: `'…'` and `\x`), the parts as written.
+fn split_unquoted(text: &str, at: &[char]) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quoted = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !quoted {
+            let part = out.last_mut().expect("never empty");
+            part.push(c);
+            part.extend(chars.next());
+            continue;
+        }
+        if c == '\'' {
+            quoted = !quoted;
+        }
+        if !quoted && at.contains(&c) {
+            out.push(String::new());
+            continue;
+        }
+        out.last_mut().expect("never empty").push(c);
+    }
+    out
+}
+
+/// A value without ffmpeg's quoting.
+fn unquoted(value: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
 }
 
 /// ffprobe's switches, found the same way as ffmpeg's.
@@ -512,6 +816,16 @@ fn ffprobe(cx: &Cx) -> Option<Operation> {
     if may_split(input) {
         return None;
     }
+    let report = report_file(cx)?;
+    // `ffprobe -f lavfi movie=a.mp4`: a filter graph.
+    let graph = match opts.iter().any(|o| o.name == "f" && is_lavfi(o)) {
+        true => graph_of(cx, input)?,
+        false => GraphFiles::default(),
+    };
+    if !graph.written.is_empty() || !report.is_empty() {
+        return None;
+    }
+    let input = &plain_file(input);
     let (target, name) = if input.text == "-" || input.text.starts_with("pipe:") {
         (Target::Stdin, "the input".to_string())
     } else if input.text.contains("://") {
@@ -543,8 +857,12 @@ fn ffprobe(cx: &Cx) -> Option<Operation> {
             format!("show the media information of {name}"),
             "ffprobe",
         )
-        .inputs(vec![target]),
+        .inputs(std::iter::once(target).chain(graph.read).collect()),
     )
+}
+
+fn is_lavfi(o: &FfOption) -> bool {
+    o.value.is_some_and(|v| v.text == "lavfi")
 }
 
 // ------------------------------------------------------------------ ImageMagick
@@ -1061,6 +1379,7 @@ const PSEUDO: &[&str] = &[
 enum Image {
     File(Word),
     Stream,
+    Url(String),
     Pseudo(String),
     /// `info:` (stdout) or `info:FILE` (written).
     Info(Option<Word>),
@@ -1070,6 +1389,9 @@ fn image(w: &Word) -> Image {
     let t = w.text.as_str();
     if t == "-" {
         return Image::Stream;
+    }
+    if t.contains("://") && !t.starts_with("file:") {
+        return Image::Url(t.to_string());
     }
     let (prefix, rest) = match t.split_once(':') {
         Some((p, r))
@@ -1183,6 +1505,19 @@ fn im_parse<'a>(words: &'a [Word], tables: [&[&str]; 3]) -> Option<Im<'a>> {
         }
         im.ops.push((name.to_string(), first_value));
     }
+    // `|cmd` runs a command, `msl:` a script of ImageMagick's, `ephemeral:` deletes what
+    // it read.
+    let runs = |w: &&Word| {
+        let name = w.text.rsplit_once(':').map_or(w.text.as_str(), |(_, n)| n);
+        let prefix = w.text.to_ascii_lowercase();
+        name.trim_start().starts_with('|')
+            || w.text.trim_start().starts_with('|')
+            || prefix.starts_with("msl:")
+            || prefix.starts_with("ephemeral:")
+    };
+    if im.images.iter().chain(&im.writes).any(runs) {
+        return None;
+    }
     Some(im)
 }
 
@@ -1236,6 +1571,10 @@ fn im_inputs(cx: &Cx, images: &[&Word]) -> (Vec<Target>, Vec<String>) {
                 targets.push(Target::Stdin);
                 names.push("the input".into());
             }
+            Image::Url(url) => {
+                names.push(url.clone());
+                targets.push(Target::Url { url });
+            }
             Image::Pseudo(p) => names.push(format!("a `{p}:` image")),
             Image::Info(_) => names.push("an `info:` image".into()),
         }
@@ -1274,6 +1613,10 @@ fn im_write_targets(cx: &Cx, writes: &[&Word]) -> (Vec<Target>, Vec<String>) {
             Image::Info(Some(f)) => {
                 targets.push(cx.target(&f));
                 names.push(cx.show(&f));
+            }
+            Image::Url(url) => {
+                names.push(url.clone());
+                targets.push(Target::Url { url });
             }
             Image::Pseudo(_) => {}
         }
@@ -1340,7 +1683,7 @@ fn convert(cx: &Cx, tool: &str, args: &[Word]) -> Option<Operation> {
             );
         }
         Image::Pseudo(p) if p == "null" => converted(shown_out),
-        Image::Pseudo(_) => return None,
+        Image::Pseudo(_) | Image::Url(_) => return None,
         Image::Stream => {
             written.push(Target::Stdout);
             shown_out.push("stdout".into());
