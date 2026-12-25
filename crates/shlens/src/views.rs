@@ -817,6 +817,13 @@ pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
             _ => {
                 ins.iter().for_each(|p| push(&mut f, READ, p));
                 outs.iter().for_each(|p| push(&mut f, WRITTEN, p));
+                for t in &op.outputs {
+                    if let Target::Matching(m) = t
+                        && !f.deleted_matching.contains(m)
+                    {
+                        f.deleted_matching.push(m.clone());
+                    }
+                }
             }
         }
     }

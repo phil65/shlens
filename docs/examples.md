@@ -577,7 +577,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `deno task build` | run the deno task `build` | run_code |
 | `pnpm --filter web build` | run the package script `build` in the workspace packages matching `web` | run_code |
 | `npm version patch` | bump the package version (patch), with a git commit and tag | edit |
-| `vite build --outDir build` | build the Vite app into build | write |
+| `vite build --outDir build` | build the Vite app into build (emptied first) | write |
 | `turbo run lint test` | run the tasks `lint` and `test` in the workspace packages | run_code |
 | `drizzle-kit push` | change the database to match the schema | send |
 | `wrangler deploy` | deploy the Worker to Cloudflare | send |

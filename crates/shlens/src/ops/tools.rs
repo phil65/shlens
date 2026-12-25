@@ -548,7 +548,12 @@ fn mkdocs(cx: &Cx, h: Help) -> Option<Operation> {
                 );
             }
             let into = site.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+            let empties = !o.has(&["--dirty"]);
+            if empties {
+                n.push("emptied first".into());
+            }
             let outputs = match (site, &c) {
+                (Some(d), None) if empties => vec![cx.target(d), cx.emptied(d)],
                 (Some(d), None) => vec![cx.target(d)],
                 _ => Vec::new(),
             };
@@ -1053,32 +1058,40 @@ fn knip(cx: &Cx, h: Help) -> Option<Operation> {
     } else {
         format!(" ({})", list(types.iter().map(|w| q(&w.text)).collect()))
     };
-    Some(if fix {
-        if removes_files {
-            op(
-                Category::Delete,
-                &format!("remove unused code and files found by knip{place}{types}"),
-                "knip --fix",
-            )
+    let inputs: Vec<Target> = o
+        .values(&["-c", "--config", "-t", "--tsConfig"])
+        .into_iter()
+        .map(|w| cx.target(w))
+        .collect();
+    Some(
+        if fix {
+            if removes_files {
+                op(
+                    Category::Delete,
+                    &format!("remove unused code and files found by knip{place}{types}"),
+                    "knip --fix",
+                )
+            } else {
+                op(
+                    Category::Edit,
+                    &format!("remove unused code found by knip{place}{types}"),
+                    "knip --fix",
+                )
+            }
         } else {
+            let what = if types.is_empty() {
+                "unused files, dependencies and exports"
+            } else {
+                "unused code"
+            };
             op(
-                Category::Edit,
-                &format!("remove unused code found by knip{place}{types}"),
-                "knip --fix",
+                Category::Other,
+                &format!("find {what} with knip{place}{types}"),
+                "knip",
             )
         }
-    } else {
-        let what = if types.is_empty() {
-            "unused files, dependencies and exports"
-        } else {
-            "unused code"
-        };
-        op(
-            Category::Other,
-            &format!("find {what} with knip{place}{types}"),
-            "knip",
-        )
-    })
+        .inputs(inputs),
+    )
 }
 
 // ------------------------------------------------------------------ builds

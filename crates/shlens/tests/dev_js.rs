@@ -753,7 +753,7 @@ fn vite_and_the_bundlers() {
     );
     assert_eq!(
         phrase("vite build --outDir build web"),
-        "build the Vite app in web into build"
+        "build the Vite app in web into build (emptied first)"
     );
     assert_eq!(written("vite build --outDir build"), ["build"]);
     assert_eq!(
@@ -771,7 +771,7 @@ fn vite_and_the_bundlers() {
     );
     assert_eq!(
         phrase("tsdown --on-success 'node dist/index.js'"),
-        "bundle the entries of the configuration with tsdown into dist, then run `node dist/index.js`"
+        "bundle the entries of the configuration with tsdown into dist (emptied first), then run `node dist/index.js`"
     );
     assert_eq!(
         category("tsdown --on-success 'node dist/index.js'"),
@@ -866,7 +866,7 @@ fn wrangler_commands() {
 fn env_wrappers_describe_the_command_they_run() {
     assert_eq!(
         phrase("cross-env NODE_ENV=production vite build"),
-        "build the Vite app, via cross-env with `NODE_ENV=production`"
+        "build the Vite app (emptied first), via cross-env with `NODE_ENV=production`"
     );
     assert_eq!(
         phrase("dotenv -e .env.local -- vitest run"),
