@@ -618,6 +618,10 @@ fn esc(s: &str) -> String {
             '%' => out.push_str("#37;"),
             '\n' | '\r' | '\t' => out.push(' '),
             c if c.is_control() => {}
+            // `\u{202e}`: bidirectional controls would reorder the label.
+            c if crate::render::acts_on_text(c) => {
+                out.push_str(&format!("#92;u{{{:x}}}", u32::from(c)));
+            }
             c => out.push(c),
         }
     }

@@ -1091,6 +1091,10 @@ pub(crate) fn graph(steps: &[Step]) -> Graph {
 // ------------------------------------------------------------------ summary
 
 pub(crate) fn summary(steps: &[Step]) -> String {
+    crate::render::visible(&summary_text(steps)).into_owned()
+}
+
+fn summary_text(steps: &[Step]) -> String {
     let mut parts: Vec<String> = Vec::new();
     let only_navigation = steps.iter().all(|s| {
         s.op.as_ref()

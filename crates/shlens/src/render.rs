@@ -1,5 +1,6 @@
 //! Plain-text tree rendering of the steps.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::ir::{ArmEnd, Category, Flow, LoopKind};
@@ -29,7 +30,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
                 after: vec![first.group],
             })
     {
-        out.push_str(&format!("in {}\n", first.argv[1]));
+        out.push_str(&format!("in {}\n", visible(&first.argv[1])));
         hoisted = Some(first.group);
         steps = &steps[1..];
     }
@@ -113,7 +114,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
         }
     };
     for line in &lines {
-        let text = &line.text;
+        let text = visible(&line.text);
         let body = match (&line.cond, line.group) {
             (Condition::Pipe { .. }, _) => format!("  → {text}"),
             (c, None) => format!("{}{text}", cond_word(c, &num)),
@@ -126,6 +127,42 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
         out.push_str("(incomplete)\n");
     }
     out
+}
+
+/// `text` with the characters that act on a terminal or change the order of the text
+/// (control characters, line ends among them, and bidirectional controls) written as
+/// escapes: `\r`, `\x1b`, `\u{202e}`. For text that is shown; the views keep the characters.
+pub(crate) fn visible(text: &str) -> Cow<'_, str> {
+    if !text.contains(acts_on_text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii() && acts_on_text(c) => {
+                out.push_str(&format!("\\x{:02x}", u32::from(c)));
+            }
+            c if acts_on_text(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// See [`visible`].
+pub(crate) fn acts_on_text(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// A line of the tree: a block header (`group` is `None`) or a step.
