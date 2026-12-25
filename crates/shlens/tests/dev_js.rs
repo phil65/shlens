@@ -441,7 +441,7 @@ fn npm_commands() {
     assert_eq!(written("npm shrinkwrap"), ["npm-shrinkwrap.json"]);
     assert_eq!(
         phrase("npm pack --pack-destination dist"),
-        "pack the package into dist"
+        "pack the package into dist (running package scripts)"
     );
     assert_eq!(
         phrase("npm install-test"),

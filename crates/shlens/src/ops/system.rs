@@ -1895,6 +1895,15 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
                 } else {
                     return None;
                 }
+            } else if verb == "start"
+                && a.value(&["--job-mode"])
+                    .is_some_and(|m| m.text == "isolate")
+            {
+                if units.len() == 1 {
+                    format!("switch to the target {}", q(&units[0]))
+                } else {
+                    format!("switch to {} (stopping other units)", named())
+                }
             } else {
                 let action = match (verb, now) {
                     ("enable", true) => "enable and start",

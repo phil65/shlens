@@ -578,10 +578,10 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
             "upgrade tool",
         ),
         "tool uninstall" if a.has(&["--all"]) && none => {
-            op(Category::Other, "uninstall all tools", "uninstall tools")
+            op(Category::Delete, "uninstall all tools", "uninstall tools")
         }
         "tool uninstall" if !none => op(
-            Category::Other,
+            Category::Delete,
             &format!("uninstall the tool {}", list(quoted(&a.operands))),
             "uninstall tool",
         ),
@@ -817,7 +817,7 @@ fn uv_pip(cx: &Cx, sub: &str, a: &Args) -> Option<Operation> {
             if a.has(&["--dry-run"]) {
                 return Some(dry_run_op(&phrase, "uninstall").inputs(inputs));
             }
-            op(Category::Other, &phrase, "uninstall").inputs(inputs)
+            op(Category::Delete, &phrase, "uninstall").inputs(inputs)
         }
         "check" if a.operands.is_empty() => op(
             Category::Other,

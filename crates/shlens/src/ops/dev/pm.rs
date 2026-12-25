@@ -169,15 +169,61 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
             o
         }
         "pack" => {
-            let what = match rest.as_slice() {
-                [] => "the package".to_string(),
-                many => list(quoted(many)),
+            let local_paths = rest.is_empty()
+                || rest
+                    .iter()
+                    .all(|w| w.text == "." || w.text.starts_with(['/', '.', '~']));
+            let dest = a.value(&["--pack-destination"]);
+            let into = dest.map_or(String::new(), |d| format!(" into {}", cx.show(d)));
+            let mut o = if local_paths {
+                let what = match rest.as_slice() {
+                    [] => "the package".to_string(),
+                    many => list(many.iter().map(|w| cx.show(w)).collect()),
+                };
+                let scripts = if a.has(&["--ignore-scripts"]) {
+                    ""
+                } else {
+                    " (running package scripts)"
+                };
+                op(
+                    Category::Archive,
+                    &format!("pack {what}{here}{into}{scripts}"),
+                    "pack",
+                )
+            } else {
+                let noun = if rest.len() == 1 {
+                    "the package"
+                } else {
+                    "the packages"
+                };
+                let ext = if rest.len() == 1 {
+                    "a .tgz file"
+                } else {
+                    ".tgz files"
+                };
+                op(
+                    Category::Fetch,
+                    &format!(
+                        "download {noun} {} as {ext}{here}{into}",
+                        list(quoted(&rest))
+                    ),
+                    "pack",
+                )
             };
-            let mut o = op(Category::Archive, &format!("pack {what}{here}"), "pack");
-            if let Some(d) = a.value(&["--pack-destination"]) {
-                o.phrase.push_str(&format!(" into {}", cx.show(d)));
-                o.outputs = vec![cx.target(d)];
+            if dry {
+                return Some(would(o));
             }
+            o.outputs = match dest {
+                Some(d) => vec![cx.target(d)],
+                None => vec![cx.target(&Word {
+                    text: "*.tgz".into(),
+                    dynamic: false,
+                    glob: true,
+                    braces: false,
+                    quoted: false,
+                    span: cx.cmd.span,
+                })],
+            };
             o
         }
         "version" => match rest.as_slice() {
@@ -1098,7 +1144,7 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
         {
             ["use", version] if a.has(&["--global"]) => op(
                 Category::Fetch,
-                &format!("install and use Node.js {version} globally"),
+                &format!("install and use Node.js {version}"),
                 "use node",
             ),
             ["list" | "ls"] => op(
