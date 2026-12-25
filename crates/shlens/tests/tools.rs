@@ -135,7 +135,7 @@ fn mkdocs() {
     let cmd = "mkdocs gh-deploy --force";
     assert_eq!(
         phrase(cmd),
-        "build the MkDocs site and push it to GitHub Pages (force)"
+        "build the MkDocs site (emptied first) and push it to GitHub Pages (force)"
     );
     assert_eq!(category(cmd), Some(Category::Send));
     assert_eq!(phrase("mkdocs new demo"), "create a MkDocs project in demo");

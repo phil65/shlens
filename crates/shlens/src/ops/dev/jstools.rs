@@ -48,22 +48,12 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
     let mut o = match sub {
         Some("build") => {
             let out = a.value(&["--outDir"]);
-            // Vite empties its output folder by default when inside the project,
-            // and anywhere with `--emptyOutDir`; `--no-emptyOutDir` disables it.
-            let inside_project = |d: &Word| {
-                !d.dynamic
-                    && !d.text.starts_with(['/', '~', '$'])
-                    && d.text != ".."
-                    && !d.text.starts_with("../")
+            let empties = vite_empties(cx, &a, root, out);
+            let emptied = match empties {
+                Some(true) => " (emptied first)",
+                None => " (emptied first when it is inside the project)",
+                Some(false) => "",
             };
-            let empties = if a.has(&["--no-emptyOutDir"]) {
-                false
-            } else if a.has(&["--emptyOutDir"]) {
-                true
-            } else {
-                out.is_none_or(inside_project)
-            };
-            let emptied = if empties { " (emptied first)" } else { "" };
             let mut o = op(
                 Category::Other,
                 &format!(
@@ -75,11 +65,19 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
             );
             if let Some(d) = out {
                 o.category = Category::Write;
-                o.outputs = if empties {
-                    vec![cx.target(d), cx.emptied(d)]
-                } else {
-                    vec![cx.target(d)]
+                // Relative to the project's folder.
+                let d = match root {
+                    Some(r) => Word {
+                        text: crate::path::join(Some(&r.text), &d.text),
+                        dynamic: r.dynamic || d.dynamic,
+                        ..d.clone()
+                    },
+                    None => d.clone(),
                 };
+                o.outputs = vec![cx.target(&d)];
+                if empties == Some(true) {
+                    o.outputs.push(cx.emptied(&d));
+                }
             }
             if a.has(&["--watch"]) {
                 o.phrase.push_str(" in watch mode");
@@ -109,6 +107,33 @@ pub(super) fn vite(cx: &Cx) -> Option<Operation> {
         .collect();
     o.inputs.extend(root.map(|r| cx.target(r)));
     Some(o)
+}
+
+/// Whether `vite build` empties the output folder: as the last `--emptyOutDir` /
+/// `--no-emptyOutDir` says, else when the folder is below the project's (vite's
+/// `resolveEmptyOutDir`). `None`: where it is isn't known.
+fn vite_empties(cx: &Cx, a: &Args, root: Option<&Word>, out: Option<&Word>) -> Option<bool> {
+    use crate::path::{join, normalize};
+    if a.has(&["--emptyOutDir", "--no-emptyOutDir"]) {
+        return Some(a.on(&["--emptyOutDir"], "--no-emptyOutDir"));
+    }
+    let Some(out) = out else { return Some(true) };
+    if out.dynamic || out.text.starts_with('~') {
+        return None;
+    }
+    if !out.text.starts_with('/') {
+        let out = normalize(&out.text);
+        return Some(!matches!(out.as_str(), "." | "./" | "..") && !out.starts_with("../"));
+    }
+    let root = match root {
+        Some(r) if r.dynamic => return None,
+        Some(r) => join(cx.cwd(), &r.text),
+        None => cx.cwd()?.to_string(),
+    };
+    let below = normalize(&out.text)
+        .strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'));
+    root.starts_with('/').then_some(below)
 }
 
 // ------------------------------------------------------------------ tsup, tsdown
@@ -142,13 +167,17 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
         .unwrap_or_else(|| "dist".to_string());
     let writes = !a.has(&["--no-write"]);
     // tsdown cleans by default (unless `--no-clean`); tsup cleans with `--clean`.
-    let cleans = writes
-        && if name == "tsdown" {
-            !a.has(&["--no-clean"])
-        } else {
-            a.has(&["--clean"])
-        };
-    let emptied = if cleans { " (emptied first)" } else { "" };
+    let cleans = if name == "tsdown" {
+        !a.has(&["--no-clean"]) || a.on(&["--clean"], "--no-clean")
+    } else {
+        a.on(&["--clean"], "--no-clean")
+    };
+    let emptied = match (cleans, writes) {
+        (true, true) => " (emptied first)".to_string(),
+        // `--no-write` cleans all the same.
+        (true, false) => format!(", emptying {into} first"),
+        (false, _) => String::new(),
+    };
     let mut inputs = cx.targets(&a.operands);
     inputs.extend(a.values(&["--config"]).iter().map(|w| cx.target(w)));
     let mut o = op(
@@ -160,24 +189,24 @@ pub(super) fn bundler(cx: &Cx) -> Option<Operation> {
         &if writes {
             format!("bundle {what} with {name} into {into}{emptied}")
         } else {
-            format!("bundle {what} with {name} without writing files")
+            format!("bundle {what} with {name} without writing files{emptied}")
         },
         "bundle",
     )
     .inputs(inputs);
+    let dir = out.cloned().unwrap_or(Word {
+        text: "dist".into(),
+        dynamic: false,
+        glob: false,
+        braces: false,
+        quoted: false,
+        span: cx.cmd.span,
+    });
     if writes {
-        let dir = out.cloned().unwrap_or(Word {
-            text: "dist".into(),
-            dynamic: false,
-            glob: false,
-            braces: false,
-            quoted: false,
-            span: cx.cmd.span,
-        });
         o.outputs = vec![cx.target(&dir)];
-        if cleans && (out.is_some() || name == "tsup") {
-            o.outputs.push(cx.emptied(&dir));
-        }
+    }
+    if cleans && (out.is_some() || name == "tsup") {
+        o.outputs.push(cx.emptied(&dir));
     }
     if a.has(&["--watch"]) {
         o.phrase.push_str(" in watch mode");

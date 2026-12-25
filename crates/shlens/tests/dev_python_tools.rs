@@ -157,7 +157,10 @@ fn pdm() {
     );
     assert_eq!(phrase("pdm update"), "upgrade the dependencies with pdm");
     let cmd = "pdm build -d build/dist";
-    assert_eq!(phrase(cmd), "build the package with pdm into build/dist");
+    assert_eq!(
+        phrase(cmd),
+        "build the package with pdm into build/dist (emptied first)"
+    );
     assert_eq!(written(cmd), ["build/dist"]);
     assert_eq!(
         phrase("pdm publish"),
