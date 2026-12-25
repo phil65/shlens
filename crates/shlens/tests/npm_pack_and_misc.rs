@@ -143,3 +143,73 @@ fn uv_uninstall_commands_are_delete() {
     assert_eq!(category("uv tool uninstall --all"), Some(Category::Delete));
     assert_eq!(category("uv pip uninstall x"), Some(Category::Delete));
 }
+
+// ------------------------------------------------------------------ review
+
+/// A folder's or a repository's scripts run whatever else is packed.
+#[test]
+fn npm_pack_tells_folders_archives_and_repositories_apart() {
+    for (cmd, expected, category_) in [
+        (
+            "npm pack ./web left-pad",
+            "download the packages `./web` and `left-pad` as .tgz files (running package scripts)",
+            Category::Fetch,
+        ),
+        (
+            "npm pack user/repo",
+            "download the package `user/repo` as a .tgz file (running package scripts)",
+            Category::Fetch,
+        ),
+        (
+            "npm pack file:web",
+            "pack file:web (running package scripts)",
+            Category::Archive,
+        ),
+        ("npm pack web.tgz", "pack web.tgz", Category::Archive),
+        (
+            "npm pack @types/node@20",
+            "download the package `@types/node@20` as a .tgz file",
+            Category::Fetch,
+        ),
+        (
+            "npm pack --ignore-scripts --no-ignore-scripts",
+            "pack the package (running package scripts)",
+            Category::Archive,
+        ),
+    ] {
+        assert_eq!(phrase(cmd), expected, "{cmd}");
+        assert_eq!(category(cmd), Some(category_), "{cmd}");
+    }
+    let listed = shlens::parse("cat names | xargs npm pack").steps();
+    assert_eq!(listed[1].phrase, "pack each listed package");
+}
+
+#[test]
+fn fnm_aliases_are_no_version_numbers() {
+    let entries = files("fnm --fnm-dir /srv/fnm uninstall lts/iron").deleted_matching;
+    assert_eq!(
+        entries[0].describe(),
+        "everything under /srv/fnm/node-versions (version `lts/iron`)"
+    );
+    assert_eq!(
+        files("fnm --fnm-dir /srv/fnm unalias work").deleted,
+        ["/srv/fnm/aliases/work"]
+    );
+}
+
+#[test]
+fn jupyter_lab_clean_names_every_folder() {
+    assert_eq!(
+        phrase("jupyter lab clean --settings --static"),
+        "delete the JupyterLab staging, settings and static folders"
+    );
+    assert_eq!(
+        files("jupyter lab clean --settings --app-dir=/srv/lab").deleted,
+        ["/srv/lab/staging", "/srv/lab/settings"]
+    );
+    assert_eq!(
+        files("jupyter lab clean --all --app-dir=/srv/lab").deleted,
+        ["/srv/lab"]
+    );
+    unknown("jupyter notebook stop");
+}

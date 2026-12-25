@@ -243,7 +243,19 @@ pub(super) fn fnm(cx: &Cx) -> Option<Operation> {
                 &format!("remove the fnm alias {}", q(&name.text)),
                 "fnm unalias",
             )
-            .outputs(fnm_dir.into_iter().collect())
+            // The link of that name, not the folder.
+            .outputs(
+                fnm_dir_word
+                    .map(|d| {
+                        let base = d.text.trim_end_matches('/');
+                        let mut link =
+                            crate::ops::sub_word(d, &format!("{base}/aliases/{}", name.text));
+                        link.dynamic |= name.dynamic;
+                        cx.target(&link)
+                    })
+                    .into_iter()
+                    .collect(),
+            )
         }
         "default" => match a.operands.as_slice() {
             [] => printed(
@@ -289,7 +301,15 @@ pub(super) fn fnm(cx: &Cx) -> Option<Operation> {
                         return None;
                     };
                     let (patterns, conditions) = match a.operands.first() {
-                        Some(ver) if !ver.dynamic => {
+                        // An alias or `lts/iron` says no number.
+                        Some(ver)
+                            if !ver.dynamic
+                                && ver
+                                    .text
+                                    .strip_prefix('v')
+                                    .unwrap_or(&ver.text)
+                                    .starts_with(|c: char| c.is_ascii_digit()) =>
+                        {
                             let v = ver.text.strip_prefix('v').unwrap_or(&ver.text);
                             (vec![format!("v{v}*")], Vec::new())
                         }
