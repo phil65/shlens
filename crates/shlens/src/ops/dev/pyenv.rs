@@ -157,15 +157,32 @@ fn poetry_command(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
                 op(Category::Fetch, &phrase, "upgrade")
             }
         }
-        "build" if none => match a.value(&["--output"]) {
-            Some(out) => op(
-                Category::Write,
-                &format!("build the package with poetry into {}", cx.show(out)),
-                "build",
-            )
-            .outputs(vec![cx.target(out)]),
-            None => op(Category::Other, "build the package with poetry", "build"),
-        },
+        "build" if none => {
+            let clean = a.has(&["--clean"]);
+            let emptied = if clean { " (emptied first)" } else { "" };
+            match a.value(&["--output"]) {
+                Some(out) => {
+                    let mut outputs = vec![cx.target(out)];
+                    if clean {
+                        outputs.push(cx.emptied(out));
+                    }
+                    op(
+                        Category::Write,
+                        &format!(
+                            "build the package with poetry into {}{emptied}",
+                            cx.show(out)
+                        ),
+                        "build",
+                    )
+                    .outputs(outputs)
+                }
+                None => op(
+                    Category::Other,
+                    &format!("build the package with poetry{emptied}"),
+                    "build",
+                ),
+            }
+        }
         "publish" if none => {
             let to = a.value(&["--repository"]).map_or(String::new(), |r| {
                 format!(" to the repository {}", q(&r.text))

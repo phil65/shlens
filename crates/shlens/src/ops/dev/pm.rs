@@ -118,6 +118,11 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
     let sub = npm_command(&sub.text)?;
     let here = scope(cx, &a, &["--prefix"], &["--workspace"], &["--workspaces"]);
     let dry = a.on(&["--dry-run"], "--no-dry-run") && !dry_run_taken(cx.args);
+    let registry = a.value(&["--registry"]).map(|r| r.text.as_str());
+    let to_registry = registry.map_or(String::new(), |r| format!(" to the registry {r}"));
+    let in_registry = registry.map_or("the npm registry".to_string(), |r| {
+        format!("the registry {r}")
+    });
     let o = match sub {
         "install" => {
             let mut o = install(&rest);
@@ -153,7 +158,11 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
                 [one] => cx.show(one),
                 _ => return None,
             };
-            let o = op(Category::Send, &format!("publish {what}{here}"), "publish");
+            let o = op(
+                Category::Send,
+                &format!("publish {what}{here}{to_registry}"),
+                "publish",
+            );
             if dry {
                 return Some(would(o));
             }
@@ -265,13 +274,17 @@ pub(super) fn npm(cx: &Cx) -> Option<Operation> {
             "help",
         )
         .outputs(vec![Target::Stdout]),
-        "login" | "adduser" => op(Category::Send, "log in to the npm registry", "login"),
-        "logout" => op(Category::Send, "log out of the npm registry", "logout"),
+        "login" | "adduser" => op(Category::Send, &format!("log in to {in_registry}"), "login"),
+        "logout" => op(
+            Category::Send,
+            &format!("log out of {in_registry}"),
+            "logout",
+        ),
         "deprecate" | "undeprecate" | "unpublish" => {
             let (pkg, _) = rest.split_first()?;
             let o = op(
                 Category::Send,
-                &format!("{sub} {} in the npm registry", q(&pkg.text)),
+                &format!("{sub} {} in {in_registry}", q(&pkg.text)),
                 sub,
             );
             if dry {
@@ -920,7 +933,14 @@ pub(super) fn pnpm(cx: &Cx) -> Option<Operation> {
         )
         .outputs(vec![Target::Stdout]),
         "publish" => {
-            let o = op(Category::Send, "publish the package", "publish");
+            let to = a
+                .value(&["--registry"])
+                .map_or(String::new(), |r| format!(" to the registry {}", r.text));
+            let o = op(
+                Category::Send,
+                &format!("publish the package{to}"),
+                "publish",
+            );
             if dry {
                 return Some(at_scope(would(o), &here));
             }
@@ -1761,7 +1781,10 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
                 [tarball] => cx.show(tarball),
                 _ => return None,
             };
-            op(Category::Send, &format!("publish {what}"), "publish")
+            let to = a
+                .value(&["--registry"])
+                .map_or(String::new(), |r| format!(" to the registry {}", r.text));
+            op(Category::Send, &format!("publish {what}{to}"), "publish")
         }
         "patch" => match (rest.as_slice(), a.has(&["--commit"])) {
             ([pkg], false) => op(

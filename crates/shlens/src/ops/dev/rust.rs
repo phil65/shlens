@@ -812,10 +812,20 @@ fn clean(cx: &Cx) -> Option<Operation> {
     } else {
         String::new()
     };
+    let target_dir = a.value("--target-dir").or_else(|| {
+        cx.cmd
+            .env
+            .iter()
+            .rev()
+            .find(|e| e.name == "CARGO_TARGET_DIR")
+            .and_then(|e| e.value.as_ref())
+            .filter(|w| !w.text.is_empty())
+    });
+    let in_dir = target_dir.map_or_else(String::new, |d| format!(" in {}", cx.show(d)));
     let phrase = if a.has(&["--doc"]) {
-        format!("delete the built docs{of}")
+        format!("delete the built docs{of}{in_dir}")
     } else {
-        format!("delete the {profile}build output{of}")
+        format!("delete the {profile}build output{of}{in_dir}")
     };
     let mut conditions = Vec::new();
     if a.has(&["--doc"]) {
@@ -831,7 +841,7 @@ fn clean(cx: &Cx) -> Option<Operation> {
     } else if scope.workspace {
         conditions.push("the workspace packages".into());
     }
-    let dir_target = match (a.value("--target-dir"), scope.manifest) {
+    let dir_target = match (target_dir, scope.manifest) {
         (Some(d), _) => cx.target(d),
         (None, Some(m)) => cx.target(&super::super::sub_word(
             m,
@@ -927,14 +937,18 @@ fn project(cx: &Cx, sub: &str) -> Option<Operation> {
     }
     let o = match sub {
         "publish" => {
+            let to = match a.value("--registry").or_else(|| a.value("--index")) {
+                Some(r) => format!(" to the registry {}", q(&r.text)),
+                None => String::new(),
+            };
             if a.has(&["--dry-run"]) {
                 op(
                     Category::Other,
-                    &format!("check what publishing {what} would do"),
+                    &format!("check what publishing {what}{to} would do"),
                     "publish (dry run)",
                 )
             } else {
-                op(Category::Send, &format!("publish {what}"), "publish")
+                op(Category::Send, &format!("publish {what}{to}"), "publish")
             }
         }
         "package" if a.has(&["--list"]) => op(

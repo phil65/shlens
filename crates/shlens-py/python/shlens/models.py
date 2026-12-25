@@ -12,6 +12,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+type ArmEnd = Literal["break", "next_arm", "next_match"]
+"""What follows an arm of a `case` that ran.
+
+- `break`: `;;`: the `case` is over.
+- `next_arm`: `;&`: the next arm runs, whatever its patterns.
+- `next_match`: `;;&`: the next arm with a pattern that matches runs too."""
+
+
 class Span(BaseModel):
     """A range in the source command. Positions count in what the language indexes strings
     by, so `source[start..end]` is the text: UTF-8 bytes in Rust and in the JSON of the
@@ -90,6 +98,10 @@ class ElseBlock(BaseModel):
 
 
 class CaseArmBlock(BaseModel):
+    after: ArmEnd | None = Field(
+        default=None,
+        description="How an arm above may lead here: `next_arm` when the one directly above goes on\nwith this one (`;&`), `next_match` when one goes on testing patterns (`;;&`).",
+    )
     kind: Literal["case_arm"]
     patterns: list[str]
     span: Span
@@ -544,6 +556,7 @@ type Node = Annotated[
 
 class CaseArm(BaseModel):
     body: Node | None = None
+    end: ArmEnd | None = Field(default=None, description="What bash does after the arm.")
     patterns: list[str]
 
 
