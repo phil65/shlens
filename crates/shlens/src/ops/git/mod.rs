@@ -1586,7 +1586,7 @@ fn add(cx: &Cx) -> Option<Operation> {
         return Some(op(Category::Other, "refresh the staging information", &s));
     }
     let tracked = a.on(&["--update"], "--no-update");
-    let files = shown(cx, &paths);
+    let files = cx.files_phrase(&paths).unwrap_or_default();
     let mut inputs = path_targets(cx, &paths);
     push_file(
         cx,
@@ -1626,6 +1626,8 @@ fn add(cx: &Cx) -> Option<Operation> {
         }
     } else {
         match paths.as_slice() {
+            // `git add` with the paths xargs adds.
+            _ if cx.io.args_from_stdin => format!("stage {files}"),
             [] if a.on(&["--all"], "--no-all")
                 || a.on(&["--no-ignore-removal"], "--ignore-removal") =>
             {
@@ -2691,9 +2693,9 @@ fn remote(cx: &Cx) -> Option<Operation> {
 fn rm(cx: &Cx) -> Option<Operation> {
     let (a, after) = git_args!(cx.args, "rm", &[tables::RM], PARSE_OPT);
     let paths = all_operands(&a, after);
-    let files = shown(cx, &paths);
+    let files = cx.files_phrase(&paths).unwrap_or_default();
     let s = short("rm");
-    let one = paths.len() == 1;
+    let one = paths.len() == 1 && !cx.io.args_from_stdin;
     if a.on(&["--cached"], "--no-cached") {
         let keeping = if one {
             "keeping the file"
