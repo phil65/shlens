@@ -1647,3 +1647,209 @@ fn help_as_an_option_value_is_no_help() {
     assert_ne!(category("git commit -m --help"), Some(Category::Print));
     assert_eq!(phrase("git commit --help"), "show help for git commit");
 }
+
+#[test]
+fn another_work_tree_is_named_and_resolves_the_paths() {
+    let clean = "delete untracked and ignored files and folders in /srv/site";
+    for cmd in [
+        "git --git-dir=/srv/site/.git --work-tree=/srv/site clean -fdx",
+        "git --git-dir /srv/site/.git --work-tree /srv/site/ clean -fdx",
+        "GIT_DIR=/srv/site/.git GIT_WORK_TREE=/srv/site git clean -fdx",
+        "env GIT_DIR=/srv/site/.git GIT_WORK_TREE=/srv/site git clean -fdx",
+        // The options win.
+        "GIT_DIR=x GIT_WORK_TREE=y git --git-dir=/srv/site/.git --work-tree=/srv/site clean -fdx",
+    ] {
+        assert_eq!(phrase(cmd).trim_end_matches('/'), clean, "{cmd}");
+        let deleted = files(cmd).deleted_matching;
+        assert_eq!(deleted[0].resolved.trim_end_matches('/'), "/srv/site");
+    }
+    let site = "git --git-dir=/srv/site/.git --work-tree=/srv/site";
+    let cmd = format!("{site} checkout -- hosts");
+    assert_eq!(phrase(&cmd), "discard changes to hosts, in /srv/site");
+    assert_eq!(files(&cmd).written, ["/srv/site/hosts"]);
+    assert_eq!(files(&format!("{site} restore .")).written, ["/srv/site"]);
+    assert_eq!(
+        files(&format!("{site} rm -rf conf")).deleted,
+        ["/srv/site/conf"]
+    );
+    assert_eq!(
+        phrase(&format!("{site} reset --hard")),
+        "discard all uncommitted changes, in /srv/site"
+    );
+    assert_eq!(
+        phrase("git --git-dir=$HOME/.cfg --work-tree=$HOME checkout -f"),
+        "check out the current branch (discarding local changes), in $HOME, with the repository $HOME/.cfg"
+    );
+    // Both are relative to `-C`.
+    let cmd = "git --git-dir=../site/.git --work-tree=../site -C sub rm a";
+    assert_eq!(phrase(cmd), "delete a and stop tracking it, in site");
+    assert_eq!(files(cmd).deleted, ["/repo/site/a"]);
+}
+
+#[test]
+fn paths_stay_where_git_starts_inside_the_work_tree() {
+    // `files` starts in /repo.
+    for (cmd, file) in [
+        ("git --work-tree=/ rm a", "/repo/a"),
+        ("git --work-tree=/repo rm a", "/repo/a"),
+        ("git --work-tree=.. rm a", "/repo/a"),
+        ("git -C sub --work-tree=.. rm a", "/repo/sub/a"),
+        ("git --work-tree=/rep rm a", "/rep/a"),
+        ("git --git-dir=/srv/r.git rm a", "/repo/a"),
+        (
+            "cd ~/x; git --git-dir=~/.cfg --work-tree=$HOME rm a",
+            "~/x/a",
+        ),
+    ] {
+        assert_eq!(files(cmd).deleted, [file], "{cmd}");
+    }
+    assert_eq!(
+        phrase("git --work-tree=.. reset --hard"),
+        "discard all uncommitted changes, in the work tree .."
+    );
+    assert_eq!(
+        phrase("git --git-dir=/srv/r.git branch -D main"),
+        "delete the branch main (even if not merged), in the repository /srv/r.git"
+    );
+    assert_eq!(
+        phrase("GIT_DIR=.git GIT_WORK_TREE=. git status"),
+        "show the working tree status"
+    );
+    for cmd in [
+        "git --git-dir= status",
+        "GIT_DIR= git status",
+        "GIT_DIR=/srv/r.git git init",
+    ] {
+        assert_eq!(category(cmd), None, "{cmd}");
+    }
+}
+
+#[test]
+fn options_that_overwrite_or_send_more_are_named() {
+    for (cmd, expected) in [
+        (
+            "git checkout -B main origin/main",
+            "create the branch main from origin/main and switch to it (resetting it if it exists)",
+        ),
+        (
+            "git switch -C main",
+            "create the branch main and switch to it (resetting it if it exists)",
+        ),
+        (
+            "git switch -c main",
+            "create the branch main and switch to it",
+        ),
+        (
+            "git worktree add -B main ../w",
+            "create a worktree at ../w on the new branch main (resetting it if it exists)",
+        ),
+        (
+            "git branch -f main",
+            "create the branch main (resetting it if it exists)",
+        ),
+        (
+            "git branch -M old main",
+            "rename the branch old to main (replacing an existing one)",
+        ),
+        (
+            "git branch -m -f old main",
+            "rename the branch old to main (replacing an existing one)",
+        ),
+        ("git branch -m old main", "rename the branch old to main"),
+        (
+            "git branch -C old main",
+            "copy the branch old to main (replacing an existing one)",
+        ),
+        (
+            "git push --mirror backup",
+            "mirror all refs to backup (overwriting refs there and deleting those gone here)",
+        ),
+        (
+            "git push origin main --tags",
+            "push main to origin (with all tags)",
+        ),
+        (
+            "git push --repo=https://x.example/r.git",
+            "push the current branch to https://x.example/r.git",
+        ),
+        (
+            "git push --repo=other origin",
+            "push the current branch to origin",
+        ),
+        ("git push origin tag v1.0", "push the tag v1.0 to origin"),
+        (
+            "git push -f origin tag v1 main",
+            "force-push the tag v1 and main to origin",
+        ),
+        (
+            "git push --delete origin tag v1",
+            "delete the tag v1 on origin",
+        ),
+        (
+            "git gc --prune=now",
+            "clean up the repository (deleting unreachable objects of any age)",
+        ),
+        ("git gc --prune=1.week.ago", "clean up the repository"),
+        (
+            "git reflog expire --expire=now --all",
+            "delete all reflog entries",
+        ),
+        (
+            "git reflog expire --expire-unreachable=now --all",
+            "delete old and unreachable reflog entries",
+        ),
+        ("git reflog expire --all", "delete old reflog entries"),
+    ] {
+        assert_eq!(phrase(cmd), expected);
+    }
+    let o = step("git push --repo=https://x.example/r.git").op.unwrap();
+    assert_eq!(urls(&o.outputs), ["https://x.example/r.git"]);
+}
+
+#[test]
+fn bare_clones_end_in_git() {
+    for option in ["--bare", "--mirror"] {
+        for url in ["https://x.example/r", "https://x.example/r.git"] {
+            let cmd = format!("git clone {option} {url}");
+            assert_eq!(files(&cmd).written, ["/repo/r.git"], "{cmd}");
+        }
+        let cmd = format!("git clone {option} https://x.example/r d");
+        assert_eq!(files(&cmd).written, ["/repo/d"]);
+    }
+}
+
+#[test]
+fn excluding_pathspecs_of_clean_are_kept() {
+    let cmd = "git clean -fd ':!keep' ':^b'";
+    assert_eq!(
+        phrase(cmd),
+        "delete untracked files and folders in the current folder (skipping `keep` and `b`)"
+    );
+    let deleted = files(cmd).deleted_matching;
+    assert_eq!(deleted[0].resolved, "/repo");
+    assert_eq!(
+        deleted[0].conditions,
+        ["untracked", "skipping `keep` and `b`"]
+    );
+    assert_eq!(
+        phrase("git clean -nd src ':!src/a'"),
+        "list untracked files and folders that would be deleted in src (skipping `src/a`)"
+    );
+    // The whole work tree, also from a folder in it.
+    assert_eq!(phrase("git clean -fd :/"), "run `git clean -fd :/`");
+}
+
+#[test]
+fn a_hooks_path_turns_hooks_off_or_leaves_the_command_unknown() {
+    for value in ["/dev/null", ""] {
+        assert_eq!(
+            phrase(&format!("git -c core.hooksPath={value} push")),
+            "push the current branch, skipping hooks"
+        );
+    }
+    assert_eq!(
+        phrase("git -c core.hooksPath=/dev/null commit --no-verify -m x"),
+        "commit staged changes: `x` (skipping hooks)"
+    );
+    assert_eq!(category("git -c core.hooksPath=/tmp/h commit -m x"), None);
+}
