@@ -367,6 +367,10 @@ const DATE: &str = "-d|--date= --debug -f|--file= -I|--iso-8601=? -r|--reference
     --rfc-3339= -R|--rfc-email|--rfc-822 -s|--set= -u|--utc|--universal --help --version";
 
 fn date(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs date`: a word it adds may be a new time.
+        return None;
+    }
     let print = |format: Option<&Word>| {
         let format = format.map_or(String::new(), |w| format!(" as {}", q(&w.text[1..])));
         op(Category::Print, &format!("print the date{format}"), "date")
@@ -388,6 +392,10 @@ fn date(cx: &Cx) -> Option<Operation> {
             .copied()
             .find(|w| !w.text.starts_with('+'))
     });
+    // `date "$FMT"`: a format or a new time.
+    if !a.has(&["--set"]) && given.is_some_and(|w| w.dynamic && w.text.starts_with(['$', '`'])) {
+        return None;
+    }
     Some(match given {
         Some(to) => op(
             Category::Other,
@@ -404,6 +412,10 @@ const HOSTNAME: &str = "-a|--alias -A|--all-fqdns -b|--boot -d|--domain -f|--fqd
     -V|--version";
 
 fn hostname(cx: &Cx) -> Option<Operation> {
+    if cx.io.args_from_stdin {
+        // `xargs hostname`: a word it adds is a new name.
+        return None;
+    }
     let a = args!(cx, HOSTNAME, super::GNU);
     let set = |to: String| {
         op(

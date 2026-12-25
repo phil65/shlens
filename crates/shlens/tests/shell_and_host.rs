@@ -70,6 +70,20 @@ fn setting_the_clock_or_the_host_name_is_no_printing() {
         ("hostname -F f", "set the host name from f"),
         ("hostname -f", "print the host name"),
     ]);
+    // A format or a time, a name: unknown.
+    check(&[
+        ("date \"$FMT\"", "run `date $FMT`"),
+        ("date $OPTS +%s", "run `date $OPTS +%s`"),
+        ("date -s \"$T\"", "set the system clock to `$T`"),
+        ("date \"+$FMT\"", "print the date as `$FMT`"),
+    ]);
+    for cmd in ["date", "date +%s", "hostname", "hostname -f"] {
+        let steps = shlens::parse(&format!("cat list | xargs {cmd}")).steps();
+        assert_eq!(steps[1].phrase, format!("run `{cmd}`"));
+        assert!(steps[1].op.is_none(), "{cmd}");
+    }
+    let steps = shlens::parse("cat list | xargs -I{} hostname {}").steps();
+    assert_eq!(steps[1].phrase, "set the host name to {}");
     for cmd in ["date -s 2020-01-01", "date 0101", "hostname web1"] {
         assert_eq!(step(cmd).op.unwrap().category, Category::Other, "{cmd}");
     }
