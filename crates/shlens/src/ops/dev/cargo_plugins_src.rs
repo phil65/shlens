@@ -696,7 +696,7 @@ pub(super) fn machete(cx: &Cx) -> Option<Operation> {
         }
     }
     let place = cx.files_phrase(&paths).unwrap_or_else(|| cx.here());
-    let targets = cx.targets(&paths);
+    let targets = super::paths(cx, &paths);
     Some(if fix {
         op(
             Category::Edit,

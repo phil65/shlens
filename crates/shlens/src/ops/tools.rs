@@ -1898,6 +1898,9 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                     .outputs(vec![cx.target(&file)]),
                 );
             }
+            let sep = o.value(&["-sep"]).map_or("-", |w| w.text.as_str());
+            let mut glob = super::sub_word(prefix, &format!("{}{sep}*.{ext}", prefix.text));
+            glob.glob = true;
             Some(
                 op(
                     Category::Write,
@@ -1907,7 +1910,8 @@ fn poppler(cx: &Cx, tool: Tool, h: Help) -> Option<Operation> {
                     ),
                     &short,
                 )
-                .inputs(input),
+                .inputs(input)
+                .outputs(vec![cx.target(&glob)]),
             )
         }
     }

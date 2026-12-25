@@ -1825,19 +1825,21 @@ pub(super) fn bun(cx: &Cx) -> Option<Operation> {
             o
         }
         "check" => {
+            let project = a.value(&["--project"]);
             let what = cx
                 .files_phrase(rest)
-                .or_else(|| {
-                    a.value(&["--project"])
-                        .map(|p| format!("the project {}", cx.show(p)))
-                })
+                .or_else(|| project.map(|p| format!("the project {}", cx.show(p))))
                 .unwrap_or_else(|| "the project".into());
+            let inputs = match (rest.is_empty(), project) {
+                (true, Some(p)) => vec![cx.target(p)],
+                _ => paths(cx, rest),
+            };
             let check = op(
                 Category::Other,
                 &format!("type-check {what} with bun"),
                 "type-check",
             )
-            .inputs(paths(cx, rest));
+            .inputs(inputs);
             if a.has(&["--no-script"]) {
                 check
             } else {

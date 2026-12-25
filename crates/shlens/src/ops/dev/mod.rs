@@ -199,10 +199,26 @@ fn place(cx: &Cx, operands: &[&Word]) -> String {
     cx.files_phrase(operands).unwrap_or_else(|| cx.here())
 }
 
-/// The paths a tool works on as targets (`xargs`: each input).
+/// Target representing the current folder (`.`).
+pub(super) fn here_target(cx: &Cx) -> Target {
+    cx.target(&Word {
+        text: ".".into(),
+        dynamic: false,
+        glob: false,
+        braces: false,
+        quoted: false,
+        span: cx.cmd.span,
+    })
+}
+
+/// The paths a tool works on as targets (`xargs`: each input; no paths: the current
+/// folder).
 fn paths(cx: &Cx, operands: &[&Word]) -> Vec<Target> {
-    if operands.is_empty() && cx.io.args_from_stdin {
-        return vec![Target::Stdin];
+    if operands.is_empty() {
+        if cx.io.args_from_stdin {
+            return vec![Target::Stdin];
+        }
+        return vec![here_target(cx)];
     }
     cx.targets(operands)
 }
@@ -247,6 +263,11 @@ pub(super) fn format(cx: &Cx, tool: &str, operands: &[&Word], check: bool) -> Op
 /// "type-check src with ty"; `project` names what to check when no paths are given
 /// (otherwise the current folder).
 fn type_check(cx: &Cx, tool: &str, operands: &[&Word], project: Option<String>) -> Operation {
+    let inputs = if operands.is_empty() && project.is_some() {
+        Vec::new()
+    } else {
+        paths(cx, operands)
+    };
     let what = match (cx.files_phrase(operands), project) {
         (Some(files), _) => files,
         (None, Some(p)) => p,
@@ -257,7 +278,7 @@ fn type_check(cx: &Cx, tool: &str, operands: &[&Word], project: Option<String>) 
         &format!("type-check {what} with {tool}"),
         "type-check",
     )
-    .inputs(paths(cx, operands))
+    .inputs(inputs)
 }
 
 /// "run the tests in src matching `x`": the shared phrase of the test runners.
