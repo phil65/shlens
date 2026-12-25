@@ -169,3 +169,65 @@ fn cargo_edit_and_clean_commands_list_project_and_target_dir() {
     assert!(dry.deleted.is_empty());
     assert!(dry.deleted_matching.is_empty());
 }
+
+// ------------------------------------------------------------------ review
+
+/// The files after `--` go to rustfmt with the crates' own files.
+#[test]
+fn cargo_fmt_with_files_still_formats_the_project() {
+    let f = files("cargo fmt -- src/lib.rs");
+    assert_eq!(f.read, ["/w", "/w/src/lib.rs"]);
+    assert_eq!(f.written, ["/w", "/w/src/lib.rs"]);
+}
+
+#[test]
+fn cargo_clean_of_another_project_or_the_workspace() {
+    let cmd = "cargo clean --manifest-path web/Cargo.toml";
+    assert_eq!(files(cmd).deleted, ["/w/web/target"]);
+    assert_eq!(
+        files("cargo clean --manifest-path Cargo.toml").deleted,
+        ["/w/target"]
+    );
+    // The artifacts of the workspace's packages, not those of the dependencies.
+    let f = files("cargo clean --workspace");
+    assert!(f.deleted.is_empty());
+    assert_eq!(f.deleted_matching[0].resolved, "/w/target");
+}
+
+/// A wrong name is worse than none.
+#[test]
+fn written_names_are_the_ones_the_tool_writes() {
+    let written = |cmd: &str| files(cmd).written;
+    assert_eq!(
+        written("jupyter nbconvert --to slides a.ipynb"),
+        ["/w/a.slides.html"]
+    );
+    assert_eq!(
+        written("jupyter nbconvert --to html \"$D/a.ipynb\""),
+        ["$D/a.html"]
+    );
+    for cmd in [
+        "jupyter nbconvert a.ipynb",
+        "jupyter nbconvert --to notebook --nbformat 3 a.ipynb",
+        "jupyter nbconvert --to html \"$F\"",
+        "mogrify -format jpg \"$F\"",
+    ] {
+        assert!(written(cmd).is_empty(), "{cmd}: {:?}", written(cmd));
+    }
+    assert_eq!(written("mogrify -format jpg \"$F.png\""), ["$F.jpg"]);
+    assert_eq!(
+        written("qsv validate --valid-output ok.csv f.csv schema.json"),
+        [
+            "/w/f.csv.valid",
+            "/w/f.csv.invalid",
+            "/w/f.csv.validation-errors.tsv",
+            "/w/ok.csv"
+        ]
+    );
+}
+
+#[test]
+fn pyright_reads_the_project_it_is_given() {
+    assert_eq!(files("pyright -p web").read, ["/w/web"]);
+    assert_eq!(files("pyright").read, ["/w"]);
+}

@@ -254,7 +254,10 @@ fn cargo_edits_and_sends() {
         "format the project and src/lib.rs with rustfmt",
         Category::Edit,
     );
-    assert_eq!(files("cargo fmt -- src/lib.rs").written, ["/w/src/lib.rs"]);
+    assert_eq!(
+        files("cargo fmt -- src/lib.rs").written,
+        ["/w", "/w/src/lib.rs"]
+    );
     says(
         "cargo add serde --dry-run",
         "check what adding `serde` to the dependencies would do",

@@ -1442,6 +1442,8 @@ fn mogrify(cx: &Cx, args: &[Word]) -> Option<Operation> {
                     };
                     let stem = match name.rsplit_once('.') {
                         Some((s, _)) if !s.is_empty() => s,
+                        // The extension it replaces is not known (`"$F"`).
+                        _ if name.contains(['$', '`']) => continue,
                         _ => name,
                     };
                     let new_name = match dir {

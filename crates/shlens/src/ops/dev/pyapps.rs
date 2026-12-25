@@ -509,10 +509,12 @@ fn nbconvert(cx: &Cx, args: &[Word]) -> Option<Operation> {
         o.outputs = vec![cx.target(dir)];
     } else {
         let ext = match a.value(&["--to"]) {
-            None => Some("html"),
+            // nbconvert asks for a format and writes nothing.
+            None => None,
             Some(t) if t.dynamic => None,
             Some(t) => match t.text.to_ascii_lowercase().as_str() {
-                "html" | "slides" => Some("html"),
+                "html" => Some("html"),
+                "slides" => Some("slides.html"),
                 "pdf" | "webpdf" | "qtpdf" => Some("pdf"),
                 "latex" => Some("tex"),
                 "markdown" => Some("md"),
@@ -520,7 +522,8 @@ fn nbconvert(cx: &Cx, args: &[Word]) -> Option<Operation> {
                 "asciidoc" => Some("asciidoc"),
                 "python" => Some("py"),
                 "qtpng" => Some("png"),
-                "notebook" => Some("nbconvert.ipynb"),
+                // `--nbformat 3` names it `a.v3.ipynb`.
+                "notebook" if !a.has(&["--nbformat"]) => Some("nbconvert.ipynb"),
                 _ => None,
             },
         };
@@ -528,6 +531,8 @@ fn nbconvert(cx: &Cx, args: &[Word]) -> Option<Operation> {
             o.outputs = a
                 .operands
                 .iter()
+                // The name of `"$F"` is not known.
+                .filter(|w| !w.dynamic || w.text.ends_with(".ipynb"))
                 .map(|w| {
                     let base = w.text.strip_suffix(".ipynb").unwrap_or(&w.text);
                     let out = super::super::sub_word(w, &format!("{base}.{ext}"));

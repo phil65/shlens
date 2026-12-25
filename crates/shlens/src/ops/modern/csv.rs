@@ -1412,11 +1412,10 @@ fn describe_qsv(c: &C, sub: &str) -> Option<D> {
                     inputs.push(c.read(sc));
                     if !is_dash(i) {
                         category = Category::Write;
-                        if c.value(&["--valid-output"]).is_none() {
-                            outputs.push(
-                                c.cx.target(&crate::ops::sub_word(i, &format!("{}.valid", i.text))),
-                            );
-                        }
+                        // Also with `--valid-output`: that file is for when all rows pass.
+                        outputs.push(
+                            c.cx.target(&crate::ops::sub_word(i, &format!("{}.valid", i.text))),
+                        );
                         outputs.push(
                             c.cx.target(&crate::ops::sub_word(i, &format!("{}.invalid", i.text))),
                         );

@@ -569,7 +569,7 @@ fn fmt(cx: &Cx) -> Option<Operation> {
     }
     let mut inputs = scope.inputs(cx);
     let project = project_dir(cx, scope.manifest);
-    if files.is_empty() && inputs.is_empty() {
+    if inputs.is_empty() {
         inputs.push(project.clone());
     }
     inputs.extend(cx.targets(files));
@@ -587,11 +587,9 @@ fn fmt(cx: &Cx) -> Option<Operation> {
     } else {
         match r.value(&["--emit"]).map(|e| e.text.as_str()) {
             None | Some("files") => {
-                let outs = if files.is_empty() {
-                    vec![project]
-                } else {
-                    cx.targets(files)
-                };
+                // The files after `--` are formatted besides the project's own.
+                let mut outs = vec![project];
+                outs.extend(cx.targets(files));
                 op(
                     Category::Edit,
                     &format!("format {what} with rustfmt"),
@@ -780,15 +778,16 @@ fn from_root(cx: &Cx, root: Option<&Word>) -> String {
 /// The folder of a Cargo project: the parent of `--manifest-path`, else `.`.
 fn project_dir(cx: &Cx, manifest: Option<&Word>) -> Target {
     match manifest {
-        Some(m) => {
-            let dir = m
-                .text
-                .rsplit_once('/')
-                .map(|(d, _)| if d.is_empty() { "/" } else { d })
-                .unwrap_or(".");
-            cx.target(&super::super::sub_word(m, dir))
-        }
+        Some(m) => cx.target(&super::super::sub_word(m, manifest_dir(m))),
         None => super::here_target(cx),
+    }
+}
+
+fn manifest_dir(manifest: &Word) -> &str {
+    match manifest.text.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((dir, _)) => dir,
+        None => ".",
     }
 }
 
@@ -829,10 +828,16 @@ fn clean(cx: &Cx) -> Option<Operation> {
     }
     if !scope.crates.is_empty() {
         conditions.push(format!("package {}", list(quoted(&scope.crates))));
+    } else if scope.workspace {
+        conditions.push("the workspace packages".into());
     }
-    let dir_target = match a.value("--target-dir") {
-        Some(d) => cx.target(d),
-        None => cx.target(&Word {
+    let dir_target = match (a.value("--target-dir"), scope.manifest) {
+        (Some(d), _) => cx.target(d),
+        (None, Some(m)) => cx.target(&super::super::sub_word(
+            m,
+            &path::join(Some(manifest_dir(m)), "target"),
+        )),
+        (None, None) => cx.target(&Word {
             text: "target".into(),
             dynamic: false,
             glob: false,

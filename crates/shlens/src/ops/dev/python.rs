@@ -830,6 +830,10 @@ fn pyright(cx: &Cx) -> Option<Operation> {
         );
     }
     let mut o = type_check(cx, cx.name, &a.operands, None);
+    // The project named instead of the current folder.
+    if a.operands.is_empty() && !cx.io.args_from_stdin && !configs.is_empty() {
+        o.inputs.clear();
+    }
     if a.has(&["--watch"]) {
         o.phrase.push_str(" in watch mode");
     }
