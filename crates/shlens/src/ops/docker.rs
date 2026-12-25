@@ -23,18 +23,16 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
             "DOCKER_HOST" | "DOCKER_CONTEXT" | "CONTAINER_HOST" | "CONTAINER_CONNECTION"
         )
     });
-    let daemon = env_val(
-        cx,
-        if tool == "podman" {
-            "CONTAINER_HOST"
-        } else {
-            "DOCKER_HOST"
-        },
-    )
-    .or_else(|| env_val(cx, "DOCKER_HOST"))
-    .map(Daemon::Host)
-    .or_else(|| env_val(cx, "DOCKER_CONTEXT").map(Daemon::Context))
-    .or_else(|| env_val(cx, "CONTAINER_CONNECTION").map(Daemon::Connection));
+    // Each tool reads its own variables only.
+    let daemon = if tool == "podman" {
+        env_val(cx, "CONTAINER_HOST")
+            .map(Daemon::Host)
+            .or_else(|| env_val(cx, "CONTAINER_CONNECTION").map(Daemon::Connection))
+    } else {
+        env_val(cx, "DOCKER_HOST")
+            .map(Daemon::Host)
+            .or_else(|| env_val(cx, "DOCKER_CONTEXT").map(Daemon::Context))
+    };
     let d = D {
         cx,
         tool,
@@ -1856,7 +1854,7 @@ fn compose(mut d: D, args: &[Word]) -> Option<Operation> {
             op(
                 Category::Other,
                 &format!(
-                    "show what {} would do{target_note}",
+                    "show what {}{target_note} would do",
                     q(&format!("{typed} {}", joined(rest)))
                 ),
                 &short,

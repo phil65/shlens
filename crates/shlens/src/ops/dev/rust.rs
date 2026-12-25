@@ -812,15 +812,15 @@ fn clean(cx: &Cx) -> Option<Operation> {
     } else {
         String::new()
     };
-    let target_dir = a.value("--target-dir").or_else(|| {
-        cx.cmd
-            .env
-            .iter()
-            .rev()
-            .find(|e| e.name == "CARGO_TARGET_DIR")
-            .and_then(|e| e.value.as_ref())
-            .filter(|w| !w.text.is_empty())
-    });
+    // In the order cargo reads them.
+    let from_env = |name: &str| {
+        let set = cx.cmd.env.iter().rev().find(|e| e.name == name)?;
+        set.value.as_ref().filter(|w| !w.text.is_empty())
+    };
+    let target_dir = a
+        .value("--target-dir")
+        .or_else(|| from_env("CARGO_TARGET_DIR"))
+        .or_else(|| from_env("CARGO_BUILD_TARGET_DIR"));
     let in_dir = target_dir.map_or_else(String::new, |d| format!(" in {}", cx.show(d)));
     let phrase = if a.has(&["--doc"]) {
         format!("delete the built docs{of}{in_dir}")
