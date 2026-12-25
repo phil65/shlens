@@ -316,15 +316,25 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
                 None => what,
             };
             let inputs: Vec<Target> = src.map(|s| vec![cx.target(s)]).unwrap_or_default();
+            let clear = a.has(&["--clear"]);
+            let emptied = if clear { " (emptied first)" } else { "" };
             match a.value(&["--out-dir"]) {
-                Some(out) => op(
-                    Category::Write,
-                    &format!("build {what} into {}", cx.show(out)),
-                    "build",
-                )
-                .inputs(inputs)
-                .outputs(vec![cx.target(out)]),
-                None => op(Category::Other, &format!("build {what}"), "build").inputs(inputs),
+                Some(out) => {
+                    let mut outputs = vec![cx.target(out)];
+                    if clear {
+                        outputs.push(cx.emptied(out));
+                    }
+                    op(
+                        Category::Write,
+                        &format!("build {what} into {}{emptied}", cx.show(out)),
+                        "build",
+                    )
+                    .inputs(inputs)
+                    .outputs(outputs)
+                }
+                None => {
+                    op(Category::Other, &format!("build {what}{emptied}"), "build").inputs(inputs)
+                }
             }
         }
         "publish" => {
@@ -568,10 +578,10 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
             "upgrade tool",
         ),
         "tool uninstall" if a.has(&["--all"]) && none => {
-            op(Category::Other, "uninstall all tools", "uninstall tools")
+            op(Category::Delete, "uninstall all tools", "uninstall tools")
         }
         "tool uninstall" if !none => op(
-            Category::Other,
+            Category::Delete,
             &format!("uninstall the tool {}", list(quoted(&a.operands))),
             "uninstall tool",
         ),
@@ -807,7 +817,7 @@ fn uv_pip(cx: &Cx, sub: &str, a: &Args) -> Option<Operation> {
             if a.has(&["--dry-run"]) {
                 return Some(dry_run_op(&phrase, "uninstall").inputs(inputs));
             }
-            op(Category::Other, &phrase, "uninstall").inputs(inputs)
+            op(Category::Delete, &phrase, "uninstall").inputs(inputs)
         }
         "check" if a.operands.is_empty() => op(
             Category::Other,

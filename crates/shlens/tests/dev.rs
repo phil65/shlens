@@ -443,7 +443,10 @@ fn package_installs() {
     assert_eq!(phrase("npm view zod"), "look up `zod` in the npm registry");
     assert_eq!(category("npm view zod"), Some(Category::Fetch));
     assert_eq!(phrase("npm publish"), "publish the package");
-    assert_eq!(phrase("npm pack"), "pack the package");
+    assert_eq!(
+        phrase("npm pack"),
+        "pack the package (running package scripts)"
+    );
     assert_eq!(
         phrase("npm version patch"),
         "bump the package version (patch), with a git commit and tag"

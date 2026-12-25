@@ -261,7 +261,7 @@ fn split_list(v: &str, dynamic: bool) -> Vec<String> {
 }
 
 /// "the process 1", "the processes 1 and 2".
-fn processes(ids: &[String]) -> String {
+pub(super) fn processes(ids: &[String]) -> String {
     let noun = if ids.len() == 1 {
         "the process"
     } else {
@@ -914,8 +914,8 @@ pub(super) fn signal(s: &str) -> Option<String> {
         .then(|| name.to_string())
 }
 
-/// A leading `-KILL` / `-9`: the signal of pkill and killall.
-fn leading_signal(args: &[Word]) -> (Option<String>, &[Word]) {
+/// A leading `-KILL` / `-9`: the signal of kill, pkill and killall.
+pub(super) fn leading_signal(args: &[Word]) -> (Option<String>, &[Word]) {
     if let Some(first) = args.first()
         && !first.dynamic
         && !may_split(first)
@@ -927,7 +927,7 @@ fn leading_signal(args: &[Word]) -> (Option<String>, &[Word]) {
 }
 
 /// "stop", "kill" or "send the signal `HUP` to": what a signal does to a process.
-fn signal_verb(sig: Option<&str>) -> String {
+pub(super) fn signal_verb(sig: Option<&str>) -> String {
     match sig {
         None | Some("TERM" | "15" | "INT" | "2" | "QUIT" | "3") => "stop".into(),
         Some("KILL" | "9") => "kill".into(),
@@ -1894,6 +1894,15 @@ fn systemctl(cx: &Cx) -> Option<Operation> {
                     format!("reset the failed state of all units{manager}")
                 } else {
                     return None;
+                }
+            } else if verb == "start"
+                && a.value(&["--job-mode"])
+                    .is_some_and(|m| m.text == "isolate")
+            {
+                if units.len() == 1 {
+                    format!("switch to the target {}", q(&units[0]))
+                } else {
+                    format!("switch to {} (stopping other units)", named())
                 }
             } else {
                 let action = match (verb, now) {

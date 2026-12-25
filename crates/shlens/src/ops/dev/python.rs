@@ -586,7 +586,10 @@ fn ty(cx: &Cx) -> Option<Operation> {
             let a = opts!(rest, TY_CHECK, CLAP, "ty", &what);
             let project = a.value(&["--project"]);
             let mut o = if a.has(&["--add-ignore"]) {
-                let targets = paths(cx, &a.operands);
+                let targets = match (a.operands.is_empty(), project) {
+                    (true, Some(p)) => vec![cx.target(p)],
+                    _ => paths(cx, &a.operands),
+                };
                 let what = match (a.operands.is_empty(), project) {
                     (true, Some(p)) => cx.show(p),
                     _ => place(cx, &a.operands),
@@ -605,6 +608,11 @@ fn ty(cx: &Cx) -> Option<Operation> {
                     o.phrase = o.phrase.replacen("type-check", "type-check and fix", 1);
                     o.short = "type-check and fix".into();
                     o.outputs = o.inputs.clone();
+                    if let Some(p) = project
+                        && a.operands.is_empty()
+                    {
+                        o.outputs.push(cx.target(p));
+                    }
                 }
                 o
             };
@@ -822,6 +830,10 @@ fn pyright(cx: &Cx) -> Option<Operation> {
         );
     }
     let mut o = type_check(cx, cx.name, &a.operands, None);
+    // The project named instead of the current folder.
+    if a.operands.is_empty() && !cx.io.args_from_stdin && !configs.is_empty() {
+        o.inputs.clear();
+    }
     if a.has(&["--watch"]) {
         o.phrase.push_str(" in watch mode");
     }

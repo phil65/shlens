@@ -577,7 +577,7 @@ The everyday commands with their options: what is staged, committed, pushed or t
 | `deno task build` | run the deno task `build` | run_code |
 | `pnpm --filter web build` | run the package script `build` in the workspace packages matching `web` | run_code |
 | `npm version patch` | bump the package version (patch), with a git commit and tag | edit |
-| `vite build --outDir build` | build the Vite app into build | write |
+| `vite build --outDir build` | build the Vite app into build (emptied first) | write |
 | `turbo run lint test` | run the tasks `lint` and `test` in the workspace packages | run_code |
 | `drizzle-kit push` | change the database to match the schema | send |
 | `wrangler deploy` | deploy the Worker to Cloudflare | send |
@@ -674,7 +674,7 @@ Processes and sockets (`ps`, `pgrep`, `pkill`, `kill`, `ss`, `lsof`), the machin
 | `ps aux \| grep node` | list all processes; keep lines matching `node` | find, search |
 | `pgrep -f 'vite dev'` | find processes whose command line matches `vite dev` | find |
 | `pkill -f 'vite dev'` | stop processes whose command line matches `vite dev` | other |
-| `kill -9 4242` | stop the process 4242 | other |
+| `kill -9 4242` | kill the process 4242 | other |
 | `ss -tlnp` | list the listening TCP sockets (with processes) | find |
 | `lsof -i :3000` | list the processes using port 3000 | find |
 | `df -h` | show the free disk space of all file systems | read |

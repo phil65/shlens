@@ -762,7 +762,20 @@ fn sed(cx: &Cx) -> Option<Operation> {
         .filter(|c| matches!(c, SedCmd::Substitute { .. }))
         .collect();
     let mut details = None;
-    let (phrase, short) = if !cmds.is_empty() && subs.len() == cmds.len() {
+    // `-n -i`: only what the script prints stays in the file.
+    let cut = quiet && in_place;
+    let prints = |c: &SedCmd| match c {
+        SedCmd::Substitute { print_only, .. } => *print_only,
+        SedCmd::Delete(_) => false,
+        SedCmd::Print(_) | SedCmd::Other => true,
+    };
+    let (phrase, short) = if cut && !cmds.iter().any(prints) {
+        let f = files.unwrap_or_default();
+        (
+            format!("empty {f} with sed: {}", q(&script)),
+            "empty files".into(),
+        )
+    } else if !cmds.is_empty() && subs.len() == cmds.len() {
         // Only substitutions.
         let parts: Vec<String> = subs.iter().map(|c| c.describe()).collect();
         let body = if parts.len() == 1 {
@@ -810,6 +823,9 @@ fn sed(cx: &Cx) -> Option<Operation> {
             )
         });
         let phrase = match (&files, in_place) {
+            (Some(f), true) if cut => {
+                format!("{body} in {f}{once}, keeping only the changed lines")
+            }
             (Some(f), true) => format!("{body} in {f}{once}"),
             (Some(f), false) if quiet && print_only => {
                 format!(
@@ -828,11 +844,17 @@ fn sed(cx: &Cx) -> Option<Operation> {
         };
         (phrase, short)
     } else if let [SedCmd::Print(range)] = cmds.as_slice()
+        && cut
+    {
+        let kept = range_phrase("keep only", range, files.as_deref(), "of");
+        (
+            format!("{kept} (deleting the rest)"),
+            format!("keep only {}", range.short()),
+        )
+    } else if let [SedCmd::Print(range)] = cmds.as_slice()
         && quiet
     {
-        if !in_place {
-            category = Category::Read;
-        }
+        category = Category::Read;
         (
             range_phrase("show", range, files.as_deref(), "of"),
             format!("show {}", range.short()),
@@ -851,8 +873,13 @@ fn sed(cx: &Cx) -> Option<Operation> {
     } else {
         let what = if in_place { "edit" } else { "transform" };
         let target = files.map(|f| format!(" {f}")).unwrap_or_default();
+        let kept = if cut {
+            ", keeping only the lines it prints"
+        } else {
+            ""
+        };
         (
-            format!("{what}{target} with sed: {}", q(&script)),
+            format!("{what}{target} with sed: {}{kept}", q(&script)),
             format!("sed {}", q(&script)),
         )
     };
@@ -2607,6 +2634,10 @@ fn sqlite(cx: &Cx) -> Option<Operation> {
     if has("-version") {
         return Some(super::system::version_op(cx.name));
     }
+    if cx.io.args_from_stdin {
+        // `xargs sqlite3 app.db`: the inputs are the SQL.
+        return None;
+    }
     let db = operands.first().copied();
     let commands: Vec<&Word> = operands.iter().skip(1).copied().collect();
     let cmd_options: Vec<&Word> = flags
@@ -2636,34 +2667,190 @@ fn sqlite(cx: &Cx) -> Option<Operation> {
             }
         }
     }
-    let sql = commands
-        .first()
+    // In the order sqlite3 runs them; it reads its input only without SQL arguments.
+    let mut sql: Vec<String> = cmd_options
+        .iter()
+        .chain(&commands)
         .map(|w| w.text.clone())
-        .or_else(|| cmd_options.first().map(|w| w.text.clone()))
-        .or(embedded);
-    let db_name = db.map_or("an in-memory database".to_string(), |d| d.text.clone());
-    let phrase = match &sql {
-        Some(s) => {
-            let upper = s.trim_start().to_uppercase();
-            let verb = if upper.starts_with("SELECT")
-                || upper.starts_with("WITH")
-                || upper.starts_with('.')
-            {
-                "query"
-            } else {
-                "run SQL on"
-            };
-            format!("{verb} SQLite {db_name}: {}", q(s))
+        .collect();
+    let mut inputs = db.map(|d| vec![cx.target(d)]).unwrap_or_default();
+    let mut from = None;
+    if commands.is_empty() {
+        match &cx.io.stdin {
+            _ if embedded.is_some() => sql.extend(embedded),
+            Stdin::Pipe => from = Some("the input".to_string()),
+            Stdin::File(f) if !super::is_device(f) => {
+                inputs.push(cx.redirect_target(f));
+                from = Some(f.text.clone());
+            }
+            _ => {}
         }
-        None => format!("open SQLite {db_name}"),
+    }
+    let reads = has("-readonly") || from.is_none() && sql.iter().all(|s| sql_only_reads(s));
+    let db_name = db.map_or("an in-memory database".to_string(), |d| d.text.clone());
+    let verb = if reads { "query" } else { "run SQL on" };
+    let shown = list(sql.iter().map(|s| q(s)).collect());
+    let phrase = match (&from, sql.is_empty()) {
+        (Some(f), true) => format!("run the SQL from {f} on SQLite {db_name}"),
+        (Some(f), false) => {
+            format!("run {shown} and the SQL from {f} on SQLite {db_name}")
+        }
+        (None, false) => format!("{verb} SQLite {db_name}: {shown}"),
+        (None, true) => format!("open SQLite {db_name}"),
+    };
+    let mut outputs = vec![Target::Stdout];
+    if !reads {
+        outputs.extend(
+            db.filter(|d| d.text != ":memory:" && !d.text.is_empty())
+                .map(|d| cx.target(d)),
+        );
+    }
+    let (category, short) = if reads {
+        (Category::Query, "query SQLite")
+    } else {
+        (Category::Edit, "run SQL on SQLite")
     };
     Some(
-        op(Category::Query, &phrase, "query SQLite")
-            .inputs(db.map(|d| vec![cx.target(d)]).unwrap_or_default())
-            .outputs(vec![Target::Stdout])
+        op(category, &phrase, short)
+            .inputs(inputs)
+            .outputs(outputs)
             .details(Details::Query {
                 language: "sql".into(),
-                expression: sql.unwrap_or_default(),
+                expression: sql.join("\n"),
             }),
     )
+}
+
+/// PRAGMAs that show something (without a value they change nothing).
+const SQL_PRAGMAS: &[&str] = &[
+    "APPLICATION_ID",
+    "COMPILE_OPTIONS",
+    "DATABASE_LIST",
+    "ENCODING",
+    "FOREIGN_KEY_CHECK",
+    "FOREIGN_KEY_LIST",
+    "FOREIGN_KEYS",
+    "FREELIST_COUNT",
+    "INDEX_INFO",
+    "INDEX_LIST",
+    "INDEX_XINFO",
+    "INTEGRITY_CHECK",
+    "JOURNAL_MODE",
+    "PAGE_COUNT",
+    "PAGE_SIZE",
+    "QUICK_CHECK",
+    "SCHEMA_VERSION",
+    "TABLE_INFO",
+    "TABLE_LIST",
+    "TABLE_XINFO",
+    "USER_VERSION",
+];
+
+/// Whether every statement of `sql` (as the sqlite3 shell reads it, with dot-commands)
+/// only reads the database. What is not known to counts as a change.
+fn sql_only_reads(sql: &str) -> bool {
+    sql_statements(sql).iter().all(|words| {
+        let after = |n: usize| words.get(n..).unwrap_or_default();
+        match words.first().map(String::as_str) {
+            None => true,
+            // Functions of the shell that write a file, run code or open an editor.
+            _ if ["WRITEFILE", "LOAD_EXTENSION", "EDIT"]
+                .iter()
+                .any(|f| words.iter().any(|w| w == f)) =>
+            {
+                false
+            }
+            Some("SELECT" | "VALUES" | "EXPLAIN") => true,
+            // `WITH x AS (…) DELETE …`
+            Some("WITH") => !after(1)
+                .iter()
+                .zip(after(2).iter().map(String::as_str).chain([""]))
+                .any(|(w, next)| match w.as_str() {
+                    "INSERT" | "UPDATE" | "DELETE" => true,
+                    "REPLACE" => next == "INTO",
+                    _ => false,
+                }),
+            Some("PRAGMA") => {
+                let words = after(
+                    1 + usize::from(
+                        words
+                            .get(1)
+                            .is_some_and(|w| matches!(w.as_str(), "MAIN" | "TEMP")),
+                    ),
+                );
+                words.split_first().is_some_and(|(name, value)| {
+                    let about = ["_INFO", "_XINFO", "_LIST", "_CHECK"];
+                    SQL_PRAGMAS.contains(&name.as_str())
+                        && (value.is_empty()
+                            || about.iter().any(|end| name.ends_with(end))
+                                && value.iter().all(|w| w != "="))
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The statements of `sql`, each as its words in upper case and its `=` signs, without
+/// what is quoted, comments and dot-commands.
+fn sql_statements(sql: &str) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new()];
+    let mut chars = sql.chars().peekable();
+    let mut word = String::new();
+    let mut line_start = true;
+    loop {
+        let c = chars.next();
+        if let Some(c) = c
+            && (c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            word.extend(c.to_uppercase());
+            line_start = false;
+            continue;
+        }
+        let statement = out.last_mut();
+        if let Some(statement) = statement {
+            if !word.is_empty() {
+                statement.push(std::mem::take(&mut word));
+            }
+            // A dot-command takes the rest of the line, only between statements.
+            if c == Some('.') && line_start && statement.is_empty() {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+        }
+        let Some(c) = c else {
+            return out;
+        };
+        if !c.is_whitespace() || c == '\n' {
+            line_start = c == '\n';
+        }
+        match c {
+            ';' => out.push(Vec::new()),
+            '=' => out
+                .iter_mut()
+                .last()
+                .into_iter()
+                .for_each(|s| s.push("=".into())),
+            '\'' | '"' | '`' | '[' => {
+                let end = if c == '[' { ']' } else { c };
+                while chars.next().is_some_and(|c| c != end) {}
+                // A quoted name or text: a word that is no keyword.
+                out.iter_mut()
+                    .last()
+                    .into_iter()
+                    .for_each(|s| s.push("''".into()));
+            }
+            '-' if chars.peek() == Some(&'-') => while chars.next_if(|c| *c != '\n').is_some() {},
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
+            _ => {}
+        }
+    }
 }

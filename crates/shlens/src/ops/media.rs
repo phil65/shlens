@@ -1431,6 +1431,32 @@ fn mogrify(cx: &Cx, args: &[Word]) -> Option<Operation> {
         );
     }
     if let Some(ext) = value("format") {
+        let mut outputs = Vec::new();
+        if !ext.dynamic {
+            let ext_str = ext.text.trim_start_matches('.');
+            for w in &im.images {
+                if let Image::File(f) = image(w) {
+                    let (dir, name) = match f.text.rsplit_once('/') {
+                        Some((d, n)) => (Some(d), n),
+                        None => (None, f.text.as_str()),
+                    };
+                    let stem = match name.rsplit_once('.') {
+                        Some((s, _)) if !s.is_empty() => s,
+                        // The extension it replaces is not known (`"$F"`).
+                        _ if name.contains(['$', '`']) => continue,
+                        _ => name,
+                    };
+                    let new_name = match dir {
+                        Some(d) => format!("{d}/{stem}.{ext_str}"),
+                        None => format!("{stem}.{ext_str}"),
+                    };
+                    let mut out = super::sub_word(&f, &new_name);
+                    out.glob = f.glob;
+                    outputs.push(cx.target(&out));
+                }
+            }
+        }
+        outputs.extend(writes);
         return Some(
             op(
                 Category::Write,
@@ -1438,7 +1464,7 @@ fn mogrify(cx: &Cx, args: &[Word]) -> Option<Operation> {
                 "mogrify",
             )
             .inputs(read)
-            .outputs(writes),
+            .outputs(outputs),
         );
     }
     Some(

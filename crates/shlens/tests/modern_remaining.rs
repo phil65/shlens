@@ -495,11 +495,17 @@ fn qsv_commands_and_targets() {
     // `validate`, `lens`, `clean`, `stats`, `excel`, `json`, `tojsonl`, `implode`, `explode`, `replace`.
     assert_eq!(
         phrase("qsv validate users.csv schema.json"),
-        "validate users.csv against schema.json"
+        "validate users.csv against schema.json, writing users.csv.valid, users.csv.invalid and users.csv.validation-errors.tsv if rows fail"
     );
     assert_eq!(
         outputs("qsv validate --sarif report.sarif users.csv schema.json"),
-        ["/home/me/proj/report.sarif", "<stdout>"]
+        [
+            "/home/me/proj/users.csv.valid",
+            "/home/me/proj/users.csv.invalid",
+            "/home/me/proj/users.csv.validation-errors.tsv",
+            "/home/me/proj/report.sarif",
+            "<stdout>",
+        ]
     );
     assert_eq!(category("qsv lens users.csv"), Some(Category::Read));
     assert_eq!(

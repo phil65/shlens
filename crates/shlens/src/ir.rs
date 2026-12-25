@@ -191,6 +191,29 @@ pub struct IfBranch {
 pub struct CaseArm {
     pub patterns: Vec<String>,
     pub body: Option<Node>,
+    /// What bash does after the arm.
+    #[serde(default, skip_serializing_if = "ArmEnd::is_break")]
+    pub end: ArmEnd,
+}
+
+/// What follows an arm of a `case` that ran.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ArmEnd {
+    /// `;;`: the `case` is over.
+    #[default]
+    Break,
+    /// `;&`: the next arm runs, whatever its patterns.
+    NextArm,
+    /// `;;&`: the next arm with a pattern that matches runs too.
+    NextMatch,
+}
+
+impl ArmEnd {
+    pub(crate) fn is_break(&self) -> bool {
+        *self == Self::Break
+    }
 }
 
 /// A simple command, with what it does.

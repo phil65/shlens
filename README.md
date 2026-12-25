@@ -296,7 +296,9 @@ So is `gh` (`gh run view 123 --log-failed`: "show the failed log of run 123"; se
 [Operations](https://phil65.github.io/shlens/operations/#gh)).
 
 The working directory is followed through the flow (`cd x &&`, `pushd`), so paths in
-`files()` are resolved against where each command actually runs.
+`files()` are resolved against where each command actually runs. After `&&` / `||`, `if` and
+`case` it is known only when every way through ends in the same directory (`cd a || exit`),
+else it is `$PWD` (`[ -d a ] && cd a; rm x`); `cd` itself is counted on to succeed.
 
 <!-- --8<-- [end:operations] -->
 

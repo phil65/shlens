@@ -10,9 +10,9 @@ Some operations have `details`, told apart by `details.kind`:
 |---|---|---|
 | `search` | `pattern`, `fixed`, `ignore_case`, `invert` | grep, rg, git grep |
 | `replace` | `pattern`, `replacement`, `global` (of the first `s` command) | sed |
-| `query` | `language` (`jq`, `yq`, `xan`, `xsv`, `qsv`, `sql`), `expression` | jq, yq, xan, xsv, qsv, sqlite3 |
+| `query` | `language` (`jq`, `yq`, `xan`, `xsv`, `qsv`, `sql`), `expression` | jq, yq, xan, xsv, qsv, sqlite3 (category `edit`, the database written, unless every statement is known to read or `-readonly` is given) |
 | `find` | `names`, `file_type` (`file`, `dir` or null) | find |
-| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl, sh, nu, xan (`run`, expressions from a file, preprocessing) |
+| `code` | `language`, `source` (null when it runs a file) | python, node, ruby, perl (these two with `-i`: "edit f in place with Perl: …", the files written), sh, nu, xan (`run`, expressions from a file, preprocessing) |
 | `fetch` | `url`, `method` | curl, wget (category `fetch` for GET and HEAD, `send` for another method or with a body or upload: `-d`, `-F`, `-T`, `--post-data`, …; `curl -G -d` puts the data in the URL and stays a GET; options from a file (curl's `-K`, wget's `--config`), a `-w` format from a file or known only at runtime and wget's `-e` settings beyond how it talks to the server leave it unknown) |
 
 ## Wrappers
@@ -37,7 +37,7 @@ command unknown: the wrapper stays and nothing behind it is described.
 | `time` | the bash keyword takes `-p` only (`time -o f cmd` runs `-o`); the program (`/usr/bin/time`, `X=1 time`, `command time`) writes its report with `-o FILE` (a file written, "timed (written to t.txt)") |
 | `nice` | "with lower priority" / "with higher priority" (`-n`, `-NUM`, `--NUM`, the last one counts) |
 | `nohup`, `exec`, `command`, `builtin` | "keeps running when the shell exits" (writes `nohup.out` when stdout is not redirected), "in place of the shell" (`exec -c`: "with an empty environment"); `command -v` / `-V` look the name up |
-| `xargs` | the inputs become arguments ("each listed file"), giving the command `/dev/null` as stdin (or `/dev/tty` with `-o`); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read), and the command keeps xargs' stdin; `-p`: "asking before each run" |
+| `xargs` | the inputs become arguments ("each listed file") after the written ones; a command that does something else with more words (`git checkout --`, `git tag`, `npm run`, `bash`, `mv a b`) is unknown, but a file it names as its output (`tar czf a.tgz`, `curl -o out`) is written; giving the command `/dev/null` as stdin (or `/dev/tty` with `-o`); `-I R` / `-i`: the placeholder; `-a FILE`: the inputs come from the file (read), and the command keeps xargs' stdin; `-p`: "asking before each run" |
 | `sshpass` | `-f FILE` is read |
 | `stdbuf`, `setsid`, `taskset`, `chrt` | nothing to say; `taskset -p`, `chrt -p` (a running process) stay unknown |
 | `ionice` | `-c 3`: "with idle I/O priority"; `-p` / `-P` / `-u` stay unknown |
@@ -431,9 +431,12 @@ or touches unaccounted files (`--receive-pack`, `--upload-pack`, `archive --exec
 -O`, `--pathspec-from-file` on `checkout` / `restore` / `rm`, `apply --build-fake-ancestor`,
 `clone --bundle-uri`, `read-tree --index-output`, `merge-tree --stdin`, `cat-file --batch`,
 `show-ref --exclude-existing`, `git --exec-path=DIR`, and `-c` overrides such as
-`core.fsmonitor`, `core.sshCommand`, `diff.external` or an arbitrary `core.pager`) leaves
-the command unknown. `git -C DIR` resolves paths against DIR and adds "in DIR" to the
-phrase. `--help` / `-h` is recognized as an option (not when consumed as another option's
+`core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `diff.external` or an arbitrary
+`core.pager`) leaves the command unknown. `git -C DIR` resolves paths against DIR and adds
+"in DIR" to the phrase. So does the work tree of `--work-tree` / `GIT_WORK_TREE`, unless
+the command starts inside of it. Whether it does may not be known (`--work-tree=$HOME`):
+paths are under `$PWD` then. Another repository (`--git-dir` / `GIT_DIR`) is named too.
+`--help` / `-h` is recognized as an option (not when consumed as another option's
 value: `git commit -m --help` commits with that message, and `git grep -h pat` uses
 `grep`'s `-h`).
 
@@ -579,7 +582,9 @@ The command a container runs (`docker run IMAGE CMD…`, `docker exec C CMD…`,
 run`/`exec`) is quoted in one step, not parsed: its paths are inside the container and
 never targets. Options of `run`, `create` and `exec` end at the image or container (`docker
 run alpine ls --help` runs `ls --help`); a variable or expansion where an option could
-stand (`docker run $OPTS …`) leaves the command unknown. Targets are the files of this machine: the build
+stand (`docker run $OPTS …`) leaves the command unknown. Options that open the host are
+named: `--privileged`, `--pid` / `--ipc` / `--uts` / `--userns=host`, `--device`, `--cap-add`
+and a `--security-opt` that turns a protection off. Targets are the files of this machine: the build
 context, `-f Dockerfile`, `--secret src=…`, `--ssh id=…`, `--build-context name=…` and
 `--cache-from type=local,src=…` (`-o DIR`, `--cache-to type=local,dest=…`, `--iidfile` and
 `--metadata-file` are written; a URL context is a `url`), the host side of bind mounts (`-v ./src:/src`, `--mount

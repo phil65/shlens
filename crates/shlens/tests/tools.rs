@@ -106,17 +106,23 @@ fn copier() {
 
 #[test]
 fn mkdocs() {
-    assert_eq!(phrase("mkdocs build"), "build the MkDocs site");
+    assert_eq!(
+        phrase("mkdocs build"),
+        "build the MkDocs site (emptied first)"
+    );
     assert_eq!(category("mkdocs build"), Some(Category::Write));
     assert_eq!(files("mkdocs build"), none());
     let cmd = "mkdocs build --strict -d out";
-    assert_eq!(phrase(cmd), "build the MkDocs site into out (strict)");
+    assert_eq!(
+        phrase(cmd),
+        "build the MkDocs site into out (strict, emptied first)"
+    );
     assert_eq!(files(cmd).written, ["/w/out"]);
     // A site folder given with another config is relative to that config's folder.
     let cmd = "mkdocs build -f docs/mkdocs.yml -d out";
     assert_eq!(
         phrase(cmd),
-        "build the MkDocs site of docs/mkdocs.yml into out"
+        "build the MkDocs site of docs/mkdocs.yml into out (emptied first)"
     );
     assert_eq!(files(cmd).read, ["/w/docs/mkdocs.yml"]);
     assert_eq!(files(cmd).written, Vec::<String>::new());
@@ -129,7 +135,7 @@ fn mkdocs() {
     let cmd = "mkdocs gh-deploy --force";
     assert_eq!(
         phrase(cmd),
-        "build the MkDocs site and push it to GitHub Pages (force)"
+        "build the MkDocs site (emptied first) and push it to GitHub Pages (force)"
     );
     assert_eq!(category(cmd), Some(Category::Send));
     assert_eq!(phrase("mkdocs new demo"), "create a MkDocs project in demo");
@@ -398,7 +404,7 @@ fn poppler() {
         phrase(cmd),
         "render the pages of a.pdf to PNG images named out/p-…"
     );
-    assert_eq!(files(cmd).written, Vec::<String>::new());
+    assert_eq!(files(cmd).written, ["/w/out/p-*.png"]);
     unknown("pdftotext -frob a.pdf");
     unknown("pdftotext -f2 a.pdf");
     unknown("pdftoppm -png a.pdf");

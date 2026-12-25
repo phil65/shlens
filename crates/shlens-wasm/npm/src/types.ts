@@ -130,6 +130,16 @@ export type Block =
   | SubstitutionBlock
   | InnerBlock;
 /**
+ * What follows an arm of a `case` that ran.
+ * - `break`: `;;`: the `case` is over.
+ * - `next_arm`: `;&`: the next arm runs, whatever its patterns.
+ * - `next_match`: `;;&`: the next arm with a pattern that matches runs too.
+ *
+ * This interface was referenced by `Analysis`'s JSON-Schema
+ * via the `definition` "ArmEnd".
+ */
+export type ArmEnd = "break" | "next_arm" | "next_match";
+/**
  * How a step is reached.
  *
  * This interface was referenced by `Analysis`'s JSON-Schema
@@ -583,6 +593,10 @@ export interface CaseNode {
  */
 export interface CaseArm {
   body?: Node | null;
+  /**
+   * What bash does after the arm.
+   */
+  end?: "break" | "next_arm" | "next_match";
   patterns: string[];
 }
 export interface FunctionDefNode {
@@ -757,6 +771,11 @@ export interface ElseBlock {
   span: Span;
 }
 export interface CaseArmBlock {
+  /**
+   * How an arm above may lead here: `next_arm` when the one directly above goes on
+   * with this one (`;&`), `next_match` when one goes on testing patterns (`;;&`).
+   */
+  after?: "break" | "next_arm" | "next_match";
   kind: "case_arm";
   patterns: string[];
   span: Span;

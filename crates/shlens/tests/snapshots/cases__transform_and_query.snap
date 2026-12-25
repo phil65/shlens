@@ -144,7 +144,7 @@ CREATE TABLE t (x);
 INSERT INTO t VALUES (1);
 EOF
 ① run SQL on SQLite app.db: `CREATE TABLE t (x); …`
-  summary: query SQLite
+  summary: run SQL on SQLite
 
 $ diff -u old.txt new.txt
 ① compare old.txt and new.txt

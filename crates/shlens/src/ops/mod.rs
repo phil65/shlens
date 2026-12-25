@@ -133,24 +133,108 @@ pub(crate) fn describe(cmd: &Command, io: &Io) -> Option<Operation> {
         name,
         args: &cmd.argv[1..],
     };
-    if let Some(o) = dev::describe(&cx) {
+    let described = by_handler(&cx)?;
+    if io.args_from_stdin && !has_added_words(&cx, &described) {
+        return with_known_files(&cx, described);
+    }
+    Some(described)
+}
+
+/// The tools whose subcommands do something else with more words: `git checkout` with a
+/// file, `npm run` with a script, `bash` with one.
+const MORE_WORDS_CHANGE: &[&str] = &[
+    "git",
+    "gh",
+    "docker",
+    "podman",
+    "docker-compose",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "pip",
+    "pip3",
+    "uv",
+    "cargo",
+    "curl",
+    "wget",
+    "tar",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "python",
+    "python3",
+    "node",
+    "perl",
+    "ruby",
+];
+
+/// The ones that run a script with the words after it.
+const INTERPRETERS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "python", "python3", "node", "perl", "ruby",
+];
+
+/// Whether the description counts with the words `xargs` adds: it mentions them, or they
+/// go to code it has (`sh -c '…' _`, `python x.py`).
+fn has_added_words(cx: &Cx, o: &Operation) -> bool {
+    !MORE_WORDS_CHANGE.contains(&cx.name)
+        || o.phrase.contains("each listed")
+        || o.phrase.contains("each file listed")
+        || cx.cmd.inner.is_some()
+        || cx.cmd.embedded.is_some()
+        || o.category == Category::RunCode
+            && INTERPRETERS.contains(&cx.name)
+            && cx.args.iter().any(|w| !w.text.starts_with('-'))
+}
+
+/// The command left unknown, but with the files an archiver or a download names itself
+/// (`xargs tar czf a.tgz`, `xargs curl -o out`): it writes them whatever the words are.
+fn with_known_files(cx: &Cx, o: Operation) -> Option<Operation> {
+    // Not a name that the URL gives (`curl -O`).
+    let path = |t: &Target| match t {
+        Target::Path { path, .. } => {
+            path == "." || !path.is_empty() && cx.args.iter().any(|w| w.text.ends_with(path))
+        }
+        _ => false,
+    };
+    let known = o.category == Category::Archive || matches!(cx.name, "curl" | "wget" | "tar");
+    if !known || !o.outputs.iter().any(path) {
+        return None;
+    }
+    let argv: Vec<&str> = cx.cmd.argv.iter().map(|w| w.text.as_str()).collect();
+    let files = |ts: Vec<Target>| ts.into_iter().filter(path).collect();
+    Some(
+        op(
+            Category::Other,
+            &unknown_phrase(&argv),
+            &unknown_short(&argv),
+        )
+        .inputs(files(o.inputs))
+        .outputs(files(o.outputs)),
+    )
+}
+
+fn by_handler(cx: &Cx) -> Option<Operation> {
+    if let Some(o) = dev::describe(cx) {
         return Some(o);
     }
-    text::describe(&cx)
-        .or_else(|| search::describe(&cx))
-        .or_else(|| files::describe(&cx))
-        .or_else(|| system::describe(&cx))
-        .or_else(|| docker::describe(&cx))
-        .or_else(|| media::describe(&cx))
-        .or_else(|| browser::describe(&cx))
-        .or_else(|| tools::describe(&cx))
-        .or_else(|| misc::describe(&cx))
-        .or_else(|| remote::describe(&cx))
-        .or_else(|| rsync::describe(&cx))
-        .or_else(|| git::describe(&cx))
-        .or_else(|| gh::describe(&cx))
-        .or_else(|| xan::describe(&cx))
-        .or_else(|| modern::describe(&cx))
+    text::describe(cx)
+        .or_else(|| search::describe(cx))
+        .or_else(|| files::describe(cx))
+        .or_else(|| system::describe(cx))
+        .or_else(|| docker::describe(cx))
+        .or_else(|| media::describe(cx))
+        .or_else(|| browser::describe(cx))
+        .or_else(|| tools::describe(cx))
+        .or_else(|| misc::describe(cx))
+        .or_else(|| remote::describe(cx))
+        .or_else(|| rsync::describe(cx))
+        .or_else(|| git::describe(cx))
+        .or_else(|| gh::describe(cx))
+        .or_else(|| xan::describe(cx))
+        .or_else(|| modern::describe(cx))
 }
 
 /// A command shlens has no description for, when its redirects name files: what it reads
@@ -416,14 +500,16 @@ impl Cx<'_> {
 
     /// The files a command works on, as a phrase. `None`: no operands (stdin).
     fn files_phrase(&self, operands: &[&Word]) -> Option<String> {
+        // The words `xargs` adds come last.
+        let added = self
+            .io
+            .args_from_stdin
+            .then(|| match &self.io.args_from_file {
+                Some(f) => format!("each file listed in {}", f.text),
+                None => "each listed file".to_string(),
+            });
         if operands.is_empty() {
-            if self.io.args_from_stdin {
-                if let Some(f) = &self.io.args_from_file {
-                    return Some(format!("each file listed in {}", f.text));
-                }
-                return Some("each listed file".into());
-            }
-            return None;
+            return added;
         }
         Some(list(
             operands
@@ -438,6 +524,7 @@ impl Cx<'_> {
                         Stdin::Pipe | Stdin::Terminal => "the input".into(),
                     }
                 })
+                .chain(added)
                 .collect(),
         ))
     }
@@ -488,15 +575,18 @@ impl Cx<'_> {
     /// the matching entries of its folder (`build/*.log`), and the paths a `find` lists
     /// (`find … | xargs rm`, `-exec rm {} +`) as what it found.
     fn deleted_targets(&self, operands: &[&Word]) -> Vec<Target> {
-        if operands.is_empty() && self.io.args_from_stdin {
-            return self.io.found.clone().unwrap_or_else(|| vec![Target::Stdin]);
-        }
+        let added = if self.io.args_from_stdin {
+            self.io.found.clone().unwrap_or_else(|| vec![Target::Stdin])
+        } else {
+            Vec::new()
+        };
         operands
             .iter()
             .flat_map(|w| match (&self.io.placeholder, &self.io.found) {
                 (Some((token, _)), Some(found)) if w.text == *token => found.clone(),
                 _ => vec![self.glob_target(w)],
             })
+            .chain(added)
             .collect()
     }
 
@@ -533,6 +623,30 @@ impl Cx<'_> {
         })
     }
 
+    /// All entries inside a folder that is emptied before writing (`mkdocs build`,
+    /// `tsdown`, `uv build --clear`).
+    fn emptied(&self, dir: &Word) -> Target {
+        let t = self.target(dir);
+        let Target::Path {
+            path,
+            resolved,
+            dynamic,
+            ..
+        } = t
+        else {
+            return t;
+        };
+        Target::Matching(Matching {
+            path,
+            resolved,
+            dynamic,
+            patterns: Vec::new(),
+            file_type: None,
+            recursive: true,
+            conditions: Vec::new(),
+        })
+    }
+
     /// Input targets: the operands, else stdin (or the `< file`).
     fn inputs(&self, operands: &[&Word]) -> Vec<Target> {
         if operands.is_empty() {
@@ -541,6 +655,7 @@ impl Cx<'_> {
             }
             return vec![self.stdin_target()];
         }
+        let added = self.io.args_from_stdin.then_some(Target::Stdin);
         operands
             .iter()
             .map(|w| {
@@ -550,6 +665,7 @@ impl Cx<'_> {
                     self.target(w)
                 }
             })
+            .chain(added)
             .collect()
     }
 

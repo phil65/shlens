@@ -315,7 +315,7 @@ fn review_cwd_cases() {
         ["/repo/a/x", "/repo/y"]
     );
     assert_eq!(
-        read("cat <<'EOF' > a.txt && cd sub\nhello\nEOF\nrm b.txt").deleted,
+        read("cat <<'EOF' > a.txt; cd sub\nhello\nEOF\nrm b.txt").deleted,
         ["/repo/sub/b.txt"]
     );
 }
