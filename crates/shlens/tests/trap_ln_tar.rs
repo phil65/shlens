@@ -102,3 +102,27 @@ fn tar_one_top_level_names_destination_dir() {
         ["/w/release"]
     );
 }
+
+// ------------------------------------------------------------------ review
+
+/// A wrong name is worse than none.
+#[test]
+fn ln_names_no_link_it_does_not_know() {
+    for cmd in ["ln -s \"$X\"", "ln -s ~", "ln -s \"$D/$N\""] {
+        assert!(files(cmd).written.is_empty(), "{cmd}: {:?}", files(cmd));
+    }
+    assert_eq!(files("ln -s \"$D/a\"").written, ["/w/a"]);
+    let listed = shlens::parse("ls | xargs ln -s x").files();
+    assert!(listed.written.is_empty(), "{listed:?}");
+}
+
+#[test]
+fn tar_deduces_the_folder_from_a_suffix_only() {
+    assert_eq!(files("tar xf a.taz --one-top-level").written, ["/w/a"]);
+    assert_eq!(files("tar xf a.gz --one-top-level").written, ["/w/a"]);
+    assert!(
+        !files("tar xf a --one-top-level")
+            .written
+            .contains(&"/w/a".to_string())
+    );
+}

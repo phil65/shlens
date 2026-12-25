@@ -1794,15 +1794,22 @@ fn copy_move(cx: &Cx) -> Option<Operation> {
             let symbolic = a.has(&["--symbolic"]);
             let kind = if symbolic { "symlink" } else { "hard link" };
             // One operand without `-t` creates a link with its basename in the current folder.
+            // Not known when the shell expands the last part (`"$X"`, `~`), or when xargs
+            // adds more operands.
             if target_dir.is_none()
                 && dest.is_none()
+                && !cx.io.args_from_stdin
                 && let [only] = sources.as_slice()
                 && let Some(base) = only
                     .text
                     .trim_end_matches('/')
                     .rsplit('/')
                     .next()
-                    .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                    .filter(|s| {
+                        !matches!(*s, "" | "." | "..")
+                            && !s.starts_with('~')
+                            && !s.contains(['$', '`'])
+                    })
             {
                 outputs.push(cx.target(&sub_word(only, base)));
             }
@@ -1927,15 +1934,23 @@ fn tar_archive_stem(name: &str) -> Option<&str> {
         ".tzst",
         ".tlz",
         ".tar",
+        ".taz",
+        ".taZ",
+        ".tz2",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".zst",
+        ".lz",
+        ".lzma",
+        ".lzo",
+        ".Z",
     ];
-    for s in SUFFIXES {
-        if let Some(stem) = name.strip_suffix(s)
-            && !stem.is_empty()
-        {
-            return Some(stem);
-        }
-    }
-    (!name.is_empty()).then_some(name)
+    // tar asks for a folder when there is no such suffix.
+    SUFFIXES
+        .iter()
+        .find_map(|s| name.strip_suffix(s))
+        .filter(|stem| !stem.is_empty())
 }
 
 fn tar(cx: &Cx) -> Option<Operation> {
