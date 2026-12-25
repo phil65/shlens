@@ -113,7 +113,7 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
     let mut o = handler(&g)?;
     if !matches!(group, "auth" | "api")
         && let Some(h) = g.gh_host()
-        && !o.phrase.contains(&h)
+        && !g.names_host(&h)
     {
         o.phrase.push_str(&format!(" on {h}"));
     }
@@ -1609,6 +1609,16 @@ impl<'a> G<'_, 'a> {
                 .filter(|w| !w.text.is_empty())
                 .map(|w| w.text.clone())
         })
+    }
+
+    /// Whether the repository or an operand already says the host (`HOST/OWNER/REPO`, a
+    /// URL): the phrase names it then. Another text with the same word does not count.
+    fn names_host(&self, host: &str) -> bool {
+        let says = |t: &str| {
+            let t = t.split_once("://").map_or(t, |(_, rest)| rest);
+            t.strip_prefix(host).is_some_and(|r| r.starts_with('/'))
+        };
+        self.repo().is_some_and(|r| says(&r)) || self.ops().iter().any(|w| says(&w.text))
     }
 
     /// The repository of `-R/--repo` or `GH_REPO`.
@@ -3173,9 +3183,7 @@ fn api(g: &G) -> Option<Operation> {
             get && !input,
         )
     };
-    if let Some(h) = g.gh_host()
-        && !phrase.contains(&h)
-    {
+    if let Some(h) = g.gh_host() {
         phrase.push_str(&format!(" on {h}"));
     }
     if g.on(&["--paginate"]) {
