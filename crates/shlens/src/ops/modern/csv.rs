@@ -1405,16 +1405,42 @@ fn describe_qsv(c: &C, sub: &str) -> Option<D> {
                 Some(w) => vec![c.read(w)],
                 None => vec![c.cx.stdin_target()],
             };
+            let mut outputs = Vec::new();
+            let mut category = Category::Query;
             let phrase = match (input, schema) {
                 (Some(i), Some(sc)) => {
                     inputs.push(c.read(sc));
-                    format!("validate {} against {}", c.shown(i), c.shown(sc))
+                    if !is_dash(i) {
+                        category = Category::Write;
+                        // Also with `--valid-output`: that file is for when all rows pass.
+                        outputs.push(
+                            c.cx.target(&crate::ops::sub_word(i, &format!("{}.valid", i.text))),
+                        );
+                        outputs.push(
+                            c.cx.target(&crate::ops::sub_word(i, &format!("{}.invalid", i.text))),
+                        );
+                        outputs.push(c.cx.target(&crate::ops::sub_word(
+                            i,
+                            &format!("{}.validation-errors.tsv", i.text),
+                        )));
+                        format!(
+                            "validate {} against {}, writing {}.valid, {}.invalid and {}.validation-errors.tsv if rows fail",
+                            c.shown(i),
+                            c.shown(sc),
+                            i.text,
+                            i.text,
+                            i.text,
+                        )
+                    } else {
+                        format!("validate {} against {}", c.shown(i), c.shown(sc))
+                    }
                 }
                 (Some(i), None) => format!("validate CSV {}", c.shown(i)),
                 (None, None) => "validate CSV from the input".into(),
                 (None, Some(_)) => return None,
             };
-            let mut d = D::new(Category::Query, phrase, inputs);
+            let mut d = D::new(category, phrase, inputs);
+            d.outputs.extend(outputs);
             for flag in ["--valid-output", "--sarif"] {
                 if let Some(out) = c.value(&[flag]).filter(|o| !is_dash(o)) {
                     d.outputs.push(c.cx.target(&out));
