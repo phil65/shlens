@@ -1217,10 +1217,10 @@ fn copy_and_move_values_that_expand() {
 /// each one opens it.
 #[test]
 fn a_file_the_wrapper_reads_and_the_command_moves() {
-    let f = files("xargs -a list.txt mv list.txt archive/");
+    let f = files("xargs -a list.txt mv -t archive/ list.txt");
     assert_eq!(f.read, ["/work/list.txt"]);
     assert_eq!(f.deleted, ["/work/list.txt"]);
-    let f = files("xargs -a list env -C sub mv list dst");
+    let f = files("xargs -a list env -C sub mv -t dst list");
     assert_eq!(f.read, ["/work/list"]);
     assert_eq!(f.deleted, ["/work/sub/list"]);
 }
@@ -1298,7 +1298,10 @@ fn xargs_stdin_isolation_with_replace_and_arg_file() {
     assert!(f.deleted.is_empty(), "{:?}", f.deleted);
     // With `-a FILE` and no `-I`, a command reading stdin keeps xargs' stdin, not FILE.
     let flow = shlens::parse_with("xargs -a list.txt cat - a.txt < in.txt", Some("/work"));
-    assert_eq!(flow.steps()[0].phrase, "show in.txt and a.txt");
+    assert_eq!(
+        flow.steps()[0].phrase,
+        "show in.txt, a.txt and each file listed in list.txt"
+    );
     assert_eq!(
         flow.files().read,
         ["/work/in.txt", "/work/a.txt", "/work/list.txt"]
