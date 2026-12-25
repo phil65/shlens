@@ -518,7 +518,7 @@ fn checkers() {
     assert_eq!(written("pyrefly check --suppress-errors src"), ["src"]);
     assert_eq!(
         read("pyrefly check -c ci/pyrefly.toml"),
-        ["ci/pyrefly.toml"]
+        [".", "ci/pyrefly.toml"]
     );
     unknown("pyrefly check --frobnicate");
     assert_eq!(

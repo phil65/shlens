@@ -516,7 +516,14 @@ fn clippy(cx: &Cx) -> Option<Operation> {
     }
     let scope = Scope::of(&a);
     let what = scope.what(cx);
+    let mut inputs = scope.inputs(cx);
+    let mut outputs = build_outputs(cx, &a);
     let o = if fix {
+        let project = project_dir(cx, scope.manifest);
+        if inputs.is_empty() {
+            inputs.push(project.clone());
+        }
+        outputs.insert(0, project);
         op(
             Category::Edit,
             &format!("lint and fix {what} with clippy"),
@@ -525,7 +532,7 @@ fn clippy(cx: &Cx) -> Option<Operation> {
     } else {
         op(Category::Other, &format!("lint {what} with clippy"), "lint")
     };
-    Some(o.inputs(scope.inputs(cx)).outputs(build_outputs(cx, &a)))
+    Some(o.inputs(inputs).outputs(outputs))
 }
 
 /// rustfmt's options after `cargo fmt --` (rustfmt 1.9.0 `--help`, getopts: exact names).
@@ -561,6 +568,10 @@ fn fmt(cx: &Cx) -> Option<Operation> {
         what = format!("{what} and {f}");
     }
     let mut inputs = scope.inputs(cx);
+    let project = project_dir(cx, scope.manifest);
+    if files.is_empty() && inputs.is_empty() {
+        inputs.push(project.clone());
+    }
     inputs.extend(cx.targets(files));
     inputs.extend(
         r.values(&["--config-path"])
@@ -575,12 +586,19 @@ fn fmt(cx: &Cx) -> Option<Operation> {
         )
     } else {
         match r.value(&["--emit"]).map(|e| e.text.as_str()) {
-            None | Some("files") => op(
-                Category::Edit,
-                &format!("format {what} with rustfmt"),
-                "format",
-            )
-            .outputs(cx.targets(files)),
+            None | Some("files") => {
+                let outs = if files.is_empty() {
+                    vec![project]
+                } else {
+                    cx.targets(files)
+                };
+                op(
+                    Category::Edit,
+                    &format!("format {what} with rustfmt"),
+                    "format",
+                )
+                .outputs(outs)
+            }
             Some("stdout") => op(
                 Category::Transform,
                 &format!("print {what} formatted with rustfmt"),
@@ -759,6 +777,21 @@ fn from_root(cx: &Cx, root: Option<&Word>) -> String {
         .unwrap_or_default()
 }
 
+/// The folder of a Cargo project: the parent of `--manifest-path`, else `.`.
+fn project_dir(cx: &Cx, manifest: Option<&Word>) -> Target {
+    match manifest {
+        Some(m) => {
+            let dir = m
+                .text
+                .rsplit_once('/')
+                .map(|(d, _)| if d.is_empty() { "/" } else { d })
+                .unwrap_or(".");
+            cx.target(&super::super::sub_word(m, dir))
+        }
+        None => super::here_target(cx),
+    }
+}
+
 /// `cargo clean`.
 fn clean(cx: &Cx) -> Option<Operation> {
     let a = parse(cx.args, CARGO_CLEAN)?;
@@ -785,9 +818,53 @@ fn clean(cx: &Cx) -> Option<Operation> {
     } else {
         format!("delete the {profile}build output{of}")
     };
+    let mut conditions = Vec::new();
+    if a.has(&["--doc"]) {
+        conditions.push("docs".into());
+    }
+    if let Some(p) = a.value("--profile") {
+        conditions.push(format!("profile {}", q(&p.text)));
+    } else if a.has(&["--release"]) {
+        conditions.push("release".into());
+    }
+    if !scope.crates.is_empty() {
+        conditions.push(format!("package {}", list(quoted(&scope.crates))));
+    }
+    let dir_target = match a.value("--target-dir") {
+        Some(d) => cx.target(d),
+        None => cx.target(&Word {
+            text: "target".into(),
+            dynamic: false,
+            glob: false,
+            braces: false,
+            quoted: false,
+            span: cx.cmd.span,
+        }),
+    };
+    let output = if conditions.is_empty() {
+        dir_target
+    } else if let Target::Path {
+        path,
+        resolved,
+        dynamic,
+        ..
+    } = dir_target
+    {
+        Target::Matching(crate::ir::Matching {
+            path,
+            resolved,
+            dynamic,
+            patterns: Vec::new(),
+            file_type: None,
+            recursive: true,
+            conditions,
+        })
+    } else {
+        dir_target
+    };
     let o = op(Category::Delete, &phrase, "clean")
         .inputs(scope.inputs(cx))
-        .outputs(build_outputs(cx, &a));
+        .outputs(vec![output]);
     Some(if a.has(&["--dry-run"]) { dry(o) } else { o })
 }
 
@@ -875,7 +952,13 @@ fn project(cx: &Cx, sub: &str) -> Option<Operation> {
             } else {
                 format!("apply the compiler's fix suggestions to {what}")
             };
-            op(Category::Edit, &phrase, "fix")
+            let project = project_dir(cx, scope.manifest);
+            if inputs.is_empty() {
+                inputs.push(project.clone());
+            }
+            let mut outputs = vec![project];
+            outputs.extend(build_outputs(cx, &a));
+            op(Category::Edit, &phrase, "fix").outputs(outputs)
         }
         _ => op(Category::Edit, "generate Cargo.lock", "generate lock file"),
     };

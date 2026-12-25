@@ -398,7 +398,7 @@ fn poppler() {
         phrase(cmd),
         "render the pages of a.pdf to PNG images named out/p-…"
     );
-    assert_eq!(files(cmd).written, Vec::<String>::new());
+    assert_eq!(files(cmd).written, ["/w/out/p-*.png"]);
     unknown("pdftotext -frob a.pdf");
     unknown("pdftotext -f2 a.pdf");
     unknown("pdftoppm -png a.pdf");
