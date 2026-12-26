@@ -75,7 +75,7 @@ bun run check-types                         # src/types.ts up to date (CI)
 ```
 
 The wasm build needs the `wasm32-unknown-unknown` target, clang with the wasm32 backend and
-`wasm-bindgen-cli` at the exact version of the `wasm-bindgen` crate (`=0.2.130`; bump both
+`wasm-bindgen-cli` at the exact version of the `wasm-bindgen` crate (`=0.2.131`; bump both
 together). tree-sitter-bash 0.25.1 has no wasm libc setup: `build.ts` passes
 tree-sitter-language's wasm headers and `csrc/shim.h` (its scanner uses `isdigit`) through
 `CFLAGS_wasm32_unknown_unknown`. The npm version must equal the Cargo workspace version
