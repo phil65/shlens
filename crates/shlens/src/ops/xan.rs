@@ -1810,6 +1810,65 @@ struct Effects {
     runs: bool,
     writes: Vec<&'static str>,
     reads: bool,
+    /// The files the calls name, read and written.
+    read: Vec<File>,
+    written: Vec<File>,
+}
+
+/// A file of a call: its name when it is a plain string, else the expression.
+enum File {
+    Named(String),
+    Computed(String),
+}
+
+/// The file an argument names.
+fn file(arg: &str) -> File {
+    let t = arg.trim();
+    let quote = t.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'));
+    let inner = quote.and_then(|q| t.strip_prefix(q)?.strip_suffix(q));
+    match (inner, quote) {
+        (Some(s), Some(q)) if !s.contains(['\\', q]) => File::Named(s.to_string()),
+        _ => File::Computed(t.to_string()),
+    }
+}
+
+/// The arguments of the call whose `(` is at `open`.
+fn arguments(text: &str, open: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, open + 1);
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in text[open..].char_indices() {
+        let i = open + i;
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    out.push(&text[start..i]);
+                    return out;
+                }
+            }
+            ',' if depth == 1 => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// Function calls in an expression: a name (any case: xan lowercases it) followed by
@@ -1849,15 +1908,45 @@ fn effects(text: &str) -> Effects {
         }
         match text[start..i].to_ascii_lowercase().as_str() {
             "cmd" | "shell" => e.runs = true,
-            "write" => push(&mut e.writes, "writes files"),
-            "copy" => push(&mut e.writes, "copies files"),
-            "move" => push(&mut e.writes, "moves files"),
+            // `write(TEXT, PATH)`
+            "write" => {
+                push(&mut e.writes, "writes files");
+                e.written.extend(call_args(text, j).last().map(|a| file(a)));
+            }
+            // `copy(FROM, TO)`, `move(FROM, TO)`: a moved file is gone.
+            name @ ("copy" | "move") => {
+                let moves = name == "move";
+                push(
+                    &mut e.writes,
+                    if moves { "moves files" } else { "copies files" },
+                );
+                let args = call_args(text, j);
+                e.written.extend(args.last().map(|a| file(a)));
+                if let [from, _, ..] = args.as_slice() {
+                    e.read.push(file(from));
+                    if moves {
+                        e.written.push(file(from));
+                    }
+                }
+            }
             "read" | "read_csv" | "read_json" => e.reads = true,
             _ => {}
         }
     }
     e
 }
+
+/// [`arguments`], at most [`MAX_CALL`] bytes of them: a call inside a call inside … would
+/// read the rest again at each level.
+fn call_args(text: &str, open: usize) -> Vec<&str> {
+    let mut end = text.len().min(open + MAX_CALL);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    arguments(&text[..end], open)
+}
+
+const MAX_CALL: usize = 2048;
 
 fn push(v: &mut Vec<&'static str>, s: &'static str) {
     if !v.contains(&s) {
@@ -1871,6 +1960,7 @@ fn push(v: &mut Vec<&'static str>, s: &'static str) {
 fn finish(x: &X, d: D) -> Operation {
     let mut notes: Vec<&'static str> = Vec::new();
     let (mut runs, mut writes) = (false, false);
+    let (mut named_inputs, mut named_outputs) = (Vec::new(), Vec::new());
     for w in &d.exprs {
         let e = effects(&w.text);
         if e.runs {
@@ -1884,10 +1974,40 @@ fn finish(x: &X, d: D) -> Operation {
         if e.reads {
             push(&mut notes, "reads files");
         }
+        let target = |f: &File| {
+            let word = |text: String, dynamic| Word {
+                text,
+                dynamic,
+                glob: false,
+                braces: false,
+                quoted: true,
+                span: w.span,
+            };
+            x.cx.target(&match f {
+                File::Named(name) => word(name.clone(), w.dynamic),
+                // Not empty: something is written.
+                File::Computed(expr) => word(format!("$({})", super::trunc(expr, 60)), true),
+            })
+        };
+        named_inputs.extend(e.read.iter().map(target));
+        for t in e.written.iter().map(target) {
+            if !named_outputs.contains(&t) {
+                named_outputs.push(t);
+            }
+        }
     }
     let mut phrase = d.phrase;
     let mut category = d.category;
     let mut outputs = d.outputs;
+    // Nothing but a move: what is moved is gone.
+    let only_moves = notes == ["moves files"]
+        && d.inputs.iter().all(|t| *t == Target::Stdin)
+        && !x.has(&["-o", "--output"]);
+    if only_moves {
+        named_outputs.retain(|t| !named_inputs.contains(t));
+        category = Category::Move;
+    }
+    outputs.extend(named_outputs);
     match x.value(&["-o", "--output"]).filter(|o| !is_dash(o)) {
         Some(o) => {
             // `behead -A` appends to the file.
@@ -1936,7 +2056,11 @@ fn finish(x: &X, d: D) -> Operation {
         },
     };
     op(category, &phrase, &short)
-        .inputs(d.inputs)
+        .inputs(if only_moves {
+            named_inputs
+        } else {
+            [d.inputs, named_inputs].concat()
+        })
         .outputs(outputs)
         .details(details)
 }

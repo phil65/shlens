@@ -101,7 +101,17 @@ pub(super) fn vitest(cx: &Cx) -> Option<Operation> {
             if !filters.is_empty() {
                 phrase.push_str(&format!(" in {}", list(texts(&filters))));
             }
-            let mut o = op(Category::Print, &phrase, "list tests");
+            // Without `--staticParse` (vitest 5 has it on) the test files run.
+            let runs = a.flags.iter().any(|(f, v)| {
+                f == "--no-staticParse"
+                    || f == "--staticParse" && v.as_ref().is_some_and(|v| v.text == "false")
+            });
+            let category = if runs {
+                Category::RunCode
+            } else {
+                Category::Print
+            };
+            let mut o = op(category, &phrase, "list tests");
             o.outputs = match a.value(&["--json"]) {
                 Some(f) => vec![cx.target(f)],
                 None => vec![Target::Stdout],
@@ -286,9 +296,10 @@ pub(super) fn playwright(cx: &Cx) -> Option<Operation> {
             if let Some(o) = jsargs::special(&a, &format!("playwright {sub}"), cx.name) {
                 return Some(o);
             }
+            // The test files run to find the tests in them.
             if a.has(&["--list"]) {
                 return Some(
-                    op(Category::Print, "list the Playwright tests", "list tests")
+                    op(Category::RunCode, "list the Playwright tests", "list tests")
                         .outputs(vec![Target::Stdout]),
                 );
             }

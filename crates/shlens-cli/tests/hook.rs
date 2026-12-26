@@ -275,3 +275,24 @@ fn invalid_flag_exits_with_usage_error() {
     let out = run_shlens(&["hook", "-f", "unknown-format"], b"");
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn output_shows_control_characters() {
+    let command = "rm a\u{1b}[2Kb c\u{202e}d e\u{9b}f";
+    let input = json!({ "tool_name": "Bash", "tool_input": { "command": command } });
+    for format in ["tree", "summary"] {
+        let out = run_shlens(&["hook", "-f", format], input.to_string().as_bytes());
+        let message = assert_hook_message(&out);
+        assert!(
+            message.contains(r"a\x1b[2Kb") && message.contains(r"c\u{202e}d"),
+            "{message}"
+        );
+    }
+    // The JSON has the same data in ASCII escapes.
+    let out = run_shlens(&["explain", "-f", "json", command], b"");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.chars().all(|c| c == '\n' || !c.is_control()));
+    assert!(text.contains(r"c\u202ed e\u009bf"), "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["source"], command);
+}

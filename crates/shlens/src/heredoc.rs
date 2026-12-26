@@ -14,6 +14,18 @@
 //! line is cut out (the line breaks around stay). The lowering maps positions back to
 //! the source ([`start`], [`end`]) and takes a body and what it expands from
 //! [`Heredoc`].
+//!
+//! The same scan deals with what else the grammar reads differently from bash:
+//!
+//! - [`join_lines`], before [`prepare`]: a backslash before a line break goes, with the
+//!   line break, wherever bash removes them (not in `'…'`, `$'…'`, comments and the body
+//!   of a heredoc with a quoted delimiter).
+//! - The text of `$'…'` and `` `…` `` is blanked with `_` (the grammar ends `$'a\\'` at a
+//!   later quote and reads no backtick inside `${…}`): the lowering reads it from the source.
+//! - `time`, `!` and `coproc` in front of a block are blanked ([`Prefix`]): the grammar has
+//!   no such keywords and would read `{` or `for` as the name of a command.
+//! - [`Prepared::substitutions`]: every `$(…)`, `` `…` ``, `<(…)` and `>(…)`, to find the ones
+//!   the tree has not.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -35,6 +47,8 @@ pub(crate) struct Heredoc<'s> {
     pub terminated: bool,
     /// `<<-`: the command reads the lines without their leading tabs.
     pub dash: bool,
+    /// The delimiter is quoted: the body is read as written.
+    pub quoted: bool,
     /// What the shell expands in the body, in order (nothing when the delimiter is
     /// quoted).
     pub expansions: Vec<Expansion>,
@@ -107,6 +121,35 @@ pub(crate) struct Expansion {
     pub range: Range<usize>,
 }
 
+/// A keyword in front of a command that the grammar doesn't have there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keyword {
+    Time,
+    Not,
+    /// With the name of its array (`COPROC` when none is given).
+    Coproc(String),
+}
+
+/// `time`, `!` or `coproc [NAME]` in front of a block (`coproc`: of any command), blanked
+/// in the parsed text. Positions of the source given to [`prepare`].
+#[derive(Debug, Clone)]
+pub(crate) struct Prefix {
+    pub start: usize,
+    /// Where the command after them starts.
+    pub command: usize,
+    /// Outermost first.
+    pub keywords: Vec<Keyword>,
+}
+
+/// A `$(…)`, `` `…` ``, `<(…)` or `>(…)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Substitution {
+    pub start: usize,
+    pub end: usize,
+    /// Inside `"…"` (where `\"` is a quote in the code of `` `…` ``).
+    pub quoted: bool,
+}
+
 /// A source for tree-sitter-bash without the heredoc bodies (see the module docs).
 pub(crate) struct Prepared<'s> {
     pub text: Cow<'s, str>,
@@ -114,6 +157,11 @@ pub(crate) struct Prepared<'s> {
     pub cuts: Vec<Cut>,
     /// In source order.
     pub heredocs: Vec<Heredoc<'s>>,
+    /// In source order.
+    pub prefixes: Vec<Prefix>,
+    /// Every `$(…)`, `` `…` ``, `<(…)` and `>(…)` outside heredoc bodies, in source order
+    /// (with the ones inside a `$(…)`, without the ones inside backticks).
+    pub substitutions: Vec<Substitution>,
     /// Something that may be a heredoc was not read for certain: a `<<` in backticks
     /// with a backslash, in a word that may be an assignment's subscript, a `$'…'`
     /// delimiter with an escape not decoded.
@@ -154,21 +202,160 @@ pub(crate) fn end(cuts: &[Cut], p: usize) -> usize {
     }
 }
 
+/// The position in the parsed text of position `p` of the source (where the cut is when it
+/// was cut out).
+pub(crate) fn position(cuts: &[Cut], p: usize) -> usize {
+    // Where a cut ends in the source.
+    let i = cuts.partition_point(|c| c.at + c.shift <= p);
+    let before = i.checked_sub(1).map_or(0, |i| cuts[i].shift);
+    let at = p - before;
+    cuts.get(i).map_or(at, |c| at.min(c.at))
+}
+
+/// The cuts of a text whose `cuts` were made in a text that has `outer` cut out itself,
+/// starting at `from` of that text: together, for positions counted from there.
+pub(crate) fn compose(cuts: &[Cut], outer: &[Cut], from: usize) -> Vec<Cut> {
+    let base = start(outer, from);
+    let mut removed: Vec<Range<usize>> = ranges(outer)
+        .into_iter()
+        .filter(|r| r.start >= base)
+        .map(|r| r.start - base..r.end - base)
+        .collect();
+    removed.extend(
+        ranges(cuts)
+            .into_iter()
+            .map(|r| start(outer, from + r.start) - base..end(outer, from + r.end) - base),
+    );
+    removed.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for r in removed {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    cuts_of(&merged)
+}
+
+/// What was cut out, as positions of the source.
+fn ranges(cuts: &[Cut]) -> Vec<Range<usize>> {
+    let mut before = 0;
+    cuts.iter()
+        .map(|c| {
+            let r = c.at + before..c.at + c.shift;
+            before = c.shift;
+            r
+        })
+        .collect()
+}
+
+/// The cuts that take `removed` (sorted, not touching) out.
+fn cuts_of(removed: &[Range<usize>]) -> Vec<Cut> {
+    let mut shift = 0;
+    removed
+        .iter()
+        .map(|r| {
+            let at = r.start - shift;
+            shift += r.len();
+            Cut { at, shift }
+        })
+        .collect()
+}
+
+/// A source without its line continuations.
+pub(crate) struct Joined<'s> {
+    pub text: Cow<'s, str>,
+    /// Where they were.
+    pub cuts: Vec<Cut>,
+    /// Every one was removed.
+    pub complete: bool,
+}
+
+/// Removes each backslash before a line break, with it, where bash does.
+pub(crate) fn join_lines(src: &str) -> Joined<'_> {
+    if !src.contains("\\\n") {
+        return Joined {
+            text: Cow::Borrowed(src),
+            cuts: Vec::new(),
+            complete: true,
+        };
+    }
+    let mut s = Scanner::new(src.as_bytes(), src.len());
+    s.join = Some(Join::default());
+    s.run();
+    let Join { removed, moved } = s.join.take().unwrap_or_default();
+    let complete = moved <= JOIN_BUDGET;
+    match String::from_utf8(s.b.into_owned()) {
+        Ok(text) => Joined {
+            text: Cow::Owned(text),
+            cuts: cuts_of(&merge(removed)),
+            complete,
+        },
+        // Only ASCII is removed.
+        Err(_) => Joined {
+            text: Cow::Borrowed(src),
+            cuts: Vec::new(),
+            complete: false,
+        },
+    }
+}
+
+/// Ranges in source order, the ones that touch as one.
+fn merge(removed: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(removed.len());
+    for r in removed {
+        match out.last_mut() {
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
 pub(crate) fn prepare(src: &str) -> Prepared<'_> {
     fn plain(src: &str, unsure: bool) -> Prepared<'_> {
         Prepared {
             text: Cow::Borrowed(src),
             cuts: Vec::new(),
             heredocs: Vec::new(),
+            prefixes: Vec::new(),
+            substitutions: Vec::new(),
             unsure,
         }
     }
-    if !src.contains("<<") {
+    let special = ["<", ">(", "$", "`", "!", "time", "coproc"];
+    if !special.iter().any(|t| src.contains(t)) {
         return plain(src, false);
     }
-    let Found { heredocs, unsure } = Scanner::new(src.as_bytes(), src.len()).heredocs(src);
-    if heredocs.is_empty() {
-        return plain(src, unsure);
+    let Found {
+        heredocs,
+        prefixes,
+        mut substitutions,
+        blanks,
+        unsure,
+    } = Scanner::new(src.as_bytes(), src.len()).find(src);
+    substitutions.sort_by_key(|r| r.start);
+    if heredocs.is_empty() && prefixes.is_empty() && blanks.is_empty() {
+        return Prepared {
+            substitutions,
+            ..plain(src, unsure)
+        };
+    }
+    // Text of the same length: positions stay. Line breaks stay too.
+    let mut b = src.as_bytes().to_vec();
+    for r in blanks {
+        for c in &mut b[r] {
+            if *c != b'\n' {
+                *c = b'_';
+            }
+        }
+    }
+    for p in &prefixes {
+        for c in &mut b[p.start..p.command] {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
     }
     // The text without the bodies: tree-sitter-bash takes time for every token, and
     // blanks of the same length are many tokens (a run of spaces takes quadratic time).
@@ -178,9 +365,7 @@ pub(crate) fn prepare(src: &str) -> Prepared<'_> {
         .filter(|r| !r.is_empty())
         .collect();
     bodies.sort_by_key(|r| r.start);
-    let b = src.as_bytes();
     let mut text = Vec::with_capacity(src.len());
-    let mut cuts: Vec<Cut> = Vec::with_capacity(bodies.len());
     let mut pos = 0;
     for body in &bodies {
         if body.start < pos {
@@ -188,14 +373,10 @@ pub(crate) fn prepare(src: &str) -> Prepared<'_> {
             return plain(src, true);
         }
         text.extend_from_slice(&b[pos..body.start]);
-        let shift = cuts.last().map_or(0, |c| c.shift) + body.len();
-        cuts.push(Cut {
-            at: text.len(),
-            shift,
-        });
         pos = body.end;
     }
     text.extend_from_slice(&b[pos..]);
+    let cuts = cuts_of(&bodies);
     // Every opener a plain input redirect (`<____`), at its position in the text.
     for h in &heredocs {
         let before = bodies.partition_point(|r| r.start < h.op);
@@ -209,6 +390,8 @@ pub(crate) fn prepare(src: &str) -> Prepared<'_> {
             text: Cow::Owned(text),
             cuts,
             heredocs,
+            prefixes,
+            substitutions,
             unsure,
         },
         Err(_) => plain(src, true),
@@ -241,6 +424,8 @@ struct Code {
     test: bool,
     /// Open `case … esac`: a `)` ends a pattern.
     cases: usize,
+    /// Where the `$(…)` / `<(…)` this is the code of starts.
+    opened: Option<usize>,
 }
 
 impl Code {
@@ -252,6 +437,15 @@ impl Code {
             at_command: true,
             test: false,
             cases: 0,
+            opened: None,
+        }
+    }
+
+    /// The code of a `$(…)` / `<(…)` that starts at `at`.
+    fn substitution(at: usize) -> Self {
+        Self {
+            opened: Some(at),
+            ..Self::new(Close::Paren)
         }
     }
 
@@ -287,9 +481,13 @@ enum BodyEnd {
     Missing,
 }
 
-/// What [`Scanner::heredocs`] found.
+/// What [`Scanner::find`] found.
 struct Found<'s> {
     heredocs: Vec<Heredoc<'s>>,
+    prefixes: Vec<Prefix>,
+    substitutions: Vec<Substitution>,
+    /// The texts of `$'…'` and `` `…` ``.
+    blanks: Vec<Range<usize>>,
     /// Something that may hold a heredoc was not read (see [`Prepared::complete`]).
     unsure: bool,
 }
@@ -299,7 +497,7 @@ struct Found<'s> {
 /// line breaks that end a command line. Iterative (a stack of frames): input nests as
 /// deep as it likes.
 struct Scanner<'b> {
-    b: &'b [u8],
+    b: Cow<'b, [u8]>,
     /// Where the input ends for this scanner.
     limit: usize,
     i: usize,
@@ -311,7 +509,24 @@ struct Scanner<'b> {
     /// searched to the end already: later searches stop at once).
     no_single_from: usize,
     no_double_from: usize,
+    prefixes: Vec<Prefix>,
+    substitutions: Vec<Substitution>,
+    blanks: Vec<Range<usize>>,
+    /// Set by [`join_lines`]: line continuations are removed on the way.
+    join: Option<Join>,
 }
+
+#[derive(Debug, Default)]
+struct Join {
+    /// What was removed so far, as positions of the source.
+    removed: Vec<Range<usize>>,
+    /// Bytes moved to close the gaps (see [`JOIN_BUDGET`]).
+    moved: usize,
+}
+
+/// Bytes moved to remove line continuations; past it the rest stay and the flow is
+/// incomplete.
+const JOIN_BUDGET: usize = 256 << 20;
 
 const META: &[u8] = b" \t\n;&|()<>";
 
@@ -322,7 +537,7 @@ const DPAREN_LOOKAHEAD: usize = 4096;
 impl<'b> Scanner<'b> {
     fn new(b: &'b [u8], limit: usize) -> Self {
         Self {
-            b,
+            b: Cow::Borrowed(b),
             limit,
             i: 0,
             frames: Vec::new(),
@@ -330,6 +545,10 @@ impl<'b> Scanner<'b> {
             unsure: false,
             no_single_from: usize::MAX,
             no_double_from: usize::MAX,
+            prefixes: Vec::new(),
+            substitutions: Vec::new(),
+            blanks: Vec::new(),
+            join: None,
         }
     }
 
@@ -353,7 +572,68 @@ impl<'b> Scanner<'b> {
         }
     }
 
-    fn heredocs(mut self, src: &str) -> Found<'_> {
+    /// Removes the line continuation at `at` (not yet read).
+    fn join_at(&mut self, at: usize) {
+        let Some(join) = &mut self.join else { return };
+        join.moved += self.b.len() - at;
+        if join.moved > JOIN_BUDGET {
+            return;
+        }
+        let from = at + 2 * join.removed.len();
+        join.removed.push(from..from + 2);
+        self.b.to_mut().drain(at..at + 2);
+        self.limit -= 2;
+    }
+
+    fn joins(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| j.moved <= JOIN_BUDGET)
+    }
+
+    fn continues(&self, at: usize) -> bool {
+        self.at(at) == Some(b'\\') && self.at(at + 1) == Some(b'\n')
+    }
+
+    /// Removes the line continuations inside the token at `self.i`: the next characters
+    /// (operators have up to three) or, where a word starts, its name. Not past a quote,
+    /// a backslash, a `#` or a line end (a heredoc body), after which other rules hold.
+    fn join_token(&mut self) {
+        let word_start = self.word_start(self.i);
+        let mut k = self.i;
+        loop {
+            while self.joins() && self.continues(k) {
+                self.join_at(k);
+            }
+            let name = |c: u8| c.is_ascii_alphanumeric() || b"_[]{}!".contains(&c);
+            match self.at(k) {
+                None | Some(b'\\' | b'\'' | b'"' | b'`' | b'#' | b'\n') => return,
+                Some(c) if k < self.i + 3 || (word_start && name(c)) => k += 1,
+                _ => return,
+            }
+        }
+    }
+
+    /// Removes the line continuations of the unquoted heredoc body that starts at `from`.
+    fn join_body(&mut self, p: &Pending, from: usize, in_substitution: bool) {
+        let mut line = from;
+        while line < self.limit && self.joins() {
+            let mut end = self.line_end(line);
+            while end < self.limit && odd_backslashes(&self.b[line..end]) && self.joins() {
+                self.join_at(end - 1);
+                end = self.line_end(end - 1);
+            }
+            let text = &self.b[line..end];
+            let tabs = text.iter().take_while(|&&c| p.dash && c == b'\t').count();
+            if text[tabs..]
+                .strip_prefix(p.delimiter.as_slice())
+                .is_some_and(|rest| rest.is_empty() || (in_substitution && rest.starts_with(b")")))
+            {
+                return;
+            }
+            line = end + 1;
+        }
+    }
+
+    fn find(mut self, src: &str) -> Found<'_> {
         self.run();
         let mut out: Vec<Heredoc> = self
             .found
@@ -371,11 +651,15 @@ impl<'b> Scanner<'b> {
                 end,
                 terminated,
                 dash: p.dash,
+                quoted: p.quoted,
             })
             .collect();
         out.sort_by_key(|h| h.op);
         Found {
             heredocs: out,
+            prefixes: self.prefixes,
+            substitutions: self.substitutions,
+            blanks: self.blanks,
             unsure: self.unsure,
         }
     }
@@ -392,6 +676,12 @@ impl<'b> Scanner<'b> {
     }
 
     fn step(&mut self) {
+        if self.join.is_some() {
+            self.join_token();
+            if self.i >= self.limit {
+                return;
+            }
+        }
         let c = self.b[self.i];
         let next = self.at(self.i + 1);
         let in_quotes = self.frames.len() >= 2
@@ -419,6 +709,15 @@ impl<'b> Scanner<'b> {
         }
     }
 
+    /// Inside `"…"`, also in a `${…}` there.
+    fn in_double_quotes(&self) -> bool {
+        let mut frames = self.frames.iter().rev();
+        matches!(
+            frames.find(|f| !matches!(f, Frame::Parameter)),
+            Some(Frame::DoubleQuote)
+        )
+    }
+
     fn push(&mut self, f: Frame, len: usize) {
         self.i += len;
         self.frames.push(f);
@@ -428,7 +727,17 @@ impl<'b> Scanner<'b> {
     /// (bash reads the body of `$(cat <<EOF)` after the line).
     fn pop(&mut self, len: usize) {
         self.i += len;
-        if let Some(Frame::Code(c)) = self.frames.pop()
+        let closed = self.frames.pop();
+        if let Some(Frame::Code(c)) = &closed
+            && let Some(at) = c.opened
+        {
+            self.substitutions.push(Substitution {
+                start: at,
+                end: self.i,
+                quoted: self.in_double_quotes(),
+            });
+        }
+        if let Some(Frame::Code(c)) = closed
             && !c.pending.is_empty()
             && let Some(outer) = self.frames.iter_mut().rev().find_map(|f| match f {
                 Frame::Code(o) => Some(o),
@@ -454,20 +763,33 @@ impl<'b> Scanner<'b> {
     }
 
     /// At a `` ` ``: bash takes the text up to the next unescaped backtick, then reads it
-    /// as code. Without a backslash in it that text maps 1:1 and is scanned on its own
-    /// (a heredoc in it ends with it); with one, nothing in it is read, and a `<<` in it
-    /// makes the flow incomplete.
+    /// as code: nothing in it is read here, the lowering parses it on its own. Line
+    /// continuations go also inside its quotes.
     fn backtick(&mut self) {
-        let close = backtick_end(self.b, self.i + 1, self.limit);
-        let inner = &self.b[self.i + 1..close];
-        if inner.contains(&b'\\') {
-            self.unsure |= inner.windows(2).any(|w| w == b"<<");
-        } else if inner.windows(2).any(|w| w == b"<<") {
-            let mut s = Scanner::new(self.b, close);
-            s.i = self.i + 1;
-            s.run();
-            self.found.append(&mut s.found);
-            self.unsure |= s.unsure;
+        let from = self.i + 1;
+        if self.join.is_some() {
+            let mut k = from;
+            while k < self.limit && self.b[k] != b'`' {
+                if self.joins() && self.continues(k) {
+                    self.join_at(k);
+                } else {
+                    k += if self.b[k] == b'\\' { 2 } else { 1 };
+                }
+            }
+        }
+        let close = backtick_end(&self.b, from, self.limit);
+        if close < self.limit {
+            self.substitutions.push(Substitution {
+                start: self.i,
+                end: close + 1,
+                quoted: self.in_double_quotes(),
+            });
+            self.blanks.push(from..close);
+        } else {
+            // Unfinished: left to the grammar, a heredoc in it is not read.
+            self.unsure |= self.b[from.min(close)..close]
+                .windows(2)
+                .any(|w| w == b"<<");
         }
         self.i = (close + 1).min(self.limit);
         if let Some(Frame::Code(c)) = self.frames.last_mut() {
@@ -478,14 +800,20 @@ impl<'b> Scanner<'b> {
     /// At a `$`.
     fn dollar(&mut self, ansi: bool) {
         match (self.at(self.i + 1), self.at(self.i + 2)) {
-            (Some(b'('), Some(b'(')) if is_arithmetic(self.b, self.i + 1, self.limit) => {
+            (Some(b'('), Some(b'(')) if is_arithmetic(&self.b, self.i + 1, self.limit) => {
                 self.push(Frame::Code(Code::new(Close::Arithmetic)), 3);
             }
-            (Some(b'('), _) => self.push(Frame::Code(Code::new(Close::Paren)), 2),
+            (Some(b'('), _) => self.push(Frame::Code(Code::substitution(self.i)), 2),
             (Some(b'{'), _) => self.push(Frame::Parameter, 2),
             (Some(b'['), _) => self.push(Frame::Code(Code::new(Close::Bracket)), 2),
             (Some(b'"'), _) if ansi => self.push(Frame::DoubleQuote, 2),
-            (Some(b'\''), _) if ansi => self.i = ansi_end(self.b, self.i + 2, self.limit),
+            (Some(b'\''), _) if ansi => {
+                let from = self.i + 2;
+                self.i = ansi_end(&self.b, from, self.limit);
+                if self.i > from && self.b[self.i - 1] == b'\'' {
+                    self.blanks.push(from..self.i - 1);
+                }
+            }
             _ => self.i += 1,
         }
     }
@@ -499,7 +827,7 @@ impl<'b> Scanner<'b> {
         let third = self.at(self.i + 2);
         // `a[1<<2]=x`: the subscript of an assignment is arithmetic.
         let subscript = (word_start && (c.is_ascii_alphabetic() || c == b'_'))
-            .then(|| assignment_subscript(self.b, self.i, self.limit))
+            .then(|| assignment_subscript(&self.b, self.i, self.limit))
             .flatten();
         let Some(Frame::Code(code)) = self.frames.last_mut() else {
             return;
@@ -537,7 +865,7 @@ impl<'b> Scanner<'b> {
             }
             b'<' | b'>' if next == Some(b'(') && !arithmetic => {
                 code.at_command = false;
-                self.push(Frame::Code(Code::new(Close::Paren)), 2);
+                self.push(Frame::Code(Code::substitution(self.i)), 2);
             }
             b'<' if next == Some(b'<') => {
                 code.at_command = false;
@@ -553,7 +881,7 @@ impl<'b> Scanner<'b> {
                 && !code.test
                 && code.at_command
                 && next == Some(b'(')
-                && is_arithmetic(self.b, self.i, self.limit) =>
+                && is_arithmetic(&self.b, self.i, self.limit) =>
             {
                 self.push(Frame::Code(Code::new(Close::Arithmetic)), 2);
             }
@@ -567,7 +895,9 @@ impl<'b> Scanner<'b> {
             }
             b')' if code.parens > 0 => {
                 code.parens -= 1;
-                code.at_command = false;
+                // `f() { …; }`: the body is a command.
+                let empty = self.b[..self.i].trim_ascii_end().ends_with(b"(");
+                code.at_command = empty;
                 self.i += 1;
             }
             b')' if code.close == Close::Paren && code.cases == 0 => self.pop(1),
@@ -618,12 +948,22 @@ impl<'b> Scanner<'b> {
                     return;
                 };
                 let word = &self.b[self.i..end];
+                let command = code.at_command;
+                if whole
+                    && command
+                    && self.join.is_none()
+                    && matches!(word, b"time" | b"!" | b"coproc")
+                    && let Some(p) = prefix(&self.b[..self.limit], self.i)
+                {
+                    self.i = p.command;
+                    self.prefixes.push(p);
+                    return;
+                }
                 if !whole {
                     code.at_command = false;
                     self.i += 1;
                     return;
                 }
-                let command = code.at_command;
                 code.at_command = false;
                 match word {
                     b"case" if command => code.cases += 1,
@@ -635,6 +975,18 @@ impl<'b> Scanner<'b> {
                         if command =>
                     {
                         code.at_command = true;
+                    }
+                    // `function f { …; }`: after the name comes the body.
+                    b"function" if command => {
+                        let rest = &self.b[end..self.limit];
+                        let blanks = rest.iter().take_while(|c| b" \t".contains(c)).count();
+                        let name = rest[blanks..]
+                            .iter()
+                            .take_while(|c| !META.contains(c))
+                            .count();
+                        code.at_command = true;
+                        self.i = end + blanks + name;
+                        return;
                     }
                     _ => {}
                 }
@@ -689,7 +1041,7 @@ impl<'b> Scanner<'b> {
                 }
                 b'$' if self.at(j + 1) == Some(b'\'') => {
                     quoted = true;
-                    let end = ansi_end(self.b, j + 2, self.limit);
+                    let end = ansi_end(&self.b, j + 2, self.limit);
                     if self.b.get(end - 1) != Some(&b'\'') || end <= j + 2 {
                         self.i = op + 2;
                         return;
@@ -777,6 +1129,9 @@ impl<'b> Scanner<'b> {
         let mut pos = self.i;
         let mut waiting = pending.into_iter();
         while let Some(p) = waiting.next() {
+            if self.join.is_some() && !p.quoted {
+                self.join_body(&p, pos, in_substitution);
+            }
             match self.body(&p, pos, in_substitution) {
                 BodyEnd::Line(body_end, end, next) => {
                     self.found.push((p, pos..body_end, end, true));
@@ -886,8 +1241,76 @@ fn ansi_end(b: &[u8], from: usize, limit: usize) -> usize {
     limit
 }
 
-/// The text of `$'…'`; `None` for an escape not decoded here (`\c`, `\u`, `\U`).
-fn decode_ansi(s: &[u8]) -> Option<Vec<u8>> {
+/// Whether what starts at `at` is a block: the start of a compound command.
+fn block_at(b: &[u8], at: usize) -> bool {
+    let rest = &b[at..];
+    if rest.starts_with(b"(") {
+        return true;
+    }
+    let word = rest.iter().take_while(|c| !META.contains(c)).count();
+    matches!(
+        &rest[..word],
+        b"{" | b"[[" | b"if" | b"for" | b"while" | b"until" | b"case" | b"select"
+    )
+}
+
+/// The keywords at `at` (`time`, `!`, `coproc`, where a command starts) when they stand in
+/// front of a command the grammar would read wrongly after them: a block, any command
+/// after `coproc` and after `time !`. `! ( … )` and `! [[ … ]]` it reads right.
+fn prefix(b: &[u8], at: usize) -> Option<Prefix> {
+    let blanks = |i: usize| i + b[i..].iter().take_while(|c| b" \t".contains(c)).count();
+    let word = |i: usize| i + b[i..].iter().take_while(|c| !META.contains(c)).count();
+    let mut keywords = Vec::new();
+    let mut i = at;
+    loop {
+        let end = word(i);
+        let next = blanks(end);
+        match &b[i..end] {
+            b"time" => {
+                keywords.push(Keyword::Time);
+                i = next;
+                for option in [&b"-p"[..], b"--"] {
+                    if &b[i..word(i)] == option {
+                        i = blanks(word(i));
+                    }
+                }
+            }
+            b"!" => {
+                keywords.push(Keyword::Not);
+                i = next;
+            }
+            // A name only in front of a block: `coproc cat x` runs cat.
+            b"coproc" => {
+                let named = blanks(word(next));
+                let name = &b[next..word(next)];
+                if !block_at(b, next) && block_at(b, named) {
+                    keywords.push(Keyword::Coproc(String::from_utf8_lossy(name).into_owned()));
+                    i = named;
+                } else {
+                    keywords.push(Keyword::Coproc("COPROC".into()));
+                    i = next;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    let command = b.get(i).is_some_and(|c| *c == b'(' || !META.contains(c));
+    let native = matches!(keywords.as_slice(), [Keyword::Not])
+        && (b[i..].starts_with(b"[[") || (b[i..].starts_with(b"(") && !b[i..].starts_with(b"((")));
+    let needed = block_at(b, i)
+        || matches!(keywords.last(), Some(Keyword::Coproc(_)))
+        || matches!(keywords.as_slice(), [.., Keyword::Time, Keyword::Not]);
+    (command && needed && !native).then_some(Prefix {
+        start: at,
+        command: i,
+        keywords,
+    })
+}
+
+/// The text of `$'…'`; `None` for one not decoded here: a character above ASCII given by
+/// its number (it depends on the locale). A NUL ends the string.
+pub(crate) fn decode_ansi(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -914,10 +1337,38 @@ fn decode_ansi(s: &[u8]) -> Option<Vec<u8>> {
             out.push(c);
             continue;
         }
+        // `\cX`: a control character (`\c\\` takes both backslashes).
+        if e == b'c' {
+            let c = *s.get(i)?;
+            if !c.is_ascii() {
+                return None;
+            }
+            i += 1;
+            if c == b'\\' && s.get(i) == Some(&b'\\') {
+                i += 1;
+            }
+            out.push(match c {
+                b'?' => 0x7f,
+                c => c.to_ascii_uppercase() & 0x1f,
+            });
+            if out.last() == Some(&0) {
+                out.pop();
+                return Some(out);
+            }
+            continue;
+        }
+        let braced = e == b'x' && s.get(i) == Some(&b'{');
         let (radix, max, start) = match e {
+            b'x' if braced => (16, usize::MAX, i + 1),
             b'x' => (16, 2, i),
+            b'u' => (16, 4, i),
+            b'U' => (16, 8, i),
             b'0'..=b'7' => (8, 3, i - 1),
-            _ => return None,
+            // Not an escape: both characters stay.
+            _ => {
+                out.extend([b'\\', e]);
+                continue;
+            }
         };
         let digits = s[start..]
             .iter()
@@ -925,11 +1376,27 @@ fn decode_ansi(s: &[u8]) -> Option<Vec<u8>> {
             .take_while(|c| char::from(**c).is_digit(radix))
             .count();
         if digits == 0 {
-            return None;
+            if braced {
+                return None;
+            }
+            out.extend([b'\\', e]);
+            continue;
         }
         let text = std::str::from_utf8(&s[start..start + digits]).ok()?;
-        out.push(u8::try_from(u32::from_str_radix(text, radix).ok()? & 0xff).ok()?);
+        let value = u32::from_str_radix(text, radix).ok()?;
+        let byte = match e {
+            b'u' | b'U' => u8::try_from(value).ok().filter(u8::is_ascii)?,
+            _ => u8::try_from(value & 0xff).ok()?,
+        };
+        // It ends the string.
+        if byte == 0 {
+            return Some(out);
+        }
+        out.push(byte);
         i = start + digits;
+        if braced && s.get(i) == Some(&b'}') {
+            i += 1;
+        }
     }
     Some(out)
 }

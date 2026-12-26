@@ -8,7 +8,7 @@
 //! `--project`, `-q`, …) stand before or after the subcommand.
 
 use super::pyopts::{self, CLAP};
-use super::python::{asked, file_targets, opts};
+use super::python::{asked, emptied, file_targets, opts, variable};
 use super::*;
 use crate::ops::system::{help_op, version_op};
 
@@ -83,6 +83,24 @@ pub(super) fn uv(cx: &Cx) -> Option<Operation> {
         None => cx,
     };
     let mut o = subcommand(cx, &path, &a)?;
+    let cache = a
+        .value(&["--cache-dir"])
+        .or_else(|| global.value(&["--cache-dir"]));
+    match path.as_str() {
+        "cache clean" if a.operands.is_empty() => {
+            o = emptied(cx, o, cache, "UV_CACHE_DIR", "");
+        }
+        // Not the whole folder: a package's entries, or the ones uv doesn't use (any it
+        // doesn't know).
+        "cache clean" | "cache prune" => {
+            if let Some(dir) = cache.or_else(|| variable(cx, "UV_CACHE_DIR")) {
+                o.phrase.push_str(&format!(" in {}", cx.show(dir)));
+                let all = crate::ops::sub_word(dir, &format!("{}/*", dir.text));
+                o.outputs.push(cx.target(&all));
+            }
+        }
+        _ => {}
+    }
     if let Some(p) = a
         .value(&["--project"])
         .or_else(|| global.value(&["--project"]))
@@ -103,6 +121,16 @@ pub(super) fn uv(cx: &Cx) -> Option<Operation> {
         o.phrase.push_str(&format!(", in {}", d.text));
     }
     Some(o)
+}
+
+/// Whether `from` names `tool` itself, at most with a version: `ruff>=0.16` for `ruff`.
+fn is_version_of(from: &Word, tool: &Word) -> bool {
+    let name = tool.text.split('@').next().unwrap_or_default();
+    from.text.strip_prefix(name).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.starts_with(['=', '<', '>', '~', '!', '['])
+            || rest.starts_with('@') && !rest.contains(['/', ':'])
+    })
 }
 
 /// What `uv PATH` (`sync`, `pip install`) does with the options read.
@@ -558,16 +586,31 @@ fn subcommand(cx: &Cx, path: &str, a: &Args) -> Option<Operation> {
             let [package] = a.operands.as_slice() else {
                 return None;
             };
-            let editable = if a.has(&["--editable"]) {
-                " (editable)"
-            } else {
-                ""
-            };
-            op(
-                Category::Fetch,
-                &format!("install the tool {}{editable}", q(&package.text)),
-                "install tool",
-            )
+            let mut phrase = format!("install the tool {}", q(&package.text));
+            if a.has(&["--editable"]) {
+                phrase.push_str(" (editable)");
+            }
+            // The package the tool comes from, unless it only adds a version.
+            if let Some(from) = a.value(&["--from"]).filter(|f| !is_version_of(f, package)) {
+                phrase.push_str(&format!(" from {}", q(&from.text)));
+            }
+            let mut with = quoted(&a.values(&["--with", "--with-executables-from"]));
+            let editable = a.values(&["--with-editable"]);
+            with.extend(
+                editable
+                    .iter()
+                    .map(|p| format!("the package in {}", cx.show(p))),
+            );
+            let files = a.values(&["--with-requirements"]);
+            with.extend(
+                files
+                    .iter()
+                    .map(|f| format!("the packages of {}", cx.show(f))),
+            );
+            if !with.is_empty() {
+                phrase.push_str(&format!(", with {}", list(with)));
+            }
+            op(Category::Fetch, &phrase, "install tool").inputs(cx.targets(&files))
         }
         "tool upgrade" if a.has(&["--all"]) && none => {
             op(Category::Fetch, "upgrade all tools", "upgrade tools")

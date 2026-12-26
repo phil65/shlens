@@ -32,6 +32,15 @@ in a "known" section that turns unknown fails the test.
     only between steps on the same machine); no IR field says "remote".
   - `heredoc.rs` — finds heredocs the way bash does before tree-sitter-bash parses
     (see below).
+  - `program.rs` — which program runs: the only place that decides whether a path, a word
+    behind a package runner or a `PATH` means the tool of that name (tables of the npm and
+    PyPI tools with a handler: a new one gets a row, or `npx NEWTOOL` stays unknown).
+    `environ.rs` — the exported variables of the flow (`Vars::environ`; the opposite rule
+    of the values: every value a variable *may* have is kept), handed to `annotate.rs` per
+    command (`Counters::environs`), and the table of the variables that make a tool run
+    code with the values that change nothing. `ops/loads.rs` — options that name code.
+    When something can't be told, the command is unknown; a new rule needs the everyday
+    values in `tests/what_runs.rs` too.
   - `annotate.rs` — adds an `Operation` to every command, knowing its stdin (pipe, file,
     heredoc) and stdout (pipe, `> file`). The redirects of a block (`{ …; } > f > g`)
     and of a command that runs nested code (`sh -c '…' > f`) are opened where the shell
@@ -100,9 +109,9 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   outside quotes, comments, `[[ ]]`, arithmetic and the subscript of `a[…]=` at the
   start of a command; `$((` is arithmetic only when it closes with `))`; `` `…` `` ends
   at the next unescaped backtick, its text scanned on its own when it has no backslash;
-  the delimiter loses `\`-line breaks, `$'…'` is decoded; the bodies of a line follow
+  the delimiter is decoded (`$'…'`); the bodies of a line follow
   it in order, each ending at a line equal to the delimiter (checked by bash 5.2: an
-  unquoted body's `\`-continued lines are joined first), tabs stripped for `<<-` (also
+  unquoted body's `\`-continued lines are joined first, by `join_lines`), tabs stripped for `<<-` (also
   from the text the command reads); `EOF)` ends one inside `$(…)`, whose heredocs
   otherwise read the lines after it; a missing delimiter takes the rest and makes the
   flow incomplete). tree-sitter parses a text
@@ -117,6 +126,20 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   `heredoc_line` (the rest of an opener line parsed again as `: <rest>`) is left for
   openers tree-sitter still sees: an unfinished quoted delimiter (a prefix of the
   input), a delimiter word with a substitution.
+- Line continuations, `$'…'`, backticks and keywords, by the same scan (`heredoc.rs`).
+  `join_lines` removes `\`-line breaks before `prepare` where bash does (the grammar joins
+  `r\⏎m` to no word; not in `'…'`, `$'…'`, comments, quoted heredocs), so there are two
+  sets of cuts: `Lower::cuts` (parsed text → `orig`) and `Lower::joins` (`orig` → the
+  source as written, `Lower::written`): `Lower::span_of` maps through both, spans are
+  always the source's. `prepare` blanks the text of `$'…'` (the grammar ends `$'a\\'`
+  late) and of `` `…` `` (no backtick is read in `${…}`), and `time`, `!` and `coproc` in
+  front of a block (`{` or `for` would be a command name): `Prefix`, lowered by
+  `prefixed`.
+- Every `$(…)`, `` `…` `` and `<(…)` the scan finds must be lowered. The grammar has not all
+  of them in its tree: `collect_subst` adds the missing ones (`not_in_tree`), read from
+  the source; the ones of a `for` or `case` header go into a step in front of the block
+  (`behind_header`). One that ends up nowhere makes the flow incomplete, as does a
+  keyword (the end of `Lower::program`).
 - `a | b | c && d` parses as `a | ((b | c) && d)`: `splice_tail` moves the stages in
   front of the list onto its first command. `! a | b` negates the first stage: the
   pipeline is negated instead.
@@ -182,7 +205,7 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
   reads as before, and a `<<` it is not sure about makes the flow incomplete,
   `Prepared::complete`): a `<<` in backticks with a backslash in them, in a word
   `a[…<<` that is not at the start of a command (an argument or a later assignment), a
-  delimiter word with a substitution (`<<E$(x)`) or with `$'\c…'` / `$'\u…'`. It knows
+  delimiter word with a substitution (`<<E$(x)`) or a `$'\u…'` above ASCII. It knows
   `case … esac` only well enough to see that a `)` in `$(…)` ends a pattern.
 
 ## Conventions
@@ -190,6 +213,11 @@ Don't commit that corpus (private paths); the committed cases in `tests/cases.rs
 - Rust edition 2024, MSRV 1.95. Sync API (parsing takes microseconds).
 - `parse()` never fails or panics, also on every prefix of a command (streaming input);
   `incomplete_input_never_fails` and the corpus `--prefixes` run check it.
+- `Flow::complete` is false when something runs that no step shows: a syntax error, but
+  also code only known at runtime (`bash -c "$X"`, `eval "$X"`, `xargs -I{} sh -c '{}'`).
+  A script in a file or on a pipe (`bash x.sh`, `curl … | sh`) is named by its step.
+- Phrases and the views' data keep every character; text that is shown goes through
+  `render::visible` (tree, summary; `mermaid::esc` and the CLI's JSON have their own).
 - `~`: bash expands it only unquoted at the start of a word as written, up to the
   first unquoted `/` (`~"/x"`, `''~/x`, `"$X"~/x` are the character), after brace
   expansion (`{~/a,b}`: a home folder). `word_tilde` / `tilde_of` read how for each

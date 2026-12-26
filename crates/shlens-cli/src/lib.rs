@@ -149,5 +149,23 @@ where
 }
 
 fn pretty<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string_pretty(v).expect("serialisable")
+    escaped(&serde_json::to_string_pretty(v).expect("serialisable"))
+}
+
+/// JSON text with the characters a terminal acts on, or that change the order of the text,
+/// as `\u` escapes: the same data. (serde_json escapes the ones below U+0020 itself.)
+pub(crate) fn escaped(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '\u{7f}'..='\u{9f}'
+            | '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
 }

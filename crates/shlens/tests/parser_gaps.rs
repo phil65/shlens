@@ -64,7 +64,10 @@ fn a_block_that_deletes_keeps_what_it_deletes_apart() {
 fn the_steps_of_a_block_say_where_the_output_goes() {
     let steps = shlens::parse("{ a; b; } > f > g").steps();
     let phrases: Vec<&str> = steps.iter().map(|s| s.phrase.as_str()).collect();
-    assert_eq!(phrases, ["run `a`, save to g", "run `b`, save to g"]);
+    assert_eq!(
+        phrases,
+        ["run `a`, save to g, also emptying f", "run `b`, save to g"]
+    );
 }
 
 #[test]
@@ -465,7 +468,7 @@ fn nested_find_exec_is_bounded_in_size() {
         assert!(!shlens::parse(&cmd).complete, "{}", &cmd[..20]);
     }
     // A few levels are read in full.
-    let flow = shlens::parse(r"find . -exec sh -c 'find . -exec rm {} +' \;");
+    let flow = shlens::parse(r"find . -exec sh -c 'fd -x rm' \;");
     assert!(flow.complete);
     let phrases: Vec<String> = flow.steps().iter().map(|s| s.phrase.clone()).collect();
     assert_eq!(phrases.len(), 4, "{phrases:?}");

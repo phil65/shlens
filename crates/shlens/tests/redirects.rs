@@ -170,7 +170,10 @@ fn every_redirect_target_is_written() {
     assert_eq!(written("echo hi > f > g"), ["g", "f"]);
     assert_eq!(written("cmd > f a > g b"), ["g", "f"]);
     assert_eq!(written("echo hi 2> e1 2> e2"), ["e2", "e1"]);
-    assert_eq!(phrases("echo hi > f > g"), ["write `hi` to g"]);
+    assert_eq!(
+        phrases("echo hi > f > g"),
+        ["write `hi` to g, also emptying f"]
+    );
     assert_eq!(written("echo hi > /dev/null > g"), ["g"]);
 }
 

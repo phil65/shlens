@@ -3,7 +3,7 @@
 //! reserve` run any command; `rustup run TOOLCHAIN CMD…` (rustup 1.29.3) runs one with
 //! that toolchain.
 
-use super::Runner;
+use super::{Runner, Source};
 use crate::ir::Word;
 
 /// mbx's own commands (`mbx --help`): anything else is a cargo subcommand.
@@ -47,6 +47,7 @@ pub(super) fn mbx(args: &[Word]) -> Option<Runner> {
             prefix,
             dir: None,
             note: note.to_string(),
+            source: Source::default(),
         })
     };
     match sub.text.as_str() {
@@ -74,6 +75,7 @@ pub(super) fn mbx(args: &[Word]) -> Option<Runner> {
             prefix: &["cargo"],
             dir: None,
             note: "via mbx".to_string(),
+            source: Source::default(),
         }),
     }
 }
@@ -149,5 +151,6 @@ pub(super) fn rustup(args: &[Word]) -> Option<Runner> {
                 ""
             }
         ),
+        source: Source::default(),
     })
 }

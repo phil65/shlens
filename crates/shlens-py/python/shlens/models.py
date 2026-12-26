@@ -634,7 +634,7 @@ class Flow(BaseModel):
     """The result of [`crate::parse`]."""
 
     complete: bool = Field(
-        description="False when the input is unfinished or has syntax errors (e.g. a tool call still\nstreaming in); the unparsable parts are `opaque` nodes.",
+        description='False when the input is unfinished or has syntax errors (e.g. a tool call still\nstreaming in); the unparsable parts are `opaque` nodes. Also when code runs that is\nonly known at runtime (`bash -c "$X"`).',
     )
     cwd: str | None = Field(
         default=None, description="Working directory the command starts in, if given to the parser."

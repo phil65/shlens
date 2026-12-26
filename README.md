@@ -57,7 +57,10 @@ flowchart TD
 ```
 
 Input may be **incomplete** (a tool call still streaming in): `parse()` never fails,
-unfinished or unknown parts become `opaque` nodes and `flow.complete` is false.
+unfinished or unknown parts become `opaque` nodes and `flow.complete` is false. It is also
+false when code runs that is only known at runtime (`bash -c "$CMD"`, `eval "$CMD"`,
+`xargs -I{} sh -c '{}'`). Control characters and bidirectional controls in the text output
+(tree, summary) are shown as escapes (`\x1b`, `\u{202e}`); the data keeps them.
 
 <!-- --8<-- [end:views] -->
 
@@ -278,6 +281,10 @@ don't have leaves the command unknown),
 `uv run --directory DIR` runs the command in DIR, `uv run script.py` and `uv run -m mod`
 are described like `python script.py`, and the note names extra packages and the Python
 version (`uv run --with httpx -p 3.14 …`: "via uv with Python 3.14 and `httpx`").
+A program that only has the name of a known tool (`./git`, `/tmp/x/ls`, `PATH=/tmp/x:$PATH
+ls`, `npx ls`, `npx tsc@npm:other`) is unknown, and variables and options that make a tool
+run code are named (see
+[Which program runs](https://phil65.github.io/shlens/operations/#which-program-runs)).
 `sh -c '…'`, `bash <<EOF`, `find -exec` and calls of the command's own functions (see
 [Functions](https://phil65.github.io/shlens/views/#functions)) are parsed as nested flows, and so is
 `ssh host '…'`: the text the shell there parses, with each step marked as running there

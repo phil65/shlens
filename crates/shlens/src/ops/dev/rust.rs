@@ -651,10 +651,31 @@ fn dependency(cx: &Cx, sub: &str) -> Option<Operation> {
     };
     let scope = Scope::of(&a);
     let of = scope.of_what(cx);
+    // Where the crate comes from, when that is not crates.io.
+    let mut from = String::new();
+    if sub == "add" {
+        if let Some(url) = a.value("--git") {
+            from = format!(" from {}", url.text);
+            for (option, what) in [
+                ("--branch", "branch"),
+                ("--tag", "tag"),
+                ("--rev", "revision"),
+            ] {
+                if let Some(v) = a.value(option) {
+                    from.push_str(&format!(" ({what} {})", q(&v.text)));
+                }
+            }
+        } else if let Some(p) = path.filter(|_| !a.operands.is_empty()) {
+            from = format!(" from {}", cx.show(p));
+        }
+        if let Some(r) = a.value("--registry") {
+            from.push_str(&format!(" from the registry {}", q(&r.text)));
+        }
+    }
     let o = if sub == "add" {
         op(
             Category::Edit,
-            &format!("add {names} to the {kind}{of}"),
+            &format!("add {names}{from} to the {kind}{of}"),
             "add dependency",
         )
     } else {

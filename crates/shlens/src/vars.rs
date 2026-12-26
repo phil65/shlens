@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ir::Span;
+use crate::environ::{Change, Environ};
+use crate::ir::{Span, Word};
 
 /// Longer values are not kept (`A=$A$A` doubles the length each time).
 pub(crate) const MAX_VALUE: usize = 4096;
@@ -154,6 +155,10 @@ pub(crate) struct Vars {
     cleared: usize,
     /// `IFS` may have changed: an unquoted value may split differently.
     ifs_changed: bool,
+    /// The exported variables, with every value they may have.
+    environ: Rc<Environ>,
+    /// Their changes, in order, as `log`.
+    changes: Vec<Change>,
 }
 
 /// The state before a subshell, restored after it.
@@ -164,6 +169,8 @@ pub(crate) struct Snapshot {
     log: usize,
     cleared: usize,
     ifs_changed: bool,
+    environ: Rc<Environ>,
+    changes: usize,
 }
 
 /// A position in the log (see [`Vars::forget_since`]).
@@ -171,6 +178,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct Mark {
     log: usize,
     cleared: usize,
+    changes: usize,
 }
 
 impl Vars {
@@ -180,6 +188,81 @@ impl Vars {
             params: Rc::new(params),
             ..Self::default()
         }
+    }
+
+    /// The exported variables of now.
+    pub(crate) fn environ(&self) -> &Rc<Environ> {
+        &self.environ
+    }
+
+    /// For what doesn't depend on values (`set -a`, `alias`, a new shell's variables).
+    pub(crate) fn environ_mut(&mut self) -> &mut Environ {
+        Rc::make_mut(&mut self.environ)
+    }
+
+    /// Whether the flow set, unset or changed a variable of this name.
+    pub(crate) fn was_set(&self, name: &str) -> bool {
+        self.log.iter().any(|n| n == name)
+    }
+
+    /// The exported variable `name` holds `value` from now on (`None`: unset).
+    pub(crate) fn export(&mut self, name: &str, value: Option<Word>) {
+        let log = &self.log;
+        let changes =
+            Rc::make_mut(&mut self.environ).set(name, value, |n| log.iter().any(|l| l == n));
+        self.changes.extend(changes);
+    }
+
+    /// The exported variables of now, to go back to.
+    pub(crate) fn keep_environ(&self) -> (Rc<Environ>, usize) {
+        (Rc::clone(&self.environ), self.changes.len())
+    }
+
+    pub(crate) fn restore_environ(&mut self, (environ, changes): &(Rc<Environ>, usize)) {
+        self.environ = Rc::clone(environ);
+        self.changes.truncate(*changes);
+    }
+
+    pub(crate) fn clear_environ(&mut self) {
+        self.environ = Rc::default();
+    }
+
+    /// `name` back to what it was in `before` (after `NAME=x f`).
+    pub(crate) fn restore_exported(&mut self, before: &(Rc<Environ>, usize), name: &str) {
+        if self.environ.exports(name) {
+            let changes = Rc::make_mut(&mut self.environ).back_to(&before.0, name);
+            self.changes.extend(changes);
+        }
+    }
+
+    /// The variables of `environ` from now on: code read as its own shell ran in this one.
+    pub(crate) fn adopt_environ(&mut self, environ: Rc<Environ>) {
+        let changes = Rc::make_mut(&mut self.environ).adopt(&environ);
+        self.changes.extend(changes);
+    }
+
+    /// What was exported since `mark` may or may not have been.
+    pub(crate) fn may_have_exported(&mut self, mark: &mut Mark) {
+        let since = mark.changes.min(self.changes.len());
+        if since < self.changes.len() {
+            let environ = Rc::make_mut(&mut self.environ);
+            for change in &self.changes[since..] {
+                environ.maybe(change);
+            }
+        }
+        mark.changes = self.changes.len();
+    }
+
+    /// A new shell with these parameters, started where `environ` is exported.
+    pub(crate) fn for_shell(params: Params, environ: &Environ) -> Self {
+        let mut vars = Self::with_params(params);
+        for f in environ.functions() {
+            vars.maybe_function(f);
+        }
+        if !environ.is_empty() || environ.has_functions() {
+            vars.environ = Rc::new(environ.inherited());
+        }
+        vars
     }
 
     pub(crate) fn ifs_changed(&self) -> bool {
@@ -314,6 +397,7 @@ impl Vars {
         Mark {
             log: self.log.len(),
             cleared: self.cleared,
+            changes: self.changes.len(),
         }
     }
 
@@ -336,6 +420,8 @@ impl Vars {
     /// was forgotten stays forgotten until it is set again, which logs it again). The
     /// functions defined or unset since are uncertain, and changed arguments unknown.
     pub(crate) fn forget_since(&mut self, mark: &mut Mark) {
+        // What an exported variable held before may still be there.
+        self.may_have_exported(mark);
         let from = mark.log.min(self.log.len());
         let mut functions: Vec<String> = Vec::new();
         let mut params = false;
@@ -377,6 +463,8 @@ impl Vars {
             log: self.log.len(),
             cleared: self.cleared,
             ifs_changed: self.ifs_changed,
+            environ: Rc::clone(&self.environ),
+            changes: self.changes.len(),
         }
     }
 
@@ -388,6 +476,8 @@ impl Vars {
         self.log.truncate(s.log);
         self.cleared = s.cleared;
         self.ifs_changed = s.ifs_changed;
+        self.environ = Rc::clone(&s.environ);
+        self.changes.truncate(s.changes);
     }
 
     /// Back to the values of `s`, keeping the log (a pipeline stage: with `lastpipe` the
@@ -396,6 +486,7 @@ impl Vars {
         self.known = Rc::clone(&s.known);
         self.functions = Rc::clone(&s.functions);
         self.params = Rc::clone(&s.params);
+        self.environ = Rc::clone(&s.environ);
     }
 
     /// No values, the log kept (a function body: it runs when called, with the values

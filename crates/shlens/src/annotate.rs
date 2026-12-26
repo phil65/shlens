@@ -24,10 +24,27 @@ struct Opened {
     stdin: Option<String>,
     stdout: Option<String>,
     stderr: Option<String>,
-    /// Files the redirects of the blocks around opened for writing, by the id of the
-    /// block's first command (`{ a; } > f > g` creates f too, before `a` runs). One
-    /// entry per block around (shared: every command of a block gets a copy).
-    created: Vec<(usize, std::rc::Rc<Vec<Target>>)>,
+    /// Files the redirects of the blocks around opened, by the id of the block's first
+    /// command (`{ a; } > f > g` creates f too, before `a` runs). One entry per block
+    /// around (shared: every command of a block gets a copy).
+    created: Vec<(usize, std::rc::Rc<OpenedFiles>)>,
+}
+
+/// The files redirects open besides the ones the output and errors of a command go to and
+/// its input comes from.
+#[derive(Debug, Clone, Default)]
+struct OpenedFiles {
+    written: Vec<Target>,
+    /// `3< f`.
+    read: Vec<Target>,
+    /// For the phrase: "opening f for writing (descriptor 3)".
+    notes: Vec<String>,
+}
+
+impl OpenedFiles {
+    fn is_empty(&self) -> bool {
+        self.written.is_empty() && self.read.is_empty()
+    }
 }
 
 fn walk(node: &mut Node, io: &Io, at: &Opened, lit: &Literal) {
@@ -126,7 +143,7 @@ fn block_redirects(
         return with_redirects(io, at, redirects, None);
     };
     let (inner, mut at) = with_redirects(io, at, redirects, cmd.cwd.as_deref());
-    let created = created_files(redirects, cmd.cwd.as_deref());
+    let created = opened_files(redirects, cmd.cwd.as_deref());
     if !created.is_empty() {
         at.created.push((cmd.id, std::rc::Rc::new(created)));
     }
@@ -146,23 +163,66 @@ fn first_command<'n>(nodes: &[&'n Node]) -> Option<&'n Command> {
     None
 }
 
-/// The files `redirects` open for writing (not devices, not `>(…)`), opened in `cwd`.
-fn created_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> Vec<Target> {
-    redirects
-        .iter()
-        .filter(|r| {
-            matches!(
-                r.kind,
-                RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append
-            )
-        })
-        .filter_map(|r| r.target.as_ref())
-        .filter(|t| {
-            let process = t.text.starts_with("<(") || t.text.starts_with(">(");
-            !process && !is_null(t) && !ops::is_device(t)
-        })
-        .map(|t| file_target(cwd, t))
-        .collect()
+/// The files `redirects` open (not devices, not `>(…)`), in `cwd`: every one written, and
+/// the ones read on another descriptor than stdin.
+fn opened_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> OpenedFiles {
+    let mut out = OpenedFiles::default();
+    // The output a redirect sends to its file, if no later one does.
+    let outputs = |r: &crate::ir::Redirect| match (r.kind, r.fd) {
+        (RedirectKind::WriteAll, _) => (true, true),
+        (_, fd) => (fd.is_none_or(|fd| fd == 1), fd == Some(2)),
+    };
+    for (i, r) in redirects.iter().enumerate() {
+        let Some(t) = &r.target else { continue };
+        let process = t.text.starts_with("<(") || t.text.starts_with(">(");
+        if process || is_null(t) || ops::is_device(t) {
+            continue;
+        }
+        let other = r.fd.filter(|fd| *fd > 2);
+        let how = match r.kind {
+            RedirectKind::Write | RedirectKind::WriteAll => "writing",
+            RedirectKind::Append => "appending",
+            RedirectKind::Read if other.is_some() => "reading",
+            _ => continue,
+        };
+        if r.kind == RedirectKind::Read {
+            out.read.push(file_target(cwd, t));
+        } else {
+            out.written.push(file_target(cwd, t));
+        }
+        if let Some(fd) = other {
+            out.notes.push(format!(
+                ", opening {} for {how} (descriptor {fd})",
+                ops::file_name(t)
+            ));
+            continue;
+        }
+        // `> f > g`: f is emptied too.
+        let (out_there, err_there) = outputs(r);
+        let (out_later, err_later) = redirects[i + 1..]
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.kind,
+                    RedirectKind::Write
+                        | RedirectKind::Append
+                        | RedirectKind::WriteAll
+                        | RedirectKind::Dup
+                )
+            })
+            .map(outputs)
+            .fold((false, false), |a, b| (a.0 | b.0, a.1 | b.1));
+        let replaced = (!out_there || out_later) && (!err_there || err_later);
+        if replaced {
+            let verb = match r.kind {
+                RedirectKind::Append => "opening",
+                _ => "emptying",
+            };
+            out.notes
+                .push(format!(", also {verb} {}", ops::file_name(t)));
+        }
+    }
+    out
 }
 
 /// The io under `redirects` (`{ …; } > f`, `while …; done < f`, a command's own), opened
@@ -302,7 +362,7 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         && cmd
             .argv
             .first()
-            .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+            .is_some_and(|w| crate::program::runs(&w.text, "ssh"));
     if ssh {
         drop_stale_stdin_code(cmd);
     }
@@ -313,23 +373,38 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
         Some(_) => ops::unknown(cmd, &io),
         None if unread => ops::unknown(cmd, &io),
         None => {
+            // The handlers read the variables the flow exported like the ones in front.
+            let own = cmd.env.len();
+            if let Some(e) = io.environs.get(&cmd.id)
+                && !crate::program::is_builtin(cmd)
+            {
+                let exported: Vec<_> = e
+                    .assignments()
+                    .into_iter()
+                    .filter(|a| a.name != "PATH" && cmd.env.iter().all(|o| o.name != a.name))
+                    .collect();
+                cmd.env.extend(exported);
+            }
             let mut described = ops::describe(cmd, &io);
             if let (Some(o), Some(at)) = (described.as_mut(), lit.get(&cmd.id)) {
                 literal_tildes(cmd, &io, at, o);
             }
+            cmd.env.truncate(own);
             described.or_else(|| ops::unknown(cmd, &io))
         }
     };
     // Files the wrappers open themselves (`time -o FILE`, `flock FILE`, `nohup.out`).
     let (mut read, written) = wrapper_files(cmd, shell_cwd.as_deref(), &io);
     read.extend(xargs_stdin_reads);
-    // Files the blocks around it create before it runs (`{ a; } > f > g`: f).
-    let created: Vec<Target> = at
-        .created
-        .iter()
-        .filter(|(id, _)| *id == cmd.id)
-        .flat_map(|(_, ts)| ts.iter().cloned())
-        .collect();
+    // Files its redirects open, and the ones of the blocks around it before it runs
+    // (`{ a; } > f > g`: f).
+    let mut created = opened_files(&cmd.redirects, shell_cwd.as_deref());
+    for (_, block) in at.created.iter().filter(|(id, _)| *id == cmd.id) {
+        created.written.extend(block.written.iter().cloned());
+        created.read.extend(block.read.iter().cloned());
+        created.notes.extend(block.notes.iter().cloned());
+    }
+    read.extend(created.read.iter().cloned());
     if op.is_none() && (!read.is_empty() || !written.is_empty() || !created.is_empty()) {
         let argv: Vec<&str> = cmd.argv.iter().map(|w| w.text.as_str()).collect();
         op = Some(ops::op(
@@ -376,10 +451,10 @@ fn command(cmd: &mut Command, io: &Io, at: &Opened, lit: &Literal) {
             _ => None,
         };
         let mut listed: std::collections::HashSet<_> = op.outputs.iter().filter_map(key).collect();
-        for target in created_files(&cmd.redirects, shell_cwd.as_deref())
-            .into_iter()
-            .chain(created)
-        {
+        for note in &created.notes {
+            op.phrase.push_str(note);
+        }
+        for target in created.written {
             if key(&target).is_none_or(|k| listed.insert(k)) {
                 op.outputs.push(target);
             }
@@ -570,7 +645,7 @@ fn only_reads_there(cmd: &Command, io: &Io, inner: &Node) -> bool {
                 let hop = c
                     .argv
                     .first()
-                    .is_some_and(|w| crate::parse::base_name(&w.text) == "ssh");
+                    .is_some_and(|w| crate::program::runs(&w.text, "ssh"));
                 let reads = c.op.as_ref().is_some_and(|o| {
                     (hop && o.category == Category::Fetch
                         || matches!(
@@ -705,6 +780,7 @@ fn fresh(io: &Io) -> Io {
     Io {
         base_cwd: io.base_cwd.clone(),
         unread: std::rc::Rc::clone(&io.unread),
+        environs: std::rc::Rc::clone(&io.environs),
         ..Io::default()
     }
 }

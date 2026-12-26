@@ -1982,9 +1982,35 @@ fn is_key(k: &str) -> bool {
             .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)))
 }
 
+/// Whether a tmux format holds a command: `#(cmd)`, but not `##(…)` (`##` is a `#`).
+fn tmux_runs(format: &str) -> bool {
+    format.match_indices("#(").any(|(i, _)| {
+        let before = format[..i].bytes().rev().take_while(|b| *b == b'#').count();
+        before % 2 == 0
+    })
+}
+
 const TMUX_GLOBAL: &str = "-2 -C -D -h -l -N -u -V -v -c= -f= -L= -S= -T=";
 
 fn tmux(cx: &Cx) -> Option<Operation> {
+    let mut o = tmux_command(cx)?;
+    // `-f FILE`: the commands in it run when this starts the server.
+    let config = cx
+        .strict_words(cx.args, TMUX_GLOBAL, STOP_OPT)
+        .and_then(|a| a.value(&["-f"]).cloned())
+        .filter(|f| f.text != "/dev/null" && !f.text.is_empty());
+    if let Some(f) = config
+        && (o.short == "tmux" || o.short == "tmux new-session")
+        && o.category != Category::Print
+    {
+        o.phrase
+            .push_str(&format!(", with the configuration {}", cx.show(&f)));
+        o.category = Category::RunCode;
+    }
+    Some(o)
+}
+
+fn tmux_command(cx: &Cx) -> Option<Operation> {
     if cx
         .args
         .iter()
@@ -2043,6 +2069,18 @@ fn tmux(cx: &Cx) -> Option<Operation> {
     };
     let a = cx.strict_words(sub_args, table, STOP_OPT)?;
     let operands = &a.operands;
+    // Formats: tmux runs the command in `#(…)`.
+    let mut formats = a.values(&["-F", "-f", "-c", "-n", "-s"]);
+    if command == "display-message" {
+        formats.extend(operands);
+        // One only known at runtime may have some.
+        if formats.iter().any(|w| w.dynamic) {
+            return None;
+        }
+    }
+    if formats.iter().any(|w| tmux_runs(&w.text)) {
+        return None;
+    }
     let target = a.value(&["-t"]).map(|w| q(&w.text));
     let short = format!("tmux {command}");
     let other = |phrase: String| Some(op(Category::Other, &phrase, &short).inputs(inputs.clone()));

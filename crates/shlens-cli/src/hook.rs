@@ -103,12 +103,10 @@ pub(crate) fn process(input: &str, format: HookFormat, direction: Direction) -> 
         return None;
     }
 
-    Some(
-        serde_json::to_string(&HookOutput {
-            system_message: message,
-        })
-        .expect("serialisable"),
-    )
+    let output = serde_json::to_string(&HookOutput {
+        system_message: message,
+    });
+    Some(crate::escaped(&output.expect("serialisable")))
 }
 
 /// Returns a ready-to-paste hook configuration snippet for `client`.
