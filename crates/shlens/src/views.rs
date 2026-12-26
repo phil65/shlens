@@ -743,6 +743,48 @@ pub struct Files {
     pub deleted_matching: Vec<Matching>,
 }
 
+/// A local path that a step may change. This is a candidate for before/after capture,
+/// not an observed file change. The same target may appear for several steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[non_exhaustive]
+pub struct ChangeTarget {
+    /// The id of the step that names this target.
+    pub step_id: usize,
+    /// A path or matching entries inside a folder. Dynamic targets need resolution at
+    /// execution time; an unknown command may change paths not listed here.
+    pub target: Target,
+}
+
+pub(crate) fn change_targets(steps: &[Step]) -> Vec<ChangeTarget> {
+    let mut out = Vec::new();
+    for step in steps
+        .iter()
+        .filter(|s| !in_function(s) && remote(s).is_none())
+    {
+        let Some(op) = &step.op else { continue };
+        let first = out.len();
+        let mut add = |target: &Target| {
+            if matches!(target, Target::Path { .. } | Target::Matching(_))
+                && !out[first..]
+                    .iter()
+                    .any(|entry: &ChangeTarget| entry.target == *target)
+            {
+                out.push(ChangeTarget {
+                    step_id: step.id,
+                    target: target.clone(),
+                });
+            }
+        };
+        // Moving a file changes its source as well as its destination. Including any
+        // extra input is conservative: callers use these as candidates to snapshot.
+        if op.category == Category::Move {
+            op.inputs.iter().for_each(&mut add);
+        }
+        op.outputs.iter().for_each(&mut add);
+    }
+    out
+}
+
 pub(crate) fn files(flow: &Flow, steps: &[Step]) -> Files {
     let mut f = Files::default();
     let mut redirected = HashMap::new();
