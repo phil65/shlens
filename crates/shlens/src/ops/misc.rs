@@ -40,23 +40,64 @@ pub(super) fn describe(cx: &Cx) -> Option<Operation> {
                     .unwrap_or_default(),
             )
         }
-        "cd" | "pushd" => {
-            let dir = cx
-                .args
-                .iter()
-                .find(|w| !w.text.starts_with('-') || w.text == "-");
-            let phrase = match dir {
-                Some(d) if d.text == "-" => "go back to the previous folder".to_string(),
-                Some(d) => format!("go to {}", d.text),
-                None => "go to the home folder".to_string(),
+        "cd" => {
+            let phrase = match parse_cd(cx.args) {
+                Cd::Home => "go to the home folder".to_string(),
+                Cd::Previous => "go back to the previous folder".to_string(),
+                Cd::Dir(d) => format!("go to {}", d.text),
+                Cd::Unknown => return None,
             };
             op(Category::Navigate, &phrase, &phrase)
         }
-        "popd" => op(
-            Category::Navigate,
-            "go back to the previous folder",
-            "go back",
-        ),
+        "pushd" => {
+            let p = parse_pushd(cx.args)?;
+            match p.action {
+                PushdAction::Dir(d) if p.no_cd => op(
+                    Category::Navigate,
+                    &format!("add {} to the folder stack", d.text),
+                    "add to folder stack",
+                ),
+                PushdAction::Dir(d) => {
+                    let phrase = if d.text == "-" {
+                        "go back to the previous folder".to_string()
+                    } else {
+                        format!("go to {}", d.text)
+                    };
+                    op(Category::Navigate, &phrase, &phrase)
+                }
+                PushdAction::Swap if p.no_cd => op(
+                    Category::Navigate,
+                    "swap the top two entries on the folder stack",
+                    "swap folder stack",
+                ),
+                PushdAction::Swap => op(
+                    Category::Navigate,
+                    "swap the top two folders on the stack",
+                    "swap folders",
+                ),
+                PushdAction::Rotate(_) => op(
+                    Category::Navigate,
+                    "rotate the folder stack",
+                    "rotate folder stack",
+                ),
+            }
+        }
+        "popd" => {
+            let p = parse_popd(cx.args)?;
+            if !p.no_cd && matches!(p.offset, None | Some(StackOffset::FromLeft(0))) {
+                op(
+                    Category::Navigate,
+                    "go back to the previous folder",
+                    "go back",
+                )
+            } else {
+                op(
+                    Category::Navigate,
+                    "remove an entry from the folder stack",
+                    "pop folder stack",
+                )
+            }
+        }
         "export" | "local" | "declare" | "typeset" | "readonly" => {
             let names = super::variables(cx.cmd, cx.io);
             let verb = if cx.name == "export" { "export" } else { "set" };
@@ -1720,4 +1761,167 @@ fn test(cx: &Cx) -> Operation {
         &format!("check: {phrase}"),
         &format!("check {phrase}"),
     )
+}
+
+// ------------------------------------------------------------------ cd / pushd / popd
+
+pub(crate) enum Cd<'a> {
+    Home,
+    Previous,
+    Dir(&'a Word),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StackOffset {
+    /// `+N`: Nth entry from the left (top), 0-indexed.
+    FromLeft(usize),
+    /// `-N`: Nth entry from the right (bottom), 0-indexed.
+    FromRight(usize),
+}
+
+impl StackOffset {
+    /// Position in the conceptual `[cwd, top, ..., bottom]` stack (`0..=stack_len`), or
+    /// `None` when it refers to an entry not known to this flow.
+    pub(crate) fn index(self, stack_len: usize) -> Option<usize> {
+        match self {
+            Self::FromLeft(n) => (n <= stack_len).then_some(n),
+            Self::FromRight(n) => (stack_len > 0 && n <= stack_len).then(|| stack_len - n),
+        }
+    }
+}
+
+pub(crate) enum PushdAction<'a> {
+    Swap,
+    Rotate(StackOffset),
+    Dir(&'a Word),
+}
+
+pub(crate) struct Pushd<'a> {
+    pub(crate) no_cd: bool,
+    pub(crate) action: PushdAction<'a>,
+}
+
+pub(crate) struct Popd {
+    pub(crate) no_cd: bool,
+    pub(crate) offset: Option<StackOffset>,
+}
+
+fn parse_stack_offset(s: &str) -> Option<StackOffset> {
+    let (from_left, rest) = if let Some(r) = s.strip_prefix('+') {
+        (true, r)
+    } else {
+        (false, s.strip_prefix('-')?)
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = rest.parse::<usize>().unwrap_or(usize::MAX);
+    Some(if from_left {
+        StackOffset::FromLeft(n)
+    } else {
+        StackOffset::FromRight(n)
+    })
+}
+
+/// Parses bash's `cd [-L|[-P [-e]]] [-@] [--] [dir]`.
+pub(crate) fn parse_cd(args: &[Word]) -> Cd<'_> {
+    let mut i = 0;
+    let mut end_opts = false;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t == "--" {
+            i += 1;
+            end_opts = true;
+            break;
+        }
+        if t.len() > 1
+            && t.starts_with('-')
+            && t[1..]
+                .bytes()
+                .all(|b| matches!(b, b'L' | b'P' | b'e' | b'@'))
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    match args.get(i) {
+        None => Cd::Home,
+        Some(w) if w.text == "-" => Cd::Previous,
+        Some(w) if !end_opts && w.text.starts_with('-') => Cd::Unknown,
+        Some(w) => Cd::Dir(w),
+    }
+}
+
+/// Parses bash's `pushd [-n] [--] [+N | -N | dir]`.
+pub(crate) fn parse_pushd(args: &[Word]) -> Option<Pushd<'_>> {
+    let mut no_cd = false;
+    let mut i = 0;
+    let mut end_opts = false;
+    while let Some(w) = args.get(i) {
+        match w.text.as_str() {
+            "-n" => {
+                no_cd = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                end_opts = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let Some(w) = args.get(i) else {
+        return Some(Pushd {
+            no_cd,
+            action: PushdAction::Swap,
+        });
+    };
+    if !end_opts {
+        if let Some(off) = parse_stack_offset(&w.text) {
+            return Some(Pushd {
+                no_cd,
+                action: PushdAction::Rotate(off),
+            });
+        }
+        if w.text != "-" && w.text.starts_with(['-', '+']) {
+            return None;
+        }
+    }
+    Some(Pushd {
+        no_cd,
+        action: PushdAction::Dir(w),
+    })
+}
+
+/// Parses bash's `popd [-n] [+N | -N]`.
+pub(crate) fn parse_popd(args: &[Word]) -> Option<Popd> {
+    let mut no_cd = false;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        match w.text.as_str() {
+            "-n" => {
+                no_cd = true;
+                i += 1;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let Some(w) = args.get(i) else {
+        return Some(Popd {
+            no_cd,
+            offset: None,
+        });
+    };
+    let offset = parse_stack_offset(&w.text)?;
+    Some(Popd {
+        no_cd,
+        offset: Some(offset),
+    })
 }

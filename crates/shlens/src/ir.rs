@@ -344,8 +344,10 @@ pub enum RedirectKind {
     Write,
     /// `>>`
     Append,
-    /// `&>`, `&>>`: stdout and stderr to a file
+    /// `&>`: stdout and stderr to a file
     WriteAll,
+    /// `&>>`: append stdout and stderr to a file
+    AppendAll,
     /// `>&`, `<&`: duplicate a descriptor (`2>&1`)
     Dup,
     /// `<<`, `<<-`

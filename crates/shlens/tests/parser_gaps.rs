@@ -657,3 +657,129 @@ fn a_descriptor_in_front_of_a_command_or_alone() {
     assert_eq!(files("sh -c '0< f cat'").read, ["f"]);
     assert_eq!(phrases("sh -c '0< f cat'")[1], "show f");
 }
+
+#[test]
+fn tilde_user_parent_is_not_popped() {
+    assert_eq!(files_in("rm -rf ~alice/..", "/repo").deleted, ["~alice/.."]);
+    assert_eq!(
+        files_in("cat ~alice/../secrets", "/repo").read,
+        ["~alice/../secrets"]
+    );
+    assert_eq!(
+        files_in("cd ~alice && rm -rf ../foo", "/repo").deleted,
+        ["~alice/../foo"]
+    );
+    assert_eq!(
+        files_in("env -C ~alice rm ../foo", "/repo").deleted,
+        ["~alice/../foo"]
+    );
+    // A literal folder named `~` is popped normally by `..`.
+    assert_eq!(
+        files_in("cd '~' && rm ../foo", "/repo").deleted,
+        ["/repo/foo"]
+    );
+}
+
+#[test]
+fn cd_pushd_popd_options_and_stack() {
+    // `cd -- -dir`, flags, `--`, `-- -`
+    assert_eq!(
+        files_in("cd -- -dir && rm x", "/repo").deleted,
+        ["/repo/-dir/x"]
+    );
+    assert_eq!(phrases("cd -- -dir && rm x"), ["go to -dir", "delete x"]);
+    assert_eq!(
+        files_in("cd -LP sub && rm x", "/repo").deleted,
+        ["/repo/sub/x"]
+    );
+    assert_eq!(
+        files_in("cd sub && cd -- - && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(files_in("cd -- && rm x", "/repo").deleted, ["~/x"]);
+    assert_eq!(files_in("cd -z sub && rm x", "/repo").deleted, ["$PWD/x"]);
+
+    // `pushd -n`, `+N` / `-N`, bare swap, `--`
+    assert_eq!(
+        files_in("pushd -n sub && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(phrases("pushd -n sub"), ["add sub to the folder stack"]);
+    assert_eq!(
+        files_in("pushd -n sub && popd && rm x", "/repo").deleted,
+        ["/repo/sub/x"]
+    );
+    assert_eq!(files_in("pushd +1 && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(files_in("pushd -1 && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(files_in("pushd -0 && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(files_in("pushd +0 && rm x", "/repo").deleted, ["/repo/x"]);
+    assert_eq!(phrases("pushd +1"), ["rotate the folder stack"]);
+    assert_eq!(phrases("pushd -1"), ["rotate the folder stack"]);
+    assert_eq!(
+        files_in("pushd a && pushd && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(
+        phrases("pushd a && pushd")[1],
+        "swap the top two folders on the stack"
+    );
+    assert_eq!(files_in("pushd && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(
+        files_in("pushd a && pushd b && pushd +1 && rm x", "/repo").deleted,
+        ["/repo/a/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && pushd b && pushd -0 && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(
+        files_in("pushd -- -dir && rm x", "/repo").deleted,
+        ["/repo/-dir/x"]
+    );
+    assert_eq!(
+        files_in("pushd -- +1 && rm x", "/repo").deleted,
+        ["/repo/+1/x"]
+    );
+
+    // `popd -n`, `+N`, `-N`
+    assert_eq!(
+        files_in("pushd a && popd -n && rm x", "/repo").deleted,
+        ["/repo/a/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && popd +1 && rm x", "/repo").deleted,
+        ["/repo/a/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && popd +0 && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && popd -0 && rm x", "/repo").deleted,
+        ["/repo/a/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && popd -1 && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && pushd b && popd -1 && rm x", "/repo").deleted,
+        ["/repo/a/b/x"]
+    );
+    assert_eq!(
+        files_in("pushd a && pushd b && popd -1 && popd && rm x", "/repo").deleted,
+        ["/repo/x"]
+    );
+    assert_eq!(files_in("popd && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(files_in("popd +1 && rm x", "/repo").deleted, ["/repo/x"]);
+    assert_eq!(files_in("popd -0 && rm x", "/repo").deleted, ["/repo/x"]);
+    assert_eq!(files_in("popd -1 && rm x", "/repo").deleted, ["$PWD/x"]);
+    assert_eq!(
+        phrases("popd -n"),
+        ["remove an entry from the folder stack"]
+    );
+    assert_eq!(
+        phrases("popd +1"),
+        ["remove an entry from the folder stack"]
+    );
+}

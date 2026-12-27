@@ -24,7 +24,7 @@ pub fn normalize(path: &str) -> String {
         match seg {
             "" | "." => {}
             ".." => match parts.last() {
-                Some(&p) if p != ".." && p != "~" && !p.starts_with('$') => {
+                Some(&p) if p != ".." && !(home && parts.len() == 1) && !p.starts_with('$') => {
                     parts.pop();
                 }
                 _ if absolute => {}
@@ -70,5 +70,15 @@ mod tests {
         assert_eq!(join(Some("a"), "../~"), "./~");
         assert_eq!(join(Some("/w"), "./~"), "/w/~");
         assert_eq!(join(Some("~"), "./~"), "~/~");
+        // Home prefixes (`~` and `~user`) are never popped by `..`, while a literal `./~`
+        // or a subfolder named `~` inside `$HOME` is.
+        assert_eq!(normalize("~/.."), "~/..");
+        assert_eq!(normalize("~alice/.."), "~alice/..");
+        assert_eq!(normalize("~alice/../secrets"), "~alice/../secrets");
+        assert_eq!(normalize("~alice/sub/.."), "~alice");
+        assert_eq!(normalize("~alice/sub/../.."), "~alice/..");
+        assert_eq!(join(Some("~alice"), "../foo"), "~alice/../foo");
+        assert_eq!(normalize("./~/.."), ".");
+        assert_eq!(normalize("~/~/.."), "~");
     }
 }
