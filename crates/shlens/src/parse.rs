@@ -3832,7 +3832,8 @@ impl<'a, 'c> Lower<'a, 'c> {
                 let kind = match op {
                     "<" | "<>" => RedirectKind::Read,
                     ">>" => RedirectKind::Append,
-                    "&>" | "&>>" => RedirectKind::WriteAll,
+                    "&>" => RedirectKind::WriteAll,
+                    "&>>" => RedirectKind::AppendAll,
                     ">&" | "<&" | ">&-" | "<&-" => RedirectKind::Dup,
                     _ => RedirectKind::Write,
                 };
@@ -5851,34 +5852,116 @@ impl<'a, 'c> Lower<'a, 'c> {
         if self.zoxide_jump(cmd, name, tildes) {
             return;
         }
-        let operand = cmd.argv[1..]
-            .iter()
-            .find(|w| !w.text.starts_with('-') || w.text == "-");
         match name {
-            "cd" => {
-                let new = match operand {
+            "cd" => match crate::ops::misc::parse_cd(&cmd.argv[1..]) {
+                crate::ops::misc::Cd::Home => {
+                    self.oldpwd = Some(self.cwd.replace("~".into()));
+                }
+                crate::ops::misc::Cd::Previous => {
                     // Without a known previous directory: wherever `$OLDPWD` is (inherited
                     // from the shell that started this one).
-                    Some(w) if w.text == "-" => {
-                        self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()))
+                    let new = self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()));
+                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
+                }
+                crate::ops::misc::Cd::Dir(w) => {
+                    let new = self.directory(w, word_index(cmd, w), tildes);
+                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
+                }
+                crate::ops::misc::Cd::Unknown => self.dirs_unknown(),
+            },
+            "pushd" => match crate::ops::misc::parse_pushd(&cmd.argv[1..]) {
+                None => self.dirs_unknown(),
+                Some(p) => match p.action {
+                    crate::ops::misc::PushdAction::Dir(w) => {
+                        let new = if w.text == "-" {
+                            self.oldpwd.clone().unwrap_or(Some("$OLDPWD".into()))
+                        } else {
+                            self.directory(w, word_index(cmd, w), tildes)
+                        };
+                        if p.no_cd {
+                            std::rc::Rc::make_mut(&mut self.dir_stack).push(new);
+                        } else {
+                            std::rc::Rc::make_mut(&mut self.dir_stack).push(self.cwd.clone());
+                            self.oldpwd = Some(self.cwd.clone());
+                            self.cwd = new;
+                        }
                     }
-                    Some(w) => self.directory(w, word_index(cmd, w), tildes),
-                    None => Some("~".into()),
-                };
-                self.oldpwd = Some(std::mem::replace(&mut self.cwd, new));
-            }
-            "pushd" => {
-                if let Some(w) = operand {
-                    std::rc::Rc::make_mut(&mut self.dir_stack).push(self.cwd.clone());
-                    self.oldpwd = Some(self.cwd.clone());
-                    self.cwd = self.directory(w, word_index(cmd, w), tildes);
+                    crate::ops::misc::PushdAction::Swap => {
+                        if !p.no_cd {
+                            if let Some(top) = std::rc::Rc::make_mut(&mut self.dir_stack).last_mut()
+                            {
+                                let old = std::mem::replace(&mut self.cwd, top.clone());
+                                *top = old.clone();
+                                self.oldpwd = Some(old);
+                            } else {
+                                self.dirs_unknown();
+                            }
+                        }
+                    }
+                    crate::ops::misc::PushdAction::Rotate(off) => {
+                        let stack_len = self.dir_stack.len();
+                        match off.index(stack_len) {
+                            Some(0) => {}
+                            Some(k) => {
+                                let mut dirs = Vec::with_capacity(stack_len + 1);
+                                dirs.push(self.cwd.clone());
+                                dirs.extend(self.dir_stack.iter().rev().cloned());
+                                dirs.rotate_left(k);
+                                let top = dirs.remove(0);
+                                dirs.reverse();
+                                self.dir_stack = std::rc::Rc::new(dirs);
+                                if !p.no_cd {
+                                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, top));
+                                }
+                            }
+                            None if p.no_cd => {
+                                std::rc::Rc::make_mut(&mut self.dir_stack).clear();
+                            }
+                            None => self.dirs_unknown(),
+                        }
+                    }
+                },
+            },
+            "popd" => match crate::ops::misc::parse_popd(&cmd.argv[1..]) {
+                None => self.dirs_unknown(),
+                Some(p) => {
+                    let stack_len = self.dir_stack.len();
+                    let idx = match p.offset {
+                        None => Some(0),
+                        Some(off) => off.index(stack_len),
+                    };
+                    match idx {
+                        Some(0) if p.no_cd => {
+                            std::rc::Rc::make_mut(&mut self.dir_stack).pop();
+                        }
+                        Some(0) => {
+                            if let Some(prev) = std::rc::Rc::make_mut(&mut self.dir_stack).pop() {
+                                self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
+                            } else {
+                                self.dirs_unknown();
+                            }
+                        }
+                        Some(k) => {
+                            let stack = std::rc::Rc::make_mut(&mut self.dir_stack);
+                            let pos = stack.len() - k;
+                            stack.remove(pos);
+                        }
+                        None if p.no_cd => {
+                            std::rc::Rc::make_mut(&mut self.dir_stack).clear();
+                        }
+                        // `popd +N` (N >= 1) and `popd -0` never change cwd even when the
+                        // entry came from before this flow.
+                        None if matches!(
+                            p.offset,
+                            Some(
+                                crate::ops::misc::StackOffset::FromLeft(_)
+                                    | crate::ops::misc::StackOffset::FromRight(0)
+                            )
+                        ) => {}
+                        None => self.dirs_unknown(),
+                    }
                 }
-            }
-            "popd" => {
-                if let Some(prev) = std::rc::Rc::make_mut(&mut self.dir_stack).pop() {
-                    self.oldpwd = Some(std::mem::replace(&mut self.cwd, prev));
-                }
-            }
+            },
             _ => {}
         }
     }

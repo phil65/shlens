@@ -375,3 +375,59 @@ fn a_descriptor_number_before_a_duplication() {
     }
     assert!(shlens::parse("rm 0<&-").files().deleted.is_empty());
 }
+
+#[test]
+fn fd_ge_3_write_all_and_append_all_redirects() {
+    // fd >= 3 write redirects are tracked on `exec` and unknown commands.
+    let exec_flow = shlens::parse_with("exec 3> out.txt", Some("/repo"));
+    assert_eq!(exec_flow.files().written, ["/repo/out.txt"]);
+    let tool_flow = shlens::parse_with("mytool 3> out.txt", Some("/repo"));
+    assert_eq!(tool_flow.files().written, ["/repo/out.txt"]);
+
+    // `&>` redirects both stdout and stderr, clearing a prior `2>`.
+    let both = shlens::parse_with("ls 2> err.log &> both.log", Some("/repo"));
+    assert_eq!(
+        both.steps()[0].phrase,
+        "list the current folder, save to both.log, also emptying err.log"
+    );
+    assert_eq!(both.files().written, ["/repo/both.log", "/repo/err.log"]);
+
+    // Reverse order keeps `2>` as stderr.
+    let rev = shlens::parse_with("ls &> both.log 2> err.log", Some("/repo"));
+    assert_eq!(
+        rev.steps()[0].phrase,
+        "list the current folder, save to both.log, errors to err.log"
+    );
+
+    // `&> /dev/null` also clears a prior `2>`.
+    let null = shlens::parse_with("ls 2> err.log &> /dev/null", Some("/repo"));
+    assert_eq!(
+        null.steps()[0].phrase,
+        "list the current folder (output discarded), also emptying err.log"
+    );
+
+    // `&>>` preserves append mode and distinct RedirectKind::AppendAll.
+    let app = shlens::parse_with("echo hi &>> log.txt", Some("/repo"));
+    assert_eq!(app.steps()[0].phrase, "append `hi` to log.txt");
+    assert_eq!(app.files().written, ["/repo/log.txt"]);
+    match &app.root {
+        shlens::Node::Command(c) => {
+            assert_eq!(c.redirects[0].kind, shlens::RedirectKind::AppendAll);
+        }
+        other => panic!("expected command: {other:?}"),
+    }
+
+    // `&>>` clears a prior `2>` and reports appending.
+    let both_app = shlens::parse_with("ls 2> err.log &>> both.log", Some("/repo"));
+    assert_eq!(
+        both_app.steps()[0].phrase,
+        "list the current folder, append to both.log, also emptying err.log"
+    );
+
+    // Overridden `&>>` says "opening", not "emptying".
+    let overridden = shlens::parse_with("echo hi &>> a.log &> b.log", Some("/repo"));
+    assert_eq!(
+        overridden.steps()[0].phrase,
+        "write `hi` to b.log, also opening a.log"
+    );
+}

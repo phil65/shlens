@@ -378,11 +378,14 @@ class Operation(BaseModel):
     short: str = Field(description='Compact form for one-line summaries: "replace `a`".')
 
 
-type RedirectKind = Literal["read", "write", "append", "write_all", "dup", "heredoc", "herestring"]
+type RedirectKind = Literal[
+    "read", "write", "append", "write_all", "append_all", "dup", "heredoc", "herestring"
+]
 """- `read`: `<`
 - `write`: `>`, `>|`
 - `append`: `>>`
-- `write_all`: `&>`, `&>>`: stdout and stderr to a file
+- `write_all`: `&>`: stdout and stderr to a file
+- `append_all`: `&>>`: append stdout and stderr to a file
 - `dup`: `>&`, `<&`: duplicate a descriptor (`2>&1`)
 - `heredoc`: `<<`, `<<-`
 - `herestring`: `<<<`"""

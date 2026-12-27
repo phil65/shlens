@@ -169,7 +169,7 @@ fn opened_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> OpenedF
     let mut out = OpenedFiles::default();
     // The output a redirect sends to its file, if no later one does.
     let outputs = |r: &crate::ir::Redirect| match (r.kind, r.fd) {
-        (RedirectKind::WriteAll, _) => (true, true),
+        (RedirectKind::WriteAll | RedirectKind::AppendAll, _) => (true, true),
         (_, fd) => (fd.is_none_or(|fd| fd == 1), fd == Some(2)),
     };
     for (i, r) in redirects.iter().enumerate() {
@@ -181,7 +181,7 @@ fn opened_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> OpenedF
         let other = r.fd.filter(|fd| *fd > 2);
         let how = match r.kind {
             RedirectKind::Write | RedirectKind::WriteAll => "writing",
-            RedirectKind::Append => "appending",
+            RedirectKind::Append | RedirectKind::AppendAll => "appending",
             RedirectKind::Read if other.is_some() => "reading",
             _ => continue,
         };
@@ -207,6 +207,7 @@ fn opened_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> OpenedF
                     RedirectKind::Write
                         | RedirectKind::Append
                         | RedirectKind::WriteAll
+                        | RedirectKind::AppendAll
                         | RedirectKind::Dup
                 )
             })
@@ -215,7 +216,7 @@ fn opened_files(redirects: &[crate::ir::Redirect], cwd: Option<&str>) -> OpenedF
         let replaced = (!out_there || out_later) && (!err_there || err_later);
         if replaced {
             let verb = match r.kind {
-                RedirectKind::Append => "opening",
+                RedirectKind::Append | RedirectKind::AppendAll => "opening",
                 _ => "emptying",
             };
             out.notes
@@ -245,7 +246,12 @@ fn with_redirects(
         match r.kind {
             RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring if !stdin => {}
             RedirectKind::Read if process => inner.stdin = Stdin::Pipe,
-            RedirectKind::Write | RedirectKind::WriteAll | RedirectKind::Append if process => {
+            RedirectKind::Write
+            | RedirectKind::WriteAll
+            | RedirectKind::Append
+            | RedirectKind::AppendAll
+                if process =>
+            {
                 match r.fd {
                     None | Some(1) => {
                         inner.stdout_to = None;
@@ -254,7 +260,7 @@ fn with_redirects(
                     Some(2) => inner.stderr_to = None,
                     _ => {}
                 }
-                if r.kind == RedirectKind::WriteAll {
+                if matches!(r.kind, RedirectKind::WriteAll | RedirectKind::AppendAll) {
                     inner.stderr_to = None;
                 }
             }
@@ -265,13 +271,18 @@ fn with_redirects(
             RedirectKind::Heredoc | RedirectKind::Herestring => {
                 inner.stdin = Stdin::Text(t.clone())
             }
-            RedirectKind::Write | RedirectKind::WriteAll if r.fd.is_none_or(|fd| fd == 1) => {
+            RedirectKind::Write if r.fd.is_none_or(|fd| fd == 1) => {
                 inner.stdout_to = Some((t.clone(), false));
                 at.stdout = here();
             }
             RedirectKind::Append if r.fd.is_none_or(|fd| fd == 1) => {
                 inner.stdout_to = Some((t.clone(), true));
                 at.stdout = here();
+            }
+            RedirectKind::WriteAll | RedirectKind::AppendAll if r.fd.is_none_or(|fd| fd == 1) => {
+                inner.stdout_to = Some((t.clone(), r.kind == RedirectKind::AppendAll));
+                at.stdout = here();
+                inner.stderr_to = None;
             }
             RedirectKind::Write | RedirectKind::Append if r.fd == Some(2) => {
                 inner.stderr_to = Some(t.clone());

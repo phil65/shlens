@@ -888,7 +888,10 @@ fn redirected_files(
         for r in redirects {
             let Some(t) = r.target.as_ref() else { continue };
             match r.kind {
-                RedirectKind::Write | RedirectKind::Append | RedirectKind::WriteAll => {
+                RedirectKind::Write
+                | RedirectKind::Append
+                | RedirectKind::WriteAll
+                | RedirectKind::AppendAll => {
                     s.writes.push(t.text.clone());
                     if r.fd.is_none_or(|fd| fd == 1) && t.text != "/dev/tty" {
                         s.stdout_redirected = true;

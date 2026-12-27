@@ -20,7 +20,7 @@ pub(crate) fn render(flow: &Flow, steps: &[Step]) -> String {
         && second.blocks.is_empty()
         && first.argv.first().is_some_and(|a| a == "cd")
         && first.argv.len() == 2
-        && first.argv[1] != "-"
+        && !first.argv[1].starts_with('-')
         && first
             .op
             .as_ref()

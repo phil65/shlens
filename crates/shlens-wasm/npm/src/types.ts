@@ -86,7 +86,8 @@ export type MatchingTarget = Matching & {
  * - `read`: `<`
  * - `write`: `>`, `>|`
  * - `append`: `>>`
- * - `write_all`: `&>`, `&>>`: stdout and stderr to a file
+ * - `write_all`: `&>`: stdout and stderr to a file
+ * - `append_all`: `&>>`: append stdout and stderr to a file
  * - `dup`: `>&`, `<&`: duplicate a descriptor (`2>&1`)
  * - `heredoc`: `<<`, `<<-`
  * - `herestring`: `<<<`
@@ -95,7 +96,7 @@ export type MatchingTarget = Matching & {
  * via the `definition` "RedirectKind".
  */
 export type RedirectKind =
-  "read" | "write" | "append" | "write_all" | "dup" | "heredoc" | "herestring";
+  "read" | "write" | "append" | "write_all" | "append_all" | "dup" | "heredoc" | "herestring";
 /**
  * This interface was referenced by `Analysis`'s JSON-Schema
  * via the `definition` "LoopKind".
