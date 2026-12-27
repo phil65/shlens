@@ -560,6 +560,18 @@ class CaseArm(BaseModel):
     patterns: list[str]
 
 
+class ChangeTarget(BaseModel):
+    """A local path that a step may change. This is a candidate for before/after capture,
+    not an observed file change. The same target may appear for several steps."""
+
+    step_id: Annotated[int, Field(ge=0)] = Field(
+        description="The id of the step that names this target."
+    )
+    target: Target = Field(
+        description="A path or matching entries inside a folder. Dynamic targets need resolution at\nexecution time; an unknown command may change paths not listed here.",
+    )
+
+
 class StartCondition(BaseModel):
     """The first step of its block."""
 
@@ -708,6 +720,7 @@ class Step(BaseModel):
 
 
 class Analysis(BaseModel):
+    change_targets: list[ChangeTarget]
     files: Files
     flow: Flow
     graph: Graph

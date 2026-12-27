@@ -9,7 +9,14 @@ fn steps(offsets: Offsets) -> Vec<(String, usize, usize)> {
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["flow"]["source"], SRC);
     for key in [
-        "flow", "steps", "graph", "files", "summary", "render", "mermaid",
+        "flow",
+        "steps",
+        "graph",
+        "files",
+        "change_targets",
+        "summary",
+        "render",
+        "mermaid",
     ] {
         assert!(!v[key].is_null(), "missing {key}");
     }

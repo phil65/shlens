@@ -11,7 +11,7 @@
  */
 import { wasmBase64 } from "./wasm/bytes.js";
 import { analyze, initSync, schema as rawSchema, version as rawVersion } from "./wasm/shlens_wasm.js";
-import type { Files, Flow as FlowData, Graph, Step } from "./types.js";
+import type { ChangeTarget, Files, Flow as FlowData, Graph, Step } from "./types.js";
 
 export type * from "./types.js";
 
@@ -37,6 +37,8 @@ export interface Flow extends FlowData {
   graph(): Graph;
   /** Files and folders read, written and deleted. */
   files(): Files;
+  /** Local paths steps may change, keyed by step ID; not observed changes. */
+  changeTargets(): ChangeTarget[];
   /** One line: "search for `x`, replace `a`, query JSON `.items`". */
   summary(): string;
   /** The flow as an indented text tree. */
@@ -58,6 +60,7 @@ interface Analysis {
   steps: Step[];
   graph: Graph;
   files: Files;
+  change_targets: ChangeTarget[];
   summary: string;
   render: string;
   mermaid: string;
@@ -78,6 +81,7 @@ export function parse(command: string, cwd?: string): Flow {
     steps: () => a.steps,
     graph: () => a.graph,
     files: () => a.files,
+    changeTargets: () => a.change_targets,
     summary: () => a.summary,
     render: () => a.render,
     mermaid: (direction: Direction = "TD") => withDirection(a.mermaid, direction),

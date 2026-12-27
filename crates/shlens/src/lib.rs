@@ -24,7 +24,7 @@ mod wrappers;
 
 pub use ir::*;
 pub use mermaid::Direction;
-pub use views::{Block, Condition, Edge, EdgeKind, Files, Graph, GraphNode, Step};
+pub use views::{Block, ChangeTarget, Condition, Edge, EdgeKind, Files, Graph, GraphNode, Step};
 
 /// Parses a shell command. Never fails: unfinished or unknown parts become
 /// [`Node::Opaque`] and [`Flow::complete`] is false.
@@ -92,6 +92,7 @@ pub fn schema() -> serde_json::Value {
         steps: Vec<Step>,
         graph: Graph,
         files: Files,
+        change_targets: Vec<ChangeTarget>,
     }
     serde_json::to_value(schemars::schema_for!(Shlens)).expect("schema serialises")
 }
@@ -109,7 +110,7 @@ pub enum Offsets {
 }
 
 /// Parses `source` and returns the flow with all its views as one JSON document:
-/// `{"flow", "steps", "graph", "files", "summary", "render", "mermaid"}`. For bindings to
+/// `{"flow", "steps", "graph", "files", "change_targets", "summary", "render", "mermaid"}`. For bindings to
 /// other languages: `offsets` is the unit their strings are indexed by, so that
 /// `source[span.start..span.end]` is right there too.
 pub fn analyze_json(source: &str, cwd: Option<&str>, offsets: Offsets) -> String {
@@ -119,6 +120,7 @@ pub fn analyze_json(source: &str, cwd: Option<&str>, offsets: Offsets) -> String
         steps: &'a [Step],
         graph: Graph,
         files: Files,
+        change_targets: Vec<ChangeTarget>,
         summary: String,
         render: String,
         mermaid: String,
@@ -130,6 +132,7 @@ pub fn analyze_json(source: &str, cwd: Option<&str>, offsets: Offsets) -> String
         steps: &steps,
         graph: views::graph(&steps),
         files: views::files(&flow, &steps),
+        change_targets: views::change_targets(&steps),
         summary: views::summary(&steps),
         render: render::render(&flow, &steps),
         mermaid: mermaid::mermaid(&flow, &steps, Direction::default()),
@@ -205,6 +208,12 @@ impl Flow {
     /// [`Files::deleted_matching`], not in [`Files::deleted`].
     pub fn files(&self) -> Files {
         views::files(self, &self.steps())
+    }
+
+    /// Local paths the steps may change, keyed by step id. These are candidates for
+    /// capturing a before/after diff, not a record of changes that happened.
+    pub fn change_targets(&self) -> Vec<ChangeTarget> {
+        views::change_targets(&self.steps())
     }
 
     /// One line: "search for `x`, replace `a`, query JSON `.items`".
